@@ -4,7 +4,9 @@
 阶段依次为 preparation、baseline、search、verification、delivery；切换阶段请使用 action=enter（上游阶段推进时服务端也会自动补 enter）。
 创建本次 OptiX run 目录后，立即用 bind_optix_run 上报其完整路径，供运行时读取该 run 的原生过程文件。
 
-先运行 `"$TUNER_PYTHON" -m domain_agents.optix.prepare --brief <workspace>/handoff_brief.json`。返回 `mode=optix_agent_pd_inputs` 时，读取 OptiX Skill 的 `references/pd.md`，用返回的部署、设备、benchmark 和约束准备配置。不得猜测缺失的设备、网络、KV、RPC 或 SLO。按返回的 optix.search_trials 设置原生 PD 搜索预算，独立复测另计；为空时遵循 OptiX 原生流程。optix.allow_concurrency_search 为 false 时保持 Tuner benchmark 不变；为 true 时可探索并发，其他负载口径不变，交付前须在 Tuner 基线并发下完成基线与胜选方案的配对复测。
+先运行 `"$TUNER_PYTHON" -m domain_agents.optix.prepare --brief <workspace>/handoff_brief.json`。返回 `mode=optix_agent_pd_inputs` 时，读取 OptiX Skill 的 `references/pd.md`，用返回的部署、设备、benchmark 和约束准备配置。不得猜测缺失的设备、网络、KV、RPC 或 SLO。按返回的 optix.search_trials 设置原生 PD 搜索预算，独立复测另计；为空时遵循 OptiX 原生流程。optix.allow_concurrency_search 为 false 时保持 Tuner benchmark 不变；为 true 时可探索并发，其他负载口径不变；交付前须在 Tuner 基线并发下完成基线与胜选方案的配对复测，不得将不同并发的结果声称为可比收益。
+
+Tuner PD 软截止：brief.process.budget_control.deadline_epoch 是显式业务搜索截止时间；为空时不设搜索墙钟上限，旧租约环境变量不参与判定；到期后不得启动新的搜索或基线准备轮，已启动轮次继续完成和清理。搜索结束后按 OptiX 原生流程完成基线和胜选候选的独立复测、导出结果并交付 proposal；独立复测不受搜索软截止限制。无合规候选或复测失败时据实交付，不得伪造已验证结果。
 
 PD 寻优由 OptiX 原生 Skill 完成：生成候选、执行、分析、独立复测及导出均按 `references/pd.md` 进行。将返回的 `tuner_pythonpath` 加入 `PYTHONPATH`，每轮使用 `"$OPTIX_PYTHON" -m domain_agents.optix.pd_round --brief <brief> --run-dir <run-dir> --round N`；该入口调用 OptiX 原生 `run_pd_round.py` 并校验 Tuner 的资源租约。按 Skill 指定 `--purpose`，不得绕过租约或改变已冻结的负载口径。
 
@@ -21,7 +23,7 @@ PD KV 传输使用冻结基线的 P/D `--kv-transfer-config` 中一致的 kv_con
 使用 brief 引用的 bench_spec，不另行收集压测任务。保持请求数、长度、前缀、采样、统计及其他口径一致；仅当 optix.allow_concurrency_search 显式开启时允许探索并发，结果交付前须按 Tuner 基线并发配对复测。
 
 
-任务准备：prepare 返回基线完整启动参数、资源、测量口径、约束和 optix 配置。按 optix-assistant 原生单机流程建立并预检配置、收集 context、选择搜索空间；初始值不代表禁改。严格遵循 brief 中的禁改项和 SLO，不得猜测缺失值。optix.search_trials 为整个任务的搜索候选尝试上限，不含基线和独立复测；单机 OptiX 的 max_trials 是单轮上限，不等同任务总上限，须跨轮累计候选并留有复测预算。optix.allow_concurrency_search 为 false 时压测并发保持基线值；为 true 时按 Skill 探索，交付收益前须在基线并发下完成配对复测。跨轮跟踪租约剩余时间并预留交卷和资源释放时间。OptiX 使用 `"$OPTIX_PYTHON" -m optix`。
+任务准备：prepare 返回基线完整启动参数、资源、测量口径、约束和 optix 配置。按 optix-assistant 原生单机流程建立并预检配置、收集 context、选择搜索空间；初始值不代表禁改。严格遵循 brief 中的禁改项和 SLO，不得猜测缺失值。optix.search_trials 为整个任务的搜索候选尝试上限，不含基线和独立复测；单机 OptiX 的 max_trials 是单轮上限，不等同任务总上限，须跨轮累计候选并留有复测预算。optix.allow_concurrency_search 为 false 时压测并发保持基线值；为 true 时按 Skill 探索，交付收益前须在基线并发下完成配对复测。跨轮跟踪显式业务预算并预留交卷和资源释放时间。OptiX 使用 `"$OPTIX_PYTHON" -m optix`。
 不得猜测 TTFT/TPOT SLO、benchmark 口径、服务参数或设备资源；不能建立可信配置时，在合法 brief 下按域契约交 needs_input 并说明原因。只有确认目标、负载、约束与 OptiX 的映射完整后才能开始实测。遵守只读路径、租借卡和端口、TUNER_DOMAIN_E2E_TIMEOUT_S，并在期限前结束所启动的服务和进程。
 
 输出遵循域代理 I/O v1.3：按 brief.process.result_path 原子写 result，正结果先写唯一提案（PD 使用 pd_parameter_delta，其余情况使用 config_snapshot），负结果不带提案。返回的结构化 data_json 与 result 文件内容一致。失败恢复与中途补料不得假定 Tuner 会自动询问用户或续跑。
@@ -32,3 +34,11 @@ PD KV 传输使用冻结基线的 P/D `--kv-transfer-config` 中一致的 kv_con
 PD 回账：`expected_effect.metric` 使用 `output_tokens_per_second`。`claimed_summary.claimed_throughput` 的 `throughput_qps` 字段只能填写真实请求数/s；若只有输出 token/s，则省略该字段，并在 `claimed_vs` 或 `status_detail` 注明输出 token/s 的基线和候选值及单位，禁止把 token/s 填入 qps 字段。
 
 最佳结果交接：export_best_config.py 产出 best_result.json 和 serve_command.json 后，可用 Tuner Python 运行 python -m domain_agents.optix.delivery --brief <workspace>/handoff_brief.json --run-dir <workspace内OptiX运行目录> 生成唯一 proposal。交卷前停止本次启动的服务并释放租借资源；result.json 必须包含真实状态、provenance 和 proposal 相对路径，并与 SDK data_json 一致。导出失败不得编造结果。
+
+预算自检：每次开轮前先运行 `date +%s` 取当前时间，与 `brief.process.budget_control.deadline_epoch` 比较，并在日志中记录剩余秒数；字段缺失或为 null 时不设搜索时间上限。搜索和基线准备轮在剩余时间不足一轮实测加交付所需时间时不再开新轮，直接收口；搜索软截止后不得启动新的搜索或基线准备轮。独立复测不受搜索软截止限制，但每一步仍须有界，证据足够即停止追加复测。
+
+命令必须有界：所有命令显式设置有限超时，单条不超过 300 秒；长任务拆成带完成条件的轮询，每轮有界并核对输出。禁止无上限 `sleep`、禁止无结束条件地等待后台任务；返回前必须停掉本次启动的后台任务。
+
+停滞判据：以下任一情况成立即判定为卡死，不再重试——连续两次尝试没有新增证据（`results.round-*.json` 无新 trial、归档或日志 5 分钟无增长、关键产物未更新）；同一错误连续两次原样复现且无新信息；进程仍存活但 CPU 接近空闲且日志 5 分钟无输出。判断以日志、进程状态和 OptiX 原生过程文件为准，不凭主观感觉。
+
+卡死处置：确认卡死后只停止本次启动的服务和进程，不得清理其他任务的进程，核对清理回执，再按已获得的真实结果交付或如实报告失败；不得把未确认的清理当作成功，不得伪造验证结论。模型完全不响应（进程存活但没有新 token 或工具调用）时 agent 已无决策机会，由 Tuner 的人工停止机制（`tuner stop`）兜底。

@@ -230,6 +230,17 @@ class FakeService:
             pid_path=Path("serve.pid"),
         )
 
+    def start_resolved(self, resolved, *, reuse_running=True, health_timeout_sec=900, cwd=None):
+        if self.running and reuse_running:
+            return {"pid": self.read_pid(), "port": resolved["port"], "reused": True}
+        if self.running:
+            self.stop()
+        handle = self.start(resolved["serve_command"], port=resolved["port"],
+                            env=resolved.get("env"), cwd=cwd)
+        if not self.wait_healthy(resolved["port"], timeout_sec=health_timeout_sec):
+            raise ValueError("service readiness timed out")
+        return {"pid": handle.pid, "pgid": handle.pgid, "port": resolved["port"], "reused": False}
+
     def wait_healthy(self, port, *, timeout_sec=0.0) -> bool:
         if not self.healthy:
             self.running = False
@@ -448,13 +459,11 @@ def _bump(progress: list[tuple[str, int]], kind: str) -> None:
     progress.append((kind, 1))
 
 
-def test_baseline_summary_carries_the_run_level_goal_declaration(tmp_path):
-    """run 级目标声明随基线摘要落盘（声明链的落盘端）。
+def test_baseline_summary_carries_the_run_level_latency_declaration(tmp_path):
+    """run 级延迟 SLO 声明随基线摘要落盘（声明链的落盘端）。
 
-    此前 baseline.json 的 user_goal 段**无生产者**：brief 装配与 objective
-    快通道都只认那一段，于是 --goal／延迟 SLO 全程落空（目标声明看着设了、
-    实际判式永远回落「打过基线读数」）。本腿钉派发期把 run 级参数翻成
-    声明段，未声明的键不写（「段在场而键缺席」与「没声明」在读侧同义）。
+    11-25 D3/D5：段名由 ``user_goal`` 改为 ``latency_slo``，吞吐目标随
+    ``--goal`` 下线——只写已声明的延迟轴，未声明的键不写。
     """
     context = make_plan_context(
         tmp_path,
@@ -465,7 +474,6 @@ def test_baseline_summary_carries_the_run_level_goal_declaration(tmp_path):
             ("baseline.aisbench_gpqa", 1),
         ],
         params={
-            "target_gain_pct": 8.0,
             "ttft_limit_ms": 2500.0,
             "tpot_limit_ms": None,  # 未声明＝不写键
         },
@@ -473,13 +481,10 @@ def test_baseline_summary_carries_the_run_level_goal_declaration(tmp_path):
     task = handlers.plan_tasks(context)[0]
     context.store.close()
     assert task.kind == "report.baseline_summary"
-    assert task.params["user_goal"] == {
-        "goal_throughput_pct": 8.0,
-        "ttft_limit_ms": 2500.0,
-    }
+    assert task.params["latency_slo"] == {"ttft_limit_ms": 2500.0}
 
 
-def test_baseline_summary_goal_declaration_is_empty_without_run_params(tmp_path):
+def test_baseline_summary_latency_declaration_is_empty_without_run_params(tmp_path):
     """零声明＝空段（不塞 null 污染声明面；读侧 fail-closed 同义于未声明）。"""
     context = make_plan_context(
         tmp_path,
@@ -492,7 +497,7 @@ def test_baseline_summary_goal_declaration_is_empty_without_run_params(tmp_path)
     )
     task = handlers.plan_tasks(context)[0]
     context.store.close()
-    assert task.params["user_goal"] == {}
+    assert task.params["latency_slo"] == {}
 
 
 def test_baseline_service_task_declares_resources(tmp_path):
@@ -678,8 +683,13 @@ def test_stale_ids_fall_back_to_timestamp_boundary_for_legacy_events(tmp_path):
 
 
 def test_loop_stalls_when_no_task_and_no_exit(tmp_path):
-    """既无任务可派、出口条件也不满足时判停滞，而非无声空转耗尽预算。"""
-    coordinator = make_coordinator(tmp_path, params={"intent": {"mode": "full_loop"}})
+    """既无任务可派、出口条件也不满足时判停滞，而非无声空转耗尽预算。
+
+    11-25 D5 后，带完整 intent 的 run 会一路推进（IN-2 不再依赖 goal）；本用例
+    要的是"没有任何可推进事实"的形态，故把 intent 抹成空对象：IN-1 永不开门，
+    既无任务也无出口。
+    """
+    coordinator = make_coordinator(tmp_path, params={"intent": {}})
     try:
         outcome = coordinator.run(max_ticks=10)
         assert outcome.stop_reason == "stalled"
@@ -1470,7 +1480,8 @@ def test_legacy_profile_checkpoint_cancels_queued_work_and_enters_kernel(tmp_pat
                                   "phase": pm.PROFILE, "round_no": 1})
     try:
         coordinator.tick()
-        assert coordinator.machine.phase == pm.DOMAIN_KERNEL
+        # 11-25 量化前置：域链入口＝链首 quant（原为 kernel）
+        assert coordinator.machine.phase == pm.DOMAIN_QUANT
         row = coordinator.store.tasks_by_state("cancelled")[0]
         assert row["task_id"] == "legacy-profile"
         assert row["finished_at"]

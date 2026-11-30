@@ -110,7 +110,7 @@ def _sources(
     分型退役后 brief 恒带租借凭证）。"""
     defaults = dict(
         run_dir=run_dir,
-        slot="serving",
+        slot="hyperparam",
         macro_cycle=0,
         round_no=1,
         resolved=dict(resolved),
@@ -130,7 +130,7 @@ def _sources(
 
 
 def _workspace(run_dir: Path) -> Path:
-    return run_dir / "domains" / "serving" / "c0-r1"
+    return run_dir / "domains" / "hyperparam" / "c0-r1"
 
 
 def _run_stub(run_dir: Path, brief: dict[str, Any]) -> int:
@@ -284,7 +284,7 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
     mock）→ collect 真验账 → _advance 真吸收——priority 序进 proposal_ids。
     唯一不真是插件内容（确定性桩），这正是「伪件」端的定义。"""
     plugins = {
-        "serving": {
+        "hyperparam": {
             "entry": "serving-config-stub",
             "invocation": [
                 sys.executable,
@@ -299,12 +299,20 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
     _spawn_ready(run_dir)
     coordinator = coordinator_for(run_dir)
     try:
-        # ── 注册面：真装载零错，路由三键指向 serving
+        # 链序 kernel→hyperparam：kernel 已访之后，链上下一域才是 hyperparam
+        # （本用例要真调起桩，故把 kernel 的进槽边先记进历史）
+        coordinator.machine.state.history.extend(
+            [
+                {"from": pm.PROFILE, "to": pm.DOMAIN_QUANT},
+                {"from": pm.DOMAIN_QUANT, "to": pm.DOMAIN_KERNEL},
+            ]
+        )
+
+        # ── 注册面：真装载零错，路由三键指向 hyperparam
         assert coordinator._domain_routing_keys() == {  # noqa: SLF001
             "domain_registry_active": True,
             "domain_registry_errors": [],
-            # 11-19 收归：kernel 是链首位——首个未访即它
-            "domain_next_phase": pm.DOMAIN_KERNEL,
+            "domain_next_phase": pm.DOMAIN_HYPERPARAM,
         }
 
         # ── 装配面：planner 出 domain.spawn——brief 从盘上 resolved 真装配
@@ -313,8 +321,8 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
         tasks = handlers.plan_tasks(_planning_context(coordinator))
         assert [task.kind for task in tasks] == ["domain.spawn"]
         task = tasks[0]
-        assert task.params["invocation"] == plugins["serving"]["invocation"]
-        assert task.params["brief"]["brief_id"] == "brief-serving-c0-r1"
+        assert task.params["invocation"] == plugins["hyperparam"]["invocation"]
+        assert task.params["brief"]["brief_id"] == "brief-hyperparam-c0-r1"
 
         # ── 调起面：真执行器、真子进程（_launch 不 mock——argv 首项即本
         # venv 的 python）
@@ -327,10 +335,10 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
         _seed_task(
             coordinator,
             "domain.spawn",
-            {"slot": "serving", "spawn_attempt": 1},
+            {"slot": "hyperparam", "spawn_attempt": 1},
             metrics={"pid": spawn_result.metrics["pid"]},
         )
-        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        coordinator._advance_domain_state(1, pm.DOMAIN_HYPERPARAM)  # noqa: SLF001
         assert _read_state(run_dir)["domain_state"] == dm.DOMAIN_COLLECT
 
         # ── 等真子进程交卷（桩亚秒级；60s 上限防挂死拖 CI）
@@ -349,7 +357,7 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
                     task_id="t-collect",
                     kind="domain.collect",
                     params={
-                        "slot": "serving",
+                        "slot": "hyperparam",
                         "macro_cycle": 0,
                         "round_no": 1,
                         "max_wait_s": 0.0,
@@ -371,13 +379,13 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
         _seed_task(
             coordinator,
             "domain.collect",
-            {"slot": "serving", "spawn_attempt": 1},
+            {"slot": "hyperparam", "spawn_attempt": 1},
             metrics={
                 "status": collect_result.metrics["status"],
                 "proposals": collect_result.metrics["proposals"],
             },
         )
-        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        coordinator._advance_domain_state(1, pm.DOMAIN_HYPERPARAM)  # noqa: SLF001
         state = _read_state(run_dir)
         # 11-19 定谳：交卷直通 CONTROL（三态退役——脊柱不再逐提案起服复测）
         assert state["domain_state"] == dm.DOMAIN_CONTROL

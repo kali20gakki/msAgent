@@ -19,7 +19,8 @@ def test_post_baseline_pool_and_different_default_weights(tmp_path):
     plan = ensure_plan(tmp_path, {"total_rounds": 12}, {"total_minutes": 240}, registry(),
                        started_epoch=1000, now=4600)
     assert plan["time"]["role_pool_s"] == 9000
-    assert [a["assigned_rounds"] for a in plan["allocations"].values()] == [3, 6, 3]
+    assert {k: a["assigned_rounds"] for k, a in plan["allocations"].items()} == {
+        "kernel": 3, "quant": 6, "hyperparam": 3}
     assert {a["max_s"] for a in plan["allocations"].values()} == {3000}
     assert "serving" not in plan["allocations"]
 

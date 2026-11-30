@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -41,3 +42,22 @@ def test_pd_baseline_requires_authorized_and_consistent_recipe(tmp_path):
     brief["baseline_reference"]["launch"]["multi_node"]["workers"][0]["argv"].append("--wrong")
     with pytest.raises(ValueError, match="services differ"):
         load_pd_baseline(brief)
+
+def test_pd_consumes_the_explicit_stage_recipe(tmp_path):
+    from domain_agents.common.model_service.inputs import bind_model
+    brief, plan = make_brief(tmp_path)
+    resolved = bind_model({"model_path": "/models/model", "deployment": plan},
+                          {"model_path": "/run/delivered/quant", "quantization": "awq"})
+    recipe = Path(brief["baseline_reference"]["launch"]["recipe_ref"])
+    recipe.write_text(json.dumps(resolved), encoding="utf-8")
+    brief["baseline_reference"]["launch"]["multi_node"]["workers"] = resolved["deployment"]["services"]
+    result = load_pd_baseline(brief)
+    assert result == resolved["deployment"]
+    assert result["services"][-1]["argv"] == plan["services"][-1]["argv"]
+    assert "awq" in result["services"][0]["argv"]
+
+
+def test_pd_does_not_infer_a_model_from_identity(tmp_path):
+    brief, plan = make_brief(tmp_path)
+    brief["identity"] = {"model": {"path": "/unrequested/model", "quantization": "ascend"}}
+    assert load_pd_baseline(brief) == plan

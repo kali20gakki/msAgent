@@ -318,18 +318,28 @@ target_id 从真实算子注册名或入口符号提取，采用框架内稳定�
 
 ### 2.1 目录结构
 
-部署方通过 `knowledge.root` 配置知识库根目录（msagent 配置项为 `kernel.knowledge.root`）。以下 `<knowledge.root>` 表示该配置项的实际路径，不是固定目录名，也不是文件系统根目录 `/`。多用户部署应选择有共同访问权限的目录，并在各容器中挂载。
+部署方通过 `knowledge.root` 配置知识库根目录。以下 `<knowledge.root>` 表示该配置项的实际路径，不是固定目录名，也不是文件系统根目录 `/`。多用户部署应选择有共同访问权限的目录，并在各容器中挂载。
 
 #### 根路径解析与共享部署
+
+在 e2e_config.yaml 顶层配置（默认开启，`enabled: false` 关闭）：
+
+```yaml
+knowledge:
+  enabled: true
+  root: <知识库目录的绝对路径>
+```
+
+也可在启动前设置 `export MSAGENT_KNOWLEDGE_ROOT="<知识库目录的绝对路径>"`；YAML 的 `knowledge.root` 优先。
 
 知识库启用后，由宿主按以下优先级解析根目录，冻结为本轮的 `knowledge.root`，再传给独立 CLI 的 `--root`。独立包不自行读取 msagent 配置或猜测路径。
 
 | 优先级 | 来源 | 示例及解析结果 |
 |---|---|---|
-| 1 | 显式配置 `kernel.knowledge.root` | `/data1/shared/msagent/knowledge`，直接使用该目录 |
+| 1 | 显式配置 `knowledge.root` | `/data1/shared/msagent/knowledge`，直接使用该目录 |
 | 2 | 环境变量 `MSAGENT_KNOWLEDGE_ROOT` | 值为 `/data1/team/operator-kb` 时，直接使用该目录 |
 | 3 | 环境变量 `USER_DATA_PATH` 下的 `knowledge/` | 值为 `/data1/shared/msagent` 时，使用 `/data1/shared/msagent/knowledge` |
-| 4 | 用户默认目录 `~/.cache/msagent/knowledge` | root 用户通常解析为 `/root/.cache/msagent/knowledge`；普通用户可能解析为 `/home/liangft/.cache/msagent/knowledge` |
+| 4 | 用户默认目录 `~/.cache/msagent/knowledge` | root 用户通常解析为 `/root/.cache/msagent/knowledge`；普通用户可能解析为 `/home/<user>/.cache/msagent/knowledge` |
 
 `USER_DATA_PATH` 是部署方设置的环境变量，不是固定系统目录，也不保证已设置。`$USER_DATA_PATH/knowledge` 表示在其值后追加 `knowledge` 子目录；环境变量未设置或为空时跳过该级，不解析成 `/knowledge`。`~` 按运行 msagent 进程所属用户的家目录展开，不按发起对话的用户推断。显式配置及非空环境路径应使用绝对路径（允许先展开 `~`），解析后以绝对路径传递。
 

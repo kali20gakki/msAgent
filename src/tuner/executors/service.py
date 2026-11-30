@@ -3,11 +3,11 @@
 两个动作：
 
 - ``service.start`` 只处理 ``resolved["deployment"]`` 在场的多目标形态：
-  ``ServiceManager.start_deployment`` 按依赖层并发发车。**单机 ``serve_command``
+  ``ServiceManager.start_resolved`` 使用共享生命周期。**单机 ``serve_command``
   形态不再在这里起服**——BASELINE 的原始服务由 ``baseline.aisbench_perf`` 一次
   派单「起服 + 评测」（AISBench ``deploy_and_eval``，见
   :mod:`tuner.executors.aisbench_baseline`）；BASELINE 规划器也不再派本动作。
-  保留单机分支只为旧 run resume 时任务账里已有 ``service.start`` 行能对账。
+  旧任务账若仍有单机 ``service.start`` 行，明确拒收并指向 AISBench 起服。
 - ``service.stop`` 终止服务（多目标走 registry；AISBench 起的由原任务释放；
   旧单机按 PID 文件）。
 
@@ -29,6 +29,8 @@ from tuner.tasks.model import RunnerContext, TaskResult
 
 __all__ = ["register", "start", "stop"]
 
+DEFAULT_HEALTH_TIMEOUT_SEC = 900.0
+
 
 def start(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """启动多目标推理服务并等待就绪。
@@ -47,6 +49,8 @@ def start(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "——先跑 op.baseline 生成 baseline/resolved.json，再重提本任务",
             ERROR_CONTRACT,
         )
+    if resolved.get("deployment") is None and not resolved.get("serve_command"):
+        return failed("已解析配置缺 serve_command——请在 e2e 配置中补齐启动命令后重跑基线", ERROR_CONTRACT)
 
     if resolved.get("deployment") is None:
         return failed(
@@ -57,14 +61,14 @@ def start(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
     from domain_agents.common.model_service import PlanError
     try:
-        if not params.get("reuse_running", True):
-            manager.stop()
-        result = manager.start_deployment(resolved["deployment"],
-            timeout_sec=params.get("health_timeout_sec"))
+        result = manager.start_resolved(
+            resolved, reuse_running=params.get("reuse_running", True),
+            health_timeout_sec=params.get("health_timeout_sec", DEFAULT_HEALTH_TIMEOUT_SEC),
+            cwd=params.get("cwd"),
+        )
     except (PlanError, OSError, ValueError) as exc:
-        return failed(f"多目标部署失败（恢复状态见 baseline/deployment/service.json）：{exc}", ERROR_ENVIRONMENT)
-    return succeeded(metrics={"deployment": True, "session_id": result["session_id"],
-                              "port": result["deployment"]["endpoint"]["port"], "state": result["state"]},
+        return failed(f"模型服务启动失败：{exc}", ERROR_ENVIRONMENT)
+    return succeeded(metrics=result,
         evidence=[{"path": "baseline/deployment/service.json", "fields": ["deployment", "receipts", "state"]}])
 
 

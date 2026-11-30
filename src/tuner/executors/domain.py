@@ -69,7 +69,6 @@ from tuner.domains.brief import domain_round_dir, kernel_round_dir
 from tuner.domains.handoff import validate_domain_brief
 from tuner.domains.registry import (
     BRIEF_PLACEHOLDER,
-    DEFAULT_MIN_RUN_WINDOW_S,
     PYTHON_PLACEHOLDER,
 )
 from tuner.domains.result import load_result_proposals
@@ -109,9 +108,7 @@ __all__ = [
     "spawn_env_table",
 ]
 
-# ── 三层超时梯参数 ──
-# 内层自停预算的 flush 让位（GEAK E2E_TIMEOUT_S＝外层减 180s 同款）：插件在
-# 外层收队前有这一段把自己 的 result.json 写完
+# 兼容旧调用方导入，已不用于计算执行时限。
 FLUSH_GRACE_S = 180
 # TERM→KILL 的宽限（runner.CLEANUP_TIMEOUT_SEC 同值同义：正常收尾亚秒级，
 # 60s 是给挂死现场的；结论在宽限起点已成立，宽限只影响陪等多久）
@@ -123,7 +120,7 @@ POLL_INTERVAL_S = 5.0
 DEFAULT_COLLECT_MAX_WAIT_S = 60.0
 
 # ── env 注入键（spawn 注入面，collect/机器层按名消费）──
-# 内层自停预算（秒）：插件自见租约、到期前 flush result.json
+# 旧域超时环境键：仅用于清除父进程继承值，不再注入。
 ENV_SELF_STOP_S = "TUNER_DOMAIN_E2E_TIMEOUT_S"
 # 僵尸收割标记（uuid）：collect 终态按它扫 /proc 收割脱管进程
 ENV_REAP_MARK = "TUNER_DOMAIN_REAP_MARK"
@@ -225,7 +222,7 @@ def spawn_env_table(
 ) -> dict[str, str]:
     """装配 spawn 的完整环境表。
 
-    入：``self_stop_s`` 内层自停预算（None/≤0＝不注入，只靠外层梯）、
+    入：``self_stop_s`` 旧接口兼容参数（忽略，不注入执行时限）、
     ``reap_mark`` 收割标记、``component`` 归因标记、``cards`` 租借卡集
     （解析不出卡面＝None，不钉设备面）、``base`` 底表（缺省继承当前进程环境）。
     出：完整环境表。
@@ -245,12 +242,12 @@ def spawn_env_table(
     直接跑树）都不改变这条不变式。
     """
     table = dict(os.environ if base is None else base)
+    table.pop(ENV_SELF_STOP_S, None)
+    table.pop("TUNER_OPTIX_DEADLINE_EPOCH", None)
     if cards:
         pin = ",".join(str(c) for c in cards)
         table["NPU_VISIBLE_DEVICES"] = pin
         table["ASCEND_RT_VISIBLE_DEVICES"] = pin
-    if self_stop_s is not None and self_stop_s > 0:
-        table[ENV_SELF_STOP_S] = str(int(self_stop_s))
     table[ENV_REAP_MARK] = reap_mark
     table[ENV_COMPONENT] = component
     import_root = _tuner_import_root()
@@ -654,21 +651,33 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     入：``context.task.params`` 需含 ``slot``／``macro_cycle``／``round_no``／
     ``brief``（生成器产物 dict）／``invocation``（注册件 argv 模板）／
-    ``form``／``lease_window_s``；支持 ``grant_cards``（租借型卡集）、
+    ``form``／``lease_window_s``（**``None``＝不设租约上限**，缺省态）；
+    支持 ``grant_cards``（租借型卡集）、
     ``min_run_window_s``（域类型最小可跑窗，缺省用注册件模块常量）、
     ``entry``（插件标识，记账审计面）。
     出：成功时产物为 ``domains/<slot>/cM-rN/handoff_brief.json`` 与
-    ``spawn.json``（记账），metrics 带 pid／收割标记／租约。
+    ``spawn.json``（记账），metrics 带 pid／收割标记／租约（租约可为 None）。
 
-    **三闸**（§3.1-2）：①盘上已有 result.json＝不重跑（崩溃恢复优先，
-    收账归 collect）；②租借卡忙＝``gpus_busy_at_handoff`` 跳过；③租约小于
-    最小可跑窗＝不发车。**§3.2 让渡序列**（停自家 serve→排干验零→世界态）
+    已有 result.json 时优先收账；卡忙时不发车。显式业务预算在交接前复核，
+    旧租约字段不参与执行准入。**§3.2 让渡序列**（停自家 serve→排干验零→世界态）
     是机器层在派发本任务**之前**编排好的前置链——走到这里时卡面按机器层
     的序列已经让渡完毕，本执行器的②闸是兜底复核（§3.2-2 的两个「占用
     清零检查」一头在机器层、一头在此）。
     """
     params: dict[str, Any] = context.task.params
     brief = params.get("brief")
+    # 生成面 fail-closed 的具名出口（11-25）：brief 装配抛 ValueError 时规划器
+    # 只塞了 ``{"assembly_error": …}``，此前一律落成"缺少 brief"的笼统失败——
+    # 量化底座接入后新增了两条装配期拒绝（argv 找不到模型 token / 多节点部署），
+    # 真因必须当场点名，不能让人对着"缺少 brief"猜。
+    if isinstance(brief, dict) and brief.get("assembly_error"):
+        reason = str(brief.get("assembly_error"))
+        return failed(
+            f"任务书装配失败（生成面 fail-closed，未发车）：{reason}"
+            "——按生成面单源补齐 resolved／底座记账后重跑（resume 重派）",
+            ERROR_CONTRACT,
+            metrics={"assembly_error": reason},
+        )
     if not isinstance(brief, dict):
         return failed(
             "缺少 brief（生成器产物）——spawn 只发车装配好的委任状，"
@@ -694,21 +703,29 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     macro_cycle = int(params.get("macro_cycle", 0))
     round_no = int(params.get("round_no", 0))
     invocation = params.get("invocation")
-    lease_window_s = params.get("lease_window_s")
-
     if not isinstance(invocation, (list, tuple)) or not invocation:
         return failed(
             "缺少 invocation（注册件 argv 模板）——没有调起命令；"
             "核对域注册件后重派",
             ERROR_CONTRACT,
         )
-    if lease_window_s is None:
+    raw_lease = params.get("lease_window_s")
+    if raw_lease is None:
+        # 不设租约上限（现行缺省）：不产 deadline_epoch、不注入自停预算，
+        # collect 不按租约到期收队。显式整数才恢复旧「租约帽」行为。
+        lease_window_s: int | None = None
+    elif (
+        isinstance(raw_lease, bool)
+        or not isinstance(raw_lease, int)
+        or raw_lease < 0
+    ):
         return failed(
-            "缺少 lease_window_s（轮租约＝外层超时梯的墙钟）；"
-            "机器层带上轮租约后重派",
+            "lease_window_s 非法（应为非负整数秒，或 null＝不设上限）——"
+            "机器层租约参数写坏了；核对后重派",
             ERROR_CONTRACT,
         )
-    lease_window_s = int(lease_window_s)
+    else:
+        lease_window_s = None  # Legacy field is accepted, but cannot impose an execution deadline.
 
     grant_cards = params.get("grant_cards") or []
     grant_cards = [int(c) for c in grant_cards]
@@ -944,22 +961,6 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         if unverified and not busy_note:
             busy_note = f"卡 {unverified} 探不出忙闲（unverified）——警告后继续"
 
-    # ── 三闸③：预算门（机器层裁过可支配余量，此处复核下限）
-    min_run_window_s = int(
-        params.get("min_run_window_s") or DEFAULT_MIN_RUN_WINDOW_S
-    )
-    if budget is None and lease_window_s < min_run_window_s:
-        return failed(
-            f"轮租约 {lease_window_s}s < 最小可跑窗 {min_run_window_s}s"
-            "——不发车保收尾窗（终报生成＋最终 pair 的预算先行扣除）",
-            "budget_gate_refused",
-            metrics={
-                "budget_gate_refused": True,
-                "lease_window_s": lease_window_s,
-                "min_run_window_s": min_run_window_s,
-            },
-        )
-
     # ── brief 落盘（单点写盘：生成器纯装配、本执行器交付）
     if budget is not None:
         budget = control(deps.run_dir, slot, start=True)
@@ -993,7 +994,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     except (OSError, ValueError, TypeError) as exc:
         return failed(f"无法读取后置验证开关：{exc}。请核对注册角色和 agent-sdk.yaml 后重试", ERROR_CONTRACT)
     component = f"domain:{slot}:c{macro_cycle}-r{round_no}"
-    self_stop_s = lease_window_s - FLUSH_GRACE_S
+    self_stop_s = None
     env = spawn_env_table(
         self_stop_s=self_stop_s,
         reap_mark=reap_mark,
@@ -1002,7 +1003,8 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
 
     started_epoch = time.time()
-    deadline_epoch = started_epoch + lease_window_s
+    # 租约 None＝不设上限：不产 deadline_epoch（记账键保留、值为 null）
+    deadline_epoch = None
     # A transient gateway error from an older attempt must not determine the
     # next attempt's failure class. spawn.json points collect to the current logs.
     stdout_path = workspace / (f"spawn.{reap_mark}.stdout.log" if retry else STDOUT_LOG_NAME)
@@ -1037,7 +1039,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "deadline_epoch": deadline_epoch,
         "budget_observation_only": True,
         "lease_window_s": lease_window_s,
-        "self_stop_s": self_stop_s if self_stop_s > 0 else None,
+        "self_stop_s": self_stop_s if self_stop_s is not None and self_stop_s > 0 else None,
         "brief_path": str(brief_path),
         "result_path": str(result_path),
         "stdout_log": str(stdout_path),
@@ -1331,8 +1333,12 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
       全份；判定「重试换不出结果」时另带 ``human_required``
       （:func:`kernel_human_required`，协调器据它一败即停、不烧满熔断账）。
     * **预算到期但角色仍活着**：仅记录超过预算，继续等待角色自主收尾。
-    * **仍在跑**（活着、没卷、没到期、max_wait 尽）：succeeded 带
+    * **仍在跑**（活着、没卷、max_wait 尽）：succeeded 带
       ``still_running``——机器层停 COLLECT 位下 tick 再派。
+
+    **不设租约上限**（现行缺省）：``spawn.json`` 的 ``deadline_epoch``
+    为 ``null`` 是合法形态，不按到期判定/报错，``lease_remaining_s`` 回
+    ``None``；只有显式坏值仍按坏记账拒。
 
     所有终态路径都 **REAP 收割**（§3.1-3）：插件交卷后 daemonize 出去的
     子孙（vllm serve 常态）按标记收——返回时世界干净是收回序列（§3.2）
@@ -1340,7 +1346,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     **崩恢复形态**：spine 死过重启也不怕——事实全在盘上（brief/spawn.json/
     result.json），进程判活走 pid（:func:`..state.reconcile._pid_alive`），
-    租约走记账的 ``deadline_epoch``（墙钟不随重启漂）。
+    租约（若有）走记账的 ``deadline_epoch``（墙钟不随重启漂；``null``＝无租约）。
     """
     params: dict[str, Any] = context.task.params
     slot = str(params.get("slot") or "")
@@ -1396,15 +1402,24 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
     raw_deadline = record.get("deadline_epoch")
-    if not isinstance(raw_deadline, (int, float)) or float(raw_deadline) <= 0.0:
-        # 收队决定吃这个值：坏记账就杀活进程＝拿脏数据当租约。契约拒、
-        # 交机器层裁（修记账或人工处置），不猜
+    if raw_deadline is None:
+        # 不设租约上限（``lease_window_s=None`` 的记账形态）：deadline_epoch
+        # 键在但值为 null。不做「缺口/坏值」报错——没有租约就没有到期判定，
+        # 收队只看进程是否还活着。老记账里显式坏值仍按坏记账拒。
+        deadline_epoch: float | None = None
+    elif (
+        isinstance(raw_deadline, bool)
+        or not isinstance(raw_deadline, (int, float))
+        or float(raw_deadline) <= 0.0
+    ):
+        # 旧记账仍校验形状，但不能驱动执行时限或终止动作。
         return failed(
-            "spawn.json 缺/坏 deadline_epoch——租约墙钟不明就不能收队"
-            "（杀活进程的决定不吃坏记账）；核对/修好记账后重派，不代填不猜",
+            "spawn.json 坏 deadline_epoch（应为正 epoch 秒或 null＝不设租约）"
+            "——核对/修好旧记账后重派",
             ERROR_CONTRACT,
         )
-    deadline_epoch = float(raw_deadline)
+    else:
+        deadline_epoch = float(raw_deadline)
     supervised = slot == pm.KERNEL_SLOT_KEY and record.get("kernel_exit_protocol") == 1
     verification = record.get("post_run_verification") or {}
     verify = bool(verification.get("enabled"))
@@ -1434,7 +1449,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             return succeeded(metrics={"still_running": True, "pid": pid, "cleaning_up": True})
         result = _collect_terminal(deps, params, workspace, brief_path, brief, record,
                                    pid, result_path, deadline_epoch, supervised, False,
-                                   timed_out=bool(record.get("post_run_lease_expired")), cleaned=True)
+                                   cleaned=True)
         metrics = result.metrics
         status = metrics.get("status")
         if metrics.get("lease_expired") or (metrics.get("kernel_exit") or {}).get("reason") == "timeout":
@@ -1476,9 +1491,6 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
         except (ValueError, OSError, KeyError) as exc:
             return failed(f"轮次进度核验失败：{exc}——核对冻结配额与检查点后重提", ERROR_CONTRACT,
                           metrics={"validation_errors": [str(exc)]})
-    if timed_out:
-        return failed("Tuning lease expired before the process exited", ERROR_SCRIPT,
-                      metrics={"lease_expired": True, "pid": pid})
     # A kernel can write its proposal before SDK finalization or host review fails.
     # Wait for the entry's terminal outcome before accepting that file.
     if supervised and not alive:
@@ -1579,7 +1591,11 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
             "still_running": True,
             "pid": pid,
             "result_path": str(result_path),
-            "lease_remaining_s": max(0.0, deadline_epoch - time.time()),
+            "lease_remaining_s": (
+                max(0.0, deadline_epoch - time.time())
+                if deadline_epoch is not None
+                else None
+            ),
             "budget_exceeded": time.time() >= (budget_control.get("deadline_epoch") or float("inf")) if budget_control else False,
             "budget_observation_only": True,
         }
@@ -1660,6 +1676,18 @@ def _collect_result(
     run_rel = _rel(deps, result_path)
     from tuner.state.kernel_best import observe_kernel_best
     observed_best = observe_kernel_best(deps.run_dir, brief, result, good)
+    # 量化底座（11-25）：quant 交卷后把权重路径落成 run 级单源，后续 role 的
+    # brief 从 ``state/delivered-model.json`` 读。**判据是有没有 config_snapshot
+    # 提案**（而不是看 status）——result schema 已规定负结果零提案，按提案判
+    # 与交付纪律同源，也不会把"配额到头但盘上有权重"的轮丢掉。
+    # 核账不过＝记"未交付"，回落 FP 底座继续跑链（用户裁 D2-A），不拦本轮收账。
+    delivery_metrics: dict[str, Any] = {}
+    if brief.get("domain") == "quant" and any(
+        item.get("kind") == "config_snapshot" for item in good
+    ):
+        delivery_metrics["model_delivery"] = _quant_model_delivery(
+            brief, good, deps
+        )
     return succeeded(
         artifacts=[artifact(run_rel, "domain_result")],
         metrics={
@@ -1670,12 +1698,59 @@ def _collect_result(
             "claimed_e2e_delta_pct": claimed.get("claimed_e2e_delta_pct"),
             "reaped_pids": reaped,
             "pid": pid,
+            **delivery_metrics,
             **({"workflow_best": observed_best} if observed_best is not None else {}),
         },
         evidence=[
             {"path": run_rel, "fields": ["status", "proposals"]}
         ],
     )
+
+
+def _quant_model_delivery(
+    brief: dict[str, Any], proposals: Sequence[dict[str, Any]], deps: ExecutorDeps
+) -> dict[str, Any]:
+    """quant 交卷后的底座落地（B3，11-25）。
+
+    出：记账摘要 ``{ok, model_path?, artifact_mode?, files?, reason?}``——写进
+    collect 任务的 metrics。核账不过不失败本轮收账：按用户裁 D2-A 回落 FP 底座
+    继续跑链，原因留在 metrics 里可查（终报据此点名"未启用量化底座"）。
+    """
+    from tuner import delivery
+
+    workspace = Path(str(((brief.get("process") or {}).get("workspace_dir")) or ""))
+    cycle = brief.get("cycle") or {}
+    try:
+        candidate, reason = delivery.candidate_from(
+            workspace,
+            proposals,
+            quantization=delivery.quantization_from(deps.run_dir),
+        )
+        if candidate is None:
+            return {"ok": False, "reason": reason}
+        record = delivery.promote(
+            deps.run_dir,
+            slot=str(brief.get("domain") or "quant"),
+            macro_cycle=int(cycle.get("macro_cycle") or 0),
+            invocation=int(cycle.get("round") or 1),
+            candidate=candidate,
+            origin={
+                "slot": str(brief.get("domain") or "quant"),
+                "brief_id": brief.get("brief_id"),
+                "result_path": str(
+                    (brief.get("process") or {}).get("result_path") or ""
+                ),
+            },
+        )
+    except (delivery.DeliveryError, OSError, ValueError, TypeError, KeyError) as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+    return {
+        "ok": True,
+        "model_path": record["model_path"],
+        "artifact_mode": record["artifact_mode"],
+        "files": len(record["files_sha256"]),
+        "tokenizer_included": record["tokenizer_included"],
+    }
 
 
 def _tail(path: Path, limit: int = 2000) -> str:

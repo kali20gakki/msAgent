@@ -97,7 +97,7 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 # ==================== Kernel 内部循环控制 ====================
 # OptiX PD 搜索预算独立于 Tuner --max-rounds；复测不计入搜索预算。
 optix:
-  search_trials: 6
+  search_trials: 15
   allow_concurrency_search: false
   forbidden_changes: []
 

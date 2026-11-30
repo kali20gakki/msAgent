@@ -1,0 +1,13 @@
+{
+  "observation": {
+    "status": "failed",
+    "state_failure": "strategy_no_solution",
+    "source": {
+      "kind": "test",
+      "code": "strategy_no_solution"
+    }
+  },
+  "verdict": {
+    "run_outcome": "fail"
+  }
+}

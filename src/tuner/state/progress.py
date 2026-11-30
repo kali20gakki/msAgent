@@ -12,7 +12,7 @@
 3. **已完成阶段的总结与读数**——各阶段项的 ``summary``/``metrics``
    （出口时写）。
 
-``stages`` 九项在装载/构造时全部预建（kernel agent 拉起时 initialize() 预建
+``stages`` 八项在装载/构造时全部预建（kernel agent 拉起时 initialize() 预建
 它的全部 stage 的外层对位物）；阶段条目按生命周期累积：入口 ``enter`` 置
 running 并写入步骤清单，执行中 ``begin_step``/``finish_step`` 推进步骤状态
 （agent 相位无步骤，走 ``note`` 向阶段项 ``outputs`` 追加事件流），出口
@@ -82,22 +82,21 @@ PHASE_CATALOG: dict[str, dict[str, str]] = {
         "title": "PROFILE",
         "intro": "",
     },
-    "kernel": {
-        "phase": "DOMAIN_KERNEL",
-        "letter": "E′",
-        "title": "KERNEL",
-        "intro": "",
-    },
-    "serving": {
-        "phase": "DOMAIN_SERVING",
-        "letter": "DS",
-        "title": "DOMAIN_SERVING",
-        "intro": "",
-    },
+    # quant 是链首槽位（SLOT_CHAIN_ORDER 11-28 起 quant→kernel→hyperparam）：
+    # 没有目录条目，``enter(DOMAIN_QUANT)`` 会静默丢弃——盘面既不出现 quant
+    # 这一格、``current_stage`` 也停在进入前的相位，读方（pane）只能看到
+    # 「还站在 baseline」。它的步骤账走 outputs（agent 相位无 checklist），
+    # 出口摘要由 quant agent 自己的 state.json 说，本表不必再给一份。
     "quant": {
         "phase": "DOMAIN_QUANT",
         "letter": "DQ",
         "title": "DOMAIN_QUANT",
+        "intro": "",
+    },
+    "kernel": {
+        "phase": "DOMAIN_KERNEL",
+        "letter": "E′",
+        "title": "KERNEL",
         "intro": "",
     },
     "hyperparam": {
@@ -266,15 +265,18 @@ def _bump_attempt(target: dict[str, Any]) -> None:
 def _summarize_initialization(
     run_dir: Path, round_no: int | None
 ) -> tuple[str, dict[str, Any]]:
-    """出口读数：用户声明的目标与预算（``state/intent.json``）。"""
+    """出口读数：用户声明的延迟 SLO 与预算（``state/intent.json``）。
+
+    吞吐目标（原 ``goal.target_gain_pct``）已随 ``--goal`` 下线（11-25 D5）；
+    存量 run 的旧 intent 段读侧忽略，不迁移。
+    """
     intent = _read_json(run_dir / "state" / "intent.json") or {}
-    goal = intent.get("goal") if isinstance(intent.get("goal"), dict) else {}
+    slo = intent.get("latency_slo")
+    if not isinstance(slo, dict):
+        slo = {}
     metrics: dict[str, Any] = {}
-    gain = _num(goal.get("target_gain_pct"))
-    if gain is not None:
-        metrics["goal_throughput_pct"] = gain
     for key in ("ttft_limit_ms", "tpot_limit_ms"):
-        value = _num(goal.get(key))
+        value = _num(slo.get(key))
         if value is not None:
             metrics[key] = value
     budget = _num(intent.get("budget_minutes"))
@@ -332,14 +334,14 @@ def _summarize_baseline(
     bits: list[str] = []
     if throughput is not None:
         bits.append(f"吞吐 {throughput:g} tok/s")
+    if gpqa is not None:
+        bits.append(f"精度 {gpqa:g}%")
+    if consistency is not None:
+        bits.append(f"精度一致 {consistency * 100:g}%")
     if "ttft_median_ms" in metrics:
         bits.append(f"TTFT {metrics['ttft_median_ms']:g} ms")
     if "tpot_median_ms" in metrics:
         bits.append(f"TPOT {metrics['tpot_median_ms']:g} ms")
-    if consistency is not None:
-        bits.append(f"精度一致 {consistency * 100:g}%")
-    if gpqa is not None:
-        bits.append(f"GPQA {gpqa:g}%")
     summary = "基线：" + " · ".join(bits) if bits else "基线测量完成（无汇总读数）"
     return summary, metrics
 
@@ -476,9 +478,9 @@ def _summarize_kernel(
     if status and status not in ("completed", "partial"):
         bits.append(f"agent {status}")
     if measured is not None:
-        bits.append(f"优化后 {measured:.2f} tok/s")
+        bits.append(f"吞吐 {measured:.2f} tok/s")
     if delta is not None:
-        bits.append(f"声明增量 {delta:+.2f}%")
+        bits.append(f"吞吐增量 {delta:+.2f}%")
     if "round_delta_pct" in metrics:
         bits.append(f"实测 {metrics['round_delta_pct']:+.2f}%")
     if ttft is not None:
@@ -487,49 +489,175 @@ def _summarize_kernel(
         bits.append(f"TPOT {tpot:.1f} ms")
     if measured is None and delta is None and "round_delta_pct" not in metrics:
         bits.append(f"提案 {len(proposals)} 支")
-    bits.append(f"（{workspace.name}）")
     return " · ".join(bits), metrics
 
 
-def _make_domain_summarizer(slot: str):
-    """域相位出口读数：最近一份交卷（agent 状态、提案、声明）＋脊柱实测。"""
+def _median(values: list[float]) -> float | None:
+    """一列数的中位；空列无中位。"""
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
 
-    def _summarize(run_dir: Path, round_no: int | None) -> tuple[str, dict[str, Any]]:
-        workspace = _latest_workspace(run_dir / "domains" / slot)
-        if workspace is None:
-            return f"{slot} 域尚未交卷（无 result.json）", {}
-        result = _read_json(workspace / "result.json") or {}
-        metrics: dict[str, Any] = {}
-        status = str(result.get("status") or "")
-        if status:
-            metrics["status"] = status
-        proposals = result.get("proposals")
-        proposals = proposals if isinstance(proposals, list) else []
-        metrics["proposals"] = len(proposals)
-        claimed = result.get("claimed_summary")
-        claimed = claimed if isinstance(claimed, dict) else {}
-        delta = _num(claimed.get("claimed_e2e_delta_pct"))
-        if delta is not None:
-            metrics["claimed_e2e_delta_pct"] = delta
-        metrics.update(_measured_gains(run_dir, round_no))
-        bits: list[str] = []
-        if status:
-            bits.append(f"agent {status}")
+
+def _measured_medians(records: list) -> dict[str, float]:
+    """逐次测量的 ``performance`` 里取三数的中位（产出速度与两侧延迟）。"""
+    buckets: dict[str, list[float]] = {
+        "generate_speed": [],
+        "time_to_first_token": [],
+        "time_per_output_token": [],
+    }
+    for record in records:
+        performance = record.get("performance") if isinstance(record, dict) else None
+        if not isinstance(performance, dict):
+            continue
+        for key, bucket in buckets.items():
+            value = _num(performance.get(key))
+            if value is not None and value > 0:
+                bucket.append(value)
+    medians: dict[str, float] = {}
+    for key, bucket in buckets.items():
+        value = _median(bucket)
+        if value is not None:
+            medians[key] = value
+    return medians
+
+
+def _hyperparam_observed(workspace: Path) -> dict[str, Any]:
+    """超参搜索的终局实测：独立复测的胜者中位，或最佳候选的自测读数。
+
+    绝对数只落在 native 运行目录（路径记在 agent 工作区 state.json 的
+    ``optix_run_dir``），交卷件 ``result.json`` 只有申报增量。PD 模式的独立
+    复测（``pd_search_summary.json`` 的 verification，两侧同 bench）优先；
+    无复测件的形态用 ``best_result.json`` 的 ``performance``。读不到就空——
+    量不到不冒充。native 的延迟口径是**秒**（引擎自己的 monitor 同口径），
+    换算成毫秒是组装侧的事。
+    """
+    state = _read_json(workspace / "state.json") or {}
+    native = workspace / str(state.get("optix_run_dir") or "")
+
+    summary = _read_json(native / "pd_search_summary.json")
+    verification = summary.get("verification") if isinstance(summary, dict) else None
+    verification = verification if isinstance(verification, dict) else {}
+    if verification.get("status") == "verified":
+        sides = verification.get("sides")
+        sides = sides if isinstance(sides, dict) else {}
+        winner = sides.get("winner")
+        winner = winner if isinstance(winner, dict) else {}
+        records = winner.get("measurements")
+        if isinstance(records, list):
+            observed = _measured_medians(records)
+            if observed:
+                return observed
+
+    best = _read_json(native / "best_result.json")
+    performance = best.get("performance") if isinstance(best, dict) else None
+    if isinstance(performance, dict) and performance:
+        return performance
+    return {}
+
+
+def _summarize_hyperparam(
+    run_dir: Path, round_no: int | None
+) -> tuple[str, dict[str, Any]]:
+    """出口读数：最近一次超参搜索交卷（优化后吞吐、申报增量、TTFT/TPOT）。
+
+    交卷件 ``result.json`` 只有申报增量；优化后的绝对数从 native 运行目录的
+    终局件读（:func:`_hyperparam_observed`：独立复测的胜者中位优先、最佳候选
+    自测兜底）。延迟在 native 里是秒，这里换算成毫秒——与 kernel 行同一种
+    字的量纲。脊柱侧实测键不组（``_measured_gains``）：实测增益由域的步骤账
+    在上方带着，这里只报搜索自己的终局读数。
+    """
+    workspace = _latest_workspace(run_dir / "domains" / "hyperparam")
+    if workspace is None:
+        return "HYPERPARAM agent 尚未交卷（无 result.json）", {}
+    result = _read_json(workspace / "result.json") or {}
+    metrics: dict[str, Any] = {}
+    status = str(result.get("status") or "")
+    if status:
+        metrics["status"] = status
+    proposals = result.get("proposals")
+    proposals = proposals if isinstance(proposals, list) else []
+    metrics["proposals"] = len(proposals)
+    claimed = result.get("claimed_summary")
+    claimed = claimed if isinstance(claimed, dict) else {}
+    delta = _num(claimed.get("claimed_e2e_delta_pct"))
+    if delta is not None:
+        metrics["claimed_e2e_delta_pct"] = delta
+    observed = _hyperparam_observed(workspace)
+    measured = _num(observed.get("generate_speed"))
+    if measured is not None:
+        metrics["measured_throughput_median"] = measured
+    ttft = _num(observed.get("time_to_first_token"))
+    if ttft is not None:
+        metrics["measured_ttft_ms"] = ttft * 1000
+    tpot = _num(observed.get("time_per_output_token"))
+    if tpot is not None:
+        metrics["measured_tpot_ms"] = tpot * 1000
+    bits: list[str] = []
+    # 失败态保留开头的 agent 判词（watcher 据此收起/标红行）；交卷成功直接
+    # 说数——「agent completed · 提案 N 支」是过程账，不是这行该有的读数
+    if status and status not in ("completed", "partial"):
+        bits.append(f"agent {status}")
+    if measured is not None:
+        bits.append(f"吞吐 {measured:.2f} tok/s")
+    if delta is not None:
+        bits.append(f"吞吐增量 {delta:+.2f}%")
+    if ttft is not None:
+        bits.append(f"TTFT {ttft * 1000:.1f} ms")
+    if tpot is not None:
+        bits.append(f"TPOT {tpot * 1000:.1f} ms")
+    if not bits:
         bits.append(f"提案 {len(proposals)} 支")
-        if delta is not None:
-            bits.append(f"声明增量 {delta:+.2f}%")
-        if "round_delta_pct" in metrics:
-            bits.append(f"本轮 {metrics['round_delta_pct']:+.2f}%")
-        if "cumulative_vs_session_baseline_pct" in metrics:
-            bits.append(
-                f"对基线累计 {metrics['cumulative_vs_session_baseline_pct']:+.2f}%"
-            )
-        if len(bits) <= 1:
-            bits.append("交卷在盘（无 status）")
-        bits.append(f"（{workspace.name}）")
-        return " · ".join(bits), metrics
+    return " · ".join(bits), metrics
 
-    return _summarize
+
+def _summarize_quant(
+    run_dir: Path, round_no: int | None
+) -> tuple[str, dict[str, Any]]:
+    """出口读数：交卷状态与量化自己的两个精度数（基线 / 最优轮）。
+
+    量化的读数不是吞吐而是精度：``metrics.baseline`` 是 FP 阶段的基线分，
+    ``best`` 是已跑到的最优一轮。两个数由 agent 侧 state.json 说（它的观察
+    协议，与看板同一份源）；state.json 缺席时退回交卷状态与提案数——行不空着，
+    也不编数字。
+    """
+    metrics: dict[str, Any] = {}
+    workspace = _latest_workspace(run_dir / "domains" / "quant")
+    if workspace is None:
+        return "quant 域尚未交卷（无 result.json）", {}
+    result = _read_json(workspace / "result.json") or {}
+    status = str(result.get("status") or "")
+    if status:
+        metrics["status"] = status
+    proposals = result.get("proposals")
+    proposals = proposals if isinstance(proposals, list) else []
+    metrics["proposals"] = len(proposals)
+
+    state = _read_json(workspace / "state.json") or {}
+    numbers = state.get("metrics") if isinstance(state.get("metrics"), dict) else {}
+    baseline = _num(numbers.get("baseline"))
+    best = _num(numbers.get("best"))
+    if baseline is not None:
+        metrics["quant_baseline_accuracy_pct"] = baseline
+    if best is not None:
+        metrics["quant_best_accuracy_pct"] = best
+
+    bits: list[str] = []
+    # 与 hyperparam 同一纪律：失败态留 agent 判词在前（读者据此标红），
+    # 交卷成功直接说数
+    if status and status not in ("completed", "partial"):
+        bits.append(f"agent {status}")
+    if baseline is not None:
+        bits.append(f"基线精度 {baseline:.2f}%")
+    if best is not None:
+        bits.append(f"优化后精度 {best:.2f}%")
+    if not bits:
+        bits.append(f"提案 {len(proposals)} 支")
+    return " · ".join(bits), metrics
 
 
 def _summarize_close(
@@ -567,9 +695,8 @@ SUMMARIZERS: dict[str, Any] = {
     "baseline": _summarize_baseline,
     "profile": _summarize_profile,
     "kernel": _summarize_kernel,
-    "serving": _make_domain_summarizer("serving"),
-    "quant": _make_domain_summarizer("quant"),
-    "hyperparam": _make_domain_summarizer("hyperparam"),
+    "quant": _summarize_quant,
+    "hyperparam": _summarize_hyperparam,
     "close": _summarize_close,
 }
 

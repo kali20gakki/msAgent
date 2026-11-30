@@ -1,0 +1,11 @@
+{
+  "id": "quantize",
+  "kind": "script",
+  "executor": "script",
+  "skills": [],
+  "task": "执行者：引擎（script），agent 不执行。\n交付：round_<N>/quantized/、round_<N>/quant_manifest.json、logs/round_<N>-quant.log。\n提交：不需要 submit；下一次 advance 收集作业结果。",
+  "async": true,
+  "require_evidence": false,
+  "cmd": "python scripts/exec/quantize.py",
+  "timeout": 7200
+}

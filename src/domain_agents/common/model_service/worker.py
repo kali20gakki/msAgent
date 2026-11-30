@@ -1,4 +1,4 @@
-"""Uploaded stdlib-only Linux service worker and lease supervisor."""
+"""Uploaded stdlib-only Linux service worker and process supervisor."""
 
 import json
 import os
@@ -72,7 +72,7 @@ def supervise(root, spec):
     child = None
     try:
         # Existing stop request can arrive before the RPC obtains a start receipt.
-        if (root / "stop.json").exists() or time.monotonic() >= spec["deadline_monotonic"]:
+        if (root / "stop.json").exists():
             state["state"] = "stopped"
             save(root / "state.json", state)
             return
@@ -82,7 +82,7 @@ def supervise(root, spec):
                                      start_new_session=True)
         state.update(state="running", pid=child.pid, pgid=child.pid, start=identity(child.pid))
         save(root / "state.json", state)
-        while not stopping and child.poll() is None and time.monotonic() < spec["deadline_monotonic"]:
+        while not stopping and child.poll() is None:
             if (root / "stop.json").exists():
                 command = json.loads((root / "stop.json").read_text())
                 if command.get("token") == spec["token"]:
@@ -265,10 +265,7 @@ def main(request, worker_source):
                 # No supervisor has started; allow compensation to prove absence.
                 save(root / "state.json", {"state": "stopped", "reason": "payload staging failed"})
                 raise
-        # Compute local lease expiry from remaining duration to avoid extending
-        # resource ownership when the remote wall clock differs from controller.
-        spec["deadline"] = time.time() + max(0, request["remaining_seconds"])
-        spec["deadline_monotonic"] = time.monotonic() + max(0, request["remaining_seconds"])
+        spec["deadline"] = None
         save(root / "spec.json", spec)
         (root / "supervisor.py").write_text(worker_source)
         with (root / "supervisor.log").open("ab") as log:
@@ -289,7 +286,33 @@ def main(request, worker_source):
             if result["state"] == "stopped":
                 return result
             time.sleep(0.1)
-        return _normalize_stop(root, status(root))
+        result = _normalize_stop(root, status(root))
+        if result.get("state") == "stopped":
+            return result
+        # Controller-side fallback stop: the supervisor may be gone (or wedged)
+        # without ever having confirmed the kill — e.g. the owning agent was
+        # SIGKILLed mid-start and nobody is left to honour the stop note.
+        # stop_group() reaps the recorded process group itself (TERM→grace→
+        # KILL→group_alive), so a live orphan cannot survive this branch, and
+        # the receipt carries the evidence either way ("verified").
+        pgid = result.get("pgid")
+        if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0:
+            class _Group:
+                """stop_group 只消费 .pid(killpg/轮询都以进程组为单位);无
+                Popen.wait 可调——占位,异常被外层 except 吃进回执。"""
+                pid = pgid
+
+                def wait(self, timeout=None):
+                    raise ProcessLookupError(pgid)
+
+            try:
+                verified = stop_group(_Group(), 10)
+            except Exception as exc:
+                return {**result, "state": "unknown", "verified": False,
+                        "verified_error": f"{type(exc).__name__}: {exc}"}
+            return {**result, "state": "stopped" if verified else "unknown",
+                    "verified": bool(verified)}
+        return {**result, "verified": False}
     result = status(root)
     if request["action"] == "health":
         result["ready"] = result["state"] == "running" and ready(request["readiness"], env)

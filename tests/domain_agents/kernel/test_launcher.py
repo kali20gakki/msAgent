@@ -94,7 +94,7 @@ class LauncherTests(unittest.TestCase):
         result = self.run_launcher(self.sdk())
         call = self.events[0]
         self.assertEqual(call["max_turns"], 10)
-        self.assertLessEqual(call["timeout_sec"], 60)
+        self.assertIsNone(call["timeout_sec"])
         self.assertEqual(result.data, read_json(self.context.result_path))
         self.assertEqual(read_json(self.context.evidence / "invocation_receipt.json")["turns_used"], 3)
 

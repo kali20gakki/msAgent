@@ -14,6 +14,7 @@ from domain_agents.common.model_service.manager import host_command, run
 from domain_agents.common.model_service.plan import validate_plan
 from tuner.executors.aisbench_deploy import (
     DEFAULT_DEPENDENCY_TIMEOUT_SEC,
+    DEFAULT_IDLE_TIMEOUT_SEC,
     DEFAULT_SMOKE_TIMEOUT_SEC,
     DEFAULT_STARTUP_TIMEOUT_SEC,
     TRUSTED_MODEL_ID,
@@ -277,7 +278,7 @@ def prepare(resolved, site, task_id):
                                   'instances': instances, 'connections': {
                                       'kv_transfer': [{'producer': prefill, 'consumer': decode, 'connector': connector}],
                                       'routing': [{'proxy': router['id'], 'prefillers': [prefill], 'decoders': [decode]}]}},
-                   'policy': {'idle_timeout_seconds': plan['lease_seconds'], 'on_idle': 'keep_service',
+                   'policy': {'idle_timeout_seconds': DEFAULT_IDLE_TIMEOUT_SEC, 'on_idle': 'keep_service',
                               'on_failure': 'release_owned'},
                    'execution': {'startup_timeout_seconds': plan.get('health_timeout_seconds', DEFAULT_STARTUP_TIMEOUT_SEC),
                                  'smoke_timeout_seconds': DEFAULT_SMOKE_TIMEOUT_SEC,

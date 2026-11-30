@@ -69,7 +69,6 @@ def add_tuner_parser(subparsers: Any) -> None:
         choices=("full_loop",),
         help="意图模式：完整循环",
     )
-    run_parser.add_argument("--goal", type=float, default=5.0, help="目标收益百分比")
     run_parser.add_argument(
         "--ttft-limit-ms",
         type=float,
@@ -421,7 +420,8 @@ def _run(args: argparse.Namespace) -> int:
                     if args.budget_minutes is not None
                     else "不设"
                 )
-                console.print(f"意图：{args.mode}，目标 +{args.goal}%，预算 {budget_text}")
+                # 11-25 D5：--goal 已整段下线，意图行不再打印目标收益。
+                console.print(f"意图：{args.mode}，预算 {budget_text}")
             # 缺省不设预算；配置后由 coordinator 按原任务创建时间计算预算，
             # 用于分配与后续发车。到限不取消正在执行的角色。
             deadline = (
@@ -458,17 +458,16 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("--total-rounds conflicts with --max-rounds")
     intent = {
         "mode": args.mode,
-        # 目标段三键：吞吐增量（主轴）＋延迟两轴 SLO 上限（硬约束，缺省
-        # None＝不设）。本段是 run 级目标声明的**唯一来源**——BASELINE 相位
-        # 把它原样落进 baseline.json 的 user_goal 段，brief 装配与收口判定
-        # 都从那里读（此前本段只到 intent 就断，--goal 实际是死旗标）
-        "goal": {
-            "target_gain_pct": args.goal,
+        # 延迟 SLO 段（11-25 D3 改名，原 `goal` 段）：两轴上限，缺省 None＝不设。
+        # 本段是 run 级延迟声明的**唯一来源**——BASELINE 相位把它原样落进
+        # baseline.json 的 `latency_slo` 段，brief 装配与判卷都从那里读。
+        # 吞吐目标（原 `target_gain_pct`）已随 --goal 一并下线（D5）。
+        "latency_slo": {
             "ttft_limit_ms": getattr(args, "ttft_limit_ms", None),
             "tpot_limit_ms": getattr(args, "tpot_limit_ms", None),
         },
         "budget_minutes": args.budget_minutes,
-        "user_goal": _goal_text(args),
+        "user_goal": _latency_text(args),
         "config": args.config,
         "custom_dataset_path": args.dataset,
         "npu_devices": args.npu_devices,
@@ -480,23 +479,27 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
     return {"model": args.model, "intent": intent, **_expand_intent(intent)}
 
 
-def _goal_text(args: argparse.Namespace) -> str:
-    """出：目标的人话一行（落 intent.user_goal，供报告/交接面直读）。"""
-    parts = [f"吞吐提升 {args.goal}%"]
-    for label, value in (
-        ("TTFT", getattr(args, "ttft_limit_ms", None)),
-        ("TPOT", getattr(args, "tpot_limit_ms", None)),
-    ):
-        if value is not None:
-            parts.append(f"{label} ≤ {value:g}ms")
-    return "，".join(parts)
+def _latency_text(args: argparse.Namespace) -> str | None:
+    """出：延迟 SLO 的人话一行（落 intent.user_goal，供报告/交接面直读）。
+
+    两轴都没声明＝``None``（不写该键——「段在场但空」与「没声明」读侧同义，
+    不塞空串污染声明面）。"""
+    parts = [
+        f"{label} ≤ {value:g}ms"
+        for label, value in (
+            ("TTFT", getattr(args, "ttft_limit_ms", None)),
+            ("TPOT", getattr(args, "tpot_limit_ms", None)),
+        )
+        if value is not None
+    ]
+    return "，".join(parts) if parts else None
 
 
 def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
     """入：``--skip-domains`` 原始值（逗号分隔；缺省空）。出：核验后的名单元组。
 
     名字不在已接入登记表内＝用法错误（exit 2）——不带着错误名单跑；
-    kernel 不可跳过（链首位必备成员——11-19 收归域链后它进链也仍是必备入口）。
+    kernel 可跳过（只跑单域的调试 run 用）。
 
     退出码走 ``SystemExit(2)`` ＋消息自打：``SystemExit("字符串")`` 的 Python
     语义是「打印消息、退出码 1」，与「2＝参数错误」的 CLI 契约不符（外部
@@ -515,11 +518,6 @@ def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
                 f"（已接入：{sorted(BUILTIN_AGENTS)}）"
             )
             raise SystemExit(2)
-        if name == "kernel":
-            console.print_error(
-                "tuner: kernel 不可跳过——它是域链首位的必备成员，不是可选域"
-            )
-            raise SystemExit(2)
         if name not in names:
             names.append(name)
     return tuple(names)
@@ -530,15 +528,14 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
 
     展开而非让处理器逐层取值：处理器只认顶层键，意图的内部结构不应渗透到各阶段。
     """
-    goal = intent.get("goal") or {}
+    latency = intent.get("latency_slo") or {}
     return {
         "intent_mode": intent.get("mode", "full_loop"),
         "budget_minutes": intent.get("budget_minutes"),
-        "target_gain_pct": goal.get("target_gain_pct"),
         # 延迟 SLO 两键（毫秒上限；None＝不设）——BASELINE 相位派发摘要任务
-        # 时随 user_goal 段落盘，之后 brief 装配与判卷从 baseline.json 读
-        "ttft_limit_ms": goal.get("ttft_limit_ms"),
-        "tpot_limit_ms": goal.get("tpot_limit_ms"),
+        # 时随 `latency_slo` 段落盘，之后 brief 装配与判卷从 baseline.json 读
+        "ttft_limit_ms": latency.get("ttft_limit_ms"),
+        "tpot_limit_ms": latency.get("tpot_limit_ms"),
         "config": intent.get("config", "e2e_config.yaml"),
         "custom_dataset_path": intent.get("custom_dataset_path"),
         "npu_devices": intent.get("npu_devices"),
@@ -594,7 +591,6 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
         ("--skip-domains", getattr(args, "skip_domains", None)),
         ("--config", args.config),
         ("--mode", args.mode),
-        ("--goal", args.goal),
         ("--ttft-limit-ms", getattr(args, "ttft_limit_ms", None)),
         ("--tpot-limit-ms", getattr(args, "tpot_limit_ms", None)),
         ("--budget-minutes", args.budget_minutes),
@@ -996,6 +992,14 @@ def _stop(args: argparse.Namespace) -> int:
     # 活 holder：编排器经 SIGTERM 自行落账＋统一收队（POSIX）；CLI 侧收队是
     # 幂等复核——编排器 SIGKILL 半截账/Windows 硬杀形态的兜底补刀。
     reports = stop_spawned_children(run_dir, source="tuner stop") if stopped else []
+    # 121 事故链（1127 插件验证复实锤）：活 holder 正卡在长任务里时收到
+    # SIGTERM，40s 宽限内走不到收口第一步（落账/停服），被 SIGKILL 截断——
+    # 编排器没停成服，CLI 这条活路此前也不补刀，serve.pid 的 vllm 继续占卡
+    # 而界面只见「进程没了」。terminate_run 之后补一次孤儿服停（幂等）：
+    # 编排器自己停过了（优雅停）这里是无害空转，被截断时这里就是收尾的
+    # 唯一一道闸。1128 起本函数扩到域工作区注册表（见 _stop_orphan_service），
+    # agent 自建部署的遗孤同趟收走。
+    service_stopped = _stop_orphan_service(run_dir) if stopped else False
     if args.as_json:
         print(
             json.dumps(
@@ -1004,6 +1008,7 @@ def _stop(args: argparse.Namespace) -> int:
                     "pid": pid,
                     "grace_seconds": args.grace,
                     **({"child_exits": reports} if reports else {}),
+                    **({"service_stopped": True} if service_stopped else {}),
                 },
                 ensure_ascii=False,
             )
@@ -1031,16 +1036,35 @@ def _stop_orphan_service(run_dir: Path) -> bool:
     ``ServiceManager.stop`` 停服梯（组 TERM→30s→KILL）释放。幂等：没有
     pid 账／进程已死返回 False。``keep_service_on_stop`` 不豁免这里——
     该旗的口径是「停泊后连着服务排查」，``tuner stop`` 是人明确说拆。
+
+    1128 起扩到**域工作区自建部署**：域 agent 的 vllm 记在各自工作区
+    注册表（``domains/*/c*-r*/evidence/model-service``），不在 serve.pid
+    账上——只停脊柱服务等于没停 agent 的卡。梯内 ``cleanup_workspace``
+    ssh/docker 远端感知、对无注册表工作区是干净 no-op，逐工作区
+    fail-soft。与 ``stop_spawned_children`` 的分工：那边杀进程顺带停
+    注册表服务（活 pid 在场时）；这里补的是「进程已死、注册表服务成
+    遗孤」的形态——两条都到，遗孤无死角。
     """
+    stopped_any = False
     from tuner.resources.service import ServiceManager
 
     try:
         manager = ServiceManager(run_dir)
-        if not (manager.deployed_service() or manager.is_running()):
-            return False
-        return bool(manager.stop())
+        if manager.deployed_service() or manager.is_running():
+            stopped_any = bool(manager.stop()) or stopped_any
     except OSError:
-        return False
+        pass
+    from tuner.kernel_stop import stop_workspace_services
+
+    domains_root = Path(run_dir) / "domains"
+    if domains_root.is_dir():
+        for workspace in sorted(domains_root.glob("*/c*-r*")):
+            if workspace.is_symlink() or not workspace.is_dir():
+                continue
+            receipt = stop_workspace_services(workspace, Path(run_dir))
+            if receipt is not None and receipt.get("stopped"):
+                stopped_any = True
+    return stopped_any
 
 
 def _read_run(run_dir: Path) -> dict[str, Any] | None:
@@ -1522,13 +1546,10 @@ def _params_from_run(run: dict[str, Any]) -> dict[str, Any]:
                 intent = parsed
         except json.JSONDecodeError:
             intent = {}
-    goal = intent.get("goal") or {}
     params = {"model": run.get("model"), "intent": intent, **_expand_intent(intent)}
     # 预算以 runs 表为准：它是 run 创建时登记的权威值
     if run.get("budget_minutes") is not None:
         params["budget_minutes"] = run["budget_minutes"]
-    if not params.get("target_gain_pct"):
-        params["target_gain_pct"] = goal.get("target_gain_pct")
     return params
 
 

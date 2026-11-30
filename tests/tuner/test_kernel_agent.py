@@ -43,7 +43,7 @@ def test_builtin_table_kernel_entry_is_the_agent_impl() -> None:
     assert any("{brief}" in a for a in entry.invocation)
     assert any("{run_root}" in a for a in entry.invocation)
     assert entry.slot in registry.slots_in_order()
-    assert registry.slots_in_order()[0] == "kernel"
+    assert registry.slots_in_order()[0] == "quant"
 
 
 def test_builtin_table_skip_list_filters_domains_not_kernel() -> None:
@@ -165,12 +165,11 @@ def test_planner_spawns_then_collects_then_stops_once_delivered(
         assert [t.kind for t in tasks] == ["domain.spawn"]
         assert tasks[0].params["slot"] == pm.KERNEL_SLOT_KEY
         assert tasks[0].params["brief"]["domain"] == "kernel"
-        # 租约单源＝brief 的 deadline_wall_clock_s＋flush 让位（agent 自停
-        # 预算同源，不与注册件缺省错位）
-        from tuner.executors.domain import FLUSH_GRACE_S
-
-        deadline = tasks[0].params["brief"]["process"]["deadline_wall_clock_s"]
-        assert tasks[0].params["lease_window_s"] == deadline + FLUSH_GRACE_S
+        # 不设租约上限（11-26）：lease 与 brief 的 deadline 同为 None，
+        # 不再有「deadline＋flush 让位」的租约换算
+        assert tasks[0].params["lease_window_s"] is None
+        assert tasks[0].params["brief"]["process"]["deadline_wall_clock_s"] is None
+        assert tasks[0].params["brief"]["resource_grant"]["lease_window_s"] is None
 
         # 落一行发车成功——第二拍该派 domain.collect
         _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")
@@ -269,20 +268,21 @@ def test_decide_is_claim_agnostic_partial_never_reloops_without_measured_input()
 
 def test_decide_does_not_reloop_on_completed_even_with_a_proposal() -> None:
     """status=completed（agent 自己的内环已走完、Best 已定）——再调一次
-    agent 挖不出更多东西，status 终局语义优先于占位闸（STOP_EXHAUSTED）。"""
+    agent 挖不出更多东西，status 终局语义优先于占位闸——链走尽且末域交
+    completed 是**正常收口**（11-25 裁 D6），不是「没料可挖」。"""
     decision = dm.control_decision(_inputs("completed"))
     assert decision is not None
     assert decision.target == pm.CLOSE
-    assert decision.reason == pm.ExitReason.STOP_EXHAUSTED
+    assert decision.reason == pm.ExitReason.STOP_CHAIN_COMPLETED
 
 
 def test_decide_hands_off_to_the_next_domain_when_proposals_are_empty() -> None:
     decision = dm.control_decision(
         _inputs("exhausted", round_outcome="exhausted",
-                next_domain_phase=pm.DOMAIN_SERVING)
+                next_domain_phase=pm.DOMAIN_HYPERPARAM)
     )
     assert decision is not None
-    assert decision.target == pm.DOMAIN_SERVING
+    assert decision.target == pm.DOMAIN_HYPERPARAM
     assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
 
 
@@ -291,10 +291,10 @@ def test_decide_hands_off_even_when_partial_qualifies_for_reloop() -> None:
     KERNEL 账算得值不值（链推进优先于三闸，control_decision 判序）。"""
     decision = dm.control_decision(
         _inputs("partial", round_outcome="delivered",
-                next_domain_phase=pm.DOMAIN_SERVING)
+                next_domain_phase=pm.DOMAIN_HYPERPARAM)
     )
     assert decision is not None
-    assert decision.target == pm.DOMAIN_SERVING
+    assert decision.target == pm.DOMAIN_HYPERPARAM
     assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
 
 
@@ -325,7 +325,7 @@ def test_decide_closes_budget_when_the_run_wall_clock_is_insufficient() -> None:
     最小可跑窗也直接收口（预算门高于任何建议，不走域接手）。"""
     decision = dm.control_decision(
         _inputs("partial", remaining_budget_s=10.0,
-                next_domain_phase=pm.DOMAIN_SERVING)
+                next_domain_phase=pm.DOMAIN_HYPERPARAM)
     )
     assert decision is not None
     assert decision.target == pm.CLOSE
@@ -375,8 +375,6 @@ def test_e_prime_reprofile_gained_handoff_and_close_edges() -> None:
     assert targets == frozenset(
         {
             pm.DOMAIN_KERNEL,
-            pm.DOMAIN_SERVING,
-            pm.DOMAIN_QUANT,
             pm.DOMAIN_HYPERPARAM,
             pm.CLOSE,
             pm.BLOCKED,
@@ -789,7 +787,7 @@ def test_entry_slot_name_excludes_blocked_source_for_domain_and_kernel(
 ) -> None:
     """_entry_slot_name 对 source=BLOCKED 恒 None（通用修复，不止 kernel）：
     解除（unblock）恒回到 blocked_from 记的那个相位，从未代表「跨外层进
-    某槧位」的新调起——域相位同样会撞这个坑（BLOCKED→DOMAIN_SERVING 的
+    某槧位」的新调起——域相位同样会撞这个坑（BLOCKED→DOMAIN_HYPERPARAM 的
     解除边若被误计，域轮的 invocation_no/工作区路径会跟 kernel 同样错位）。
     非 BLOCKED 来源的真实跨外层边不受影响（对照腿）。"""
     run_dir = _seed_run(tmp_path)
@@ -797,7 +795,7 @@ def test_entry_slot_name_excludes_blocked_source_for_domain_and_kernel(
     try:
         assert (
             coordinator._entry_slot_name(  # noqa: SLF001
-                {"from": pm.BLOCKED, "to": pm.DOMAIN_SERVING}
+                {"from": pm.BLOCKED, "to": pm.DOMAIN_HYPERPARAM}
             )
             is None
         )
@@ -810,9 +808,9 @@ def test_entry_slot_name_excludes_blocked_source_for_domain_and_kernel(
         # 对照腿：真实跨外层边（非 BLOCKED 来源）照旧判为新调起
         assert (
             coordinator._entry_slot_name(  # noqa: SLF001
-                {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_SERVING}
+                {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_HYPERPARAM}
             )
-            == "serving"
+            == "hyperparam"
         )
         assert (
             coordinator._entry_slot_name(  # noqa: SLF001

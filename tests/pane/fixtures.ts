@@ -7,11 +7,11 @@ export const SESSION: SessionStartInput = { surface: 'terminal', isInteractive: 
 export const PANE = {
   component: 'Pane',
   surface: 'terminal',
-  requestId: 'msagent-tuner2',
-  plugin: 'msagent-tuner2',
+  requestId: 'msagent-tuner',
+  plugin: 'msagent-tuner',
   viewport: { columns: 180, rows: 52, isFullscreen: true },
   props: {
-    title: 'msAgent Tuner 2',
+    title: 'msAgent Tuner',
     isFocused: false,
     bodyColumns: 100,
     placement: 'dock',
@@ -24,7 +24,7 @@ export const BAND = {
   component: 'AbovePrompt',
   surface: 'terminal',
   requestId: 'band',
-  plugin: 'msagent-tuner2',
+  plugin: 'msagent-tuner',
   viewport: { columns: 180, rows: 52, isFullscreen: true },
   props: {
     hasSurvey: false,

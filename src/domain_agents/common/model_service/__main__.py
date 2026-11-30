@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .manager import DeploymentManager
 from .plan import PlanError, candidate_overlay, from_resolved, validate_plan
+from .inputs import from_brief
 
 
 def main(argv=None):
@@ -49,15 +50,19 @@ def main(argv=None):
                 recipe = Path(brief["baseline_reference"]["launch"]["recipe_ref"]).resolve()
                 if recipe != args.resolved.resolve():
                     raise PlanError("resolved recipe differs from frozen brief")
+                resolved = from_brief(resolved, brief)
+                plan = resolved.get("deployment")
                 grant = brief["resource_grant"]
                 if grant is None:
                     raise PlanError("model deployment requires resource_grant")
-                remaining = context.remaining()
+                context.remaining()
                 if plan is None:
-                    plan = from_resolved(resolved, host=grant["nodes"][0]["host"],
-                        workspace=str(context.scratch / "model-service"), lease_seconds=grant["lease_window_s"])
+                    plan = from_resolved(
+                        resolved, host=grant["nodes"][0]["host"],
+                        workspace=str(context.scratch / "model-service"),
+                    )
             else:
-                grant, remaining = None, None
+                grant = None
                 plan = plan or from_resolved(resolved)
             if args.candidate_resolved:
                 if context is None:
@@ -67,19 +72,16 @@ def main(argv=None):
                 if not isinstance(candidate, dict) or "deployment" not in candidate:
                     raise PlanError("candidate-resolved requires a deployment object")
                 plan = candidate_overlay(plan, candidate["deployment"])
-            if grant is not None:
-                plan = {**plan, "lease_seconds": min(plan["lease_seconds"], grant["lease_window_s"])}
             plan = validate_plan(plan, grant)
             if args.action == "validate":
                 result = {"ok": True, "deployment": plan}
             elif args.action == "probe":
                 result = manager.probe(plan)
             else:
-                import time
                 if context:
                     from domain_agents.kernel.progress import model_service_operation
                 with model_service_operation(context, args.action) if context else nullcontext():
-                    result = manager.start(plan, grant=grant, deadline_epoch=time.time() + remaining if remaining else None)
+                    result = manager.start(plan, grant=grant)
         print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if args.action != "status" or result["state"] in {"ready", "stopped"} else 1
     except (PlanError, OSError, ValueError) as exc:

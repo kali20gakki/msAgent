@@ -100,12 +100,8 @@ def _aisbench_args(
     微扰会破坏逐字复现），把性能口径的并发传给它会静默削弱精度底座的可比性；
     其请求数也应取数据集全量而非性能口径的请求数。
     """
-    args_source = resolved.get("aisbench_args")
-    base: dict[str, Any] = dict(args_source) if isinstance(args_source, dict) else {}
-    nested = base.pop("perf", None)
-    if mode != "golden" and isinstance(nested, dict):
-        # 嵌套段优先级低于顶层显式值，高于脚本默认值
-        base = {**nested, **base}
+    from domain_agents.common.model_service.inputs import benchmark_inputs
+    base = benchmark_inputs(resolved, mode)
     base.update({k: v for k, v in params.items() if k in base or k in _PASSTHROUGH})
     if resolved.get("deployment") is not None:
         endpoint = validate_plan(resolved["deployment"])["endpoint"]
@@ -131,10 +127,11 @@ def _deployment_snapshot(
     deps: ExecutorDeps, resolved: dict[str, Any]
 ) -> dict[str, Any] | None:
     """A reachable router alone cannot prove that every compute role is ready."""
-    if resolved.get("deployment") is None:
-        return None
-    expected = validate_plan(resolved["deployment"])
+    from domain_agents.common.model_service.plan import from_resolved
+    if resolved.get("deployment") is None and not (deps.run_dir / "baseline/deployment/service.json").is_file():
+        return None  # Older PID-backed sessions have no deployment registry.
     manager = deps.service_manager().deployment_manager
+    expected = from_resolved(resolved)
     state = manager.status(health=True)
     if state["state"] != "ready":
         raise PlanError("model deployment is not fully ready; see baseline/deployment/service.json")
@@ -150,8 +147,6 @@ def _deployment_snapshot(
         plan.pop("lease_seconds", None)
     if actual != expected:
         raise PlanError("benchmark recipe differs from registered deployment")
-    if manager.clock() >= state["deadline_epoch"]:
-        raise PlanError("deployment lease expired before measurement")
     return state
 
 
@@ -467,8 +462,20 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 稳态样本数门禁：stable_stage 只统计在飞并发维持在上限附近的那段请求，样本
     # 过少时中位数由个别请求主导，失去统计意义。这类失效**不报错**——一个基于两个
     # 请求算出的"吞吐基线"看起来完全正常，而后续所有收益判定都建立在它之上，故在
-    # 此拦住。门槛可由 min_stable_samples 调整，0 表示不检查。
-    floor = int(params.get("min_stable_samples", MIN_STABLE_SAMPLES))
+    # 此拦住。门槛＝任务参数 > ``resolved.bench.min_stable_samples``（配置面）>
+    # 内置 10；0 表示不检查（小模型/短请求的稳态窗天然很窄时，由部署方显式放宽）。
+    configured_floor = params.get("min_stable_samples")
+    if configured_floor is None:
+        resolved_cfg = params.get("resolved") or _load_resolved(deps) or {}
+        bench_cfg = (
+            resolved_cfg.get("bench") if isinstance(resolved_cfg, dict) else None
+        )
+        if isinstance(bench_cfg, dict) and bench_cfg.get("min_stable_samples") is not None:
+            configured_floor = bench_cfg.get("min_stable_samples")
+    try:
+        floor = MIN_STABLE_SAMPLES if configured_floor is None else int(configured_floor)
+    except (TypeError, ValueError):
+        floor = MIN_STABLE_SAMPLES
     sample_count = normalized.get("stable_sample_count")
     if floor > 0 and sample_count is not None and int(sample_count) < floor:
         return failed(

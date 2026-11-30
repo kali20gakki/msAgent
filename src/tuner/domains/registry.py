@@ -56,15 +56,19 @@ RUN_ROOT_PLACEHOLDER = "{run_root}"
 # 子进程与编排器同 venv 同 import 面；模板里不允许写死机器绝对路径
 PYTHON_PLACEHOLDER = "{python}"
 
-# 链位开放的槽位（用户三裁链按序缺省调；HYPERPARAM 随 S4a-7 开放——1112 档
-# §8.2，v1.2 §0.2 域序 SERVING→QUANT→HYPERPARAM→KERNEL 末槽位）。
-# framework 槽位在 DOMAIN_SLOT_NAMES 词表内、链位未开——注册它会被具名拒绝，
-# 开链位须用户点名（接入指南照录）。SWEEP 占位不建（裁 A）。KERNEL 不是域链
-# 成员（它是入口/出口点、不随链位开关走），不在本元组内，恒可注册。
-SLOT_CHAIN_ORDER = ("kernel", "serving", "quant", "hyperparam")
+# 链位开放的槽位（按序缺省调）：现役 quant→kernel→hyperparam 三个链位。
+# **量化前置**（11-25 裁）：量化把 FP 权重换成量化权重、成为后续所有 role 的
+# 模型底座，故链首是 quant、kernel 退居第二（重画像/调优要在量化后的模型上做）。
+# ``serving`` 仍是槽位词表内的合法键（参考桩与历史 brief 用它做示例槽），但链位
+# 未开——它不在本元组内，故永不被派发。framework 槽位在 DOMAIN_SLOT_NAMES 词表内、
+# 链位未开——注册它会被具名拒绝，开链位须用户点名（接入指南照录）。SWEEP 占位不建
+# （裁 A）。KERNEL 不是域链成员（它是入口/出口点、不随链位开关走），恒可注册。
+SLOT_CHAIN_ORDER = ("quant", "kernel", "hyperparam")
 
-# 域类型缺省租约上限（契约 §3 预算账本第 3 层「域类型上限」；秒）
-DEFAULT_LEASE_WINDOW_S = 14400
+# 域类型缺省租约上限（契约 §3 预算账本第 3 层「域类型上限」；秒）。
+# ``None``＝不设上限（角色自由执行，不按墙钟截断）——这是缺省语义；
+# 旧整数配置兼容读取，执行层不再以此限制时长。
+DEFAULT_LEASE_WINDOW_S: int | None = None
 # 域类型缺省最小可跑窗（发车闸；秒）——契约 §3 预算账本第 4 层「全局下限 600s」
 DEFAULT_MIN_RUN_WINDOW_S = 3600
 # 发车闸的全局下限（GEAK_MIN_RUN_S 同款）：可支配余量小于它＝不发车保收尾窗
@@ -83,7 +87,8 @@ class DomainEntry:
     ``entry``：agent 标识（审计与账本用，脊柱不解释它）。
     ``invocation``：argv 模板，含 :data:`BRIEF_PLACEHOLDER` 必含占位＋可选
     :data:`RUN_ROOT_PLACEHOLDER`／:data:`PYTHON_PLACEHOLDER`；spawn 期替换。
-    ``lease_window_s_default``／``min_run_window_s``：预算账本缺省。
+    ``lease_window_s_default``：域类型租约上限缺省（``None``＝不设上限）。
+    ``min_run_window_s``：发车闸最小可跑窗缺省。
 
     本架构只有租借型一种形态，brief 恒带 resource_grant。
     """
@@ -91,7 +96,7 @@ class DomainEntry:
     slot: str
     entry: str
     invocation: tuple[str, ...]
-    lease_window_s_default: int = DEFAULT_LEASE_WINDOW_S
+    lease_window_s_default: int | None = DEFAULT_LEASE_WINDOW_S
     min_run_window_s: int = DEFAULT_MIN_RUN_WINDOW_S
     round_protocol: str | None = None
     round_unit: str | None = None
@@ -105,7 +110,7 @@ class DomainEntry:
 class DomainRegistry:
     """登记表装配出的注册面（跳过名单外的已接入槽位全部在场）。
 
-    ``slots_in_order``：按链位序（kernel→serving→quant→hyperparam）排好的
+    ``slots_in_order``：按链位序（quant→kernel→hyperparam）排好的
     在场槽位——相位机按它缺省依次调（「按序缺省调」；kernel 在链首位，
     11-19 收归）。空＝无域＝老 run 退化形。
     """
@@ -118,7 +123,7 @@ class DomainRegistry:
         return bool(self.entries)
 
     def slots_in_order(self) -> tuple[str, ...]:
-        """出：链位序内的已注册槽位（serving→quant；未注册的链位跳过）。"""
+        """出：链位序内的已注册槽位（未注册的链位跳过）。"""
         return tuple(s for s in SLOT_CHAIN_ORDER if s in self.entries)
 
     def entry_for(self, slot: str) -> DomainEntry | None:
@@ -143,6 +148,18 @@ BUILTIN_AGENTS: dict[str, dict] = {
             BRIEF_PLACEHOLDER,
             "--run-root",
             RUN_ROOT_PLACEHOLDER,
+        ),
+    },
+    "quant": {
+        "entry": "quant-agent",
+        "round_protocol": "round_budget/v1",
+        "round_unit": "quant_strategy_iteration/v1",
+        "round_validator": "domain_agents.quant.round_usage:verify_usage",
+        "invocation": (
+            PYTHON_PLACEHOLDER,
+            "-m",
+            "domain_agents.quant.entry",
+            BRIEF_PLACEHOLDER,
         ),
     },
     "hyperparam": {
@@ -182,12 +199,16 @@ def _builtin_entry(slot: str, payload: dict) -> DomainEntry:
         f"内置登记表 {slot}.invocation 缺 {BRIEF_PLACEHOLDER}——"
         "brief 是唯一交付物，占位缺席＝调起即白跑"
     )
+    lease_window_s_default = payload.get(
+        "lease_window_s_default", DEFAULT_LEASE_WINDOW_S
+    )
     return DomainEntry(
         slot=slot,
         entry=str(payload["entry"]),
         invocation=invocation,
-        lease_window_s_default=int(
-            payload.get("lease_window_s_default", DEFAULT_LEASE_WINDOW_S)
+        # None 原样保留（不设租约上限）；只有显式整数才转 int
+        lease_window_s_default=(
+            int(lease_window_s_default) if lease_window_s_default is not None else None
         ),
         min_run_window_s=int(
             payload.get("min_run_window_s", DEFAULT_MIN_RUN_WINDOW_S)

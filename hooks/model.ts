@@ -208,17 +208,62 @@ export type KernelAccount = {
 }
 
 /**
+ * The hyperparam agent's own account of one invocation, out of the workspace
+ * state.json its role runtime writes (the same runtime the kernel's account
+ * lives by, workflow ``optix/v1``): the stages it walked, the step and
+ * candidate it is on, a heartbeat while it runs, and the search's own count
+ * of its inner walk. The reading its close leaves goes by the spine's own
+ * domain metrics (progress.py), the same door the kernel's reading goes by.
+ */
+export type OptixAccount = {
+  invocation: string
+  executionStatus: string
+  stage: string
+  step: string
+  candidateId: string
+  bestCandidateId: string
+  message: string
+  attempt: number
+  heartbeatAt: string
+  stages: KernelStageView[]
+  /** The invocation's own words for how it fell, when it fell. */
+  error: string
+  /** The search's own count of an inner walk (candidates tried); the kernel's
+   * account carries none. */
+  stepProgress: { completed: number; total: number; unit: string } | null
+}
+
+/**
+ * The quant agent's own account of one invocation, out of the workspace
+ * state.json its protocol writes (workflow ``quant/v1``, quant/agent.md §1.1):
+ * the same walk the other slots' accounts carry, plus the readings this slot
+ * exists for -- the FP baseline an evaluation measured and the best score a
+ * round has reached. Its protocol keeps no heartbeat (the file is rewritten
+ * whole after every move), so `heartbeatAt` is its `updated_at`.
+ */
+export type QuantAccount = OptixAccount & {
+  /** The FP baseline the quant work is measured against, while it works. */
+  baseline: number | null
+  /** The best score a quantized round has reached so far. */
+  best: number | null
+}
+
+/**
  * The phases the run walks, in order -- the pane's own map of the machine's
  * spine (`src/tuner/phases/model.py`). The engine retired PROFILE: BASELINE
  * hands straight to the kernel slot and the profiling work lives inside its
  * profile-agent, so no slot is spent on a phase a new run never stands in.
  * What follows the head slot is the domain chain the engine walks
- * (`SLOT_CHAIN_ORDER` in `src/tuner/domains/registry.py`): each domain
- * stands in a slot of its own, drawn from the start so the whole road is
- * readable before the run walks it -- `KERNEL ✓ SERVING ●` says where it
- * is, and the dark `QUANT · HYPERPARAM ·` after that say where it can go.
+ * (`SLOT_CHAIN_ORDER` in `src/tuner/domains/registry.py`): quant stands first
+ * -- the quantized model is the base every later measurement stands on -- then
+ * kernel, then hyperparam. Each domain stands in a slot of its own, drawn from
+ * the start so the whole road is readable before the run walks it --
+ * `QUANT ✓ KERNEL ●` says where it is, and any domain after it stays dark until
+ * the run walks there. The last slot is CLOSE: the run's own end, so a closed
+ * run says `… HYPERPARAM ✓ CLOSE ✓` instead of trailing off at the last domain
+ * it happened to leave.
  */
-export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'KERNEL', 'SERVING', 'QUANT', 'HYPERPARAM'] as const
+export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'QUANT', 'KERNEL', 'HYPERPARAM', 'CLOSE'] as const
 
 /**
  * Where a phase sits on the spine, or null when it does not move: BLOCKED is
@@ -310,6 +355,10 @@ export type PaneState = {
   kernelNo: number | null
   /** The kernel agent's own account, once its workspace state has been said: the stages of the live invocation. */
   kernel: KernelAccount | null
+  /** The hyperparam agent's own account, the same deal in its own slot: domains/hyperparam/<cX-rY>/state.json. */
+  optix: OptixAccount | null
+  /** The quant agent's own account, the same deal in the chain's head slot: domains/quant/<cX-rY>/state.json. */
+  quant: QuantAccount | null
   stopped: string
   /** The tasks the run says are running, with the live count a bench round carries. */
   running: { taskId: string; taskKind: string; requests: number | null; total: number | null }[]
@@ -506,6 +555,88 @@ const readKernelAccount = (row: Row): KernelAccount | null => {
 }
 
 /**
+ * The hyperparam agent's own account out of an optix_progress row, the same
+ * deal as the kernel's: the stages of the invocation with the freshest
+ * heartbeat, in the order its role runtime walks them, plus the inner
+ * walk's own count. A row without a usable stages list leaves the pane's
+ * account alone.
+ */
+const readOptixAccount = (row: Row): OptixAccount | null => {
+  const held = row.stages
+
+  if (!Array.isArray(held)) {
+    return null
+  }
+
+  const stages: KernelStageView[] = []
+
+  for (const item of held) {
+    const entry = (item ?? {}) as Row
+
+    stages.push({
+      id: text(entry.id),
+      status: text(entry.status) || 'pending',
+      visit: count(entry.visit),
+      verification: text(entry.verification),
+    })
+  }
+
+  if (stages.length === 0) {
+    return null
+  }
+
+  const error = row.error
+  const errorText =
+    error !== null && typeof error === 'object'
+      ? [text((error as Row).type), text((error as Row).message)]
+          .filter(part => part !== '')
+          .join(': ')
+      : ''
+
+  const heldProgress = row.stepProgress
+  const stepProgress =
+    heldProgress !== null && typeof heldProgress === 'object'
+      ? {
+          completed: count((heldProgress as Row).completed),
+          total: count((heldProgress as Row).total),
+          unit: text((heldProgress as Row).unit),
+        }
+      : null
+
+  return {
+    invocation: text(row.invocation),
+    executionStatus: text(row.executionStatus),
+    stage: text(row.stage),
+    step: text(row.step),
+    candidateId: text(row.candidateId),
+    bestCandidateId: text(row.bestCandidateId),
+    message: text(row.message),
+    attempt: count(row.attempt),
+    heartbeatAt: text(row.heartbeatAt),
+    stages,
+    error: errorText,
+    stepProgress: stepProgress !== null && stepProgress.total > 0 ? stepProgress : null,
+  }
+}
+
+/**
+ * The quant agent's own account out of a quant_progress row: the same whole
+ * the other slots say, plus the two readings its protocol keeps (`baseline`
+ * and `best`). A number is a reading; a null is the protocol's own "not
+ * measured yet", and anything else is no reading at all. A row without a
+ * usable stages list leaves the pane's account alone.
+ */
+const readQuantAccount = (row: Row): QuantAccount | null => {
+  const optix = readOptixAccount(row)
+
+  if (optix === null) {
+    return null
+  }
+
+  return { ...optix, baseline: numberOrNull(row.baseline), best: numberOrNull(row.best) }
+}
+
+/**
  * The measure chains' counts out of a run's state, or null when it carried
  * none -- a run older than the counts keeps whatever the pane already had.
  */
@@ -545,6 +676,8 @@ export function initialState(): PaneState {
     openSteps: new Set(),
     kernelNo: null,
     kernel: null,
+    optix: null,
+    quant: null,
     stopped: '',
     running: [],
     done: { succeeded: 0, failed: 0, other: 0 },
@@ -591,6 +724,8 @@ export function resetRun(state: PaneState): void {
   state.openSteps = new Set()
   state.kernelNo = null
   state.kernel = null
+  state.optix = null
+  state.quant = null
   state.stopped = ''
   state.running = []
   state.done = { succeeded: 0, failed: 0, other: 0 }
@@ -715,6 +850,35 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
       }
 
       state.kernel = account
+
+      return state
+    }
+
+    case 'optix_progress': {
+      // The hyperparam agent's own account, the same discipline in its own
+      // slot: whole on every change, never a mix of two reads.
+      const account = readOptixAccount(row)
+
+      if (account === null) {
+        return state
+      }
+
+      state.optix = account
+
+      return state
+    }
+
+    case 'quant_progress': {
+      // The quant agent's own account, the same discipline in the chain's head
+      // slot: whole on every change, never a mix of two reads -- plus the two
+      // readings its protocol keeps, so the block says them while it works.
+      const account = readQuantAccount(row)
+
+      if (account === null) {
+        return state
+      }
+
+      state.quant = account
 
       return state
     }
@@ -1512,7 +1676,7 @@ export function summaryOf(state: PaneState): string {
 export const isAgentPhase = (phase: string): boolean =>
   phase === 'E_PRIME_REPROFILE' || phase.startsWith('DOMAIN_')
 
-/** The domain word a phase's slot runs: `kernel` for DOMAIN_KERNEL and E′, serving/quant/hyperparam for theirs. */
+/** The domain word a phase's slot runs: `kernel` for DOMAIN_KERNEL and E′, hyperparam for its own. */
 export const domainWordOf = (phase: string): string =>
   phase === 'E_PRIME_REPROFILE' ? 'kernel' : phase.replace(/^DOMAIN_/, '').toLowerCase()
 
@@ -1671,6 +1835,36 @@ function kernelStageOf(agent: AgentView, kernel: KernelAccount | null): AgentSta
 }
 
 /**
+ * An agent's reading taken from its own account, the same deal for every slot
+ * that keeps one: the stages its protocol state wrote, the step and message it
+ * says, and the live tail the account's words replace while it is still at it.
+ * An account that has not arrived keeps the row's name and its live tail -- the
+ * pane does not guess past an account it can read.
+ */
+function accountStageOf(agent: AgentView, account: OptixAccount | null): AgentStageView {
+  const tail = clip(liveTailOf(agent), 60)
+
+  if (account === null) {
+    return { words: [], at: 0, done: [], running: agent.status === '', failed: agent.status === 'failed', live: tail }
+  }
+
+  const words = account.stages.map(stage => stage.id)
+  const done = account.stages.map(stage =>
+    agent.status === 'completed' || stage.status === 'done' || stage.status === 'skipped')
+  const fell = account.stages.findIndex(stage => stage.status === 'running' || stage.status === 'failed')
+  const at = fell >= 0 ? fell : Math.max(0, done.lastIndexOf(true))
+  const failed = agent.status === 'failed' || account.stages.some(stage => stage.status === 'failed')
+  // Live is what the account is not: starting and running say it plainly,
+  // finalizing says it while the runtime files its work -- any of the three
+  // beats. An empty word is an account that never said -- not live.
+  const beating = ['starting', 'running', 'finalizing'].includes(account.executionStatus)
+  const said = [account.step, account.message].filter(part => part !== '').join(' · ')
+  const live = beating && said !== '' ? clip(said, 60) : tail
+
+  return { words, at, done, running: agent.status === '', failed, live }
+}
+
+/**
  * The stages of an agent's work, as its own calls place them.
  *
  * The reading walks the agent's calls newest last and never goes backward --
@@ -1680,12 +1874,27 @@ function kernelStageOf(agent: AgentView, kernel: KernelAccount | null): AgentSta
  * agent's calls speak for no stage, and a breadcrumb that jumped home on
  * every file read would say less than one that stays where the work is.
  *
- * The kernel is the exception: it has an account of its own (its role
- * state), and its reading comes from that account, not from its calls.
+ * The kernel is one exception: it has an account of its own (its role
+ * state), and its reading comes from that account, not from its calls. The
+ * hyperparam agent and the quant agent are the others: their protocols keep
+ * the same kind of account, so their readings come from those too.
  */
-export function agentStageOf(agent: AgentView, kernel: KernelAccount | null = null): AgentStageView {
+export function agentStageOf(
+  agent: AgentView,
+  kernel: KernelAccount | null = null,
+  optix: OptixAccount | null = null,
+  quant: QuantAccount | null = null,
+): AgentStageView {
   if (agent.role === 'kernel') {
     return kernelStageOf(agent, kernel)
+  }
+
+  if (agent.role === 'optix') {
+    return accountStageOf(agent, optix)
+  }
+
+  if (agent.role === 'quant') {
+    return accountStageOf(agent, quant)
   }
 
   const book = DOMAIN_BOOK
@@ -1723,10 +1932,8 @@ export type MeasureRow = {
   text: string
 }
 
-/** The run's own numbers: the headline the frozen head keeps, and the rows behind it. */
+/** The run's own numbers, as the rows behind the 读数 rule. */
 export type Measures = {
-  /** The key numbers on one line -- goal, baseline, the latest measured gain. */
-  headline: string
   /** One row a step that ended with something to say, oldest first. */
   rows: MeasureRow[]
 }
@@ -1735,21 +1942,24 @@ export type Measures = {
 const METRIC_WORDS: readonly { key: string; say: (value: number | string) => string }[] = [
   { key: 'goal_throughput_pct', say: value => `目标：吞吐提升 ${signedPct(value)}` },
   { key: 'throughput_median', say: value => `吞吐 ${oneDecimal(value)} tok/s` },
+  // 精度 is an evaluation's own score (AISBench GPQA accuracy, out of a
+  // hundred), a different thing from 精度一致 (the golden frames' agreement):
+  // the one says how well the model answers, the other how stable the build's
+  // readings are.
+  { key: 'gpqa_accuracy_pct', say: value => `精度 ${oneDecimal(value)}%` },
+  { key: 'golden_consistency', say: value => `精度一致 ${pct(value)}%` },
   { key: 'ttft_median_ms', say: value => `TTFT ${briefMs(value)} ms` },
   { key: 'tpot_median_ms', say: value => `TPOT ${briefMs(value)} ms` },
-  { key: 'itl_median_ms', say: value => `ITL ${briefMs(value)} ms` },
-  { key: 'golden_consistency', say: value => `精度一致 ${pct(value)}%` },
-  { key: 'noise_band_pct', say: value => `噪声带 ±${oneDecimal(value)}%` },
   // The words below are what a finished optimization has to say for itself: the
   // reading it measured on the optimized build, and the gains against anchors.
   // Process counts alone -- a status, a number of proposals -- are not readings:
   // a step that has only them to say leaves the block to the steps with numbers
   // (its own account stays on the step rows above).
-  { key: 'measured_throughput_median', say: value => `优化后 ${oneDecimal(value)} tok/s` },
+  { key: 'measured_throughput_median', say: value => `吞吐 ${oneDecimal(value)} tok/s` },
+  { key: 'claimed_e2e_delta_pct', say: value => `吞吐增量 ${signedPct(value)}` },
+  { key: 'round_delta_pct', say: value => `实测 ${signedPct(value)}` },
   { key: 'measured_ttft_ms', say: value => `TTFT ${briefMs(value)} ms` },
   { key: 'measured_tpot_ms', say: value => `TPOT ${briefMs(value)} ms` },
-  { key: 'claimed_e2e_delta_pct', say: value => `声明增量 ${signedPct(value)}` },
-  { key: 'round_delta_pct', say: value => `实测 ${signedPct(value)}` },
   { key: 'cumulative_vs_session_baseline_pct', say: value => `对基线累计 ${signedPct(value)}` },
   { key: 'cumulative_gain_pct', say: value => `累计收益 ${signedPct(value)}` },
 ]
@@ -1794,54 +2004,39 @@ function metricDigest(metrics: Record<string, number | string> | null): string {
 }
 
 /**
- * The headline out of the run's own metrics: the goal it declared, the anchor
- * it measures against, and where it stands against that anchor right now --
- * `目标：吞吐+5%，基线：709.4 tok/s，当前：720.4 tok/s · 声明 +2.7%`.
- *
- * 基线 carries the baseline throughput once the baseline step has measured it
- * (``throughput_median`` is written by that step alone). 当前 carries what the
- * finished optimization has to say: the throughput it measured on the optimized
- * build (``measured_throughput_median``, the agent's own reading) and the gain
- * beside it -- the spine's own measurement when it has one, else the agent's
- * claim. A bare `当前：` while nothing has been measured yet is the honest
- * answer, rather than the baseline number wearing the live label: the baseline
- * is the anchor, not progress against itself. A run that declared no goal drops
- * the 目标 segment and keeps the same 当前 slot for whatever it did measure.
+ * The quant slot's two numbers, as its own protocol account says them: the
+ * accuracy baseline the FP run measured (基线精度) and the best score a
+ * quantized round has reached (优化后精度). Either may arrive first, and an
+ * account that has said neither is no reading at all -- the row then reads
+ * like any other agent's. A run whose workspace state is gone keeps the two
+ * numbers its close wrote into the step's own metrics (`quant_*_accuracy_pct`),
+ * so a reloaded run reads the same numbers the live one did.
  */
-function headlineOf(metrics: Record<string, number | string>): string {
-  const parts: string[] = []
+function quantReadingOf(
+  account: QuantAccount | null,
+  metrics: Record<string, number | string> | null,
+): string {
+  const held = metrics ?? {}
+  const baseline = account === null ? held.quant_baseline_accuracy_pct : account.baseline ?? held.quant_baseline_accuracy_pct
+  const best = account === null ? held.quant_best_accuracy_pct : account.best ?? held.quant_best_accuracy_pct
+  const bits: string[] = []
 
-  if (metrics.goal_throughput_pct !== undefined) {
-    parts.push(`目标：吞吐${signedPct(metrics.goal_throughput_pct)}`)
+  if (isNumberish(baseline)) {
+    bits.push(`基线精度 ${oneDecimal(baseline)}%`)
   }
 
-  if (metrics.throughput_median !== undefined) {
-    parts.push(`基线：${oneDecimal(metrics.throughput_median)} tok/s`)
+  if (isNumberish(best)) {
+    bits.push(`优化后精度 ${oneDecimal(best)}%`)
   }
 
-  const current: string[] = []
-
-  if (metrics.measured_throughput_median !== undefined) {
-    current.push(`${oneDecimal(metrics.measured_throughput_median)} tok/s`)
-  }
-
-  if (metrics.round_delta_pct !== undefined) {
-    current.push(signedPct(metrics.round_delta_pct))
-  } else if (metrics.claimed_e2e_delta_pct !== undefined) {
-    current.push(`声明 ${signedPct(metrics.claimed_e2e_delta_pct)}`)
-  }
-
-  // The 当前 slot rides along once there is a goal to stand against (empty is
-  // the honest answer until something is measured); with no goal it appears
-  // only when it has something to say.
-  if (parts.length > 0 && metrics.goal_throughput_pct !== undefined) {
-    parts.push(`当前：${current.join(' · ')}`)
-  } else if (current.length > 0) {
-    parts.push(`当前：${current.join(' · ')}`)
-  }
-
-  return parts.join('，')
+  return bits.join(' · ')
 }
+
+/** Whether a metric is a number the pane may say (a number, or a numeric string). */
+const isNumberish = (value: unknown): value is number | string =>
+  typeof value === 'number'
+    ? Number.isFinite(value)
+    : typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))
 
 /**
  * The run's own numbers, gathered in one place.
@@ -1853,30 +2048,34 @@ function headlineOf(metrics: Record<string, number | string>): string {
  * proposal, a domain that never delivered, a close that filed its report --
  * keeps its account on the step rows above and leaves this block to the steps
  * that measured something. A blocked step keeps its row whatever it says: it is
- * the run asking for a person, and its words are why. The goal lives in the
- * reading above, the environment check is no reading. The headline is built
- * from the numbers alone (the summaries are already the rows): the goal the run
- * declared and the readings it has produced since, in the words a person asks
- * for with them.
+ * the run asking for a person, and its words are why. The goal lives on the
+ * goal-declaring step's own row, the environment check is no reading.
  */
 export function measuresOf(state: PaneState): Measures {
   const rows: MeasureRow[] = []
-  const held: Record<string, number | string> = {}
 
   for (const step of state.steps) {
-    if (step.metrics !== null) {
-      Object.assign(held, step.metrics)
-    }
+    // The quant slot's numbers are its own account's, said while it works: the
+    // accuracy baseline its evaluation measured and the best a quantized round
+    // has reached. They exist before the slot closes, so they are read before
+    // the "did the step end" gate below; a slot with no reading yet (the agent
+    // has not written its state, or its metrics are still empty) keeps the
+    // ordinary walk -- a domain row that has nothing to read says 无结果, not 0.
+    const quant = step.key === 'quant' ? quantReadingOf(state.quant, step.metrics) : ''
 
-    if (step.status !== 'done' && step.status !== 'blocked') {
+    if (step.status !== 'done' && step.status !== 'blocked' && quant === '') {
       continue
     }
 
-    // The block is for what the run measured. The goal it declared lives in
-    // the reading above (the headline reads it out of these very metrics),
-    // and the environment it checked is no reading at all -- neither keeps
-    // a row here.
+    // The block is for what the run measured. The goal it declared lives on
+    // its own step's row, and the environment it checked is no reading at all
+    // -- neither keeps a row here.
     if (step.key === 'initialization' || step.key === 'preflight') {
+      continue
+    }
+
+    if (quant !== '') {
+      rows.push({ key: step.key, label: step.title === '' ? step.key : step.title, text: quant })
       continue
     }
 
@@ -1887,6 +2086,7 @@ export function measuresOf(state: PaneState): Measures {
     // person, and its words are the reason.
     const digest = metricDigest(step.metrics)
     const isBlocked = step.status === 'blocked'
+
     // An agent's step (a DOMAIN_* slot): the block is where a person reads what
     // each optimization came to, so a finished slot keeps its row even when it
     // measured nothing -- 无结果 -- beside the steps that did.
@@ -1920,5 +2120,5 @@ export function measuresOf(state: PaneState): Measures {
     }
   }
 
-  return { headline: headlineOf(held), rows }
+  return { rows }
 }

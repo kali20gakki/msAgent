@@ -8,6 +8,8 @@ build/
 develop-eggs/
 dist/
 artifacts/
+# Run directories the plugin starts (/msagent-tuner), named tuner-<model>-<MMDDHHMM>
+/runs/
 downloads/
 eggs/
 .eggs/

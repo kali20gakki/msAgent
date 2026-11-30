@@ -122,7 +122,7 @@ def test_ledger_replays_only_interrupted_item(tmp_path):
     coord.store.close()
 
 
-def test_timeout_survives_cleanup_retry(tmp_path, monkeypatch):
+def test_legacy_lease_timeout_does_not_override_process_outcome(tmp_path, monkeypatch):
     workspace = tmp_path / "agent"
     monkeypatch.setattr(domain, "kernel_round_dir", lambda *_: workspace)
     atomic_write_json(workspace / domain.BRIEF_FILE_NAME, {})
@@ -149,12 +149,15 @@ def test_timeout_survives_cleanup_retry(tmp_path, monkeypatch):
     assert first.metrics["cleaning_up"] and "post_run_book" not in first.metrics
     processes.remove(101)
     result = domain.collect(ctx, deps)
-    assert result.metrics["post_run_book"]["terminal"] == "timeout"
-    assert result.metrics["lease_expired"] is True
+    assert result.metrics["post_run_book"]["terminal"] == "failed"
+    assert not result.metrics.get("lease_expired")
 
 
+# serving 槽位仍是合法注册键（参考桩、无 SDK 配置→snapshot None→不进 post-run
+# 验证）；它不在域链上、没有自己的相位，机器状态用现役域相位 DOMAIN_HYPERPARAM
+# 作载体——否则 _post_run_pending 的 is_domain_phase 门直接短路，用例空转。
 @pytest.mark.parametrize("slot,phase", [("kernel", "DOMAIN_KERNEL"), ("hyperparam", "DOMAIN_HYPERPARAM"),
-                                         ("serving", "DOMAIN_SERVING")])
+                                         ("serving", "DOMAIN_HYPERPARAM")])
 @pytest.mark.parametrize("enabled", [[], ["accuracy"], ["performance"], ["accuracy", "performance"]])
 def test_frozen_flags_control_dispatch(tmp_path, monkeypatch, slot, phase, enabled):
     from test_coordinator import make_coordinator

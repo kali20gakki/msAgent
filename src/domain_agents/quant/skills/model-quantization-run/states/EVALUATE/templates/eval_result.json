@@ -1,0 +1,26 @@
+{
+  "runtime_load": {
+    "ok": "<true|false>",
+    "evidence": {
+      "path": "<加载证据>",
+      "sha256": "<sha256>"
+    },
+    "canary": {
+      "path": "eval/canary/<输出>",
+      "num_samples": "<样本数>"
+    }
+  },
+  "datasets": {
+    "<数据集>": {
+      "score": "<分数>",
+      "config_digest": "<sha256>",
+      "evidence": {
+        "path": "eval/<数据集>/<原始输出>",
+        "sha256": "<sha256>",
+        "size_bytes": "<字节数>"
+      }
+    }
+  },
+  "state_failure": null,
+  "source": null
+}

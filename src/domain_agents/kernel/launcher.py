@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 
@@ -36,8 +37,16 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
     while True:
         if maximum is not None and used >= maximum:
             raise ContractError("shared Kernel turn budget exhausted")
+        # remaining() 返回 inf ＝不设租约/墙钟上限；SDK 只收有限正数超时，
+        # 此时按「无角色级 deadline」传 None（与 cooperative 同形态）
+        remaining_s = context.remaining()
+        invocation_timeout = (
+            None
+            if cooperative or not math.isfinite(remaining_s)
+            else remaining_s
+        )
         kwargs = {"prompt": prompt, "workspace": context.workspace, "run_dir": run_dir,
-                  "run_id": context.brief["run_id"], "timeout_sec": None if cooperative else context.remaining(),
+                  "run_id": context.brief["run_id"], "timeout_sec": invocation_timeout,
                   "max_turns": None if maximum is None else maximum - used}
         if cooperative:
             kwargs["cooperative_budget"] = True
@@ -127,7 +136,18 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
     """
     if context.brief["resource_grant"] is not None and cleanup is None:
         raise ContractError("leased standalone invocation requires a resource cleanup callback")
-    frozen = json.dumps(context.brief, ensure_ascii=False, allow_nan=False)
+    import copy
+    prompt_brief = copy.deepcopy(context.brief)
+    prompt_process = prompt_brief.get("process") or {}
+    prompt_budget = prompt_process.get("budget_control")
+    if (
+        prompt_process.get("time_budget") is None
+        and not (isinstance(prompt_budget, dict) and prompt_budget.get("deadline_epoch") is not None)
+    ):
+        prompt_process.pop("deadline_wall_clock_s", None)
+        if isinstance(prompt_brief.get("resource_grant"), dict):
+            prompt_brief["resource_grant"].pop("lease_window_s", None)
+    frozen = json.dumps(prompt_brief, ensure_ascii=False, allow_nan=False)
     result = None
     owned = sdk is None
     try:

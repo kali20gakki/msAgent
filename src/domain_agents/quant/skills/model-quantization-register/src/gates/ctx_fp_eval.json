@@ -1,0 +1,7 @@
+{
+  "kind": "script",
+  "script": "gates/context_check.py",
+  "expect": "pass",
+  "mode": "context",
+  "state_kind": "FP_EVAL"
+}

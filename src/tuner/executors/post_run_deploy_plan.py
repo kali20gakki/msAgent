@@ -10,6 +10,7 @@ from domain_agents.common.model_service.manager import host_command, run
 from tuner.executors import aisbench_baseline, aisbench_pd
 from tuner.executors.aisbench_deploy import (
     DEFAULT_DEPENDENCY_TIMEOUT_SEC,
+    DEFAULT_IDLE_TIMEOUT_SEC,
     DEFAULT_SMOKE_TIMEOUT_SEC,
     DEFAULT_STARTUP_TIMEOUT_SEC,
     TRUSTED_MODEL_ID,
@@ -255,7 +256,7 @@ def prepare(root, resolved, payloads, connector, task):
                            'model': {'id': TRUSTED_MODEL_ID, 'served_name': endpoint['model']},
                            'runtime': {'mode': 'existing_container'}, 'instances': instances,
                            'connections': connections, 'endpoint': {'instance': public['id'], 'port': 'http'}},
-            'policy': {'idle_timeout_seconds': int(recipe['lease_seconds']), 'on_idle': 'keep_service',
+            'policy': {'idle_timeout_seconds': DEFAULT_IDLE_TIMEOUT_SEC, 'on_idle': 'keep_service',
                        'on_failure': 'release_owned'},
             'execution': {'startup_timeout_seconds': int(recipe.get('health_timeout_seconds', DEFAULT_STARTUP_TIMEOUT_SEC)),
                           'smoke_timeout_seconds': DEFAULT_SMOKE_TIMEOUT_SEC,

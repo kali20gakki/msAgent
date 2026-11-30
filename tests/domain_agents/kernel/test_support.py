@@ -459,12 +459,11 @@ class KernelSupportTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(result["steps"][-1]["timed_out"])
 
-    def test_expired_budget(self):
+    def test_legacy_elapsed_deadline_does_not_limit_execution(self):
         state = self.context.start()
         state["started_epoch"] -= 1000
         atomic_json(self.context.workspace / ".kernel-local-session.json", state)
-        with self.assertRaises(ContractError):
-            self.context.remaining()
+        self.assertEqual(self.context.remaining(), float("inf"))
 
     def proposal(self):
         return {"id": "p1", "priority": 1, "title": "fixture", "kind": "files",
@@ -695,10 +694,13 @@ class KernelSupportTests(unittest.TestCase):
         atomic_json(self.brief_path, brief)
         context = KernelContext.load(self.brief_path, self.root)
         with patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(ContractError):
-                context.start()
+            # 不注入自停预算＝该项无上限（不是错误）：租约/墙钟仍在场，
+            # remaining 只是不再被 env_timeout_s 收紧
+            context.start()
+            self.assertEqual(context.remaining(), float("inf"))
         with patch.dict(os.environ, {"TUNER_DOMAIN_E2E_TIMEOUT_S": "30"}):
-            self.assertLessEqual(context.remaining(), 30)
+            context.start(renew=True)
+            self.assertEqual(context.remaining(), float("inf"))
         proposal = self.proposal()
         atomic_json(context.workspace / "proposal.json", proposal)
         result = result_object(context, status="completed", detail="fixture", proposals=["proposal.json"],

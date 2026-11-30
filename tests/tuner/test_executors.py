@@ -580,6 +580,19 @@ class FakeServiceManager:
             pid_path=Path("serve.pid"),
         )
 
+    def start_resolved(self, resolved, *, reuse_running=True, health_timeout_sec=900, cwd=None):
+        if not resolved.get("serve_command"):
+            raise ValueError("missing serve command")
+        if self.running and reuse_running:
+            return {"pid": self.read_pid(), "port": resolved["port"], "reused": True}
+        if self.running:
+            self.stop()
+        handle = self.start(resolved["serve_command"], port=resolved["port"], env=resolved.get("env"), cwd=cwd)
+        if not self.healthy:
+            self.stop()
+            raise ValueError("service readiness timed out")
+        return {"pid": handle.pid, "pgid": handle.pgid, "port": resolved["port"], "reused": False}
+
     def wait_healthy(self, port, *, timeout_sec=0.0) -> bool:
         return self.healthy
 
@@ -629,10 +642,9 @@ def test_service_start_still_deploys_multi_target_form(tmp_path):
             super().__init__()
             self.deployed_with = None
 
-        def start_deployment(self, plan, *, timeout_sec=None):
-            self.deployed_with = (plan, timeout_sec)
-            return {"session_id": "sess-1", "state": "ready",
-                    "deployment": {"endpoint": {"port": 8000}}}
+        def start_resolved(self, resolved, *, reuse_running=True, health_timeout_sec=900, cwd=None):
+            self.deployed_with = (resolved["deployment"], health_timeout_sec)
+            return {"session_id": "sess-1", "state": "ready", "port": 8000}
 
     manager = Deploying()
     deps = make_deps(tmp_path, services=manager)
@@ -1537,12 +1549,12 @@ def test_round_summary_combines_band_and_comparison_basis(tmp_path):
     assert "comparison_basis" not in payload["e2e"]
 
 
-def test_baseline_summary_writes_the_declared_goal_section(tmp_path):
-    """基线摘要落 ``user_goal`` 声明段（声明链的写入端）。
+def test_baseline_summary_writes_the_declared_latency_section(tmp_path):
+    """基线摘要落 ``latency_slo`` 声明段（声明链的写入端）。
 
-    此前该段无写入方，而 brief 装配、收口判定与 objective 快通道都只认它
-    ——用户设的目标（吞吐％／延迟 SLO）全程落空。声明只抄不测：数字来自
-    run 级参数，与同件里那些实测读数分属两种性质。未声明＝空段。
+    11-25 D3/D5：段名由 ``user_goal`` 改为 ``latency_slo``，吞吐目标随
+    ``--goal`` 下线。声明只抄不测：数字来自 run 级参数，与同件里那些实测
+    读数分属两种性质。未声明＝空段。
     """
     from tuner.executors import report
 
@@ -1568,11 +1580,11 @@ def test_baseline_summary_writes_the_declared_goal_section(tmp_path):
         deps,
         {"throughput_median": 100.0},
     )
-    declared = {"goal_throughput_pct": 8.0, "ttft_limit_ms": 2500.0}
+    declared = {"ttft_limit_ms": 2500.0}
     result = report.baseline_summary(
         make_context(
             "report.baseline_summary",
-            {"resolved": resolved, "user_goal": declared},
+            {"resolved": resolved, "latency_slo": declared},
         ),
         deps,
     )
@@ -1580,7 +1592,8 @@ def test_baseline_summary_writes_the_declared_goal_section(tmp_path):
     payload = json.loads(
         (deps.run_dir / "baseline" / "baseline.json").read_text(encoding="utf-8")
     )
-    assert payload["user_goal"] == declared
+    assert payload["latency_slo"] == declared
+    assert "user_goal" not in payload
 
     # 未声明＝空段（键常驻，读侧「空＝未声明」）
     (tmp_path / "bare").mkdir()
@@ -1596,7 +1609,7 @@ def test_baseline_summary_writes_the_declared_goal_section(tmp_path):
     payload2 = json.loads(
         (deps2.run_dir / "baseline" / "baseline.json").read_text(encoding="utf-8")
     )
-    assert payload2["user_goal"] == {}
+    assert payload2["latency_slo"] == {}
 
 
 def test_baseline_summary_plumbs_latency_and_notes(tmp_path):

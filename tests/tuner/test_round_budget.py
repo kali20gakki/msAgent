@@ -12,14 +12,21 @@ from tuner.round_budget import allocate, ensure_plan, grant, read_plan, record_u
 
 def all_roles():
     kernel = builtin_registry().entry_for("kernel")
-    return DomainRegistry({s: replace(kernel, slot=s, round_unit=kernel.round_unit if s == "kernel" else f"{s}/v1")
-                           for s in ("kernel", "serving", "quant", "hyperparam")})
+    quant = builtin_registry().entry_for("quant")
+    return DomainRegistry({
+        "kernel": kernel,
+        "serving": replace(kernel, slot="serving", round_unit="serving/v1"),
+        # quant 用真实注册条目：冻结计划按 (protocol, unit, validator) 三元组核对，
+        # 用 kernel 的替身会被判成「能力变了」。
+        "quant": quant,
+        "hyperparam": replace(kernel, slot="hyperparam", round_unit="hyperparam/v1"),
+    })
 
 
 def test_default_is_unlimited_including_unadapted_roles():
     options, counts = allocate({}, builtin_registry())
     assert options["total_rounds"] is None
-    assert counts == {"kernel": None, "hyperparam": None}
+    assert counts == {"kernel": None, "quant": None, "hyperparam": None}
     assert allocate({}, all_roles())[1] == {"kernel": None, "quant": None, "hyperparam": None}
 
 
@@ -42,8 +49,8 @@ def test_user_weight_override_still_takes_priority():
 def test_exact_and_largest_remainder():
     assert allocate({"total_rounds": 6, "exact_rounds": {"kernel": 3}}, all_roles())[1] == {
         "kernel": 3, "quant": 2, "hyperparam": 1}
-    assert allocate({"total_rounds": 3}, builtin_registry())[1] == {"kernel": 2, "hyperparam": 1}
-    assert allocate({"exact_rounds": {"kernel": 3}}, builtin_registry())[1] == {"kernel": 3, "hyperparam": None}
+    assert allocate({"total_rounds": 3}, builtin_registry())[1] == {"kernel": 1, "quant": 1, "hyperparam": 1}
+    assert allocate({"exact_rounds": {"kernel": 3}}, builtin_registry())[1] == {"kernel": 3, "quant": None, "hyperparam": None}
 
 
 @pytest.mark.parametrize("raw", [{"total_rounds": True}, {"total_rounds": 0}, {"total_rounds": 1.5},
@@ -56,14 +63,16 @@ def test_invalid_configuration(raw):
 
 
 def test_explicit_unready_or_skipped_domain_rejected():
+    # serving 在预算词表之外（公平性口径：它不消耗业务轮），显式给它配额必须被拒；
+    # quant 现在是已接入域，不再适合当“不可用”样本。
     for key in ("weights", "exact_rounds"):
-        with pytest.raises(ValueError, match="quant"):
-            allocate({key: {"quant": 1}, "total_rounds": 3}, builtin_registry())
+        with pytest.raises(ValueError, match="serving"):
+            allocate({key: {"serving": 1}, "total_rounds": 3}, builtin_registry())
 
 
 def test_plan_is_frozen_across_registration_and_resume(tmp_path):
     original = ensure_plan(tmp_path, {"total_rounds": 3}, builtin_registry())
-    assert grant(tmp_path, "kernel")["assigned_rounds"] == 2
+    assert grant(tmp_path, "kernel")["assigned_rounds"] == 1
     assert ensure_plan(tmp_path, {"total_rounds": 3}, all_roles()) == original
     with pytest.raises(ValueError, match="changed"):
         ensure_plan(tmp_path, {"total_rounds": 4}, all_roles())
@@ -104,7 +113,7 @@ def test_exact_mode_ignores_goal_and_never_reloops():
     assert dm.control_decision(inputs).target == pm.CLOSE
     assert dm.control_decision(inputs).reason == pm.ExitReason.STOP_ROUND_SHORTFALL
     assert dm.control_decision({**inputs, "round_budget_fulfilled": True}).reason == pm.ExitReason.STOP_ROUND_QUOTA
-    assert dm.control_decision({**inputs, "round_budget_active": False}).reason == pm.ExitReason.TARGET_REACHED
+    assert dm.control_decision({**inputs, "round_budget_active": False}).reason == pm.ExitReason.STOP_CHAIN_COMPLETED
 
 
 def test_capabilities_are_explicit():
@@ -123,8 +132,8 @@ def test_coordinator_freezes_and_routes_only_allocated_roles(tmp_path):
     try:
         assert coordinator._round_plan() is None
         (tmp_path / "baseline/baseline.json").write_text("{}")
-        assert coordinator._round_plan()["allocations"]["kernel"]["assigned_rounds"] == 2
-        assert coordinator._domain_registry()[0].slots_in_order() == ("kernel", "hyperparam")
+        assert coordinator._round_plan()["allocations"]["kernel"]["assigned_rounds"] == 1
+        assert coordinator._domain_registry()[0].slots_in_order() == ("quant", "kernel", "hyperparam")
         assert read_plan(tmp_path) == coordinator._round_plan()
         coordinator.params["total_rounds"] = 4
         with pytest.raises(ValueError, match="changed"):

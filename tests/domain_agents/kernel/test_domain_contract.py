@@ -185,7 +185,7 @@ class DomainContractTests(unittest.TestCase):
             (("measurement_protocol",), "judge scoring warmup_runs measure_runs golden_check bench_protocol"),
             (("measurement_protocol", "judge"), "metric op value"),
             (("shared_evidence",), "prior_artifacts"),
-            (("process",), "workspace_dir result_path read_only_paths deadline_wall_clock_s budget"),
+            (("process",), "workspace_dir result_path read_only_paths budget"),
             (("process", "budget"), "max_turns"),
         ]
         for path, keys in groups:
@@ -253,7 +253,7 @@ class DomainContractTests(unittest.TestCase):
                       ("workload", "conc"), ("measurement_protocol", "warmup_runs"),
                       ("identity", "hardware", "nodes", 0, "cards", 0)]
         positive_paths = [("cycle", "round"), ("measurement_protocol", "measure_runs"),
-                          ("process", "deadline_wall_clock_s"), ("process", "budget", "max_turns")]
+                          ("process", "budget", "max_turns")]
         for path in zero_paths + positive_paths:
             self.reject_values(brief, validate_brief, path, [True, False, 1.0, -1, None, "1", float("nan")])
             data = brief()
@@ -261,6 +261,21 @@ class DomainContractTests(unittest.TestCase):
             self.assertIsNone(validate_brief(data))
         for path in positive_paths:
             self.reject_values(brief, validate_brief, path, [0])
+        # 租约/墙钟是「正整数或 null」面：None＝不设上限（显式合法），
+        # 其它非整数形态照拒
+        for path in (("resource_grant", "lease_window_s"),
+                     ("process", "deadline_wall_clock_s")):
+            data = brief()
+            data["resource_grant"] = grant()
+            at(data, path[:-1])[path[-1]] = None
+            self.assertIsNone(validate_brief(data))
+            for bad in (0, -1, True, 1.0, "1", float("nan")):
+                with self.subTest(path=path, bad=repr(bad)):
+                    data = brief()
+                    data["resource_grant"] = grant()
+                    at(data, path[:-1])[path[-1]] = bad
+                    with self.assertRaises(ContractError):
+                        validate_brief(data)
 
     def test_leased_grant_shape_not_kernel_bundle_policy(self):
         def leased():
@@ -268,7 +283,7 @@ class DomainContractTests(unittest.TestCase):
             data["resource_grant"] = grant()
             return data
         self.assertIsNone(validate_brief(leased()))
-        self.require_keys(leased, validate_brief, ("resource_grant",), " ".join(grant()))
+        self.require_keys(leased, validate_brief, ("resource_grant",), " ".join(k for k in grant() if k != "lease_window_s"))
         self.require_keys(leased, validate_brief, ("resource_grant", "nodes", 0), "host cards")
         for path in (("resource_grant",), ("resource_grant", "nodes", 0)):
             data = leased()

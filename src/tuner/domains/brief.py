@@ -109,7 +109,7 @@ _OWNERSHIP_TERMS = (
     " serve 已于发车前让渡停机，但上一域 agent 可能仍在退场，撞忙按"
     " gpus_busy_at_handoff 上报，等待或退场由脊柱裁决）"
 )
-_RELEASE_TERMS = "到期或交卷即收回；脊柱收回后验占用清零"
+_RELEASE_TERMS = "停止或交卷即收回；脊柱收回后验占用清零"
 _SELF_TEST_TERMS = (
     "租借内允许自测；数值只作 internal_validation（声明），终审归脊柱 pair"
 )
@@ -139,14 +139,21 @@ class LeaseGrant:
 
     cards: tuple[int, ...]
     service_ports: tuple[int, ...]
-    lease_window_s: int
+    # None＝不设租约上限（现行缺省：所有 role 自由执行、不按墙钟截断）
+    lease_window_s: int | None
     host: str = ""  # 空＝装配时取本机宿主名
     nodes: tuple[dict[str, Any], ...] = ()
     ports_by_host: dict[str, list[int]] = field(default_factory=dict)
 
 
-def lease_from_resolved(resolved: dict, lease_window_s: int) -> LeaseGrant:
-    """Resolve authorization coordinates once, preserving legacy scalar inputs."""
+def lease_from_resolved(
+    resolved: dict, lease_window_s: int | None = None
+) -> LeaseGrant:
+    """Resolve authorization coordinates once, preserving legacy scalar inputs.
+
+    ``lease_window_s`` 缺省/``None``＝不设租约上限——凭证照旧带该键，
+    值为 ``null``（brief 形状不变，语义是「没有到期时刻」）。
+    """
     if resolved.get("deployment") is not None:
         from domain_agents.common.model_service.plan import resources, validate_plan
         plan = validate_plan(resolved["deployment"])
@@ -185,7 +192,7 @@ class DomainBriefSources:
     npu_type: str  # 卡型（如 Ascend910B4）——hardware.nodes[].npu 的单源
     baseline_metrics: dict[str, float]  # 轴→读数（同窗同机实测）
     noise_band_pct: float
-    deadline_wall_clock_s: int
+    deadline_wall_clock_s: int | None
     max_turns: int
     code_id: str  # caller 审计面（observe 的码面指纹）
     # ── 可选先验面（缺省零——未点名不进 brief）──
@@ -198,6 +205,11 @@ class DomainBriefSources:
     code_edits: tuple[dict[str, Any], ...] = ()
     prior_state: str | None = None  # 上一轮 result.json 路径（指针）
     prior_private_state: str | None = None  # 同域上轮 private_state（盲转）
+    # 量化底座（11-25 R2）：``state/delivered-model.json`` 的内容（链首 quant
+    # 交卷后由脊柱落账）。在场＝模型身份/起服 argv/读侧白名单统一切到量化权重；
+    # 缺席＝沿用 resolved 的原始模型（存量 run 与 quant 未产出的 run 同此）。
+    model_base: dict[str, Any] | None = None
+    recipe_ref: str | None = None  # 显式冻结的本阶段执行配置
     host: str = ""  # 宿主名（空＝装配时取 socket.gethostname()）
     dataset_ref: str | None = None  # 负载数据集指针（有则进 workload）
     forbidden_changes: tuple[str, ...] = ("tp_degree",)
@@ -207,8 +219,9 @@ class DomainBriefSources:
     # 与绝对上限两道门并列，装配方负责合并）
     latency_slo: dict[str, float] = field(default_factory=dict)
     # run 级时间预算账（process.time_budget）：None＝本 run 不设预算墙。
-    # 键面＝{total_s, elapsed_s, remaining_disposable_s}——本轮租约另见
-    # resource_grant.lease_window_s（那是这笔账切出来的一片）
+    # 键面＝{total_s, elapsed_s, remaining_disposable_s}。resource_grant.
+    # lease_window_s 是「轮租约」键位（现值恒 None＝不设租约上限——角色自由
+    # 执行、不按墙钟截断；键位保留是契约形状，不属 run 级时间账）
     time_budget: dict[str, float] | None = None
     golden_check: bool = True
     warmup_runs: int = 1
@@ -436,18 +449,39 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     cards = _cards_from_resolved(resolved)
     versions = _versions_from_snapshot(sources.env_versions)
     argv = _argv_from_resolved(resolved)
-    model_path = resolved.get("model_path")
-    if not isinstance(model_path, str) or not model_path.strip():
+    original_model_path = resolved.get("model_path")
+    if not isinstance(original_model_path, str) or not original_model_path.strip():
         raise ValueError("resolved 缺 model_path——模型身份不齐")
+    model_path = original_model_path
+
+    # One pure adapter supplies both the frozen recipe and the brief launch.
+    from domain_agents.common.model_service.inputs import bind_model
+    base = sources.model_base
+    tokenizer_path = None
+    base_read_only = []
+    if base is not None:
+        resolved = bind_model(resolved, base)
+        argv = _argv_from_resolved(resolved)
+        model_path = resolved["model_path"]
+        base_read_only.append(model_path)
+        config = base.get("quant_config") or {}
+        if config.get("path"):
+            base_read_only.append(config["path"])
+        if not base.get("tokenizer_included", False):
+            tokenizer_path = (sources.resolved.get("tokenizer") or original_model_path)
+            base_read_only.append(tokenizer_path)
+        for node in (resolved.get("deployment") or {}).get("nodes", []):
+            if node.get("model_path"):
+                base_read_only.append(node["model_path"])
 
     host = sources.host or socket.gethostname()
-    resolved_path = run_dir / "baseline" / "resolved.json"
+    resolved_path = Path(sources.recipe_ref) if sources.recipe_ref else run_dir / "baseline" / "resolved.json"
     baseline_dir = sources.baseline_artifacts_dir or str(run_dir / "baseline")
 
     serving_flags = (
         sources.effective_serving_flags
         if sources.effective_serving_flags is not None
-        else serving_flags_from_command(resolved.get("serve_command"))
+        else serving_flags_from_command(argv if base is not None else resolved.get("serve_command"))
     )
     effective_env = (
         sources.effective_env
@@ -475,6 +509,11 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         value = serving_flags.get(flag_key)
         if isinstance(value, str) and value.strip():
             model_section[model_key] = value.strip()
+    # 量化态由底座记账件定谳（先于旗标解析，避免"旗标没写就当没量化"）
+    if base is not None:
+        quantization = base.get("quantization")
+        if isinstance(quantization, str) and quantization.strip():
+            model_section["quantization"] = quantization.strip()
     parallelism = {
         model_key: serving_flags[flag_key]
         for flag_key, model_key in _FLAG_TO_PARALLELISM_KEYS.items()
@@ -515,6 +554,7 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     grant_section: dict[str, Any] = {
         "nodes": list(sources.grant.nodes) or [{"host": grant_host, "cards": list(sources.grant.cards)}],
         "service_ports": sources.grant.ports_by_host or {grant_host: list(sources.grant.service_ports)},
+        # 键保留、值可为 None（不设租约上限）
         "lease_window_s": sources.grant.lease_window_s,
         "ownership": _OWNERSHIP_TERMS,
         "release_terms": _RELEASE_TERMS,
@@ -548,8 +588,7 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     deployment = None
     if resolved.get("deployment") is not None:
         from domain_agents.common.model_service.plan import hardware_nodes, validate_plan
-        # Lease duration for the agent may be shorter than the baseline service
-        # lifetime; resources are checked here, its runtime is capped at start.
+        # Validate resource authorization independently of execution duration.
         deployment = validate_plan(resolved["deployment"])
         hardware["nodes"] = hardware_nodes(deployment)
         hardware["topology"] = "multi_node" if len(hardware["nodes"]) > 1 else "single_node"
@@ -612,6 +651,7 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     for candidate in (
         str(resolved_path),
         baseline_dir,
+        *base_read_only,
         *sources.prior_artifacts,
         *sources.read_only_paths,
         sources.prior_state,
@@ -700,9 +740,8 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
             "deadline_wall_clock_s": sources.deadline_wall_clock_s,
             "budget": {"max_turns": sources.max_turns},
             # run 级时间账（None＝本 run 不设预算墙）：总量/已耗/可支配余量。
-            # 本轮租约（resource_grant.lease_window_s）是从可支配余量里切出来
-            # 的一片——agent 据此知道「这是最后一轮还是后面还有」，交卷取舍
-            # 不用靠猜。扣除项（收尾窗＋终审测量价）已在可支配余量里扣掉
+            # 轮租约位（resource_grant.lease_window_s）现值恒 None＝不设上限，
+            # 不参与这里的扣账；time_budget 仍是 run 级预算的唯一账本
             "time_budget": (
                 dict(sources.time_budget)
                 if sources.time_budget is not None

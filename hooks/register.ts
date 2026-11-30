@@ -1,14 +1,15 @@
 import type { EngineInterface, On, PluginOptions, RenderChildren, Timer } from 'claude-code'
 
 import { LineReader, chunkText, endedOf, exitOf } from './bridge'
-import { parseTestArgs, parseWatchArgs, runDirName, type TestArgs } from './commands'
+import { parseResumeArgs, parseTestArgs, parseWatchArgs, runDirName, type ResumeArgs, type TestArgs } from './commands'
+import { modelOfConfig } from './config'
 import { applyRow, foldAgent, initialState, isExpanded, resetRun, summaryOf, toggleCall, toggleExpanded, toggleStep, toggleThink } from './model'
 import { absoluteOf, baseNameOf, pluginRootOf } from './paths'
 import { clipPiece, stampOf } from './text'
-import { skinOf, type Skin } from './palette'
+import { autoSkin, type Skin } from './palette'
 import { barView, paneView, type Kit, type PaneActions } from './view'
 
-export const PANE_ID = 'msagent-tuner2'
+export const PANE_ID = 'msagent-tuner'
 
 /**
  * The pane a broken drawing leaves behind, drawn with the kit it was given.
@@ -29,7 +30,7 @@ export function paneFailed(kit: Kit, skin: Skin, error: unknown): RenderChildren
     '',
   )
 
-  console.error(`msagent-tuner2: pane view failed: ${said}`)
+  console.error(`msagent-tuner: pane view failed: ${said}`)
 
   return kit.Text({
     color: skin.bad,
@@ -45,7 +46,7 @@ const STOP_ARM_MS = 6000
 /** How long a finished agent's activity stays open before it folds itself up. */
 const FOLD_MS = 3000
 /** Where a started run's directory goes, under the checkout. */
-const RUNS_DIR = 'artifacts/plugin-runs'
+const RUNS_DIR = 'runs'
 
 /**
  * Where the run's own report lands, inside the run directory. A plugin
@@ -58,10 +59,10 @@ const REPORT_REL = 'final_report.md'
 
 type Host = {
   exists: (path: string) => Promise<boolean>
+  read: (path: string) => Promise<string | null>
   spawn: (argv: string[], cwd: string) => AsyncIterable<unknown>
   run: (argv: string[], cwd: string) => Promise<{ code: number | null; stdout: string; stderr: string }>
   openPane: (pane: { id: string; title?: string }) => Promise<unknown>
-  closePane: (pane: { id: string }) => Promise<unknown>
   invalidate: () => void
   toast: (text: string, timeoutMs?: number) => void
   log: (text: string) => void
@@ -84,10 +85,17 @@ type Host = {
 function hostOf($: EngineInterface): Host {
   return {
     exists: path => $.fs.exists(path),
+    read: async path => {
+      try {
+        return await $.fs.read(path)
+      } catch {
+        // A config that cannot be read is no model name: the caller says so.
+        return null
+      }
+    },
     spawn: (argv, cwd) => spawnOf($, argv, cwd),
     run: async (argv, cwd) => exitOf(await runOf($, argv, cwd)),
     openPane: pane => $.ui.open(pane),
-    closePane: pane => $.ui.close(pane),
     invalidate: () => $.ui.invalidate('ui.render'),
     toast: (text, timeoutMs) => {
       if (timeoutMs === undefined) {
@@ -124,7 +132,7 @@ function runOf($: EngineInterface, argv: string[], cwd: string): Promise<unknown
   return $.process.run(argv, { cwd }) as unknown as Promise<unknown>
 }
 
-type Options = { repoRoot: string; python: string; model: string; config: string; maxTurns: string; dataset: string; pathPrefix: string; paneStyle: string }
+type Options = { python: string; config: string }
 
 /** The settings as strings, whatever was saved: an empty box means "the default". */
 function optionsOf(raw: PluginOptions): Options {
@@ -135,14 +143,8 @@ function optionsOf(raw: PluginOptions): Options {
   }
 
   return {
-    repoRoot: text('repoRoot', ''),
     python: text('python', ''),
-    model: text('model', ''),
     config: text('config', 'e2e_config.yaml'),
-    maxTurns: text('maxTurns', ''),
-    dataset: text('dataset', ''),
-    pathPrefix: text('pathPrefix', ''),
-    paneStyle: text('paneStyle', 'auto'),
   }
 }
 
@@ -151,7 +153,7 @@ const wholeOf = (value: unknown): number =>
 
 /**
  * Registers the Tuner pane: the three commands, the bridge stream, the agent
- * tree and its activity, and the buttons that pause or stop the run.
+ * tree and its activity, and the button that stops the run.
  *
  * The pane draws what the bridge says and nothing else. It never reads the run
  * directory itself, never calls a model, and never starts a run without a person
@@ -159,7 +161,7 @@ const wholeOf = (value: unknown): number =>
  */
 export function register(on: On, raw: PluginOptions) {
   const options = optionsOf(raw)
-  const skin = skinOf(options.paneStyle)
+  const skin = autoSkin
   const state = initialState()
   const pluginRoot = pluginRootOf(import.meta.url)
 
@@ -308,7 +310,7 @@ export function register(on: On, raw: PluginOptions) {
 
           if (ended.code !== null && ended.code !== 0) {
             state.errors = [...state.errors, `the bridge exited with code ${ended.code}`]
-            where.log(`msagent-tuner2: the bridge exited with code ${ended.code}`)
+            where.log(`msagent-tuner: the bridge exited with code ${ended.code}`)
           }
 
           schedule(where)
@@ -324,7 +326,7 @@ export function register(on: On, raw: PluginOptions) {
       state.errors = [...state.errors, `the bridge stream failed: ${message}`]
       state.isLive = false
       schedule(where)
-      where.log(`msagent-tuner2: the bridge stream failed: ${message}`)
+      where.log(`msagent-tuner: the bridge stream failed: ${message}`)
     })
   }
 
@@ -339,17 +341,36 @@ export function register(on: On, raw: PluginOptions) {
    * tree it stands in -- but with no checkout on the machine at all, the
    * plugin still runs off the repository it ships with.
    */
+  /**
+   * The checkout that runs the tuner: the session's own tree, then the plugin.
+   *
+   * The plugin root is the engine itself (`src/run.py` sits beside `hooks/`), so
+   * a session started anywhere inside a checkout reads that checkout -- a tree
+   * the person is developing in always wins -- and one started anywhere else
+   * still runs off the engine the plugin ships.
+   */
   async function repoOf(where: Host): Promise<string | null> {
-    const configured = absoluteOf(cwd, options.repoRoot)
-    const candidates = options.repoRoot === '' ? [configured, ...parentsOf(cwd)] : [configured]
-
-    for (const candidate of candidates) {
+    for (const candidate of parentsOf(cwd)) {
       if (await where.exists(`${candidate}/src/run.py`)) {
         return candidate
       }
     }
 
     return (await where.exists(`${pluginRoot}/src/run.py`)) ? pluginRoot : null
+  }
+
+  /**
+   * The model the run's config serves, read the way the run will read it.
+   *
+   * The config is resolved against the checkout, which is the working directory
+   * the run is started in -- the same base the CLI resolves a relative
+   * `--config` against. A config that is not there, or names no model, answers
+   * nothing: the caller says which two ways out a person has.
+   */
+  async function modelOfConfigOf(where: Host, repo: string, config: string): Promise<string> {
+    const text = await where.read(absoluteOf(repo, config))
+
+    return text === null ? '' : modelOfConfig(text)
   }
 
   /** The interpreter that has msagent installed: the setting, the checkout's venv, then `python3`. */
@@ -389,7 +410,7 @@ export function register(on: On, raw: PluginOptions) {
     paneOffset = 0
     paneFollowsEnd = true
 
-    const result = (await where.openPane({ id: PANE_ID, title: 'msAgent Tuner 2' })) as
+    const result = (await where.openPane({ id: PANE_ID, title: 'msAgent Tuner' })) as
       | { isPlaced?: boolean; reason?: string }
       | undefined
 
@@ -404,11 +425,35 @@ export function register(on: On, raw: PluginOptions) {
     const repo = await repoOf(where)
 
     if (repo === null) {
-      return `no msagent checkout: set repoRoot in this plugin's settings (looked from ${cwd})`
+      return `no msagent checkout: no src/run.py from ${cwd} up, and none inside the plugin`
     }
 
     const python = await pythonOf(where, repo)
-    const runDir = `${repo}/${RUNS_DIR}/${runDirName(stampOf(await where.now()), args.model)}`
+    // `tuner run --model` is only a name for the run: with no flag typed and no
+    // model in the settings, the config this run is about to read already says
+    // which model it serves, so the command needs no argument at all.
+    const model = args.model !== '' ? args.model : await modelOfConfigOf(where, repo, args.config)
+
+    if (model === '') {
+      return `no model to run: ${absoluteOf(repo, args.config)} names none (served_model_name, or model_path to take the name from). Name one with --model M, or set served_model_name in that config`
+    }
+
+    const name = runDirName(stampOf(await where.now()), model)
+    // A directory typed on the line wins: the pane then watches exactly what was
+    // asked for. Otherwise the stamp is to the minute, so two runs started
+    // within one minute would be pointed at one directory -- and a new run needs
+    // an empty one, so the second takes a number after it.
+    let runDir = args.runDir !== '' ? absoluteOf(repo, args.runDir) : ''
+
+    if (runDir === '') {
+      const base = `${repo}/${RUNS_DIR}/${name}`
+
+      runDir = base
+
+      for (let nth = 2; await where.exists(runDir); nth += 1) {
+        runDir = `${base}-${nth}`
+      }
+    }
 
     // A new run starts with an empty pane: the agents of the run before it are
     // not this run's history, and a tree that keeps them draws two runs as one.
@@ -416,40 +461,13 @@ export function register(on: On, raw: PluginOptions) {
     state.runDir = runDir
     state.runId = baseNameOf(runDir)
 
-    const argv = bridgeArgv(python, repo, ['--run-dir', runDir, '--start', '--model', args.model])
+    const argv = bridgeArgv(python, repo, ['--run-dir', runDir, '--start', '--model', model, '--config', args.config])
 
-    if (args.config !== '') {
-      argv.push('--config', args.config)
-    }
-
-    if (args.dataset !== '') {
-      argv.push('--dataset', args.dataset)
-    }
-
-    if (args.maxTurns !== '') {
-      argv.push('--max-turns', args.maxTurns)
-    }
-
-    if (args.goal !== '') {
-      argv.push('--goal', args.goal)
-    }
-
-    // The run needs vllm, npu-smi and ais_bench on the PATH it inherits: the
-    // setting names directories (colon-separated) that go in front of it.
-    for (const directory of options.pathPrefix.split(':')) {
-      if (directory.trim() !== '') {
-        argv.push('--path-prefix', directory.trim())
-      }
-    }
-
-    // `--arg=--dry-run`, not `--arg --dry-run`: the bridge's parser would read a
-    // value that starts with `--` as its own flag.
-    if (args.isDryRun) {
-      argv.push('--arg=--dry-run')
-    }
-
-    for (const extra of args.extra) {
-      argv.push(`--arg=${extra}`)
+    // Everything else is the run's own command line, word for word. `--arg=` and
+    // not `--arg --x`: the bridge's parser would read a value that starts with
+    // `--` as its own flag.
+    for (const word of args.args) {
+      argv.push(`--arg=${word}`)
     }
 
     await openPane(where)
@@ -460,7 +478,7 @@ export function register(on: On, raw: PluginOptions) {
     // read the result when the person asks -- and nothing about watching the
     // run go by: the pane is the live view, and a model that arms a monitor on
     // it on its own is spending a turn the person never asked for.
-    return `starting ${args.model} in ${runDir} — the pane follows it live; when asked about the result, read ${runDir}/${REPORT_REL} with the Read tool once the run has finished`
+    return `starting ${model} in ${runDir} — the pane follows it live; when asked about the result, read ${runDir}/${REPORT_REL} with the Read tool once the run has finished`
   }
 
   async function watchRun(where: Host, runDirArg: string): Promise<string> {
@@ -484,13 +502,59 @@ export function register(on: On, raw: PluginOptions) {
   }
 
   /**
-   * Pause or stop the run, through the same CLI a person would type.
+   * Continue a run that is already on disk, and follow it from here.
    *
-   * The pane keeps no private handle on the run: it started it in its own
-   * session, so the command is the only way to reach it, and it is the way that
-   * works on a run this pane did not start.
+   * The line is `tuner resume`'s own: `--unblock` for a run the breaker stopped,
+   * `--accept-artifact` for a gate that reported a changed artifact, and nothing
+   * of the plugin's. The pane joins the run where it stands -- the history it
+   * already told is `/msagent-watch`'s to replay -- and follows it from there.
    */
-  async function control(where: Host, verb: 'pause' | 'stop'): Promise<void> {
+  async function resumeRun(where: Host, args: ResumeArgs): Promise<string> {
+    const repo = await repoOf(where)
+
+    if (repo === null) {
+      return `no msagent checkout: no src/run.py from ${cwd} up, and none inside the plugin`
+    }
+
+    const runDir = absoluteOf(cwd, args.runDir)
+
+    if (!(await where.exists(runDir))) {
+      return `${runDir} is not there: name the run directory, or use /msagent-tuner to start one`
+    }
+
+    // A resumed run is not the run that stopped: whatever the pane drew for the
+    // last one goes, or this run opens onto a tree that is not its own.
+    resetRun(state)
+    state.runDir = runDir
+    state.runId = baseNameOf(runDir)
+
+    const argv = bridgeArgv(await pythonOf(where, repo), repo, ['--run-dir', runDir, '--resume'])
+
+    for (const word of args.args) {
+      argv.push(`--arg=${word}`)
+    }
+
+    await openPane(where)
+    pump(where, argv)
+
+    return `resuming ${state.runId} in ${runDir} — the pane follows it from here; when asked about the result, read ${runDir}/${REPORT_REL} with the Read tool once it has finished`
+  }
+
+  /**
+   * Stop the run, through the same CLI a person would type.
+   *
+   * The pane keeps no private handle on the run and adds no step of its own:
+   * `tuner stop` is the whole stop -- it SIGTERMs the run, which lands its
+   * account, sweeps the agent processes it spawned and releases the serve it
+   * started (and, when that holder is already gone, does the sweep and the
+   * orphan service itself). The pane only shows what that command and the run's
+   * own events say.
+   *
+   * `tuner pause` exists in the engine (a request the orchestrator honours at
+   * its next tick boundary) and is not offered here yet: the button is off the
+   * footer until its path through the pane has been watched end to end.
+   */
+  async function stopRun(where: Host): Promise<void> {
     if (state.runDir === '') {
       where.toast('no run to control yet')
 
@@ -500,40 +564,24 @@ export function register(on: On, raw: PluginOptions) {
     const repo = await repoOf(where)
 
     if (repo === null) {
-      where.toast('no msagent checkout: set repoRoot in this plugin\'s settings', 8000)
+      where.toast('no msagent checkout: no src/run.py from here up, and none inside the plugin', 8000)
 
       return
     }
 
-    const argv = [await pythonOf(where, repo), `${repo}/src/run.py`, 'tuner', verb, state.runDir, '--json']
+    const argv = [await pythonOf(where, repo), `${repo}/src/run.py`, 'tuner', 'stop', state.runDir, '--json']
     const result = await where.run(argv, repo)
     const tail = (result.stderr || result.stdout).trim().split('\n').filter(line => line.trim() !== '').pop() ?? ''
 
     if (result.code === 0) {
-      where.toast(`${verb} sent to ${state.runId}`)
-      where.log(`msagent-tuner2: ${verb} ${state.runDir}`)
-      state.stopped = verb === 'stop' ? 'stopping' : 'pausing'
-      schedule(where)
-
-      if (verb === 'stop') {
-        // `tuner stop` ends the orchestrator without reaping the serve it
-        // started: the port and the cards stay held, and the next run is
-        // refused by the port guard. The bridge reads the serves this run
-        // recorded in its own event log and ends exactly those.
-        const cleanup = [await pythonOf(where, repo), '-m', 'bridge', '--run-dir', state.runDir, '--stop-services']
-        const after = await where.run(cleanup, pluginRoot)
-        const stopped = (after.stdout || after.stderr).trim().split('\n').filter(line => line.trim() !== '').pop() ?? ''
-
-        if (after.code === 0 && stopped !== '') {
-          where.log(`msagent-tuner2: ${stopped}`)
-        }
-      }
+      where.toast(`stop sent to ${state.runId}`)
+      where.log(`msagent-tuner: stop ${state.runDir}`)
 
       return
     }
 
-    where.toast(`${verb} failed: ${tail === '' ? `exit code ${result.code ?? '?'}` : tail}`, 10_000)
-    where.log(`msagent-tuner2: ${verb} failed (${result.code ?? '?'}): ${tail}`)
+    where.toast(`stop failed: ${tail === '' ? `exit code ${result.code ?? '?'}` : tail}`, 10_000)
+    where.log(`msagent-tuner: stop failed (${result.code ?? '?'}): ${tail}`)
   }
 
   function disarmStop(where: Host | null): void {
@@ -613,9 +661,6 @@ export function register(on: On, raw: PluginOptions) {
       scrollBy: by => {
         paneScrollBy(where, by)
       },
-      pause: () => {
-        void control(where, 'pause')
-      },
       stop: () => {
         if (!isStopArmed) {
           isStopArmed = true
@@ -633,10 +678,7 @@ export function register(on: On, raw: PluginOptions) {
         }
 
         disarmStop(where)
-        void control(where, 'stop')
-      },
-      hide: () => {
-        void where.closePane({ id: PANE_ID }).catch(() => undefined)
+        void stopRun(where)
       },
     }
   }
@@ -656,14 +698,14 @@ export function register(on: On, raw: PluginOptions) {
       host
         .registerCommand({
           name: 'msagent-tuner',
-          description: 'Start an msAgent Tuner run and watch its agents in the pane',
-          argumentHint: '--model M [--config C] [--dataset golden.jsonl] [--max-turns N] [--goal PCT] [--dry-run] [-- extra...]',
+          description: 'Start an msAgent Tuner run and watch its agents in the pane (takes any flag `tuner run` takes; with none it reads its model and e2e config from the plugin settings and that config)',
+          argumentHint: '[any tuner run flag: --goal PCT --max-rounds N --skip-domains a,b --dry-run …]',
           immediate: true,
         })
         .catch(() => undefined),
       host
         .registerCommand({
-          name: 'msagent-watch2',
+          name: 'msagent-watch',
           description: 'Watch a Tuner run that is already going, in the pane',
           argumentHint: '<run-dir>',
           immediate: true,
@@ -671,9 +713,9 @@ export function register(on: On, raw: PluginOptions) {
         .catch(() => undefined),
       host
         .registerCommand({
-          name: 'msagent-close2',
-          description: 'Close the msAgent Tuner pane (the run keeps going)',
-          argumentHint: '',
+          name: 'msagent-resume',
+          description: 'Continue a Tuner run that stopped or was handed off, in the pane (takes any flag `tuner resume` takes: --unblock for a blocked run, --accept-artifact REL …)',
+          argumentHint: '<run-dir> [--unblock] [--accept-artifact REL …]',
           immediate: true,
         })
         .catch(() => undefined),
@@ -693,7 +735,7 @@ export function register(on: On, raw: PluginOptions) {
     return { text: await startTest(where, parsed.value) }
   })
 
-  on('command.run', { command: 'msagent-watch2' }, async ($, e) => {
+  on('command.run', { command: 'msagent-watch' }, async ($, e) => {
     const where = host ?? hostOf($)
     const parsed = parseWatchArgs(e.args)
 
@@ -704,20 +746,15 @@ export function register(on: On, raw: PluginOptions) {
     return { text: await watchRun(where, parsed.value.runDir) }
   })
 
-  on('command.run', { command: 'msagent-close2' }, async ($, e) => {
+  on('command.run', { command: 'msagent-resume' }, async ($, e) => {
     const where = host ?? hostOf($)
+    const parsed = parseResumeArgs(e.args)
 
-    isPaneOpen = false
-
-    for (const timer of folds.values()) {
-      timer.cancel()
+    if (!parsed.ok) {
+      return { text: parsed.message }
     }
 
-    folds.clear()
-
-    await where.closePane({ id: PANE_ID }).catch(() => undefined)
-
-    return { text: 'tuner pane closed' }
+    return { text: await resumeRun(where, parsed.value) }
   })
 
   on('ui.render', { component: 'Pane' }, ($, e, next) => {
@@ -814,7 +851,7 @@ export function register(on: On, raw: PluginOptions) {
 
     const where = host ?? hostOf($)
 
-    where.log(`msagent-tuner2: scrollbar drag fell back to clicks (${e.phase}: ${e.reason.slice(0, 120)})`)
+    where.log(`msagent-tuner: scrollbar drag fell back to clicks (${e.phase}: ${e.reason.slice(0, 120)})`)
 
     return {}
   })
@@ -845,7 +882,7 @@ export function register(on: On, raw: PluginOptions) {
       Math.max(24, wholeOf(e.props.bodyColumns) - 1),
       () => {
         void openPane(where).catch(() => undefined)
-        where.log(`msagent-tuner2: ${summaryOf(state)}`)
+        where.log(`msagent-tuner: ${summaryOf(state)}`)
       },
     )
   })

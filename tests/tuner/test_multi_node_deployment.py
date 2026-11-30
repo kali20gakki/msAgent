@@ -139,16 +139,20 @@ def test_same_plan_reuse_validates_every_service_and_new_session_after_stop(tmp_
     assert lifecycle.start(pd_plan())["session_id"] != original["session_id"]
 
 
-def test_lease_deadline_capped_and_expired_start_has_no_remote_side_effects(tmp_path):
+def test_legacy_service_lease_cannot_stop_unbounded_execution(tmp_path):
     transport = Transport()
     lifecycle = manager(tmp_path, transport)
-    deadline = time.time() + 20
-    assert lifecycle.start(pd_plan(), deadline_epoch=deadline)["deadline_epoch"] == deadline
+    plan = pd_plan()
+    plan["lease_seconds"] = 1
+    state = lifecycle.start(plan)
+    assert state["deadline_epoch"] is None
+    lifecycle.clock = lambda: state["started_epoch"] + 86400
+    assert lifecycle.start(plan)["session_id"] == state["session_id"]
+    for _, action, _, request in transport.calls:
+        if action == "start":
+            assert request["remaining_seconds"] is None
+            assert request["spec"]["deadline"] is None
     lifecycle.stop()
-    calls = len(transport.calls)
-    with pytest.raises(PlanError, match="expired"):
-        lifecycle.start(pd_plan(), deadline_epoch=time.time() - 1)
-    assert len(transport.calls) == calls
 
 
 @pytest.mark.parametrize("mutate", [
@@ -170,7 +174,7 @@ def test_plan_rejects_ambiguous_or_unsafe_topology(mutate):
 def test_grant_checks_hosts_cards_ports_and_lease():
     plan = pd_plan()
     validate_plan(plan, grant(plan))
-    for key, value in (("lease_window_s", 1), ("service_ports", {"compute-a": [8100]}),
+    for key, value in (("service_ports", {"compute-a": [8100]}),
                        ("nodes", [{"host": "compute-a", "cards": [4]}])):
         allocation = grant(plan)
         allocation[key] = value
@@ -329,13 +333,14 @@ def test_world_card_snapshot_uses_target_namespaces_and_physical_card_mapping(tm
     assert {(d["host"], d["id"]) for d in result["devices"]} == {("compute-a", 4), ("compute-b", 7)}
 
 
-def test_expired_registry_does_not_reuse_a_service_still_reporting_ready(tmp_path):
+def test_legacy_registry_deadline_does_not_control_reuse(tmp_path):
     lifecycle = manager(tmp_path, Transport())
-    lifecycle.start(pd_plan())
+    original = lifecycle.start(pd_plan())
     state = lifecycle.read()
-    lifecycle.clock = lambda: state["deadline_epoch"] + 1
-    with pytest.raises(PlanError, match="partial/unknown"):
-        lifecycle.start(pd_plan())
+    state["deadline_epoch"] = 1
+    from domain_agents.common.model_service.manager import save
+    save(lifecycle.state_path, state)
+    assert lifecycle.start(pd_plan())["session_id"] == original["session_id"]
     lifecycle.stop()
 
 
@@ -354,7 +359,7 @@ def test_service_executor_restarts_whole_deployment_when_requested(tmp_path):
         services.stop()
 
 
-def test_kernel_cli_candidate_preserves_frozen_plan_and_caps_lease(monkeypatch, tmp_path, capsys):
+def test_kernel_cli_candidate_preserves_frozen_plan_without_lease(monkeypatch, tmp_path, capsys):
     from domain_agents.common.model_service.__main__ import main
     from test_domain_brief_and_verify import _sources
     root = tmp_path.resolve()
@@ -379,7 +384,7 @@ def test_kernel_cli_candidate_preserves_frozen_plan_and_caps_lease(monkeypatch, 
             "--state-dir", str(workspace / "evidence/model-service"), "--candidate-resolved", str(candidate_path)]
     assert main(args) == 0
     output = json.loads(capsys.readouterr().out)
-    assert output["deployment"]["lease_seconds"] == 60
+    assert output["deployment"]["lease_seconds"] is None
     assert output["deployment"]["services"][0]["env"] == candidate["deployment"]["services"][0]["env"]
     args[args.index("--state-dir") + 1] = str(workspace / "elsewhere")
     assert main(args) == 1
@@ -590,7 +595,7 @@ def test_multinode_environment_comparison_uses_target_metrics(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="real supervisor uses Linux /proc and process groups")
-def test_real_supervisor_releases_group_on_stop_and_lease_expiry(tmp_path):
+def test_real_supervisor_survives_legacy_lease_and_releases_on_stop(tmp_path):
     # Real Linux CPU process fixture; no model/NPU/SSH required.
     node = {"id": "local", "host": "localhost", "transport": "local", "python": sys.executable,
             "workspace": str(tmp_path), "cards": [], "runtime_device_ids": [], "ports": [32821], "tools": []}
@@ -602,6 +607,7 @@ def test_real_supervisor_releases_group_on_stop_and_lease_expiry(tmp_path):
     try:
         assert lifecycle.start(plan)["state"] == "ready"
         time.sleep(3)
+        assert lifecycle.status(health=True)["state"] == "ready"
         assert lifecycle.stop()["state"] == "stopped"
     finally:
         lifecycle.stop()

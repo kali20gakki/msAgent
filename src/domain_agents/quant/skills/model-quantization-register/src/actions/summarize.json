@@ -1,0 +1,8 @@
+{
+  "id": "summarize",
+  "kind": "agent",
+  "executor": "main",
+  "skills": [],
+  "task": "执行者：main。\n状态子 skill：model-quantization-run/states/SUMMARY/SKILL.md（任务协议、交付物模板、提交格式、自检都在这里，先读它）。\n辅助 skill：无。\n按其要求交付 review_report.md / review_index.md 并提交 observation。",
+  "require_evidence": true
+}

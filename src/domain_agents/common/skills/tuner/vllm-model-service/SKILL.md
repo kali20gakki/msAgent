@@ -9,7 +9,7 @@ description: 解析 vLLM-Ascend 模型运行配置，启动、检查和停止本
 
 ## 配置与预检
 
-冻结 brief 的 launch/recipe_ref 优先。只读其配置和量具，不能自动换卡/端口或修改 workload。独立任务仅有 YAML 时使用本技能模板与解析器：
+冻结 brief 的 launch/recipe_ref 优先。recipe_ref 是本阶段执行快照，可能与最初 baseline/resolved.json 不同；CLI 消费传入的参数，不搜索量化交付账，也不推断量化方式。只读其配置和量具，不能自动换卡/端口或修改 workload。独立任务仅有 YAML 时使用本技能模板与解析器：
 
 ```bash
 python <skill_dir>/scripts/resolve_e2e_config.py --config <config.yaml> --output <workspace>/resolved.json
@@ -48,6 +48,6 @@ PD 的 KV connector、角色参数、路由程序随框架版本不同，由已�
 
 全部部署信息可放在 e2e_config.yaml：services[].argv 直接写各角色完整命令数组，不强制创建节点启动脚本；模板中的 .sh 仅为可选封装。argv 不经 shell，不展开环境变量、管道或重定向；使用实际路径与 node/service.env，若需 shell 初始化则显式使用 bash -lc 并以 exec 启动前台服务。mechanism 只校验服务角色，不自动生成版本相关的 PD 参数。
 
-按依赖层并发启动，逐目标健康检查，最后复查全图；smoke 从控制机请求公开入口。service.json 保存回执和日志尾，完整日志位于目标 `<node.workspace>/<session_id>/<service_id>/`。启动部分失败补偿所有已尝试服务，停止按反依赖顺序执行。无法确认停止时保留 unknown，阻止新部署，恢复连接后重试 stop。目标 supervisor 自带租期回收；到期仍允许 status/stop。
+按依赖层并发启动，逐目标健康检查，最后复查全图；smoke 从控制机请求公开入口。service.json 保存回执和日志尾，完整日志位于目标 `<node.workspace>/<session_id>/<service_id>/`。启动部分失败补偿所有已尝试服务，停止按反依赖顺序执行。无法确认停止时保留 unknown，阻止新部署，恢复连接后重试 stop。服务不设执行租期，旧 lease_seconds 不再触发停服；停止和交卷时由所有者显式释放，Kernel cleanup 和 collect 额外兜底。就绪、RPC 和清理操作保留有限超时。
 
 跨主机 profiling 的采集/归档属于既有 profiling 模块；服务图能力不等于跨机 profiling 已验收。

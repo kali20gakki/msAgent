@@ -197,7 +197,8 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
              deploy_site=None, pd_order=None):
     if not Path("/.dockerenv").exists():
         raise ValueError("Run AISBench evaluation inside the same Docker container as the model service")
-    ais = resolved["aisbench_args"]
+    from domain_agents.common.model_service.inputs import benchmark_inputs
+    ais = {**resolved["aisbench_args"], **benchmark_inputs(resolved, mode)}
     preflight = read(root / "baseline/preflight_report.json") or {}
     spec = spec if spec is not None else read(root / "bench_spec.json")["perf"]
     task_id = task_id or (pd_order[0]["task"]["id"] if pd_order else

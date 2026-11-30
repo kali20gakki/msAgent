@@ -1,0 +1,17 @@
+{
+  "status": "ok",
+  "state_failure": null,
+  "decision": "<resume|abort>",
+  "resume_to": "<resume_candidates 里的目标；abort 时为空>",
+  "resume_candidates": [
+    {
+      "resume_to": "<可恢复的目标状态>"
+    }
+  ],
+  "evidence": [
+    {
+      "path": "exception_decision.json",
+      "sha256": "<sha256>"
+    }
+  ]
+}

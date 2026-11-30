@@ -78,12 +78,11 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 | `--run-dir <路径>` | 可选 | 按模型名＋时间戳生成 | 显式指定 run 目录 |
 | `--runs-root <路径>` | 可选 | 当前目录 | 在其下生成 `tuner-<模型>-<时间戳>`；目录解析是父侧一次性职责，不进 intent、不传子进程 |
 | `--mode <值>` | 可选 | `full_loop` | 意图模式，**词表只有 `full_loop`** |
-| `--goal <浮点>` | 可选 | `5.0` | 吞吐目标收益百分比（折算进判式：基线×(1+goal%)） |
 | `--ttft-limit-ms <浮点>` | 可选 | **不设** | TTFT 绝对上限（毫秒，SLO 硬约束）。候选超限＝判卷 REJECT（`latency_slo_violation`） |
 | `--tpot-limit-ms <浮点>` | 可选 | **不设** | TPOT 绝对上限（毫秒），语义同上 |
-| `--budget-minutes <浮点>` | 可选 | **不设** | 总时间（分钟），覆盖 YAML total_minutes。首次 run 开始计时，恢复不重置；由角色内部收尾，workflow 不强杀 |
-| `--total-rounds <整数>` | 可选 | **不设** | 总业务轮数上限，覆盖 YAML total_rounds；默认权重 quant 0.50、kernel／hyperparam 各0.25，serving 不参与 |
-| `--max-rounds <整数>` | 可选 | **不设** | 轮次上限。缺省不硬编码轮数，靠 goal/候选耗尽/连续无收益判停；显式传值才开上限窗 |
+| `--budget-minutes <浮点>` | 可选 | **不设** | 墙钟预算（分钟），覆盖 YAML total_minutes。缺省无墙钟截断（与 skill 模式同口径）；显式传值才开预算窗，`resume` 按 runs 表登记值重臂 |
+| `--total-rounds <整数>` | 可选 | **不设** | 总业务轮数上限，覆盖 YAML total_rounds；默认权重 quant 0.50、kernel／hyperparam 各 0.25，serving 不参与 |
+| `--max-rounds <整数>` | 可选 | **不设** | 轮次上限。缺省不硬编码轮数，靠候选耗尽/连续无收益判停；显式传值才开上限窗 |
 | `--max-ticks <整数>` | 可选 | `1000` | tick 数上限（防御性） |
 | `--agent-max-turns <整数>` | 可选 | 旧调用随 brief 缺省（250） | 旧调用的 SDK turns 上限；新 budget_control 模式不作为业务轮数上限 |
 | `--dataset <路径>` | 可选 | 无 | 可选的问答数据集引用；GPQA 基线使用 YAML 的 `aisbench.gpqa_dataset_dir` |
@@ -98,15 +97,20 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 新建要求目录为空（或不存在）；目录已非空＝拒绝创建、退出 1，续跑请用 `resume`。
 
 **`--skip-domains` 纪律**：逗号分隔，名字必须在代码登记表 `BUILTIN_AGENTS` 内
-（不在＝退出 2，不带着错名单跑）；**kernel 不可跳过**（主流程的入口/出口点，
-不是可选阶段，点名即退出 2）。名单随 run 入库，`resume` 自动沿用——
+（不在＝退出 2，不带着错名单跑）；kernel 可跳过（量化前置后"只跑量化"是常用
+调试跑法，链序入口随首个在场槽位走）。名单随 run 入库，`resume` 自动沿用——
 **resume 没有这个旗标**，改名单＝对运行中 run 的干预，走手工改库流程。
 
-**目标声明三旗标**：`--goal`／`--ttft-limit-ms`／`--tpot-limit-ms` 一同落进
-`baseline/baseline.json` 的 `user_goal` 段（BASELINE 相位写），之后任务书装配、
-收口判定与 objective 快通道都从那里读——**这是 run 级目标的唯一来源**。延迟两
-轴声明后同时成为「无回退轴」（相对基线不许涨超 5%）与「SLO 上限轴」（绝对值
-不许超限），两道门各判各的。缺省不设＝无延迟约束、吞吐判式按 `--goal` 折算。
+**延迟 SLO 两旗标**：`--ttft-limit-ms`／`--tpot-limit-ms` 落进
+`baseline/baseline.json` 的 **`latency_slo`** 段（BASELINE 相位写；存量 run 的
+旧段名 `user_goal` 读侧兼容），之后任务书装配与判卷都从那里读。两轴声明后同时
+成为「无回退轴」（相对基线不许涨超 5%）与「SLO 上限轴」（绝对值不许超限），
+两道门各判各的。缺省不设＝无延迟约束。
+
+**已删除：`--goal`**（11-25 用户裁）：编排器不再有吞吐目标声明面，也没有
+"目标达成即收口"的判据——域链走完的收口理由是 `stop_chain_completed`。
+判卷函数库仍保留可选的 goal 能力（skill 线 `tuner-workflow-controller` 的
+legacy 壳子仍以 `cli_params.goal_throughput_pct` 读它），但编排器从不传该键。
 
 **`--detach` 两段式**：父侧先探活（已有活进程即拒，防双驱动写同一控制态）→
 验空目录 → 建目录＋装 `/tuner` 监控壳 → spawn 子进程并立即返回。进度走

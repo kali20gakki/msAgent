@@ -8,10 +8,9 @@ from typing import Any
 __all__ = [
     "BLOCKED_REASONS",
     "DOMAIN_HYPERPARAM",
+    "DOMAIN_QUANT",
     "DOMAIN_PHASE_NAMES",
     "DOMAIN_PHASES",
-    "DOMAIN_QUANT",
-    "DOMAIN_SERVING",
     "KERNEL_SLOT_KEY",
     "OUTER_ONLY_PHASES",
     "OUTER_PHASES",
@@ -45,10 +44,11 @@ PROFILE = "PROFILE"
 DOMAIN_KERNEL = "DOMAIN_KERNEL"
 # 域相位（SB2 域相位化三裁①：每个外部接入 agent＝顶层相位机的独立成员）。
 # 无插件注册＝这些相位零流量＝老 run 逐字节同行为（退化形 PRELUDE→链尽收口）。
-DOMAIN_SERVING = "DOMAIN_SERVING"
+# 量化相位（11-25 链首）：量化换掉权重、成为后续域的模型底座，故链位在
+# kernel 之前；`--skip-domains` 跳过它时基线直接交棒 kernel。
 DOMAIN_QUANT = "DOMAIN_QUANT"
-# HYPERPARAM 链位开放（S4a-7）。11-19 收归域链后链序＝KERNEL→SERVING→
-# QUANT→HYPERPARAM（kernel 进链首位——它的入口/出口点身份随收归退役）。
+# HYPERPARAM 链位开放（S4a-7）。11-19 收归域链后链序＝QUANT→KERNEL→HYPERPARAM
+# （kernel 进链首位——它的入口/出口点身份随收归退役）。
 DOMAIN_HYPERPARAM = "DOMAIN_HYPERPARAM"
 CLOSE = "CLOSE"
 BLOCKED = "BLOCKED"
@@ -58,25 +58,23 @@ PHASES: tuple[str, ...] = (
     PREFLIGHT,
     BASELINE,
     PROFILE,
-    DOMAIN_KERNEL,
-    DOMAIN_SERVING,
     DOMAIN_QUANT,
+    DOMAIN_KERNEL,
     DOMAIN_HYPERPARAM,
     CLOSE,
     BLOCKED,
 )
 
 # 链位开放的槽位→相位映射（11-19 收归：kernel 进链首位——链序
-# KERNEL→SERVING→QUANT→HYPERPARAM；两处词表由契约测试对账。
+# KERNEL→HYPERPARAM；两处词表由契约测试对账。
 DOMAIN_PHASE_NAMES: dict[str, str] = {
-    "kernel": DOMAIN_KERNEL,
-    "serving": DOMAIN_SERVING,
     "quant": DOMAIN_QUANT,
+    "kernel": DOMAIN_KERNEL,
     "hyperparam": DOMAIN_HYPERPARAM,
 }
 DOMAIN_PHASES: tuple[str, ...] = tuple(DOMAIN_PHASE_NAMES.values())
 
-# KERNEL 槽位的注册键风格名字（与域槽位的 "serving"/"quant"/"hyperparam"
+# KERNEL 槽位的注册键风格名字（与域槽位的 "hyperparam"
 # 同一词表层级——契约 brief 的 ``domain`` 字段填的是这个，不是相位名
 # ``KERNEL``）。
 KERNEL_SLOT_KEY = "kernel"
@@ -113,12 +111,11 @@ PRELUDE = "PRELUDE"
 # PRELUDE 完成配置、环境和模型基线后直接进入 KERNEL。
 # PROFILE 仅保留旧 checkpoint 的恢复词面，不再派发任务。
 PRELUDE_INNERS: tuple[str, ...] = (INIT, PREFLIGHT, BASELINE, PROFILE)
-# 外层直驻相位：域相位（kernel 与三个域槽——11-19 收归后四成员）＋
+# 外层直驻相位：域相位（kernel 与 hyperparam 两个域槽——11-19 收归后两成员）＋
 # CLOSE（终态）＋BLOCKED（停车态）——无内层可言
 OUTER_ONLY_PHASES: tuple[str, ...] = (
-    DOMAIN_KERNEL,
-    DOMAIN_SERVING,
     DOMAIN_QUANT,
+    DOMAIN_KERNEL,
     DOMAIN_HYPERPARAM,
     CLOSE,
     BLOCKED,
@@ -158,10 +155,9 @@ PHASE_LETTERS: dict[str, str] = {
     PREFLIGHT: "B",
     BASELINE: "C+D",
     PROFILE: "E",
+    DOMAIN_QUANT: "DQ",
     # DK：kernel 收归域链（原 E′；旧 run 历史里的 E′ 字样由读方按字面解读）
     DOMAIN_KERNEL: "DK",
-    DOMAIN_SERVING: "DS",
-    DOMAIN_QUANT: "DQ",
     DOMAIN_HYPERPARAM: "DH",
     CLOSE: "Z/Y",
     BLOCKED: "-",
@@ -177,29 +173,31 @@ PHASE_LETTERS: dict[str, str] = {
 TRANSITIONS: dict[str, frozenset[str]] = {
     INIT: frozenset({PREFLIGHT, CLOSE, BLOCKED}),
     PREFLIGHT: frozenset({BASELINE, CLOSE, BLOCKED}),
-    # 自环：卡被抢占时换卡重拉
-    BASELINE: frozenset({DOMAIN_KERNEL, DOMAIN_QUANT, DOMAIN_HYPERPARAM, BASELINE, CLOSE, BLOCKED}),
+    # 自环：卡被抢占时换卡重拉。量化在链首：被 --skip-domains 跳过时基线
+    # 直接交棒 kernel（11-26 真机跑法）。
+    BASELINE: frozenset(
+        {DOMAIN_QUANT, DOMAIN_KERNEL, DOMAIN_HYPERPARAM, BASELINE, CLOSE, BLOCKED}
+    ),
     # 仅保留旧 PROFILE checkpoint 的恢复入口；编排器不采集或解析画像。
-    PROFILE: frozenset({DOMAIN_KERNEL, CLOSE, BLOCKED}),
+    PROFILE: frozenset({DOMAIN_QUANT, DOMAIN_KERNEL, CLOSE, BLOCKED}),
     # kernel 相位（11-19 收归域链：链首位成员）：恰一次 result 直接判出
     # close／域接手／reloop（自环＝三闸全开再独立调一次 agent；单元内环
     # 自维护 Best，脊柱不 redeploy/rollback）
     DOMAIN_KERNEL: frozenset(
         {
             DOMAIN_KERNEL,
-            DOMAIN_SERVING,
-            DOMAIN_QUANT,
             DOMAIN_HYPERPARAM,
             CLOSE,
             BLOCKED,
         }
     ),
-    # 域相位：switch_domain→链内下一域（链序 serving→quant→hyperparam，前向
-    # 不回跳）；reloop_self→DOMAIN_KERNEL＝宏周期回边（macro_cycle+1，域改动在场、
-    # 入口重画像）；CLOSE＝accept_exit 或域链尽三闸关门
-    DOMAIN_SERVING: frozenset({DOMAIN_QUANT, DOMAIN_HYPERPARAM, DOMAIN_KERNEL, CLOSE, BLOCKED}),
-    # 链中域：链内还有下一域（hyperparam 未注册时域机不会选它，表边只管合法）
-    DOMAIN_QUANT: frozenset({DOMAIN_HYPERPARAM, DOMAIN_KERNEL, CLOSE, BLOCKED}),
+    # 链首域（量化）：出边覆盖到链上任意后位域——不是"能乱跳"，而是
+    # `--skip-domains` 允许跳掉中间槽位（跳 kernel 时下一域就是 hyperparam）；
+    # 链序本身仍由 `_domain_next_phase` 单源决定，本表只管"边合法"。
+    DOMAIN_QUANT: frozenset({DOMAIN_KERNEL, DOMAIN_HYPERPARAM, CLOSE, BLOCKED}),
+    # 域相位：switch_domain→链内下一域（链序 quant→kernel→hyperparam，前向不回跳）；
+    # reloop_self→DOMAIN_KERNEL＝宏周期回边（macro_cycle+1，域改动在场、
+    # 入口重画像）；CLOSE＝accept_exit 或域链尽三闸关门。
     # 链末域：reloop 回 kernel 重画像或收口
     DOMAIN_HYPERPARAM: frozenset({DOMAIN_KERNEL, CLOSE, BLOCKED}),
     CLOSE: frozenset(),  # 终态
@@ -245,7 +243,7 @@ class ExitReason:
     PROFILE_READY = "profile_ready"
     RECOLLECT = "recollect"
     DOMAIN_HANDOFF = "domain_handoff"
-    # 域轮毕、链内还有下一域 → switch_domain（前向不回跳，链序 kernel→serving→quant）
+    # 域轮毕、链内还有下一域 → switch_domain（前向不回跳，链序 kernel→hyperparam）
     SWITCH_DOMAIN = "switch_domain"
     # 域链毕、三闸开着（预算够/衰减门槛值/轮数未顶）→ reloop_self＝宏周期
     # reloop（macro_cycle+1、回 kernel 相位入口重画像、prior_state 带回）
@@ -260,6 +258,8 @@ class ExitReason:
     STOP_ROUND_QUOTA = "stop_round_budget_fulfilled"
     STOP_ROUND_SHORTFALL = "stop_round_budget_unfulfilled"
     STOP_BUDGET = "stop_budget"
+    # 链走尽、末域交 completed：活干完了，不是「没料可挖」（11-25 裁 D6）
+    STOP_CHAIN_COMPLETED = "stop_chain_completed"
     CLOSE_WITH_ERROR = "close_with_error"
 
 
@@ -273,6 +273,7 @@ STOP_REASONS: frozenset[str] = frozenset(
         ExitReason.STOP_ROUND_QUOTA,
         ExitReason.STOP_ROUND_SHORTFALL,
         ExitReason.STOP_BUDGET,
+        ExitReason.STOP_CHAIN_COMPLETED,
         ExitReason.CLOSE_WITH_ERROR,
     }
 )
@@ -289,6 +290,7 @@ NORMAL_STOP_REASONS: frozenset[str] = frozenset(
         ExitReason.STOP_ROUND_QUOTA,
         ExitReason.STOP_ROUND_SHORTFALL,
         ExitReason.STOP_BUDGET,
+        ExitReason.STOP_CHAIN_COMPLETED,
     }
 )
 

@@ -1,0 +1,10 @@
+{
+  "id": "adapt",
+  "kind": "agent",
+  "executor": "subagent",
+  "skills": [
+    "model-adaptation"
+  ],
+  "task": "执行者：subagent（model-adaptation）。\n状态子 skill：model-quantization-run/states/ADAPT/SKILL.md（skill 内相对路径；任务协议、交付物模板、提交格式、自检都在这里，先读它）。\n辅助 skill 由该状态子 skill 指定，本任务不直接派给子流程。\n按其要求交付并提交 observation。",
+  "require_evidence": true
+}

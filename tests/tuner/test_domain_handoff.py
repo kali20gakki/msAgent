@@ -359,6 +359,39 @@ def test_resource_grant_is_mandatory_and_complete():
     assert "resource_grant" in _fields(errors)
 
 
+def test_null_lease_and_deadline_are_legal():
+    """不设租约上限：``resource_grant.lease_window_s`` 与
+    ``process.deadline_wall_clock_s`` 为 ``null`` 是**显式合法值**（键保留、
+    值 null）——不是「缺键」也不是坏值；整数形态照旧只收正整数。
+
+    这是 handoff schema 侧的放行钉：0000 的旧口径把两键当正整数必填，
+    会把「无墙钟」的 brief 整份拒掉，kernel 契约也就收不到。
+    """
+    brief = _brief()
+    brief["resource_grant"]["lease_window_s"] = None
+    brief["process"]["deadline_wall_clock_s"] = None
+    assert validate_domain_brief(brief, path=BRIEF_PATH) == []
+
+    # 键可选（缺席也合法——不设上限等价于没有这个面），在场则只收正整数/null
+    absent = _brief()
+    del absent["resource_grant"]["lease_window_s"]
+    del absent["process"]["deadline_wall_clock_s"]
+    assert validate_domain_brief(absent, path=BRIEF_PATH) == []
+
+    for bad in (0, -1, True, "14400", 1.0):
+        broken = _brief()
+        broken["resource_grant"]["lease_window_s"] = bad
+        assert "lease_window_s" in _fields(
+            validate_domain_brief(broken, path=BRIEF_PATH)
+        )
+    for bad in (0, -1, True, "7200", 1.0):
+        broken = _brief()
+        broken["process"]["deadline_wall_clock_s"] = bad
+        assert "deadline_wall_clock_s" in _fields(
+            validate_domain_brief(broken, path=BRIEF_PATH)
+        )
+
+
 def test_shared_evidence_is_the_closed_prior_artifacts_face():
     """五裁③：shared_evidence＝恰一键 {prior_artifacts}（上一轮 subagent
     输出的产物路径；**首轮＝空数组合法**——没有上一轮就没有先验）；加键
@@ -1309,31 +1342,33 @@ def test_the_slot_vocabulary_stays_declared():
 def test_chain_order_and_phase_names_are_pinned_together():
     """契约钉（model.py「两处词表由契约测试对账」注记的兑现面）：注册面
     链序（domains.registry）↔ 相位名映射（phases.model）同源对账——链序
-    槽位逐一有相位名且可逆、序＝v1.2 §0.2 域序 serving→quant→hyperparam；
-    framework/kernel 在槽位词表内、链序外。两处词表分居两包，靠本钉锁一致。"""
+    槽位逐一有相位名且可逆；framework/serving/quant 在槽位词表内、链序外
+    （后两者没有自己的相位，故不在链上）。两处词表分居两包，靠本钉锁一致。"""
     from tuner.domains.registry import SLOT_CHAIN_ORDER
 
     assert SLOT_CHAIN_ORDER == tuple(pm.DOMAIN_PHASE_NAMES)
     for slot in SLOT_CHAIN_ORDER:
         assert pm.domain_phase_name(slot) == pm.DOMAIN_PHASE_NAMES[slot]
         assert pm.domain_slot_of(pm.DOMAIN_PHASE_NAMES[slot]) == slot
-    # 11-19 收归：kernel 进链首位；framework 仍在链位词表外
-    assert set(DOMAIN_SLOT_NAMES) - set(SLOT_CHAIN_ORDER) == {"framework"}
+    # 11-25 量化前置：链序 quant→kernel→hyperparam；framework/serving 在
+    # 链位词表外（无自己的相位＝无链位，参考桩与历史 brief 仍可用这两个键）
+    assert set(DOMAIN_SLOT_NAMES) - set(SLOT_CHAIN_ORDER) == {"framework", "serving"}
     for name in pm.DOMAIN_PHASES:
         assert name in pm.PHASES, f"域相位 {name} 不在相位词表"
         assert pm.inner_of(name) is None, f"域相位 {name} 应外层直驻"
 
 
 def test_registry_orders_the_chain_and_skips_unregistered_slots():
-    """登记表时代：链序缺省调按 serving→quant→hyperparam（未接入的链位跳过
-    ——「按序缺省调」三裁②）。现役登记面＝kernel＋serving；hyperparam/quant
-    接入完成时各加一条 BUILTIN_AGENTS 记录（方案 §3.1）。"""
+    """登记表时代：链序缺省调按 quant→kernel→hyperparam（未接入的链位跳过
+    ——「按序缺省调」三裁②）。serving 参考桩仍在登记表里，但链位未开、
+    不进 slots_in_order（永不派发）。"""
     from tuner.domains.registry import builtin_registry
 
     registry = builtin_registry()
-    # 11-19 收归：链序 kernel→serving→…（kernel 进链首位、恒在场）
-    assert registry.slots_in_order() == ("kernel", "serving", "hyperparam")
-    assert registry.entry_for("serving") is not None
-    assert registry.entry_for("quant") is None, "未接入链位跳过、非错误"
+    # 链序 quant→kernel→hyperparam（11-25 量化前置）
+    assert registry.slots_in_order() == ("quant", "kernel", "hyperparam")
+    assert registry.entry_for("serving") is not None, "参考桩仍在登记表（链位外）"
+    assert "serving" not in registry.slots_in_order(), "链位未开＝不派发"
+    assert registry.entry_for("quant") is not None, "量化域已接入（链首）"
     assert registry.entry_for("hyperparam").entry == "optix-agent"
     assert registry.entry_for("kernel") is not None, "kernel 恒在场（主流程）"

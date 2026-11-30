@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -164,7 +165,7 @@ def _write_reaped_stage(run_dir: Path, *, status: str, summary: str) -> None:
         json.dumps(
             {
                 "schema_version": 1,
-                "current_stage": "DOMAIN_SERVING",
+                "current_stage": "DOMAIN_HYPERPARAM",
                 "status": "running",
                 "updated_at": "2026-11-18T11:00:00+00:00",
                 "stages": [
@@ -181,7 +182,7 @@ def _write_reaped_stage(run_dir: Path, *, status: str, summary: str) -> None:
                         "outputs": [],
                     },
                     {
-                        "id": "DOMAIN_SERVING",
+                        "id": "DOMAIN_HYPERPARAM",
                         "status": "running",
                         "visit": 1,
                         "started_at": None,
@@ -272,6 +273,32 @@ def test_an_attach_reads_no_history_and_reports_the_state_it_found(tmp_path: Pat
     assert _of(rows, "run_phase") == [], "a history is not replayed into a pane that just opened"
     assert _of(rows, "run_state")[0]["phase"] == "KERNEL"
     assert _of(rows, "run_completed"), "a run attached to after it closed ends the watch at once"
+
+
+def test_an_attach_to_a_running_run_still_reads_the_agents_it_missed(tmp_path: Path) -> None:
+    """挂到一个仍在跑的 run：任务流水不重放，但 agent 的会话史照读。
+    """
+    run = tmp_path / "run"
+    shutil.copytree(FIXTURE_RUN, run)
+    events = run / "events" / "events.jsonl"
+    # 一个「还在跑」的 run：既没有 run_stopped，也没有走到 CLOSE 相位——
+    # watcher 认 CLOSE 就是认结束，两条少一条都会退回「已终止、从头读」。
+    kept = [
+        line
+        for line in events.read_text(encoding="utf-8").splitlines()
+        if line.strip() and '"run_stopped"' not in line and '"phase": "CLOSE"' not in line
+    ]
+    events.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+    buffer = io.StringIO()
+    watcher = Watcher(run, Emitter(buffer), fresh=False, poll_seconds=0.01, transcript_grace=0.0)
+    watcher._poll()
+
+    rows = [json.loads(line) for line in buffer.getvalue().splitlines() if line.strip()]
+
+    assert _of(rows, "agent_text"), "a late pane still reads what the agents said"
+    assert _of(rows, "tool_started"), "and the tools they ran"
+    assert _of(rows, "run_phase") == [], "the run's own task lines are still not replayed"
 
 
 def test_attaching_to_a_run_that_already_stopped_reads_its_whole_history() -> None:
@@ -1587,3 +1614,164 @@ def test_an_agent_whose_role_names_another_word_is_closed_by_its_slot(tmp_path: 
     completed = _of(_rows(buffer), "agent_completed")
     assert completed, "the account closes the agent the result file never did"
     assert completed[0]["finalText"] == "agent completed · 提案 1 支 · 声明增量 +52.60% · （c0-r1）"
+
+
+def test_the_closing_step_is_said_even_when_it_lands_after_the_stop(tmp_path: Path) -> None:
+    """A closed run writes CLOSE and its stop together at the very end, and the
+    stop is what a watch sees first -- the account is a second file and can be
+    read a beat too early. The last pass therefore reads until the account
+    names CLOSE, then says it: a finished run keeps its closing step."""
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer), fresh=True, poll_seconds=0.01, transcript_grace=0.0)
+
+    early = {"current_phase": "hyperparam", "status": "closed", "steps": {"hyperparam": {}}}
+    late = {
+        "current_phase": "close",
+        "status": "closed",
+        "steps": {"hyperparam": {}, "close": {"phase": "CLOSE"}},
+    }
+    reads = [early, early, late]
+
+    def read():
+        return reads.pop(0) if reads else late
+
+    watcher._read_progress = read  # type: ignore[method-assign]
+    watcher._settle_end(attempts=5, pause=0.0)
+
+    rows = _of(_rows(buffer), "run_progress")
+
+    assert len(rows) == 1, "the account is said once, not once per read"
+    assert rows[0]["currentPhase"] == "close"
+    assert "close" in rows[0]["steps"]
+    assert reads == [], "the reads stop as soon as the account names CLOSE"
+
+
+def test_a_run_that_never_names_a_closing_step_is_still_said_within_the_bound(tmp_path: Path) -> None:
+    """The wait is bounded: a run that ends without a CLOSE stage (a blocked
+    stop, a run from before the stage existed) says its last account at once
+    rather than holding the watch open."""
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer), fresh=True, poll_seconds=0.01, transcript_grace=0.0)
+
+    reads: list[int] = []
+
+    def read():
+        reads.append(1)
+        return {"current_phase": "baseline", "status": "blocked", "steps": {"baseline": {}}}
+
+    watcher._read_progress = read  # type: ignore[method-assign]
+    watcher._settle_end(attempts=3, pause=0.0)
+
+    rows = _of(_rows(buffer), "run_progress")
+
+    assert len(reads) == 4, "bounded: the attempts, plus the read that says it"
+    assert len(rows) == 1
+    assert rows[0]["status"] == "blocked"
+
+
+def _quant_doc(**overrides: object) -> dict:
+    """A quant workspace state.json as its protocol writes it (quant/v1): the
+    same walk the role runtime keeps, rewritten whole after every move, with the
+    slot's own two numbers in ``metrics`` and no heartbeat."""
+    doc: dict = {
+        "schema_version": "1.0",
+        "workflow": "quant/v1",
+        "run_id": "r001",
+        "role_id": "quant",
+        "brief_id": "b1",
+        "execution_id": "e1",
+        "cycle": {"macro_cycle": 0, "invocation_no": 0},
+        "attempt": 1,
+        "revision": 7,
+        "execution_status": "running",
+        "domain_status": "round_1 未过门槛，继续 k=12",
+        "started_at": "2026-11-28T09:00:00+00:00",
+        "updated_at": "2026-11-28T10:00:00+00:00",
+        "current_stage": "fp_eval",
+        "current_step": "fp_baseline",
+        "iteration": 0,
+        "candidate_id": "r0-k0-1a2b3c4d",
+        "best_candidate_id": None,
+        "message": "FP 基线 25.76",
+        "stages": [
+            {"id": "goal", "status": "completed", "visit": 1},
+            {"id": "fp_eval", "status": "running", "visit": 1},
+            {"id": "quantize", "status": "pending", "visit": 0},
+        ],
+        "step_progress": None,
+        "metrics": {"baseline": 25.76, "score": None, "best": None, "best_round": None,
+                    "loss_pp": None, "layers_total": 24, "layers_reverted": None, "bytes": None},
+        "last_command": {"at": "2026-11-28T10:00:00+00:00", "command": "agfsm advance", "exit_code": 0},
+        "finalization": {"cleanup": "pending", "delivery_check": "pending"},
+        "error": None,
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _write_quant_account(run_dir: Path, invocation: str, doc: object) -> None:
+    workspace = run_dir / "domains" / "quant" / invocation
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "state.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def test_the_quant_account_is_said_with_its_own_stages_and_numbers(tmp_path: Path) -> None:
+    """The quant agent's own words, taken where its protocol writes them: one
+    row, whole, carrying the stages it walked in the projection's words and the
+    two numbers the slot is about."""
+    _write_quant_account(tmp_path, "c0-r0", _quant_doc())
+
+    rows = _of(_watch_progress(tmp_path)[0], "quant_progress")
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["invocation"] == "c0-r0"
+    assert row["executionStatus"] == "running"
+    assert row["stage"] == "fp_eval"
+    assert row["step"] == "fp_baseline"
+    assert row["heartbeatAt"] == "2026-11-28T10:00:00+00:00"
+    assert [stage["id"] for stage in row["stages"]] == ["定目标", "FP 基线", "执行量化"]
+    # The protocol says ``completed``; the pane reads the run account's word.
+    assert row["stages"][0]["status"] == "done"
+    assert row["baseline"] == 25.76
+    assert row["best"] is None, "a number or nothing -- a null is its own not-measured-yet"
+
+
+def test_a_quant_account_without_numbers_says_none_of_them(tmp_path: Path) -> None:
+    """``metrics`` may be missing, empty, or hold something that is not a
+    number; none of those is a reading, and none of them is an error."""
+    _write_quant_account(tmp_path, "c0-r0", _quant_doc(metrics=None))
+
+    row = _of(_watch_progress(tmp_path)[0], "quant_progress")[0]
+
+    assert row["baseline"] is None
+    assert row["best"] is None
+
+
+def test_only_the_quant_protocols_own_file_is_said(tmp_path: Path) -> None:
+    """The workspace may hold another account's file; the workflow stamp is the
+    word that says whose it is, and only quant's own is this channel's."""
+    foreign = _quant_doc(workflow="kernel/v1")
+    _write_quant_account(tmp_path, "c0-r0", foreign)
+
+    assert _of(_watch_progress(tmp_path)[0], "quant_progress") == []
+
+
+def test_the_quant_invocation_that_wrote_last_is_the_one_said(tmp_path: Path) -> None:
+    """Its protocol keeps no heartbeat: ``updated_at`` is the liveness word, so
+    the freshest write is the invocation the pane reads."""
+    _write_quant_account(
+        tmp_path,
+        "c0-r0",
+        _quant_doc(current_stage="quantize", updated_at="2026-11-28T09:30:00+00:00"),
+    )
+    _write_quant_account(tmp_path, "c0-r1", _quant_doc())
+
+    rows = _of(_watch_progress(tmp_path)[0], "quant_progress")
+
+    assert len(rows) == 1
+    assert rows[0]["invocation"] == "c0-r1"
+
+
+def test_a_run_with_no_quant_workspace_says_nothing(tmp_path: Path) -> None:
+    assert _of(_watch_progress(tmp_path)[0], "quant_progress") == []

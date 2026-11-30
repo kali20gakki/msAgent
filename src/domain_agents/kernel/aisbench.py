@@ -70,8 +70,7 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
     grant = context.brief['resource_grant']
     if not grant:
         raise ContractError('Kernel AISBench deployment requires resource_grant')
-    remaining = min(context.remaining(allow_expired=True), grant['lease_window_s'])
-    if remaining < 1:
+    if context.remaining(allow_expired=True) < 1:
         raise ContractError('Kernel deployment budget has expired')
     pd = resolved.get('deployment') is not None
     if not pd:
@@ -79,12 +78,10 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
             raise ContractError('Colocated deployment requires a single granted node')
         cards = grant['nodes'][0]['cards']
         resolved['npu_devices'] = ','.join(map(str, cards))
-    base = from_resolved(resolved, host=grant['nodes'][0]['host'],
-                         workspace=str(context.scratch), lease_seconds=grant['lease_window_s'])
+    base = from_resolved(resolved, host=grant['nodes'][0]['host'], workspace=str(context.scratch))
     service_plan = base
     if overlay is not None:
         service_plan = _apply_overlay(base, read_json(context.writable(overlay)))
-    service_plan['lease_seconds'] = min(service_plan['lease_seconds'], int(remaining))
     service_plan = validate_plan(service_plan, grant)
 
     root, task_id = _deployment_location(context, sequence)
@@ -107,7 +104,6 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
         instance['launch']['env'].update(env)
         if service.get('cwd'):
             instance['launch']['bootstrap'] = 'cd ' + shlex.quote(service['cwd'])
-        plan['policy']['idle_timeout_seconds'] = service_plan['lease_seconds']
 
     control = request['nodes'][request['task']['control_node']]
     perf = Path(baseline['artifacts_dir']) / 'aisbench/perf/top_input.json'

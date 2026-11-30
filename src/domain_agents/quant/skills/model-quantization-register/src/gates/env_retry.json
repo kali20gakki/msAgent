@@ -1,0 +1,11 @@
+{
+  "kind": "script",
+  "script": "gates/flow_gate.py",
+  "expect": "pass",
+  "mode": "retry",
+  "state_failures": [
+    "env_retryable",
+    "device_unavailable"
+  ],
+  "budget_key": "env_retries"
+}

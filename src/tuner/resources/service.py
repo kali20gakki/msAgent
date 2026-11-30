@@ -145,6 +145,31 @@ class ServiceManager:
             "nodes": plan["nodes"], "receipts": result["receipts"]}), encoding="utf-8")
         return result
 
+    def start_resolved(self, resolved, *, reuse_running=True, health_timeout_sec=900, cwd=None):
+        """Shared lifecycle for both local and multi-target execution inputs.
+
+        Old PID-backed sessions are stopped before migration. DeploymentManager
+        only reuses a matching plan and confirms health of every service.
+        """
+        from domain_agents.common.model_service.plan import from_resolved, fingerprint
+        plan = from_resolved(resolved)
+        if cwd is not None and resolved.get("deployment") is None:
+            plan["services"][0]["cwd"] = str(cwd)
+        if health_timeout_sec is not None:
+            plan["health_timeout_seconds"] = health_timeout_sec
+        old = self.deployment_manager.read()
+        same = bool(old and old["state"] != "stopped" and old["plan_sha256"] == fingerprint(plan))
+        if old and old["state"] != "stopped" and (not reuse_running or not same):
+            self.stop()
+        elif self.read_pid() is not None:
+            self.stop()
+        state = self.start_deployment(plan)
+        receipt = next(iter(state.get("receipts", {}).values()), {})
+        return {"deployment": True, "session_id": state["session_id"],
+                "port": plan["endpoint"]["port"], "state": state["state"],
+                "pid": receipt.get("pid"), "pgid": receipt.get("pgid"),
+                "reused": bool(reuse_running and same)}
+
     # ------------------------------------------------------------ 启动
 
     def start(

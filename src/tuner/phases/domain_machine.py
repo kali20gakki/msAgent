@@ -251,19 +251,22 @@ def disposable_budget_s(total_s: Any, elapsed_s: Any) -> float | None:
     )
 
 
-def lease_window_for(remaining_disposable_s: Any, domain_cap_s: int) -> int:
-    """轮租约＝min(可支配余量, 域类型上限)——账本第 3 层（契约原文公式）。
+def lease_window_for(
+    remaining_disposable_s: Any, domain_cap_s: int | None
+) -> None:
+    """出：轮租约秒数——**恒为 ``None``＝不设租约上限**。
 
-    入：``remaining_disposable_s`` 可支配余量（None＝无预算面→按上限整租）、
-    ``domain_cap_s`` 域类型租约上限（registry 缺省 14400）。
-    出：租约秒（负余量钳 0——闸面另行拒绝，不产负租约）。
+    历史公式是 ``min(可支配余量, 域类型上限)``（契约 §3 预算账本第 3 层）。
+    现行语义改为「所有 role 不设时间上限、自由执行」：编排层不再切租约，
+    domain.spawn 因而不算 ``deadline_epoch``、不注入
+    ``TUNER_DOMAIN_E2E_TIMEOUT_S``、domain.collect 也不按租约到期收队。
 
-    边界照录：租约吃满可支配余量时轮内测量（collect 后的 pair）仍会跑
-    （软界）——极端角由预算墙兜底；真机后视需要把测量价并进租约公式。
+    保留函数与签名只为调用面兼容（以及单测/外部调用的稳定入口）；``None``
+    是唯一返回值。run 级 ``time_budget``／``round_budget``／``budget_control``
+    与 bench 任务自己的 timeout 不受影响——那些是另几条预算账，不属租约。
     """
-    if remaining_disposable_s is None:
-        return int(domain_cap_s)
-    return max(0, min(int(remaining_disposable_s), int(domain_cap_s)))
+    del remaining_disposable_s, domain_cap_s
+    return None
 
 
 def dispatch_gate_open(remaining_disposable_s: Any, min_run_window_s: Any) -> bool:
@@ -476,7 +479,44 @@ def _needs_input_park(inputs: dict[str, Any]) -> "pm.Decision" | None:
         return None
     slot = str(inputs.get("slot") or "")
     detail_text = str(inputs.get("status_detail") or "agent status=needs_input")
+    # 量化域（链首）缺料＝**回落而非停车**（11-25 D2-A 的补齐面）：
+    # 量化是"换底座"的手段，它的工具链不到位不该把整条链扣死；有下一域就带着
+    # 原始 FP 模型继续，终报「量化底座」段点名未启用。其余槽位维持"停车等补料"
+    # （kernel 缺料必须等人，不能带着半成品往下跑）。
+    if slot == "quant":
+        next_phase = inputs.get("next_domain_phase")
+        if isinstance(next_phase, str) and next_phase:
+            return pm.Decision(
+                target=next_phase,
+                reason=pm.ExitReason.SWITCH_DOMAIN,
+                gate_results={"KA-1": True},
+                predicate_inputs=inputs,
+                detail=detail_text
+                + "——量化域缺料未交出权重：按 D2-A 回落原始 FP 模型继续下一域"
+                "（终报「量化底座」段会点名未启用）",
+            )
     if slot == pm.KERNEL_SLOT_KEY:
+        # 配额已履行后 kernel 报 needs_input＝"还要更多轮"（它自己已出
+        # stop/quota_fulfilled 判定）：配额模式只走一遍分配好的链，不能再给它
+        # 加轮——按链尽处理（有下一域就推进，否则按配额收口），不要扣死在停车。
+        if inputs.get("round_budget_fulfilled"):
+            next_phase = inputs.get("next_domain_phase")
+            if isinstance(next_phase, str) and next_phase:
+                return pm.Decision(
+                    target=next_phase,
+                    reason=pm.ExitReason.SWITCH_DOMAIN,
+                    gate_results={"KA-1": False},
+                    predicate_inputs=inputs,
+                    detail=detail_text
+                    + "——本次调用配额已履行（round_budget_fulfilled），按链序推进下一域",
+                )
+            return pm.Decision(
+                target=pm.CLOSE,
+                reason=pm.ExitReason.STOP_ROUND_QUOTA,
+                gate_results={"KA-1": False, "round_budget_fulfilled": True},
+                predicate_inputs=inputs,
+                detail=detail_text + "——配额已履行且链内无下一域，按配额收口",
+            )
         from tuner.domains.brief import kernel_round_dir
         from tuner.domains.kernel_slot import KERNEL_RESULT_NAME
 
@@ -508,49 +548,40 @@ def _needs_input_park(inputs: dict[str, Any]) -> "pm.Decision" | None:
 def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     """CONTROL 终态的相位出口（交卷直通后的路由——五裁①＋11-19 定谳）。
 
-    入：``inputs`` 冻结事实（round_outcome/result_status/goal_reached/
-    cycle_gain_pct/macro_cycle/remaining_budget_s/min_run_window_s/round_no/
+    入：``inputs`` 冻结事实（round_outcome/result_status/
+    cycle_gain_pct/macro_cycle/remaining_disposable_s/min_run_window_s/round_no/
     max_rounds/search_space_remaining/next_domain_phase/env_blocking）。出：顶层
-    ``Decision``（BLOCKED/DOMAIN_KERNEL/DOMAIN_<next>/CLOSE）。
+    ``Decision``（BLOCKED/DOMAIN_<next>/CLOSE）。
 
     **脊柱自判**（五裁①——状态切换权＝脊柱状态机按产物状态自行判断；
-    插件不再建议，本函数不消费任何插件申报的控制面字段）。判序：
+    插件不再建议，本函数不消费任何插件申报的控制面字段）。判序（11-25 起：
+    目标达成快通道已随 ``--goal`` 下线，判序第一位删除）：
 
-    1. **goal_reached** → CLOSE(TARGET_REACHED)（objective 快通道的域弧
-       对应物——测量已发生，收口不费预算）；
-    2. **needs_input** → BLOCKED(BLOCKED_KERNEL_NEEDS_INPUT)（裁③：停车
+    1. **needs_input** → BLOCKED(BLOCKED_KERNEL_NEEDS_INPUT)（裁③：停车
        等补料，先于预算门——停车可恢复、收口是终局，缺料不该被饿死成
        预算收口）；
-    3. **预算门**（可支配余量撑不起下一轮最小足迹）→ CLOSE(STOP_BUDGET)
+    2. **预算门**（可支配余量撑不起下一轮最小足迹）→ CLOSE(STOP_BUDGET)
        （保终报窗——收口优先于任何推进）；
-    4. **脊柱世界态 env_blocking** → BLOCKED_ENV（现场问题——五查快照面，
+    3. **脊柱世界态 env_blocking** → BLOCKED_ENV（现场问题——五查快照面，
        修好 resume --unblock 续走）；
-    5. **现场类终局**（yield_failed/spawn_busy_refused——serve 停不掉/
+    4. **现场类终局**（yield_failed/spawn_busy_refused——serve 停不掉/
        卡面未清零）→ BLOCKED_ENV（同上，产物状态自判）；
-    6. **链推进**（本轮终局在 :data:`CHAIN_ADVANCING_OUTCOMES` 且注册链内
-       还有未访域）→ DOMAIN_<next>(SWITCH_DOMAIN)（链序前向不回跳；
-       failed 也推进——链上其他域不该被一个坏插件扣住整条链，宏周期
-       reloop 会转回来再给它一次）；
+    5. **链推进**（本轮终局在 :data:`CHAIN_ADVANCING_OUTCOMES` 且链序内
+       还有下一域）→ DOMAIN_<next>(SWITCH_DOMAIN)（链序前向不回跳；
+       failed 也推进——链上其他域不该被一个坏插件扣住整条链）；
+    6. 配额模式 → CLOSE(stop_round_budget_*)（已分配域链结束）；
     7. 其余（链尾／非终局入口）→ **三闸**：全开 → DOMAIN_KERNEL
-       (RELOOP_SELF)（链末域→kernel＝宏周期回边，machine.advance 自增
-       macro_cycle）；关门时 **status 自申报的终局语义优先于占位闸**
-       （failed→CLOSE_WITH_ERROR／exhausted·completed→STOP_EXHAUSTED
-       ——agent 自家已宣告结局的，不该被 decay 的「无实测输入」改写成
-       无增益），partial 才按首关闸报（budget→STOP_BUDGET／decay→
-       STOP_NO_GAIN／max_rounds→STOP_MAX_ROUNDS／search_space→
-       STOP_EXHAUSTED）。
+       (RELOOP_SELF)（现役不可达：无实测增益→衰减门恒关）；关门时
+       **链尾＋正结果 → CLOSE(STOP_CHAIN_COMPLETED)**（11-25 D6：活干完了），
+       failed→CLOSE_WITH_ERROR、exhausted→STOP_EXHAUSTED，partial 才按首关闸
+       报（budget→STOP_BUDGET／decay→STOP_NO_GAIN／max_rounds→STOP_MAX_ROUNDS／
+       search_space→STOP_EXHAUSTED）。
 
     衰减闸输入恒缺席（claims 永不进门——§9.1 不变式；三态退役后脊柱
     实测增益的来源也消失）：增益 None＝关门（无证据不续走，保守侧）。
     """
     gates: dict[str, bool] = {}
-    if inputs.get("goal_reached") and not inputs.get("round_budget_active"):
-        return pm.Decision(
-            target=pm.CLOSE,
-            reason=pm.ExitReason.TARGET_REACHED,
-            gate_results={"goal_reached": True},
-            predicate_inputs=inputs,
-        )
+    # 目标达成快通道已随 --goal 下线（11-25 D5）：原判序第一位删除。
 
     parked = _needs_input_park(inputs)
     if parked is not None:
@@ -639,6 +670,20 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
         )
 
     status = str(inputs.get("result_status") or "")
+    # 链走完的正常收口（11-25 裁 D6）：链内已无下一域、末域交的是 **completed**
+    # ——"活干完了"，与"没料可挖"（agent 自申报 exhausted）分家。此前这种形态
+    # 会落到 stop_exhausted。**只有 completed 算**：partial 表示 agent 自认没跑完
+    # （配额/时间/尝试次数耗尽，`round_budget.py` 强制它带 shortfall 原因），
+    # 报"完成"会把 max_rounds/衰减闸的真实关门理由吞掉。配额模式在前面的分支
+    # 已收口，到不了这里。
+    if next_phase is None and status == "completed":
+        return pm.Decision(
+            target=pm.CLOSE,
+            reason=pm.ExitReason.STOP_CHAIN_COMPLETED,
+            gate_results=gates,
+            predicate_inputs=inputs,
+            detail="域链走尽：链内已无下一域，末域交 completed——正常收口",
+        )
     if status == "failed":
         close_reason: str = pm.ExitReason.CLOSE_WITH_ERROR
     elif status in ("exhausted", "completed"):

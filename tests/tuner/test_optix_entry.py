@@ -17,7 +17,7 @@ def test_registry_and_entry_config(monkeypatch):
     assert item.invocation == ("{python}", "-m", "domain_agents.optix.entry", "{brief}")
     captured = []
     monkeypatch.delenv("TUNER_DOMAIN_AGENT_CONFIG", raising=False)
-    monkeypatch.setattr(entry.sdk_entry, "main", lambda args: captured.extend(args) or 0)
+    monkeypatch.setattr(entry.sdk_entry, "main", lambda args, **kwargs: captured.extend(args) or 0)
     assert entry.main(["/run/brief.json"]) == 0
     assert captured[0] == "--config"
     assert Path(captured[1]).is_file()
@@ -27,19 +27,19 @@ def test_registry_and_entry_config(monkeypatch):
 def test_config_override(monkeypatch):
     captured = []
     monkeypatch.setenv("TUNER_DOMAIN_AGENT_CONFIG", "/custom/config.yaml")
-    monkeypatch.setattr(entry.sdk_entry, "main", lambda args: captured.extend(args) or 0)
+    monkeypatch.setattr(entry.sdk_entry, "main", lambda args, **kwargs: captured.extend(args) or 0)
     entry.main(["/run/brief.json"])
     assert captured[1] == "/custom/config.yaml"
 
 
-def test_role_receives_fixed_deadline_and_tuner_python(monkeypatch):
+def test_role_does_not_infer_deadline_and_receives_tuner_python(monkeypatch):
     monkeypatch.setenv("TUNER_DOMAIN_E2E_TIMEOUT_S", "600")
     monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", "old")
     monkeypatch.setenv("TUNER_PYTHON", "old-python")
-    monkeypatch.setattr(entry.time, "time", lambda: 1000)
 
-    def invoke(args):
-        assert float(os.environ["TUNER_OPTIX_DEADLINE_EPOCH"]) == 1600
+    def invoke(args, **kwargs):
+        assert kwargs['cooperative_budget'] is True
+        assert os.environ["TUNER_OPTIX_DEADLINE_EPOCH"] == "old"
         assert os.environ["TUNER_PYTHON"] == sys.executable
         return 0
 

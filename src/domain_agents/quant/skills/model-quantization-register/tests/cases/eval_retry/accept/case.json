@@ -1,0 +1,9 @@
+{
+  "observation": {
+    "status": "ok",
+    "eval_valid": false
+  },
+  "verdict": {
+    "run_outcome": "fail"
+  }
+}

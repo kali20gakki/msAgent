@@ -636,8 +636,6 @@ def test_hard_condition_blocks_every_phase():
         pm.BASELINE,
         pm.PROFILE,
         pm.DOMAIN_KERNEL,
-        pm.DOMAIN_SERVING,
-        pm.DOMAIN_QUANT,
         pm.DOMAIN_HYPERPARAM,
     ):
         decision = decide_next_phase(blocking_inputs(phase))

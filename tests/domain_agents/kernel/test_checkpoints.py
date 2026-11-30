@@ -79,7 +79,7 @@ class CheckpointTests(unittest.TestCase):
         async def resumed(role, **kwargs):
             self.assertIn("从第 5 轮开始", kwargs["prompt"])
             self.assertIn("best=3", kwargs["prompt"])
-            self.assertGreater(kwargs["timeout_sec"], 0)
+            self.assertIsNone(kwargs["timeout_sec"])
             self.assertEqual(source.read_text(), "best=3")
             self.assertEqual(read_json(baseline_manifest), {"files": {"kernel.py": "baseline"}})
             self.assertEqual((ctx.scratch / "loaded.bin").read_bytes(), b"\x03")

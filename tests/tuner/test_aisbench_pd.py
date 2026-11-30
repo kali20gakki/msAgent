@@ -87,7 +87,8 @@ def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
     assert json.loads(argv[argv.index('--kv-transfer-config') + 1]) == json.loads(original[-1])
     assert command['env']['PYTHONPATH'] == '/work/source tree'
     assert command['bootstrap'] == "cd '/work/source tree'"
-    assert plan['policy']['idle_timeout_seconds'] == resolved['deployment']['lease_seconds']
+    assert plan['policy']['idle_timeout_seconds'] == aisbench_pd.DEFAULT_IDLE_TIMEOUT_SEC
+    assert plan['policy']['on_idle'] == 'keep_service'
 
 
 def test_pd_preserves_physical_claims_when_container_renumbers_devices(pd_recipe):
@@ -278,7 +279,7 @@ def _kernel_context(tmp_path, recipe, grant, site, monkeypatch):
                                      'artifacts_dir': str(root)}, 'resource_grant': grant},
                               run_root=tmp_path, read_only=(root,), workspace=tmp_path / 'kernel',
                               evidence=tmp_path / 'kernel/evidence', scratch='/work/kernel/scratch',
-                              writable=lambda path: path, remaining=lambda **_: 1200)
+                              writable=lambda path: path, remaining=lambda **_: float('inf'))
     validate = aisbench_deploy.validate
     def portable_validate(order):
         # Keep output in tmp_path on Windows; only pass a POSIX spelling to the native validator.
@@ -312,7 +313,7 @@ def test_kernel_single_and_pd_share_one_aisbench_dispatch(tmp_path, pd_recipe, m
     ]
     for recipe, nodes, ports, service, cwd, group, topology in cases:
         kernel, context, perf = _kernel_context(tmp_path / topology, recipe, {
-            'nodes': nodes, 'service_ports': ports, 'lease_window_s': 1800}, site, monkeypatch)
+            'nodes': nodes, 'service_ports': ports, 'lease_window_s': None}, site, monkeypatch)
         overlay = context.workspace / 'candidate.json'
         atomic_write_json(overlay, {service: {'cwd': cwd, 'env': {'PYTHONPATH': cwd}}})
         original = kernel.prepare(context, 'o0')
@@ -322,6 +323,7 @@ def test_kernel_single_and_pd_share_one_aisbench_dispatch(tmp_path, pd_recipe, m
         request, plan, compiled = _kernel_outputs(result)
         assert request['task']['action'] == 'deploy_and_eval'
         assert request['task']['on_idle'] == 'keep_service'
+        assert plan['policy']['on_idle'] == 'keep_service'
         assert request['evaluation']['params'] == perf['params']
         assert 'service' not in request['evaluation']
         assert plan['evaluation']['cases'] == [

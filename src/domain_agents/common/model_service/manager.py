@@ -191,67 +191,97 @@ class DeploymentManager:
         request = {"action": action, "root": root, "token": state["session_id"] + ":" + service["id"],
                    "env": env, "timeout": 40 if action == "stop" else 20, "readiness": service["readiness"]}
         if action == "start":
-            request["remaining_seconds"] = max(0, state["deadline_epoch"] - self.clock())
+            request["remaining_seconds"] = None
             request["spec"] = {"argv": service["argv"], "cwd": service.get("cwd"),
-                               "deadline": state["deadline_epoch"], "stop_grace": 30}
+                               "deadline": None, "stop_grace": 30}
             if service["id"] in self.payloads:
                 request["payload_files"] = self.payloads[service["id"]]
         return self.transport(node, request)
 
-    @serialized
-    def start(self, value, *, grant=None, deadline_epoch=None):
+    def start(self, value, *, grant=None):
+        # Only registry changes and launch requests own the lifecycle lock.
+        # Readiness polling must allow another controller to stop this session.
+        with self.exclusive():
+            state = self._start_registered(value, grant)
+        if state["state"] == "ready":
+            return state
+        try:
+            self._await_ready(state)
+            with self.exclusive():
+                self._require_session(state)
+                result = self.status(health=True)
+                if result["state"] != "ready":
+                    raise PlanError("a dependency became unhealthy during deployment")
+                return result
+        except BaseException as exc:
+            self._fail_start(state, str(exc))
+            raise
+
+    def _require_session(self, expected):
+        current = self.read()
+        if (not current or current["session_id"] != expected["session_id"]
+                or current["state"] in {"stopping", "stopped"}):
+            raise PlanError("deployment was stopped or replaced during startup")
+        return current
+
+    def _start_registered(self, value, grant):
         source = validate_plan(value, grant)
         previous = self.read()
         if previous and previous["state"] != "stopped":
             if previous["plan_sha256"] != fingerprint(source):
                 raise PlanError("another deployment is registered; stop it before changing implementation")
             result = self.status(health=True)
-            if result["state"] == "ready" and self.clock() < previous["deadline_epoch"]:
+            if result["state"] == "ready":
                 return result
             raise PlanError("registered deployment is partial/unknown; stop and verify it before restarting")
         plan = self.bind(source, grant)
         now = self.clock()
-        deadline = min(now + plan["lease_seconds"], deadline_epoch or float("inf"))
-        if deadline <= now:
-            raise PlanError("deployment lease expired")
         state = {"schema_version": "model-service-v1", "session_id": uuid.uuid4().hex,
                  "state": "starting", "plan_sha256": fingerprint(source), "deployment": plan,
-                 "started_epoch": now, "deadline_epoch": deadline, "attempted": [], "receipts": {}}
+                 "started_epoch": now, "deadline_epoch": None, "attempted": [], "receipts": {}}
         save(self.state_path, state)
         services = {s["id"]: s for s in plan["services"]}
-        try:
-            for layer in layers(plan):
-                state["attempted"].extend(layer)
-                save(self.state_path, state)  # Persist intent before remote side effects.
-                receipts = self._parallel([services[key] for key in layer], lambda service: self._request(state, service, "start"))
-                state["receipts"].update(receipts)
-                save(self.state_path, state)
-                until = min(deadline, self.clock() + plan.get("health_timeout_seconds", 900))
-                while True:
-                    receipts = self._parallel([services[key] for key in layer], lambda service: self._request(state, service, "health"))
-                    state["receipts"].update(receipts)
-                    save(self.state_path, state)
-                    if all(r.get("ready") and r.get("state") == "running" for r in receipts.values()):
-                        break
-                    if any(r.get("state") in {"stopped", "unknown"} for r in receipts.values()) or self.clock() >= until:
-                        raise PlanError("deployment readiness failed or timed out")
-                    self.sleep(min(1, max(0.01, until - self.clock())))
-            # Verify all dependencies are still alive after the final layer starts.
-            result = self.status(health=True)
-            if result["state"] != "ready":
-                raise PlanError("a dependency became unhealthy during deployment")
-            return result
-        except BaseException as exc:
-            state = self.read()
-            state["error"] = str(exc)
-            save(self.state_path, state)
+        for layer in layers(plan):
+            state["attempted"].extend(layer)
+            save(self.state_path, state)  # Persist intent before remote side effects.
             try:
-                self.stop()
-            except Exception as cleanup:
-                state = self.read()
-                state["cleanup_error"] = str(cleanup)
-                save(self.state_path, state)
-            raise
+                receipts = self._parallel([services[key] for key in layer], lambda service: self._request(state, service, "start"))
+            except BaseException as exc:
+                self._fail_start(state, str(exc))
+                raise
+            state["receipts"].update(receipts)
+            save(self.state_path, state)
+        return state
+
+    @serialized
+    def _fail_start(self, state, error=""):
+        # A delayed startup failure must never stop a replacement session.
+        current = self.read()
+        if not current or current["session_id"] != state["session_id"] or current["state"] == "stopped":
+            return
+        if error:
+            current["error"] = error
+        save(self.state_path, current)
+        try:
+            self.stop()
+        except Exception as cleanup:
+            current = self.read()
+            current["cleanup_error"] = str(cleanup)
+            save(self.state_path, current)
+
+    def _await_ready(self, state):
+        """Wait outside the lifecycle lock, bounded only by readiness timeout."""
+        plan = state["deployment"]
+        until = self.clock() + plan.get("health_timeout_seconds", 900)
+        started = [s for s in plan["services"] if s["id"] in state["attempted"]]
+        while True:
+            self._require_session(state)
+            receipts = self._parallel(started, lambda service: self._request(state, service, "health"))
+            if all(r.get("ready") and r.get("state") == "running" for r in receipts.values()):
+                return
+            if any(r.get("state") in {"stopped", "unknown"} for r in receipts.values()) or self.clock() >= until:
+                raise PlanError("deployment readiness failed or timed out")
+            self.sleep(min(1, max(0.01, until - self.clock())))
 
     @serialized
     def status(self, *, health=False):
@@ -294,7 +324,18 @@ class DeploymentManager:
                 try:
                     receipt = self._request(state, services[key], "stop")
                     state["receipts"][key] = receipt
-                    if receipt.get("state") != "stopped":
+                    # 账面 stopped ≠ 物理死：121 复现定谳——agent 死在启动中途
+                    # 时，回执可能只是「账面语义」。verified 键由 worker 侧
+                    # 验尸（stop_group 复核 group_alive）填真；没有它（旧
+                    # worker、或 fast-path 的 supervisor 亲口确认）不豁免——
+                    # fast-path 回执的 state 已是 stopped 且 supervisor 在场
+                    # 亲手杀的，可信度等同 verified，一并放行；只拦「半截账
+                    # 面停」形态。区分锚：verified 缺席且 reason 含
+                    # cancelled/payload/process group exited 的也放行——
+                    # 这些 reason 本身就是物理事实的陈述。
+                    if receipt.get("state") != "stopped" or (
+                        receipt.get("verified") is False
+                    ):
                         errors[key] = "termination not confirmed"
                 except Exception as exc:
                     errors[key] = str(exc)

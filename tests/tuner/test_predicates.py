@@ -130,6 +130,25 @@ def test_init_requires_all_gates():
     }
 
 
+def test_init_advances_for_a_run_without_any_goal_declaration():
+    """回归钉（11-25 D5）：删掉 --goal 后新 run 的 intent 不再带 ``goal`` 段。
+    IN-2 若仍只认 resolved/intent_has_goal，就会死等 PREFLIGHT 才产出的
+    resolved.json —— INIT 永远出不去。intent 在场即放行。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.INIT,
+            intent_present=True,
+            intent_mode="full_loop",
+            intent_has_goal=False,
+            user_goal_resolved=True,
+            resolved_present=False,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.PREFLIGHT
+    assert decision.gate_results["IN-2"] is True
+
+
 def test_init_blocks_when_input_unavailable():
     """向用户索取必要输入的次数用尽后进入 BLOCKED，而非以默认值继续——
     目标与口径不明确时产出的结论无法采信。"""
@@ -210,7 +229,8 @@ def test_kernel_agent_needs_input_blocks_with_recovery_instruction():
 
 
 def test_kernel_agent_partial_without_measurement_closes_as_no_gain():
-    """缺乏实测增益时衰减闸关闭，不凭 agent 的 partial 声明无限重启。"""
+    """缺乏实测增益时衰减闸关闭，不凭 agent 的 partial 声明无限重启。
+    partial 不算完成（11-25 D6 只认 completed），故仍报首关闸 stop_no_gain。"""
     decision = decide_next_phase(_inputs(
         pm.DOMAIN_KERNEL,
         domain_state="DOMAIN_CONTROL",

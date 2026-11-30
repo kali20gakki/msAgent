@@ -18,7 +18,7 @@ def test_only_hyperparam_defaults_to_all_ports_and_passes_schema():
     brief = build_domain_brief(_sources(slot="hyperparam"))
     assert brief["resource_grant"]["port_policy"] == "all"
     assert validate_domain_brief(brief, path="brief") == []
-    other = build_domain_brief(_sources(slot="serving"))
+    other = build_domain_brief(_sources(slot="hyperparam"))
     assert "port_policy" not in other["resource_grant"]
     other["resource_grant"]["port_policy"] = "all"
     assert validate_domain_brief(other, path="brief")

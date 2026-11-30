@@ -43,6 +43,7 @@ temperature / seed / ignore_eos=True / summarizer=stable_stage。
 
 from __future__ import annotations
 
+import json
 import argparse
 import shlex
 import subprocess
@@ -244,7 +245,7 @@ def main() -> int:
                              "（按 pressure-time 持续供载）")
     parser.add_argument("--host", default="127.0.0.1", help="推理服务地址")
     parser.add_argument("--port", type=int, default=8000, help="推理服务端口")
-    parser.add_argument("--model-name", required=True,
+    parser.add_argument("--model-name", default=None,
                         help="服务端已加载模型名（resolved.json 的 served_model_name）")
     parser.add_argument("--model-path", default=None,
                         help="模型权重目录（须含 tokenizer_config.json）；perf/pressure 模式必填——"
@@ -302,6 +303,29 @@ def main() -> int:
     if bool(args.brief) != bool(args.run_root):
         parser.error("--brief and --run-root must be supplied together")
 
+    context = None
+    if args.brief:
+        from domain_agents.kernel.context import KernelContext
+        from domain_agents.common.model_service.inputs import from_brief, benchmark_inputs
+        context = KernelContext.load(args.brief, args.run_root)
+        recipe = Path(context.brief["baseline_reference"]["launch"]["recipe_ref"]).resolve()
+        if not any(recipe == p or recipe.is_relative_to(p) for p in context.read_only):
+            parser.error("benchmark recipe is not authorized for reading")
+        frozen = from_brief(json.loads(recipe.read_text(encoding="utf-8")), context.brief)
+        values = benchmark_inputs(frozen, args.mode)
+        for key in ("host", "port", "model_name", "model_path", "model_task",
+                    "input_len", "output_len", "num_prompts", "batch_size", "request_rate",
+                    "temperature", "seed", "num_warmups", "custom_dataset_path", "max_out_len"):
+            if key not in values or values[key] is None:
+                continue
+            option = "--" + key.replace("_", "-")
+            supplied = any(token == option or token.startswith(option + "=") for token in sys.argv[1:])
+            if supplied and str(getattr(args, key)) != str(values[key]):
+                parser.error(f"{option} differs from frozen benchmark input")
+            setattr(args, key, values[key])
+    if not args.model_name:
+        parser.error("--model-name is required without a frozen benchmark recipe")
+
     # 模式约束与默认值
     if args.mode == "golden":
         if not args.custom_dataset_path:
@@ -341,11 +365,7 @@ def main() -> int:
         return 1
 
     work_dir = Path(args.work_dir)
-    context = None
-    if args.brief:
-        from domain_agents.kernel.context import KernelContext
-
-        context = KernelContext.load(args.brief, args.run_root)
+    if context is not None:
         work_dir = context.writable(work_dir)
         if args.config_out:
             args.config_out = str(context.writable(args.config_out))

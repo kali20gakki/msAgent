@@ -1,4 +1,4 @@
-"""Read the frozen Tuner PD deployment and verify its lease before adaptation."""
+"""Read the explicit stage PD deployment and verify its resource authorization."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from domain_agents.common.model_service.plan import validate_plan
+
 
 
 def load_pd_baseline(brief: dict[str, Any]) -> dict[str, Any]:

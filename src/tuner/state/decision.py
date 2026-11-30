@@ -36,7 +36,6 @@ from typing import Any
 from tuner.state import codeid, schema
 
 __all__ = [
-    "DEFAULT_GOAL_PCT",
     "DEFAULT_MAX_ROUNDS",
     "DEFAULT_NO_GAIN_PCT",
     "DEFAULT_NO_GAIN_ROUNDS",
@@ -61,6 +60,10 @@ DEFAULT_MAX_ROUNDS: int | None = None
 # ＝分层保留，数值不动）：本层是模型级/E2E 轮级判据（ft tuner_workflow_eval.py
 # 直系继承 3 轮/2%）；op 级判据在 stop_condition_eval.py（2 轮/5%，与本模块
 # DEFAULT_NOISE_BAND_PCT 同值）——两脚本在 skill 线本就两口径。
+# 目标达成门（11-25 D5）：**编排器已无此声明面**（--goal 删除、快通道删除）。
+# 判卷函数保留可选 goal 能力——skill 线 ``tuner-workflow-controller`` 的 legacy
+# 壳子仍以 ``cli_params.goal_throughput_pct`` 调本模块（role 侧不改），缺省 5%
+# 只服务那条读法；编排器自身从不传该键。
 DEFAULT_GOAL_PCT = 5.0
 DEFAULT_NO_GAIN_PCT = 2.0
 DEFAULT_NO_GAIN_ROUNDS = 3  # 连续 3 轮无正收益即停止
@@ -212,7 +215,7 @@ def collect(
     （供 :func:`evaluate` 判定缺陷②），并对每轮做 schema 校验（缺陷③）。
 
     入：``root`` 产物根目录 ``tuner-<模型>-<时间戳>/``；``cli_params`` CLI 显式
-    参数（``max_rounds`` / ``goal_throughput_pct`` / ``no_gain_pct`` /
+    参数（``max_rounds`` / ``no_gain_pct`` /
     ``no_gain_rounds`` / ``keep_threshold_mode`` / ``needs_review_policy``，
     ``None`` 表示未提供，继续向下层解析）。
     出：:class:`EvalInputs`——含 baseline、已排序的轮列表、损坏轮号、最大轮号、
@@ -790,10 +793,10 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             "msagent tuner retest 两侧同窗重测——回退与继续都建立在不可信的读数上",
         )
 
-    # ① 目标达成：按**生效态累计**收益判（多轮 keep 累积 vs baseline），
-    # 不要求单轮达标——单轮通常只贡献部分收益。严格大于，等于不算达成。
-    # 文本轮号取收益的真实来源（刀④）：有生效轮报生效轮；零 keep 轮退化到最新轮时
-    # 报最新轮——旧文本此时误报 baseline，收益从来不是 baseline 自己的。
+    # ① 目标达成：按**生效态累计**收益判（多轮 keep 累积 vs baseline）。
+    # 11-25 D5：**编排器已无此声明面**（--goal 删除、objective 快通道删除），
+    # 本门只有在调用方显式给 ``goal_throughput_pct`` 时才可能有输入——skill 线
+    # legacy 壳子走这条读法；编排器自身从不传该键，故编排器 run 里本门恒静默。
     if cumulative_gain is not None and cumulative_gain > params.goal_pct:
         gain_round = effective_round or latest.round_no
         return finish(
@@ -882,45 +885,25 @@ def evaluate_from_root(
 # ------------------------------------------------------- objective 快速通道（v7 S2e）
 
 
-def declared_goal_pct(baseline: dict | None) -> float | None:
-    """入：``baseline.json`` 的解析结果（可为 ``None``）。出：run 自己声明的
-    目标收益（%）；未声明 → ``None``。
-
-    只认 ``user_goal`` 段的 ``goal_throughput_pct`` / ``throughput_pct`` 两键
-    （与 :func:`_resolve_loop_params` 同键序）。CLI 层是人工补跑判定的入口，
-    不构成 run 的声明。类型不符（布尔、非数值字符串）按未声明处理——快速
-    通道 fail-closed，坏配置的处置归判卷面的 schema 校验，不在此重复报错。
-    """
-    user_goal = (baseline or {}).get("user_goal") or {}
-    if not isinstance(user_goal, dict):
-        return None
-    value = user_goal.get("goal_throughput_pct")
-    if value is None:
-        value = user_goal.get("throughput_pct")
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def declared_latency_slo(baseline: dict | None) -> dict[str, float]:
     """入：``baseline.json`` 的解析结果（可为 ``None``）。出：延迟 SLO 上限表
     ``{轴名: 毫秒}``；未声明＝空字典。
 
     轴名用 brief 与判卷同一套词（``ttft``/``tpot``——见
-    ``phases.domain_machine.LATENCY_AXES``），键名用 ``user_goal`` 段的
-    ``<轴>_limit_ms``。类型不符/非正数按未声明处理（与
-    :func:`declared_goal_pct` 同款 fail-closed；落盘期已有 schema 拦截，
-    此处是读侧兜底，不重复报错）。
+    ``phases.domain_machine.LATENCY_AXES``），键名用 ``<轴>_limit_ms``。
+    段名两读（11-25 D3 改名）：新段 ``latency_slo`` 优先，存量 run 的
+    ``user_goal`` 段作为回退——两个段同键时新段说了算。类型不符/非正数按
+    未声明处理（fail-closed；落盘期已有 schema 拦截，此处是读侧兜底）。
     """
-    user_goal = (baseline or {}).get("user_goal") or {}
-    if not isinstance(user_goal, dict):
+    baseline = baseline or {}
+    segment: Any = baseline.get("latency_slo")
+    if not isinstance(segment, dict):
+        segment = baseline.get("user_goal")
+    if not isinstance(segment, dict):
         return {}
     slo: dict[str, float] = {}
     for axis in ("ttft", "tpot"):
-        value = user_goal.get(f"{axis}_limit_ms")
+        value = segment.get(f"{axis}_limit_ms")
         if value is None or isinstance(value, bool):
             continue
         try:
@@ -931,36 +914,3 @@ def declared_latency_slo(baseline: dict | None) -> dict[str, float]:
             slo[axis] = limit
     return slo
 
-
-def objective_attained(root: Path) -> Verdict | None:
-    """objective 快速通道（v7 S2e）：tick 级纯函数判 user_goal 达标。
-
-    入：``root`` run 目录。出：达标时返回判卷同源的 :class:`Verdict`；
-    未声明／未达标／现场失证／最新轮待决 → ``None``。
-
-    纪律：
-
-    * **未声明＝零行为差异**——``user_goal`` 无目标键时只读一次
-      ``baseline.json`` 即返回，不做轮扫描（现网 run 均未声明，此面 dormant，
-      开发计划 S2e 行的门控条款即此）。
-    * **判据单源**——达标判定走 DECIDE 判卷同一条 :func:`evaluate`，全部
-      fail-closed 前置（最新轮损坏／口径不可比／带内／旧码产出轮）原样生效；
-      ``rollback_then_stop_goal_reached`` 不算达标——生效态达标但本轮待回退
-      时，回退语义归轮边界路由，快速通道不抢。
-    * **待决轮不算数**——``round_directive`` 非 ``None``（最新轮 ``action``
-      仍为 null、处置未落账）时不达标：终局落账前等 keep／rollback 处置完成
-      是 DECIDE 面 DE-4 已钉的不变式（「账面 keep 而树还挂着未提交改动的
-      形态不放进终局」），快速通道同守。副作用是老拓扑内本门的活窗被
-      DECIDE 每轮判卷挤压（达标轮在 DECIDE 就地收口）——真机兑现面在
-      S4 轴后的 reloop 边界；本阶段交付机制、词表（``target_reached``）与
-      测试面。
-    """
-    baseline, _ = _load_json(root / "baseline" / "baseline.json")
-    if declared_goal_pct(baseline) is None:
-        return None
-    verdict = evaluate_from_root(root)
-    if verdict.action != "stop_goal_reached":
-        return None
-    if verdict.round_directive is not None:
-        return None
-    return verdict

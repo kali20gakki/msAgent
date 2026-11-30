@@ -170,23 +170,36 @@ def test_baseline_goal_declaration_rejects_values_that_would_read_as_undeclared(
     ok = {
         "throughput_median": 1.0,
         "bench_lock": {},
-        "user_goal": {"goal_throughput_pct": 8.0, "ttft_limit_ms": 2500.0},
+        "latency_slo": {"ttft_limit_ms": 2500.0},
     }
     assert schema.validate_baseline(ok, path="baseline/baseline.json") == []
     # 未声明＝空段/缺段都合法
     for undeclared in ({}, None):
-        payload = {**ok, "user_goal": undeclared}
+        payload = {**ok, "latency_slo": undeclared}
         if undeclared is None:
-            payload.pop("user_goal")
+            payload.pop("latency_slo")
         assert schema.validate_baseline(payload, path="p") == []
+    # 存量 run 的旧段名仍按同规则校验（段名双读，11-25 D3）
+    legacy = {
+        "throughput_median": 1.0,
+        "bench_lock": {},
+        "user_goal": {"goal_throughput_pct": 8.0, "ttft_limit_ms": 2500.0},
+    }
+    assert schema.validate_baseline(legacy, path="p") == []
 
     for bad in ("8.0", True, 0, -1):
-        for key in ("goal_throughput_pct", "ttft_limit_ms", "tpot_limit_ms"):
-            errors = schema.validate_baseline(
-                {**ok, "user_goal": {key: bad}}, path="p"
-            )
-            assert errors, f"{key}={bad!r} 应被拒"
-            assert any(key in error.field for error in errors)
+        for segment in ("latency_slo", "user_goal"):
+            for key in ("ttft_limit_ms", "tpot_limit_ms"):
+                errors = schema.validate_baseline(
+                    {
+                        "throughput_median": 1.0,
+                        "bench_lock": {},
+                        segment: {key: bad},
+                    },
+                    path="p",
+                )
+                assert errors, f"{segment}.{key}={bad!r} 应被拒"
+                assert any(key in error.field for error in errors)
 
 
 def test_shared_facts_read_through_single_sources():

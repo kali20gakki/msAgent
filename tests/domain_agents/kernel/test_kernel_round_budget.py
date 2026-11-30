@@ -367,7 +367,7 @@ def test_initial_publication_failure_preserves_timer_on_lifecycle_resume(tmp_pat
 def test_workflow_verifies_live_and_final_usage_and_rebuilds_cache(kernel):
     from tuner.domains.registry import builtin_registry
     from tuner.round_budget import ensure_plan, grant, refresh_usage, verify_usage as verify_result, summary, finalize_usage
-    ensure_plan(kernel.run_root, {"total_rounds": 3}, builtin_registry())
+    ensure_plan(kernel.run_root, {"total_rounds": 6}, builtin_registry())
     # Bind the real Kernel invocation to the workflow's frozen allocation before launch.
     kernel.brief["process"]["round_budget"] = grant(kernel.run_root, "kernel")
     from tuner.budget import control
@@ -381,7 +381,7 @@ def test_workflow_verifies_live_and_final_usage_and_rebuilds_cache(kernel):
     refresh_usage(kernel.run_root, kernel.brief)
     assert summary(kernel.run_root)["domains"]["kernel"]["quota_status"] == "running"
     (kernel.run_root / "state/budget-usage.json").unlink()
-    ensure_plan(kernel.run_root, {"total_rounds": 3}, builtin_registry())
+    ensure_plan(kernel.run_root, {"total_rounds": 6}, builtin_registry())
     assert summary(kernel.run_root)["completed_rounds"] == 1
     result = result_object(kernel, status="failed", detail="interrupted", proposals=[],
                            turns_used=1, runtime="test", budget_exhausted=False)
