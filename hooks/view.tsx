@@ -680,15 +680,22 @@ function activityRowsOf(
 function troubleRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildren[] {
   const { Box, Text } = kit
   const skin = frame.skin
-  // Clipped to the pane's own width at draw time: a trouble line that wrapped
-  // would take rows the pane never counted for it.
-  const lines = [...state.errors.map(message => `! ${message}`), ...state.warnings.map(message => `· ${message}`)]
-    .map(line => clip(line, frame.columns))
+  const lines: { text: string; isError: boolean }[] = []
+  for (const message of state.errors) {
+    for (const part of wrappedStepLines(`! ${message}`, frame.columns, { color: skin.bad })) {
+      lines.push({ text: part.text, isError: true })
+    }
+  }
+  for (const message of state.warnings) {
+    for (const part of wrappedStepLines(`· ${message}`, frame.columns, { color: skin.warn })) {
+      lines.push({ text: part.text, isError: false })
+    }
+  }
 
-  return lines.slice(-3).map((line, index) => (
+  return lines.slice(-6).map((line, index) => (
     <Box key={`trouble-${index}`} {...fill(skin)}>
-      <Text {...paint(skin, line.startsWith('!') ? skin.bad : skin.warn)} wrap="truncate-end">
-        {line}
+      <Text {...paint(skin, line.isError ? skin.bad : skin.warn)} wrap="truncate-end">
+        {line.text}
       </Text>
     </Box>
   ))
@@ -1035,6 +1042,24 @@ function runningLineOf(state: PaneState, task: PaneState['running'][number], now
  * not by not having run. A failed step keeps its detail open too: which round
  * failed, and how, is what the ⚠ is for.
  */
+function wrappedStepLines(
+  text: string,
+  width: number,
+  style: Omit<StepLine, 'text'>,
+  indent = '  ',
+): StepLine[] {
+  const safeWidth = Math.max(8, width)
+  const wrapWidth = indent === '' ? safeWidth : Math.max(4, safeWidth - widthOf(indent))
+  const wrapped = wrapPieces([{ text: text.replace(/\s+/g, ' ').trim() }], wrapWidth)
+  return wrapped
+    .map((pieces, index) => {
+      const joined = pieces.map(p => p.text).join('')
+      const lineText = index === 0 ? joined : `${indent}${joined}`
+      return { text: clip(lineText, safeWidth), ...style }
+    })
+    .filter(line => line.text !== '')
+}
+
 function checklistBodyOf(
   state: PaneState,
   step: StepView,
@@ -1072,12 +1097,22 @@ function checklistBodyOf(
       tail = ` · ${item.result}`
     }
 
-    lines.push({
-      text: clip(`${mark} ${item.title}${tail}`, room),
-      dim: isPending || isSkipped,
-      bold: isRunning,
-      color: isFailed || isInterrupted ? skin.bad : undefined,
-    })
+    if (isFailed || isInterrupted) {
+      lines.push(
+        ...wrappedStepLines(`${mark} ${item.title}${tail}`, room, {
+          dim: false,
+          bold: false,
+          color: skin.bad,
+        }),
+      )
+    } else {
+      lines.push({
+        text: clip(`${mark} ${item.title}${tail}`, room),
+        dim: isPending || isSkipped,
+        bold: isRunning,
+        color: undefined,
+      })
+    }
 
     if (!isRunning && !isFailed && !isInterrupted) {
       continue
@@ -1188,7 +1223,7 @@ function accountBodyOf(account: KernelAccount | OptixAccount, room: number, skin
   }
 
   if (account.error !== '') {
-    lines.push({ text: clip(`⚠ ${account.error}`, room), color: skin.bad })
+    lines.push(...wrappedStepLines(`⚠ ${account.error}`, room, { color: skin.bad }))
   }
 
   return lines
@@ -1288,11 +1323,17 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
 
         for (const output of done.outputs.slice(-STEP_OPEN_OUTPUTS)) {
           if (output.text !== '') {
-            body.push({
-              text: clip(`⎿ ${output.text}`, bodyRoomWidth),
-              dim: true,
-              color: /失败/.test(output.text) ? skin.bad : undefined,
-            })
+            if (/失败/.test(output.text)) {
+              body.push(
+                ...wrappedStepLines(`⎿ ${output.text}`, bodyRoomWidth, { dim: true, color: skin.bad }, ''),
+              )
+            } else {
+              body.push({
+                text: clip(`⎿ ${output.text}`, bodyRoomWidth),
+                dim: true,
+                color: undefined,
+              })
+            }
           }
         }
 

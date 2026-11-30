@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import ipaddress
 import json
+import posixpath
 import re
 import shlex
 from pathlib import PurePosixPath
@@ -172,6 +173,8 @@ def _model_instance(service, node, target, served):
 
 def _proxy_instance(service, node, target, peers, endpoint):
     script, tokens = _router_args(service)
+    if not PurePosixPath(script).is_absolute() and service.get('cwd'):
+        script = posixpath.normpath(f"{service['cwd']}/{script}")
     if not PurePosixPath(script).is_absolute() or not script.endswith('.py'):
         raise TranslateError(f"{service['id']}: 需要 AISBench 兼容的绝对 Python proxy 程序路径")
     args = _parse_extra_args(tokens, reject_duplicates=True)

@@ -164,6 +164,18 @@ def test_accepts_single_local_node_without_container_field(pd_recipe):
     assert bindings['nodes'][node['id']]['container']['self'] is True
 
 
+def test_resolves_relative_router_script_against_cwd(pd_recipe):
+    resolved, site = pd_recipe
+    router = resolved['deployment']['services'][2]
+    router['cwd'] = '/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1'
+    router['argv'][1] = 'load_balance_proxy_server_example.py'
+    _, _, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    proxy_node = next(n for n in bindings['nodes'].values() if 'proxy_program' in n.get('paths', {}))
+    assert proxy_node['paths']['proxy_program'] == (
+        '/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py'
+    )
+
+
 def test_baseline_dispatches_pd_and_gpqa_uses_registered_endpoint(tmp_path, pd_recipe, monkeypatch):
     resolved, site = pd_recipe
     resolved.update(aisbench_args={'port': 8200, 'host': 'compute-prefill', 'model_name': 'model'},
