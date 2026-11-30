@@ -40,7 +40,7 @@ def freeze(root, brief_path, result_path):
     proposal = document(workspace, proposal_ref)
     if result.get("status") not in {"completed", "partial"}:
         raise ValueError("Verification target requires an accepted positive result")
-    if proposal["kind"] == "config_snapshot" and proposal["change"]["files"]:
+    if proposal["kind"] == "config_snapshot" and proposal["change"]["files"] and brief.get("domain") != "quant":
         evidence = bound_path(workspace, str(bound_path(root, brief["process"]["evidence_dir"])))
         receipt = bound_path(evidence, "workflow/runtime-install.json")
         refs[receipt.relative_to(root).as_posix()] = sha(receipt)
@@ -282,12 +282,23 @@ def load(root, workspace, target, lease_seconds):
     proposal = document(agent_workspace, target["proposal"])
     grant = copy.deepcopy(brief["resource_grant"])
     grant["lease_window_s"] = None
+    is_quant = brief.get("domain") == "quant" and proposal["kind"] == "config_snapshot"
+    if is_quant:
+        from domain_agents.common.model_service.inputs import bind_model
+        from tuner import delivery
+
+        model_base = delivery.load_base(root)
+        if model_base is None:
+            quant_path = (proposal.get("change") or {}).get("env", {}).get("QUANT_MODEL_PATH")
+            if isinstance(quant_path, str) and quant_path.strip():
+                model_base = {"model_path": quant_path.strip()}
+        resolved = bind_model(resolved, model_base)
     plan = from_resolved(resolved, host=grant["nodes"][0]["host"], workspace=str(workspace / "nodes"),
                          lease_seconds=lease_seconds)
     payloads = {}
     if proposal["kind"] == "config_snapshot":
         _snapshot_plan(plan, brief, proposal["change"])
-        if proposal["change"]["files"]:
+        if proposal["change"]["files"] and not is_quant:
             if (proposal["change"]["serving_flags"] != brief["baseline_reference"]["effective_config"]["serving_flags"]
                     or proposal["change"]["env"] != brief["baseline_reference"]["effective_config"]["env"]):
                 raise ValueError("Installed file delivery cannot change its frozen launch environment")

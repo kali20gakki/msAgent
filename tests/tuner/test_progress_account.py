@@ -831,3 +831,41 @@ def test_output_text_for_failed_and_blocked_results() -> None:
     )
     assert output_text("bench.perf", _FakeResult(status="failed")) == "perf 失败"
     assert output_text("bench.perf", _FakeResult(status="blocked")) == ""
+
+
+def test_quant_summary_includes_post_run_performance(tmp_path: Path):
+    import hashlib
+
+    from tuner.state.progress import _summarize_quant
+
+    ws = tmp_path / "domains" / "quant" / "c0-r1"
+    ws.mkdir(parents=True)
+    (ws / "result.json").write_text(json.dumps({"status": "completed", "proposals": []}), encoding="utf-8")
+    (ws / "state.json").write_text(
+        json.dumps({"metrics": {"baseline": 23.74, "best": 26.77}}), encoding="utf-8"
+    )
+    inv_id = "domain:quant:c0-r1"
+    (ws / "spawn.json").write_text(json.dumps({"invocation_id": inv_id}), encoding="utf-8")
+    post_dir = tmp_path / "post-run-verification" / hashlib.sha256(inv_id.encode()).hexdigest()[:24]
+    post_dir.mkdir(parents=True)
+    (post_dir / "performance.json").write_text(
+        json.dumps(
+            {
+                "slot": "quant",
+                "status": "succeeded",
+                "throughput_median": 512.34,
+                "latency": {"ttft_median_ms": 820.5, "tpot_median_ms": 26.4},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary, metrics = _summarize_quant(tmp_path, 1)
+    assert metrics["quant_baseline_accuracy_pct"] == 23.74
+    assert metrics["quant_best_accuracy_pct"] == 26.77
+    assert metrics["throughput_median"] == 512.34
+    assert metrics["ttft_median_ms"] == 820.5
+    assert metrics["tpot_median_ms"] == 26.4
+    assert "吞吐 512.34 tok/s" in summary
+    assert "TTFT 820.5 ms" in summary
+    assert "TPOT 26.4 ms" in summary

@@ -2029,6 +2029,11 @@ function quantReadingOf(
     bits.push(`优化后精度 ${oneDecimal(best)}%`)
   }
 
+  const perfDigest = metricDigest(metrics)
+  if (perfDigest !== '') {
+    bits.push(perfDigest)
+  }
+
   return bits.join(' · ')
 }
 
