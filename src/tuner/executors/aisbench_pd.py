@@ -202,6 +202,13 @@ def prepare(resolved, site, task_id):
     plan, models, router = validate_recipe(resolved)
     targets = {n['id']: n for n in plan['nodes']}
     self_nodes = [n['id'] for n in targets.values() if (n.get('container') or {}).get('id') == site['container_id']]
+    if not self_nodes:
+        local_nodes = [
+            n['id'] for n in targets.values()
+            if n.get('transport') == 'local' and not n.get('container')
+        ]
+        if len(local_nodes) == 1:
+            self_nodes = local_nodes
     if len(self_nodes) != 1:
         raise TranslateError('Tuner 必须运行在冻结 PD 配方的一个目标容器内')
     control = self_nodes[0]

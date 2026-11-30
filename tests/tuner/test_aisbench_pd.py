@@ -142,6 +142,28 @@ def test_rejects_shell_wrapper_for_router(pd_recipe):
         aisbench_pd.prepare(resolved, site, 'bd')
 
 
+def test_accepts_single_local_node_without_container_field(pd_recipe):
+    resolved, site = pd_recipe
+    nodes = resolved['deployment']['nodes']
+    node = dict(nodes[0])
+    node['transport'] = 'local'
+    node.pop('ssh', None)
+    node.pop('container', None)
+    node['cards'] = list(nodes[0]['cards']) + list(nodes[1]['cards'])
+    node['runtime_device_ids'] = list(node['cards'])
+    node['ports'] = list(nodes[0]['ports']) + list(nodes[1]['ports'])
+    resolved['deployment']['nodes'] = [node]
+    resolved['deployment']['services'][0]['cards'] = list(nodes[0]['cards'])
+    resolved['deployment']['services'][1]['cards'] = list(nodes[1]['cards'])
+    for svc in resolved['deployment']['services']:
+        svc['node'] = node['id']
+    router_argv = resolved['deployment']['services'][2]['argv']
+    router_argv[router_argv.index('--decoder-hosts') + 1] = site['ip']
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    assert order['task']['control_node'] == node['id']
+    assert bindings['nodes'][node['id']]['container']['self'] is True
+
+
 def test_baseline_dispatches_pd_and_gpqa_uses_registered_endpoint(tmp_path, pd_recipe, monkeypatch):
     resolved, site = pd_recipe
     resolved.update(aisbench_args={'port': 8200, 'host': 'compute-prefill', 'model_name': 'model'},
