@@ -1708,15 +1708,16 @@ function footer(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActio
   const leftWidth = labels.reduce((total, label) => total + widthOf(label) + 4, 0) + Math.max(0, labels.length - 1)
 
   return (
-    <Box justifyContent="space-between" {...fill(skin)}>
-      <Box columnGap={1} {...fill(skin)}>
+    <Box flexDirection="row" justifyContent="space-between" width={frame.columns} {...fill(skin)}>
+      <Box flexDirection="row" {...fill(skin)}>
         {canAct ? (
           <Button key="stop" onPress={actions.stop}>
             <Text {...paint(skin, frame.isStopArmed ? skin.bad : skin.accent)}>{stopLabel}</Text>
           </Button>
         ) : null}
+        {canAct && canFoldAgents ? <Text {...paint(skin)}>{' '}</Text> : null}
         {canFoldAgents ? (
-          <Button key="fold-agents" onPress={hasExpanded ? actions.collapseAgents : actions.expandAgents}>
+          <Button key="fold-agents" hotkey="c" onPress={hasExpanded ? actions.collapseAgents : actions.expandAgents}>
             <Text {...paint(skin, skin.head)}>{foldLabel}</Text>
           </Button>
         ) : null}
