@@ -6,8 +6,8 @@ import json
 import hashlib
 import os
 import runpy
+import subprocess
 import sys
-import uuid
 from pathlib import Path
 
 from domain_agents.optix.pd_resources import (
@@ -45,7 +45,7 @@ def baseline_connector(deployment):
     return connectors[0]
 
 
-def run_guarded(binding, arguments):
+def run_guarded(binding, arguments, *, record_path=None):
     """Install the guard in the OptiX process, before executing its entrypoint.
 
     OptiX's PD adapter calls validate_runtime_placement immediately before
@@ -65,6 +65,10 @@ def run_guarded(binding, arguments):
         used = validate_optix_ports(simulator, binding["grant"])
         if binding["grant"].get("port_policy") == "all":
             check_optix_port_availability(binding["deployment"], used, Path.cwd() / "tuner-port-probe")
+        if record_path is not None:
+            from domain_agents.optix.pd_recovery import record_placement
+
+            record_placement(record_path, simulator, used)
         return nodes
 
     pd_adapter.validate_runtime_placement = checked
@@ -86,26 +90,15 @@ def require_native_pd_cleanup(workspace):
     for marker in root.rglob("tuner-pd-inflight.json"):
         if marker.is_symlink() or not marker.resolve().is_relative_to(root):
             raise ValueError("OptiX PD cleanup marker escapes workspace")
-        raise ValueError(f"OptiX PD launch or remote cleanup remains unconfirmed: {marker}")
-
-
-def archive_interrupted_markers(workspace):
-    """Preserve stale markers without claiming that remote cleanup succeeded.
-
-    Caller must first establish that the owning invocation and its marked
-    local descendants have exited. Device availability remains a separate gate.
-    """
-    root = Path(workspace).resolve()
-    markers = sorted(root.rglob("tuner-pd-inflight.json"))
-    for marker in markers:
-        if marker.is_symlink() or not marker.resolve().is_relative_to(root):
-            raise ValueError("OptiX PD cleanup marker escapes workspace")
-    archived = []
-    for marker in markers:
-        target = marker.with_name(f"tuner-pd-interrupted-{uuid.uuid4().hex}.json")
-        marker.rename(target)
-        archived.append(str(target))
-    return archived
+        python = os.environ.get("OPTIX_PYTHON")
+        if not python or not marker.with_name("tuner-pd-resources.json").is_file():
+            raise ValueError(f"OptiX PD launch or remote cleanup remains unconfirmed: {marker}")
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2]) + os.pathsep + env.get("PYTHONPATH", "")
+        result = subprocess.run([python, "-m", "domain_agents.optix.pd_recovery", str(root), str(marker)],
+                                env=env, capture_output=True, text=True, check=False)
+        if result.returncode or marker.exists():
+            raise ValueError(f"OptiX PD cleanup remains unconfirmed: {marker}: {result.stderr[-1000:]}")
 
 
 def main():
@@ -115,7 +108,7 @@ def main():
     if hashlib.sha256(raw).hexdigest() != sys.argv[4]:
         raise ValueError("Tuner grant changed before OptiX launch")
     grant = json.loads(raw)
-    run_guarded(grant, sys.argv[5:])
+    run_guarded(grant, sys.argv[5:], record_path=Path(sys.argv[2]).with_name("tuner-pd-resources.json"))
 
 
 if __name__ == "__main__":

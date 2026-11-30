@@ -168,11 +168,12 @@ def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_
             if marker.is_symlink():
                 raise ValueError("PD launch marker cannot be a symbolic link")
             with marker.open("x", encoding="utf-8") as stream:
-                json.dump({"round": number, "attempt": attempt, "purpose": purpose}, stream)
+                json.dump({"round": number, "attempt": attempt, "purpose": purpose, "controller_pid": os.getpid()}, stream)
             result = subprocess.run(args, **kwargs)
             for archive in (run_dir / "pd_deployments").glob("*/deployment.json"):
                 if not json.loads(archive.read_text(encoding="utf-8")).get("cleanup_confirmed"):
                     raise ValueError(f"OptiX PD cleanup is unconfirmed: {archive}")
+            (run_dir / "tuner-pd-resources.json").unlink(missing_ok=True)
             marker.unlink()
             return result
         return subprocess.run(args, **kwargs)

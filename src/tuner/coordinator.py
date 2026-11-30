@@ -1914,27 +1914,7 @@ class Coordinator:
             return
         round_no = self.machine.round_no
         state = self._read_domain_state(round_no)
-        optix_recovered = False
-        if (resume_human_block and phase == pm.DOMAIN_HYPERPARAM
-                and state.get("slot") == "hyperparam" and state.get("domain_state") == dm.DOMAIN_COLLECT):
-            latest = next(
-                (row for row in reversed(self._domain_task_rows(round_no))
-                 if row["kind"] == "domain.collect"
-                 and row["params"].get("slot") == "hyperparam"
-                 and row["params"].get("spawn_attempt") == state.get("spawn_attempts")), None)
-            if (latest and latest["state"] == "failed"
-                    and (latest["metrics"] or {}).get("human_required") == "post_run_cleanup_pending"):
-                from tuner.executors.domain import recover_interrupted_optix
-                try:
-                    workspace = self._domain_workspace(state, round_no)
-                    if workspace is None:
-                        raise ValueError("OptiX workspace is unavailable")
-                    recovery = recover_interrupted_optix(workspace)
-                except (OSError, ValueError):
-                    return
-                self.store.append_event("optix_interrupted_cleanup", recovery, phase=phase, round_no=round_no)
-                optix_recovered = True
-        if not optix_recovered and str(state.get("round_outcome") or "") not in dm.REARM_ON_UNBLOCK_OUTCOMES:
+        if str(state.get("round_outcome") or "") not in dm.REARM_ON_UNBLOCK_OUTCOMES:
             task_kind = {dm.DOMAIN_SPAWN: "domain.spawn", dm.DOMAIN_COLLECT: "domain.collect"}.get(
                 str(state.get("domain_state") or "")
             )
