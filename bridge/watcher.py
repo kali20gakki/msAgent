@@ -453,7 +453,7 @@ class Watcher:
             state.collected = 0
             state.parsed = 0
             state.loads = 0
-        elif phase == "BASELINE" and (phase, round_no) != (state.bench_phase, state.bench_round):
+        elif phase in {"BASELINE", "FINAL_BASELINE"} and (phase, round_no) != (state.bench_phase, state.bench_round):
             state.bench_phase = phase
             state.bench_round = round_no
             state.perf_done = 0
@@ -472,9 +472,9 @@ class Watcher:
 
         if task_kind in {"baseline.aisbench_perf", "baseline.aisbench_gpqa"}:
             state.aisbench_baseline = True
-        if task_kind in {"bench.perf", "baseline.aisbench_perf"} and state.phase == "BASELINE":
+        if task_kind in {"bench.perf", "baseline.aisbench_perf"} and state.phase in {"BASELINE", "FINAL_BASELINE"}:
             state.perf_done += 1
-        elif task_kind in {"bench.golden", "baseline.aisbench_gpqa"} and state.phase == "BASELINE":
+        elif task_kind in {"bench.golden", "baseline.aisbench_gpqa"} and state.phase in {"BASELINE", "FINAL_BASELINE"}:
             state.golden_done += 1
         elif task_kind == "profile.collect" and state.phase in PROFILE_PHASES:
             state.collected += 1
@@ -504,17 +504,18 @@ class Watcher:
         state = self.state
         state.bench_live = {}
 
-        if state.phase != "BASELINE":
+        if state.phase not in {"BASELINE", "FINAL_BASELINE"}:
             self._bench_live_held = {}
             return
 
+        scope_dir = "final_baseline" if state.phase == "FINAL_BASELINE" else "baseline"
         for task_id, kind in state.running.items():
             family = BENCH_E2E_FAMILIES.get(kind)
 
             if family is None:
                 continue
 
-            live = _bench_progress(self.run_dir / "baseline" / "e2e" / family / "raw")
+            live = _bench_progress(self.run_dir / scope_dir / "e2e" / family / "raw")
 
             if live is not None:
                 state.bench_live[task_id] = live
@@ -534,7 +535,7 @@ class Watcher:
     def _emit_state(self, *, force: bool = False) -> None:
         self._refresh_bench_live()
         state = self.state
-        if state.phase == "BASELINE" and not state.aisbench_baseline:
+        if state.phase in {"BASELINE", "FINAL_BASELINE"} and not state.aisbench_baseline:
             intent = self._read_json_object(self.run_dir / "state" / "intent.json") or {}
             state.aisbench_baseline = intent.get("baseline_protocol") == "aisbench-subagent/v1"
         signature = (
@@ -654,6 +655,7 @@ class Watcher:
         "DOMAIN_QUANT": ("quant", "DQ"),
         "DOMAIN_KERNEL": ("kernel", "E′"),
         "DOMAIN_HYPERPARAM": ("hyperparam", "DH"),
+        "FINAL_BASELINE": ("final_baseline", "FB"),
         "CLOSE": ("close", "Z/Y"),
     }
 
@@ -668,6 +670,7 @@ class Watcher:
         "DOMAIN_QUANT": "量化 agent 调起：底座量化、逐轮适配与精度评测",
         "DOMAIN_KERNEL": "拉起 kernel agent（含 profile-agent 子代理）：归因 → 提案 → 逐支实测与判定",
         "DOMAIN_HYPERPARAM": "超参调优 agent 调起、实测与判定",
+        "FINAL_BASELINE": "启动优化后服务，采集最终性能与精度基线",
         "CLOSE": "生成终报，回收服务与租约",
     }
 

@@ -263,7 +263,7 @@ export type QuantAccount = OptixAccount & {
  * run says `… HYPERPARAM ✓ CLOSE ✓` instead of trailing off at the last domain
  * it happened to leave.
  */
-export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'QUANT', 'KERNEL', 'HYPERPARAM', 'CLOSE'] as const
+export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'QUANT', 'KERNEL', 'HYPERPARAM', 'FINAL_BASELINE', 'CLOSE'] as const
 
 /**
  * Where a phase sits on the spine, or null when it does not move: BLOCKED is

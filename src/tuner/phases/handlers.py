@@ -350,11 +350,10 @@ def _preflight(context: PlanContext) -> list[Task]:
     return []
 
 
-def _baseline(context: PlanContext) -> list[Task]:
-    """BASELINE：起服务 → 环境快照 → AISBench 性能和 GPQA → 基线摘要。
-
-    基线完成后由角色接管资源，profiling 采集和解析由角色自行组织。
-    """
+def _run_baseline_eval(
+    context: PlanContext, *, scope: str, snapshot_phase: str
+) -> list[Task]:
+    """起服务 → 环境快照 → AISBench 性能和 GPQA → 基线摘要（BASELINE / FINAL_BASELINE 共用）。"""
     resolved = context.resolved
     # 服务须按**当前是否存活**规划，不能只看任务史：恢复时服务可能已被外部停掉
     # （或被 Reconciler 当孤儿清理），此时 service.start 虽在史中为成功，服务却
@@ -382,9 +381,9 @@ def _baseline(context: PlanContext) -> list[Task]:
             ]
         return []
 
-    params = {"resolved": resolved, "scope": "baseline"}
+    params = {"resolved": resolved, "scope": scope}
     if not context.done("env.snapshot"):
-        return [context.task("env.snapshot", {"scope": "baseline", "phase": "before"})]
+        return [context.task("env.snapshot", {"scope": scope, "phase": snapshot_phase})]
 
     if not context.done("baseline.aisbench_perf"):
         return [context.task("baseline.aisbench_perf", params, resources=["service"],
@@ -396,6 +395,19 @@ def _baseline(context: PlanContext) -> list[Task]:
         return [context.task("report.baseline_summary", {**params,
                              "latency_slo": _declared_latency_slo(context.params)})]
     return []
+
+
+def _baseline(context: PlanContext) -> list[Task]:
+    """BASELINE：起服务 → 环境快照 → AISBench 性能和 GPQA → 基线摘要。
+
+    基线完成后由角色接管资源，profiling 采集和解析由角色自行组织。
+    """
+    return _run_baseline_eval(context, scope="baseline", snapshot_phase="before")
+
+
+def _final_baseline(context: PlanContext) -> list[Task]:
+    """FINAL_BASELINE：优化后复测（流程与 BASELINE 同构，产出落 final_baseline/）。"""
+    return _run_baseline_eval(context, scope="final_baseline", snapshot_phase="after")
 
 
 def _declared_latency_slo(params: dict[str, Any]) -> dict[str, Any]:
@@ -932,6 +944,7 @@ _HANDLERS = {
     pm.BASELINE: _baseline,
     pm.DOMAIN_QUANT: _domain_phase,
     pm.DOMAIN_KERNEL: _domain_phase,
+    pm.FINAL_BASELINE: _final_baseline,
     pm.CLOSE: _close,
     pm.DOMAIN_HYPERPARAM: _domain_phase,
 }

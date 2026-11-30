@@ -105,6 +105,12 @@ PHASE_CATALOG: dict[str, dict[str, str]] = {
         "title": "DOMAIN_HYPERPARAM",
         "intro": "",
     },
+    "final_baseline": {
+        "phase": "FINAL_BASELINE",
+        "letter": "FB",
+        "title": "FINAL_BASELINE",
+        "intro": "",
+    },
     "close": {
         "phase": "CLOSE",
         "letter": "Z/Y",
@@ -307,12 +313,12 @@ def _summarize_preflight(
 
 
 def _summarize_baseline(
-    run_dir: Path, round_no: int | None
+    run_dir: Path, round_no: int | None, *, scope: str = "baseline"
 ) -> tuple[str, dict[str, Any]]:
     """出口读数：基线吞吐、延迟中位（TTFT/TPOT/ITL）、精度一致率。"""
-    data = _read_json(run_dir / "baseline" / "baseline.json")
+    data = _read_json(run_dir / scope / "baseline.json")
     if data is None:
-        return "基线产物缺席（baseline/baseline.json）", {}
+        return f"基线产物缺席（{scope}/baseline.json）", {}
     metrics: dict[str, Any] = {}
     throughput = _num(data.get("throughput_median"))
     if throughput is not None:
@@ -697,6 +703,9 @@ SUMMARIZERS: dict[str, Any] = {
     "kernel": _summarize_kernel,
     "quant": _summarize_quant,
     "hyperparam": _summarize_hyperparam,
+    "final_baseline": lambda run_dir, round_no: _summarize_baseline(
+        run_dir, round_no, scope="final_baseline"
+    ),
     "close": _summarize_close,
 }
 

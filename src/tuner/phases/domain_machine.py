@@ -511,11 +511,11 @@ def _needs_input_park(inputs: dict[str, Any]) -> "pm.Decision" | None:
                     + "——本次调用配额已履行（round_budget_fulfilled），按链序推进下一域",
                 )
             return pm.Decision(
-                target=pm.CLOSE,
+                target=pm.FINAL_BASELINE,
                 reason=pm.ExitReason.STOP_ROUND_QUOTA,
                 gate_results={"KA-1": False, "round_budget_fulfilled": True},
                 predicate_inputs=inputs,
-                detail=detail_text + "——配额已履行且链内无下一域，按配额收口",
+                detail=detail_text + "——配额已履行且链内无下一域，进入优化后基线对比",
             )
         from tuner.domains.brief import kernel_round_dir
         from tuner.domains.kernel_slot import KERNEL_RESULT_NAME
@@ -637,14 +637,14 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
         )
 
     if inputs.get("budget_caps_active"):
-        return pm.Decision(target=pm.CLOSE, reason=pm.ExitReason.STOP_EXHAUSTED,
+        return pm.Decision(target=pm.FINAL_BASELINE, reason=pm.ExitReason.STOP_EXHAUSTED,
                            predicate_inputs=inputs, gate_results={"allocation_chain_finished": True},
-                           detail="角色链已结束；实际用量见 budget-usage.json；上限不要求跑满")
+                           detail="角色链已结束；实际用量见 budget-usage.json；进入优化后基线对比")
     if inputs.get("round_budget_active"):
         reason = pm.ExitReason.STOP_ROUND_QUOTA if inputs.get("round_budget_fulfilled") else pm.ExitReason.STOP_ROUND_SHORTFALL
-        return pm.Decision(target=pm.CLOSE, reason=reason,
+        return pm.Decision(target=pm.FINAL_BASELINE, reason=reason,
                            predicate_inputs=inputs, gate_results={"allocation_chain_finished": True},
-                           detail="已分配域链结束；配额履行情况见 budget-usage.json，不重发配额")
+                           detail="已分配域链结束；配额履行情况见 budget-usage.json，进入优化后基线对比")
 
     # 三闸（链尾 reloop／非终局 CONTROL 入口兜底——全走同一条续走判据）。
     # 搜索空间门吃 status：交卷自申报终局（failed/exhausted/completed——
@@ -678,11 +678,11 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     # 已收口，到不了这里。
     if next_phase is None and status == "completed":
         return pm.Decision(
-            target=pm.CLOSE,
+            target=pm.FINAL_BASELINE,
             reason=pm.ExitReason.STOP_CHAIN_COMPLETED,
             gate_results=gates,
             predicate_inputs=inputs,
-            detail="域链走尽：链内已无下一域，末域交 completed——正常收口",
+            detail="域链走尽：链内已无下一域，末域交 completed——进入优化后基线对比",
         )
     if status == "failed":
         close_reason: str = pm.ExitReason.CLOSE_WITH_ERROR
@@ -703,8 +703,13 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     declared = str(inputs.get("status_detail") or "").strip()
     if declared:
         detail = f"{declared}——{detail}"
+    close_target = (
+        pm.CLOSE
+        if close_reason in (pm.ExitReason.CLOSE_WITH_ERROR, pm.ExitReason.STOP_BUDGET)
+        else pm.FINAL_BASELINE
+    )
     return pm.Decision(
-        target=pm.CLOSE,
+        target=close_target,
         reason=close_reason,
         gate_results=gates,
         predicate_inputs=inputs,

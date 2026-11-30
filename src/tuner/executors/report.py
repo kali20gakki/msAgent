@@ -63,12 +63,13 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     此刻完整落盘——事后无法复原当时用的是哪组基准参数。
     """
     params: dict[str, Any] = context.task.params
-    baseline_dir = deps.run_dir / "baseline"
+    scope = str(params.get("scope") or "baseline")
+    baseline_dir = deps.run_dir / scope
 
     throughput = _throughput_median(baseline_dir / "e2e" / "perf_summary.json")
     if throughput is None:
         return failed(
-            "缺少基线性能汇总：baseline/e2e/perf_summary.json"
+            f"缺少基线性能汇总：{scope}/e2e/perf_summary.json"
             "——先跑满基线 perf 轮并汇总，再重提本任务",
             ERROR_CONTRACT,
         )
@@ -141,7 +142,7 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     payload.update(baseline_protocol=PROTOCOL, metric_stage=stage,
                    gpqa=gpqa, perf_evidence_refs=perf["evidence_refs"],
                    comparison_threshold_pct=2.0)
-    rel = "baseline/baseline.json"
+    rel = f"{scope}/baseline.json"
     errors = schema.validate_baseline(payload, path=rel)
     if errors:
         return failed(

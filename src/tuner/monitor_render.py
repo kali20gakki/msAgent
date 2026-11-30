@@ -34,6 +34,7 @@ _PHASE_STYLES = {
     "E_PRIME_REPROFILE": "yellow",
     "DOMAIN_QUANT": "magenta",
     "DOMAIN_HYPERPARAM": "magenta",
+    "FINAL_BASELINE": "cyan",
     "CLOSE": "green",
     "BLOCKED": "red",
 }

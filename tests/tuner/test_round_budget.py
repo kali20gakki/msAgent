@@ -110,7 +110,7 @@ def test_exact_mode_ignores_goal_and_never_reloops():
               "min_run_window_s": 600, "round_outcome": "delivered", "result_status": "completed"}
     result = dm.control_decision({**inputs, "next_domain_phase": pm.DOMAIN_HYPERPARAM})
     assert result.target == pm.DOMAIN_HYPERPARAM
-    assert dm.control_decision(inputs).target == pm.CLOSE
+    assert dm.control_decision(inputs).target == pm.FINAL_BASELINE
     assert dm.control_decision(inputs).reason == pm.ExitReason.STOP_ROUND_SHORTFALL
     assert dm.control_decision({**inputs, "round_budget_fulfilled": True}).reason == pm.ExitReason.STOP_ROUND_QUOTA
     assert dm.control_decision({**inputs, "round_budget_active": False}).reason == pm.ExitReason.STOP_CHAIN_COMPLETED

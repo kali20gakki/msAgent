@@ -105,7 +105,8 @@ def _normalize(report, mode, task_id, delivery, service, params):
 
 
 def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec=None,
-             accuracy_load=None, timeout_seconds=None, service_prefix="baseline"):
+             accuracy_load=None, timeout_seconds=None, service_prefix="baseline",
+             perf_path=PERF_PATH):
     if not Path("/.dockerenv").exists():
         raise ValueError("Run AISBench evaluation inside the same Docker container as the model service")
     from domain_agents.common.model_service.inputs import benchmark_inputs
@@ -183,7 +184,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
             if type(max_out) is not int or not 16 <= max_out <= capacity:
                 raise ValueError(f"aisbench.accuracy_max_out_len must be an integer in 16..{capacity}")
         if accuracy_load is None:
-            perf = read(root / PERF_PATH)
+            perf = read(root / perf_path)
             if perf["service_session"] != session:
                 raise ValueError("Original service changed after baseline performance; start a fresh baseline")
             timeout = max(3600, math.ceil(198 * max_out / perf["throughput_median"] * 1.5))
@@ -249,12 +250,28 @@ def _undispatched_constraints_draft(frozen, request, envelope, runtime, delivery
 def execute(context, deps, mode):
     root = deps.run_dir.resolve()
     resolved = context.task.params["resolved"]
-    rel = PERF_PATH if mode == "perf" else ACCURACY_PATH
+    scope = str(context.task.params.get("scope") or "baseline")
+    is_final = scope == "final_baseline"
+    perf_path = f"{scope}/e2e/perf_summary.json" if is_final else PERF_PATH
+    acc_path = f"{scope}/e2e/accuracy/gpqa.json" if is_final else ACCURACY_PATH
+    rel = perf_path if mode == "perf" else acc_path
     try:
         session = _service_session(deps, resolved)
-        request = _request(root, mode, resolved, session)
+        if is_final:
+            request = _request(
+                root,
+                mode,
+                resolved,
+                session,
+                task_id=("fbp" if mode == "perf" else "fba"),
+                delivery=root / scope / "aisbench/delivery",
+                service_prefix="final-baseline",
+                perf_path=perf_path,
+            )
+        else:
+            request = _request(root, mode, resolved, session)
         task_id = request["task"]["id"]
-        folder = root / "baseline/aisbench" / mode
+        folder = root / scope / "aisbench" / mode
         folder.mkdir(parents=True, exist_ok=True)
         top = folder / "top_input.json"
         frozen = read(top)
