@@ -3,7 +3,7 @@ import type { EngineInterface, On, PluginOptions, RenderChildren, Timer } from '
 import { LineReader, chunkText, endedOf, exitOf } from './bridge'
 import { parseResumeArgs, parseTestArgs, parseWatchArgs, runDirName, type ResumeArgs, type TestArgs } from './commands'
 import { modelOfConfig } from './config'
-import { applyRow, foldAgent, initialState, isExpanded, resetRun, summaryOf, toggleCall, toggleExpanded, toggleStep, toggleThink } from './model'
+import { applyRow, collapseAllAgents, expandAllAgents, foldAgent, initialState, isExpanded, resetRun, summaryOf, toggleCall, toggleExpanded, toggleStep, toggleThink } from './model'
 import { absoluteOf, baseNameOf, pluginRootOf } from './paths'
 import { clipPiece, stampOf } from './text'
 import { autoSkin, type Skin } from './palette'
@@ -652,6 +652,22 @@ export function register(on: On, raw: PluginOptions) {
       },
       toggleStep: key => {
         toggleStep(state, key)
+        where.invalidate()
+      },
+      collapseAgents: () => {
+        for (const timer of folds.values()) {
+          timer.cancel()
+        }
+        folds.clear()
+        collapseAllAgents(state)
+        where.invalidate()
+      },
+      expandAgents: () => {
+        for (const timer of folds.values()) {
+          timer.cancel()
+        }
+        folds.clear()
+        expandAllAgents(state)
         where.invalidate()
       },
       noteScroll: (offset, max) => {

@@ -46,6 +46,8 @@ export type PaneActions = {
   toggleCall: (toolUseId: string) => void
   toggleThink: (thinkId: string) => void
   toggleStep: (key: string) => void
+  collapseAgents?: () => void
+  expandAgents?: () => void
   stop: () => void
   /** What the drawing seated its window at, and the body's last offset: the scroll that moves it reads these. */
   noteScroll?: (offset: number, max: number) => void
@@ -1696,10 +1698,13 @@ function footer(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActio
   const isOver = state.endedReason !== '' || (!state.isLive && state.errors.length > 0)
   const stopLabel = frame.isStopArmed ? 'press again to stop' : 'stop'
   const canAct = !isOver && state.runDir !== ''
-  // What the one button takes, measured: `press again to stop` doubles it, and
+  const hasExpanded = state.expanded.size > 0
+  const canFoldAgents = state.agents.size > 0 && (hasExpanded ? actions.collapseAgents !== undefined : actions.expandAgents !== undefined)
+  const foldLabel = hasExpanded ? 'collapse agents' : 'expand agents'
+  // What the buttons take, measured: `press again to stop` doubles it, and
   // the run directory on the right keeps what is left rather than pushing the
-  // row onto a second line. The button carries its own `[ ]` chrome.
-  const labels = canAct ? [stopLabel] : []
+  // row onto a second line. Each button carries its own `[ ]` chrome.
+  const labels = [...(canAct ? [stopLabel] : []), ...(canFoldAgents ? [foldLabel] : [])]
   const leftWidth = labels.reduce((total, label) => total + widthOf(label) + 4, 0) + Math.max(0, labels.length - 1)
 
   return (
@@ -1708,6 +1713,11 @@ function footer(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActio
         {canAct ? (
           <Button key="stop" onPress={actions.stop}>
             <Text {...paint(skin, frame.isStopArmed ? skin.bad : skin.accent)}>{stopLabel}</Text>
+          </Button>
+        ) : null}
+        {canFoldAgents ? (
+          <Button key="fold-agents" onPress={hasExpanded ? actions.collapseAgents : actions.expandAgents}>
+            <Text {...paint(skin, skin.head)}>{foldLabel}</Text>
           </Button>
         ) : null}
       </Box>
