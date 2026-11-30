@@ -287,7 +287,7 @@ def test_kernel_brief_materializes_and_passes_the_validator(tmp_path: Path):
 def test_kernel_brief_max_turns_defaults_to_250_without_an_override(
     tmp_path: Path,
 ) -> None:
-    """``agent_max_turns`` 缺省 1000；显式 run 级参数仍可覆盖。"""
+    """``agent_max_turns`` 缺省为 None（不限制轮次）；显式 run 级参数仍可覆盖。"""
     run_dir = _seed_run(tmp_path)
     path = kernel_slot.materialize_kernel_brief(
         run_dir=run_dir,
@@ -299,7 +299,7 @@ def test_kernel_brief_max_turns_defaults_to_250_without_an_override(
         code_id="ecf43482",
     )
     brief = json.loads(path.read_text(encoding="utf-8"))
-    assert brief["process"]["budget"]["max_turns"] == 1000
+    assert brief["process"]["budget"]["max_turns"] is None
 
     overridden = kernel_slot.materialize_kernel_brief(
         run_dir=run_dir,

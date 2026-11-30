@@ -300,7 +300,7 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _strings(process["read_only_paths"], "process.read_only_paths")
     _optional_int(process.get("deadline_wall_clock_s"), "process.deadline_wall_clock_s", 1)
     budget = _object(process["budget"], "max_turns", path="process.budget")
-    _int(budget["max_turns"], "process.budget.max_turns", 1)
+    _optional_int(budget.get("max_turns"), "process.budget.max_turns", 1)
     # v1.4 time_budget: run-level clock account; null = no wall-clock budget.
     # remaining_disposable_s may be negative (closing reserve already eating in).
     if process["time_budget"] is not None:

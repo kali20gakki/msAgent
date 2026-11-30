@@ -193,7 +193,7 @@ class DomainBriefSources:
     baseline_metrics: dict[str, float]  # 轴→读数（同窗同机实测）
     noise_band_pct: float
     deadline_wall_clock_s: int | None
-    max_turns: int
+    max_turns: int | None
     code_id: str  # caller 审计面（observe 的码面指纹）
     # ── 可选先验面（缺省零——未点名不进 brief）──
     maximize: str = DEFAULT_MAXIMIZE_AXIS

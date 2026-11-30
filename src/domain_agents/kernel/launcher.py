@@ -264,7 +264,8 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
     turns = result.usage.get("num_turns")
     if type(turns) is not int or turns < 0:
         raise ContractError("runtime did not provide a valid actual turn count")
-    if not context.brief["process"].get("budget_control") and turns > context.brief["process"]["budget"]["max_turns"]:
+    max_turns = context.brief["process"]["budget"]["max_turns"]
+    if not context.brief["process"].get("budget_control") and max_turns is not None and turns > max_turns:
         raise ContractError("runtime exceeded the turn budget")
     review_result = None
     if result.data["status"] in {"completed", "partial"}:

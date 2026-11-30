@@ -1157,7 +1157,7 @@ def _check_process(group: Any, *, path: str, errors: list[FieldError]) -> None:
     else:
         _reject_unknown(budget, _BUDGET_KEYS, where="process.budget", errors=errors)
         _check_int_at(
-            budget, "max_turns", where="process.budget", errors=errors, low=1
+            budget, "max_turns", where="process.budget", errors=errors, low=1, allow_none=True
         )
     prior_state = group.get("prior_state")
     if prior_state is not None and not _is_str(prior_state):
