@@ -126,6 +126,22 @@ def test_rejects_pd_recipes_it_cannot_preserve(pd_recipe, mutation, message):
     assert message in str(error.value)
 
 
+@pytest.mark.parametrize('python_exe', ['/usr/local/python3.12.16/bin/python3', 'python', 'python3.12'])
+def test_accepts_explicit_python_paths_for_router(pd_recipe, python_exe):
+    resolved, site = pd_recipe
+    resolved['deployment']['services'][2]['argv'][0] = python_exe
+    _, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    compiled = compile_bound_deployment(plan, bindings)
+    assert compiled['endpoint'] == 'http://192.0.2.10:8200'
+
+
+def test_rejects_shell_wrapper_for_router(pd_recipe):
+    resolved, site = pd_recipe
+    resolved['deployment']['services'][2]['argv'] = ['bash', '-c', 'python3 /opt/proxy.py']
+    with pytest.raises(ValueError, match='shell 包装脚本'):
+        aisbench_pd.prepare(resolved, site, 'bd')
+
+
 def test_baseline_dispatches_pd_and_gpqa_uses_registered_endpoint(tmp_path, pd_recipe, monkeypatch):
     resolved, site = pd_recipe
     resolved.update(aisbench_args={'port': 8200, 'host': 'compute-prefill', 'model_name': 'model'},

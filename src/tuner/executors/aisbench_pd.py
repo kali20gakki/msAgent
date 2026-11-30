@@ -51,8 +51,11 @@ def validate_recipe(resolved):
         raise TranslateError('当前 AISBench PD 适配要求一组 Prefill、Decode、router，分布在一台或两台机器')
     for model in models:
         _args(model, ['vllm', 'serve'])
-    _args(routers[0], ['python3'])
+    _router_args(routers[0])
     return plan, models, routers[0]
+
+
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
 
 
 def _args(service, prefix):
@@ -60,6 +63,13 @@ def _args(service, prefix):
     if values[:len(prefix)] != prefix or len(values) <= len(prefix):
         raise TranslateError(f"{service['id']}: 请提供显式启动 argv，不能转换 shell 包装脚本")
     return values[len(prefix)], values[len(prefix) + 1:]
+
+
+def _router_args(service):
+    values = service['argv']
+    if len(values) < 2 or not _PYTHON_BIN_RE.fullmatch(PurePosixPath(str(values[0])).name):
+        raise TranslateError(f"{service['id']}: 请提供显式启动 argv，不能转换 shell 包装脚本")
+    return values[1], values[2:]
 
 
 def _remote_site(node):
@@ -161,7 +171,7 @@ def _model_instance(service, node, target, served):
 
 
 def _proxy_instance(service, node, target, peers, endpoint):
-    script, tokens = _args(service, ['python3'])
+    script, tokens = _router_args(service)
     if not PurePosixPath(script).is_absolute() or not script.endswith('.py'):
         raise TranslateError(f"{service['id']}: 需要 AISBench 兼容的绝对 Python proxy 程序路径")
     args = _parse_extra_args(tokens, reject_duplicates=True)
