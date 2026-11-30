@@ -81,3 +81,8 @@ AGENT.md
 /docs/zh/development_guide/skill-reviewer-false-positives.md
 /docs/zh/development_guide/skill-scanner-audit.md
 /docs/zh/development_guide/skill-scanner-false-positives.md
+
+# Harbor eval exports (tests/harbor)
+harbor-output/
+# Local experiment adapters that must never be committed (tests/harbor)
+tests/harbor/claude_code/
