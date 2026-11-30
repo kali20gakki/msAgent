@@ -158,7 +158,7 @@ def materialize_kernel_brief(
         baseline_metrics=dbrief.baseline_axes(baseline_median, perf.get("latency")),
         noise_band_pct=float(noise_band),
         deadline_wall_clock_s=None,
-        max_turns=int(params.get("agent_max_turns") or 250),
+        max_turns=int(params.get("agent_max_turns") or 1000),
         code_id=str(code_id or ""),
         user_goal=user_goal,
         latency_slo=latency_slo,

@@ -685,7 +685,7 @@ def _domain_brief(
             ),
             noise_band_pct=float(noise_band),
             deadline_wall_clock_s=lease_window_s,
-            max_turns=int(context.params.get("agent_max_turns") or 250),
+            max_turns=int(context.params.get("agent_max_turns") or 1000),
             code_id=str(
                 (
                     _json_or_none(run_dir / "state" / "code_id.json") or {}
