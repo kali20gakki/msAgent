@@ -302,6 +302,10 @@
         "dataset_id": {
           "$ref": "#/$defs/id"
         },
+        "num_prompts": {
+          "type": "integer",
+          "minimum": 1
+        },
         "concurrency": {
           "type": "integer",
           "minimum": 1,

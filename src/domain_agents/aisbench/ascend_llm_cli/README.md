@@ -8,7 +8,7 @@
 - 只评测：接受 endpoint + model，或已有 service.json；核验测试工具、依赖及服务健康，运行 AISBench 性能或精度测试并输出结构化结果。不需要部署配置，也不取得停止外部服务的权限。
 - 部署后评测：把 service.json 交给一个独立评测任务，可使用新的 case 和测试环境，不必重新部署。
 - release/cancel：按归属释放本任务资源。停止 runtime 不等于释放服务。
-- 精度评测与性能评测是同级 `mode`：`perf` 跑性能负载，`acc` 只支持 AISBench 原生 `gpqa_gen_0_shot_str`（GPQA-Diamond 全量 198 题）并报告 `accuracy`；不把健康或冒烟测试视为精度评测。
+- 精度评测与性能评测是同级 `mode`：`perf` 跑性能负载，`acc` 支持 AISBench 原生任务目录（GPQA-Diamond `gpqa_gen_0_shot_str`、GSM8K `gsm8k_gen_0_shot_cot_str`）并报告 `accuracy`；不把健康或冒烟测试视为精度评测。
 
 ## 安装
 
@@ -53,7 +53,7 @@ deploy-eval-v2 --version
 {"stage":"eval","destination":"prepared-acc","task_id":"acc-01","endpoint":"http://node.example:8000","model":"served-model","tester":{"host":"node.example","work_root":"/work/tasks","python":"/venv/bin/python","aisbench":"/venv/bin/ais_bench","model_path":"/models/tokenizer","datasets":{"gpqa":{"type":"aisbench_task","task":"gpqa_gen_0_shot_str","path":"/data/datasets/gpqa"}}},"cases":[{"case_id":"gpqa_diamond_acc","mode":"acc","dataset_id":"gpqa","concurrency":8,"max_out_len":512,"timeout_seconds":3600}]}
 ```
 
-`path` 必须是包含 `gpqa_diamond.csv` 的绝对目录；样本数固定为 198，命令固定 `--mode all`，不写 `test_range`、不传子集、不重置缓存、不采集性能指标。结果报告 AISBench 评测器返回的 `accuracy`（百分制）与 `accuracy_validity`。
+`path` 必须是数据集绝对目录：GPQA 含 `gpqa_diamond.csv`，GSM8K 含 `train.jsonl` 与 `test.jsonl`。样本数由预检在测试机现场统计，不在代码或 schema 写死；case 可写 `num_prompts` 走 `--num-prompts` 取前 N 条（不得超过实际条数；mini 模板默认 30，结果标注 subset 且不可与全量对比）；命令固定 `--mode all`，不写 `test_range`、不重置缓存、不采集性能指标。结果报告 AISBench 评测器返回的 `accuracy`（百分制）与 `accuracy_validity`。
 
 ```bash
 deploy-eval-v2 prepare-inputs --request task.json
@@ -78,14 +78,14 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 
 2026-11-13 已完成 Ascend950DT、DeepSeek-V4-Flash、DP4/TP1 的 1P1D 真实技能功能验收，覆盖部署并评测、仅部署保留服务、独立评测后由原归属流程释放服务。各场景使用全新测试 Agent；原生合成负载为 concurrency=1、input_tokens=128、output_tokens=16、formal_requests=4、num_warmups=1、steady_state=false、reset_cache=false。健康、冒烟、原生性能证据、日志归集及自有资源收尾通过；这不是稳态性能、精度或其他平台兼容性结论。现场报告与调试产物保存在仓库外。
 
-本地回归运行219项，1项因平台条件跳过。Linux 专用项在不支持 Unix socket 的系统上跳过；本地模拟与原生产物 fixture 不等于模型或 NPU 测试。CLI 的 acceptance=local-only 标签仍保留，不以单一现场功能验收承诺通用生产就绪。
+本地回归全量通过；Linux 专用项在不支持 Unix socket 的系统上跳过。Linux 专用项在不支持 Unix socket 的系统上跳过；本地模拟与原生产物 fixture 不等于模型或 NPU 测试。CLI 的 acceptance=local-only 标签仍保留，不以单一现场功能验收承诺通用生产就绪。
 
-容器 tester（CLI >=0.1.0a8）：绑定 container.id（完整容器 ID）与 container.image（sha256 镜像摘要；`self` 节点可省略，非 self 节点仍须给出）；python/aisbench/model_path/environment 属于容器，host_python 属于宿主框架。复用已有运行容器，只创建任务独立工具目录，不安装依赖或授予容器管理权限。工具预检和负载在容器执行，证据回收到宿主任务目录。
+容器 tester：existing 场景 tester 与部署节点一样在容器内闭环，绑定 `container.id`（完整容器 ID）与 `container.image`（sha256 镜像摘要；`self` 节点可省略，非 self 节点仍须给出）；`python`/`aisbench`/`model_path`/`environment`/`datasets`/`machine_id` 全部属于容器，`container_work_root` 为容器内操作根。owned 场景 tester 在宿主，不写 `container`。复用已有运行容器，只创建任务独立工具目录，不安装依赖或授予容器管理权限。工具预检和负载在容器执行，证据留在容器内由控制端读取。
 
 ## 宿主绑定与现场预检
 
 节点绑定 `nodes.<slot>` 支持可选 `guard_root`（绝对路径），默认 `/var/lib/deploy-eval-v2/guard`。
-该目录是宿主机全局的资源占用声明与命令日志根，必须由执行用户可写，且不得位于任务目录内；
+该目录是宿主机全局的资源占用声明与命令日志根，必须由执行用户可写，且不得位于节点运行根内；
 无 sudo 的现场应显式绑定到用户可写位置。
 
 `publish-task` 在上传前用 SSH 验证每个部署节点的 guard_root 可创建可写，失败返回
@@ -99,17 +99,19 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 会被跳过并写入 `probes/<digest>.json` 证据。显式列出的设备只有附属节点允许缺失；其他设备缺失
 仍按原行为拒绝，避免设备名写错时静默少挂。显式 `mounts` 仍要求源路径存在，缺失即拒绝。
 
-## 显式容器逻辑卡映射（本地补丁 local.devicemap1）
+## 显式容器逻辑卡映射
 
-`placement.devices` 始终表示宿主物理卡，资源声明、占用检查和收尾不变。
-对已做运行时探针验证的非特权设备隔离容器，可在 `runtime.container`
-增加 `"device_id_map": {"2": 0}`，同时显式映射 `/dev/davinci2` 及所需管理设备。
-此时 `ASCEND_RT_VISIBLE_DEVICES` / `device-ids` 使用逻辑编号 `0`；若未显式提供
-进程选择器，编译器按该映射生成。`ASCEND_VISIBLE_DEVICES` 仍按物理编号校验，
+`placement.devices`、`npu_ids`、资源声明、占用检查与 `npu-smi` 探测始终表示宿主物理卡。
+借用已有容器（`runtime.mode=existing_container`）若把所选物理卡以不同逻辑编号暴露，可在
+该节点 bindings 的 `container` 中声明 `"device_id_map": {"5": 0, "6": 1}`（键为宿主物理
+NPU 号，值为容器内逻辑号）。此时 `ASCEND_RT_VISIBLE_DEVICES` / `device-ids` 使用逻辑编号；
+若未显式提供进程选择器，编译器按该映射生成。`ASCEND_VISIBLE_DEVICES` 仍按物理编号校验，
 不会单独抑制逻辑选择器的生成。不得仅凭 `--device` 参数顺序推断该映射。
 
-映射必须覆盖显式映射的全部物理 NPU，并与每个模型节点的物理资源归属集合一致；
-逻辑编号必须从0连续且唯一。特权容器、源/目标设备路径重映射、遗漏/额外物理卡
-或冲突选择器会被拒绝。不带此字段的既有计划行为不变。完整映射写入审阅摘要、
-冻结输入及编译后的容器配置，随输入及 runtime 摘要校验；旧冻结包不能原地修改。
-这不代表运行时一定可用，也不代表服务部署或性能验收通过。
+映射必须按节点恰好覆盖该节点本次 placement 的物理卡；逻辑编号必须从 0 连续且唯一；
+`src:dst` 设备路径写法与 owned 模式出现该字段都会被拒绝。不带此字段的既有计划行为不变。
+映射随 bindings 冻结并写入编译后的节点配置。`check-ready` 静态校验映射，`self`/本地节点
+还会执行 `npu-smi info -m` 比对 `Chip Logic ID`。`create` 在占用探测后、启动前再核对一次：
+声明不符或未声明却检测到重编号即 `RECOVERY_REQUIRED`，证据写入
+`guard/probes/<digest([command_id,'device-map'])>`；`-m` 不可用且未声明映射时按旧行为
+放行并记 inconclusive。这不代表运行时一定可用，也不代表服务部署或性能验收通过。

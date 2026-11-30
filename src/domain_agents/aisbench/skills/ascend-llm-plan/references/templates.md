@@ -14,9 +14,12 @@
 
 | 文件 | 片段用途 | 嵌入位置 |
 | --- | --- | --- |
-| `eval-acc-gpqa.case.json` | 精度 case | `task.json.cases[]`（stage=eval） |
+| `eval-acc-gpqa.case.json` | 精度 case（GPQA 全量） | `task.json.cases[]`（stage=eval） |
+| `eval-acc-gpqa-mini.case.json` | 精度 mini case（GPQA 前 30 条） | `task.json.cases[]`（stage=eval） |
+| `eval-acc-gsm8k-mini.case.json` | 精度 mini case（GSM8K 前 30 条） | `task.json.cases[]`（stage=eval） |
 | `eval-perf-synthetic.case.json` | 性能 case | `task.json.cases[]`（stage=eval） |
-| `dataset-aisbench-task.json` | 原生数据集绑定 | `task.json.tester.datasets.gpqa` |
+| `dataset-aisbench-task.json` | 原生数据集绑定（GPQA） | `task.json.tester.datasets.gpqa` |
+| `dataset-aisbench-gsm8k.json` | 原生数据集绑定（GSM8K） | `task.json.tester.datasets.gsm8k` |
 | `dataset-synthetic.json` | 合成数据集绑定 | `task.json.tester.datasets.synthetic` |
 | `deploy-runtime-qwen3-8b.json` | owned 容器运行时 | `deployment.runtime` |
 | `deploy-runtime-existing-container.json` | 借用已有容器运行时 | `deployment.runtime` |
@@ -24,33 +27,34 @@
 
 ## 模板不覆盖的内容
 
-模板只覆盖上表“嵌入位置”列的 7 个路径。完整输入还需：
+模板只覆盖上表“嵌入位置”列的 9 个路径。完整输入还需：
 
 | 缺口 | 去哪取 |
 | --- | --- |
-| `stage`、`destination` | 本次任务与授权的工作目录；`destination` 必须是 `<deliverables.local_dir>/<task.id>/` 下的新文件或新目录 |
+| `stage`、`destination` | 本次任务与授权的工作目录；`destination` 必须是交付根 `<deliverables.local_dir>/<task.id>/`（`task_root`）下的新文件或新目录 |
 | `deployment` 顶层：`schema_version`、`task_id`、`intent`、`id`、`topology`、`model`、`endpoint`、`connections`（必填，可为 `{}`），以及 `instances` 数组 | 字段语义见 references/plan-contract.md；结构由 `export-contracts` 导出；`instances[0]` 由启动档模板填充 |
 | `policy`、`execution`（超时、重试、空闲动作） | 按授权与需求确定，不是模板默认值 |
-| `unresolved` | 必填数组：如实列出未决项，冻结前必须为空；不得凭猜测填默认值 |
-| `bindings` 全部（host、work_dir、machine_id、model_paths、mounts、network、ports） | 现场发现并取证，禁止跨机复制；借用容器时改为 `container` 与 `container_work_root`，不写 `mounts` |
-| `tester`（host、python、aisbench、datasets、machine_id） | 现场发现；`machine_id` 是 check-ready 的硬门槛；数据集绑定模板只提供 `datasets` 里的一个条目 |
+| `unresolved` | 必填数组：只放授权与目标类中无法推断的项；现场事实与模板/派生默认值不得进入，冻结前必须为空。采用的缺省值写进审阅摘要 |
+| `bindings` 全部（host、work_dir、machine_id、model_paths、mounts、network、ports） | 现场发现并取证，禁止跨机复制；`machine_id` 用 `deploy-eval-v2 identity` 在目标节点取证；借用容器时改为 `container` 与 `container_work_root`，不写 `mounts` |
+| `tester`（host、python、aisbench、datasets、machine_id） | 现场发现；`machine_id` 用 `deploy-eval-v2 identity` 取证，是 check-ready 的硬门槛；数据集绑定模板只提供 `datasets` 里的一个条目 |
 
 组装完成后：独立部署（`deploy_only`）或独立测试（`eval_only`）先用 `prepare-inputs` 校验，再进入 draft-review；`deploy_and_eval` 不经过 `prepare-inputs`，直接进入 draft-review（schema 与摘要校验等价）。schema 缺项会拒绝，但不要依赖报错来发现缺块。
 
-## 精度 case（GPQA-Diamond）
+## 精度 case
 
-文件：`eval-acc-gpqa.case.json`
+当前支持两个原生任务：GPQA-Diamond（`gpqa_gen_0_shot_str`）与 GSM8K（`gsm8k_gen_0_shot_cot_str`）。case 模板：GPQA 全量 `eval-acc-gpqa.case.json`、GPQA mini `eval-acc-gpqa-mini.case.json`、GSM8K mini `eval-acc-gsm8k-mini.case.json`。
 
 | 字段 | 默认 | 可改 | 依据 |
 | --- | --- | --- | --- |
-| `case_id` | `gpqa_diamond_acc` | 是 | 任务内唯一即可 |
+| `case_id` | `gpqa_diamond_acc` / `gsm8k_acc_mini` | 是 | 任务内唯一即可 |
 | `mode` | `acc` | **否** | 改成 perf 就换了指标 |
-| `dataset_id` | `gpqa` | **否** | 必须与 tester.datasets 中的键一致 |
+| `dataset_id` | `gpqa` / `gsm8k` | **否** | 必须与 tester.datasets 中的键一致，且该条目的 `task` 与数据集匹配 |
+| `num_prompts` | 省略=全量 | 是 | 只取前 N 条（1 到该数据集实际样本数）；CLI 追加 `--num-prompts`。上限不写死在 schema，改为运行时按数据实际条数校验。mini 模板写 30；子集结果不可与全量对比 |
 | `concurrency` | 8 | 是 | 负载形状，按显存与卡数调整（1–1024） |
-| `max_out_len` | 512 | 是 | GPQA 要求一行答案，512 足够（16–32768） |
-| `timeout_seconds` | 3600 | 是 | 198 题整轮余量（1–86400） |
+| `max_out_len` | 2048 | 是 | 按模型实际输出长度设置；GPQA 虽只要求一行答案，GSM8K 需要思维链，都可能先输出推理过程，512 经常截断。评测后必须核对截断率（16–32768） |
+| `timeout_seconds` | 3600 | 是 | 整轮余量，全量与子集都适用（1–86400） |
 
-不可注入的语义由 CLI 固定：零样本 prompt、`temperature=0`、非流式、`request_rate=0`、`retry=1`、`first_option_postprocess('ABCD')`、百分制 accuracy。这些不在 case 中，也不要试图新增字段（`additionalProperties=false` 会拒绝）。
+除 `num_prompts` 外，不可注入的语义由 CLI 按数据集固定：GPQA 为零样本选项题（`first_option_postprocess('ABCD')`，百分制 accuracy），GSM8K 为零样本 CoT（`gsm8k_gen_0_shot_cot_str`，`gsm8k_postprocess` + `gsm8k_dataset_postprocess`，数值精确匹配）。两者都使用 `temperature=0`、非流式、`request_rate=0`、`retry=1`。这些不在 case 中，也不要试图新增其他字段（`additionalProperties=false` 会拒绝）。
 
 ## 性能 case（合成数据）
 
@@ -62,7 +66,7 @@
 | `mode` | `perf` | 可省略 | 省略时按 perf 处理，但建议显式写 |
 | `dataset_id` | `synthetic` | **否** | 必须与 tester.datasets 中的键一致 |
 | `concurrency` | 16 | 是 | 负载形状 |
-| `input_tokens` / `output_tokens` | 1024 / 256 | 是 | 目标长度，不是实测长度 |
+| `input_tokens` / `output_tokens` | 1024 / 256 | 是 | 目标长度，不是实测长度；也不作为通过门槛，实测分布见性能证据 |
 | `steady_state` | `true` | 是 | 稳态才有多窗口汇总 |
 | `num_warmups` | 1 | 是 | 预热轮数（≥0） |
 | `reset_cache` | `false` | 是 | 清缓存是独立授权，不得默认开启 |
@@ -96,7 +100,7 @@
 
 ## 数据集绑定
 
-原生任务（精度唯一可用形式）：
+原生任务（精度唯一可用形式）。GPQA：
 
 ```json
 {
@@ -106,9 +110,19 @@
 }
 ```
 
-- `path` 必须替换为 POSIX 绝对路径，指向包含 `gpqa_diamond.csv` 的目录；该 CSV 须为全量 198 条记录（不含表头，按 CSV 记录计，不按物理行数计）。
-- 不支持 `test_range`、子集或改题；否则 accuracy 不可比。
-- 数据需提前下载到测试机，CLI 不自动拉取。
+GSM8K：
+
+```json
+{
+  "type": "aisbench_task",
+  "task": "gsm8k_gen_0_shot_cot_str",
+  "path": "{{dataset.gsm8k.root}}"
+}
+```
+
+- `path` 必须替换为 POSIX 绝对路径，指向数据集目录。GPQA 目录含 `gpqa_diamond.csv`（按 CSV 记录计，不含表头）；GSM8K 目录必须同时含 `train.jsonl` 与 `test.jsonl`，评测与计数使用 `test.jsonl`，缺 `train.jsonl` 时原生 loader 直接失败。
+- 样本数不写死在代码或 schema：预检在测试机现场统计实际条数，`num_prompts` 超过实际条数会被拒绝。全量评测省略 `num_prompts`；mini 写 `num_prompts`，CLI 追加 `--num-prompts` 取前 N 条，不在配置里写 `test_range`。子集结果只用于快速冒烟/回归，不可与全量 accuracy 对比。
+- 数据需提前下载到测试机，CLI 不自动拉取；两个数据集目录同级存放（如 `/data/datasets/gpqa`、`/data/datasets/gsm8k`）。
 
 合成数据（性能）：
 
@@ -122,7 +136,7 @@
 
 拆成两个文件，避免整段贴错层级：`deploy-runtime-qwen3-8b.json` 整体贴到 `deployment.runtime`；`deploy-instance-qwen3-8b-tp2.json` 整体贴到 `deployment.instances[0]`。
 
-借用已有容器时，`deployment.runtime` 改用 `deploy-runtime-existing-container.json`（只有 `{"mode":"existing_container"}`），`deployment.image` **省略**（不要写 `null`），也不需要 `{{image.digest}}`；容器身份写入 bindings 的 `container`，并补 `container_work_root`。tester 在容器内时同样写 `container` 与 `container_work_root`；容器内可直接补 `host_python`，缺省 `/usr/bin/python3`。启动档仍可描述实例与参数，但 `shm_size`、`privileged`、`devices` 等容器创建参数不会生效（容器已存在），不要据此假定可以调整容器规格，也不要假定工作根目录不存在。
+借用已有容器时，`deployment.runtime` 改用 `deploy-runtime-existing-container.json`（只有 `{"mode":"existing_container"}`），`deployment.image` **省略**（不要写 `null`），也不需要 `{{image.digest}}`；容器身份写入 bindings 的 `container`，并补 `container_work_root`。tester 与节点同规则：existing 的 tester 在容器内闭环，写 `container` 与 `container_work_root`，`python/aisbench/model_path/environment/datasets/machine_id` 均为容器内值；owned 的 tester 在宿主，不写 `container`。启动档仍可描述实例与参数，但 `shm_size`、`privileged`、`devices` 等容器创建参数不会生效（容器已存在），不要据此假定可以调整容器规格，也不要假定工作根目录不存在。
 
 ### 替换清单（提交前必须全部消除）
 
@@ -134,7 +148,8 @@
 | `{{hccl.base_port}}` | HCCL 基端口，如 `64023` | bindings 端口分配：默认 64023，被占用时顺延；top_input 不写该值 |
 | `{{network.ip}}` | 节点 IP | bindings |
 | `{{network.interface}}` | 网卡名 | bindings |
-| `{{dataset.gpqa.root}}` | 数据集目录，如 `/home/baoyifan/dataset/gpqa` | 测试机实际路径 |
+| `{{dataset.gpqa.root}}` | GPQA 数据集目录，如 `/data/datasets/gpqa` | 测试机实际路径 |
+| `{{dataset.gsm8k.root}}` | GSM8K 数据集目录，如 `/data/datasets/gsm8k` | 测试机实际路径 |
 
 替换后 `placement.devices` 必须是 JSON 数字（写 `6`，不要留成 `"6"`）；`/dev/davinci` 后缀处仍然是字符串。
 
@@ -155,7 +170,7 @@
 
 - 0.85 利用率下，精度评测到第 48/198 题时 TP1 worker 报 `Resource_Error_Insufficient_Device_Memory`（err 507899，ACL graph replay 申请 2 MB 失败），随后出现 `No available shared memory broadcast block found in 60 seconds`，engine 假死；取消后进入 RECOVERY_REQUIRED。
 - 卡上另有约 2.8 GB 既有占用，0.85 只余约 4.4 GB，不足 graph replay 与运行时分配。
-- 改为 0.72 + `max-model-len=8192` 后，启动占用约 21.2/29.49 GiB，198 题稳定完成（accuracy 26.2626%）。
+- 改为 0.72 + `max-model-len=8192` 后，启动占用约 21.2/29.49 GiB，该数据集全量（当次 198 题）稳定完成（accuracy 26.26%，当次实测）。
 
 因此共享卡环境优先使用 0.72；若确需提高，先确认卡上无其他占用，并按最小可用增量调整。
 

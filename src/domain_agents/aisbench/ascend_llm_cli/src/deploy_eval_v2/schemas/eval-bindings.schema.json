@@ -93,9 +93,6 @@
         "container": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "id"
-          ],
           "properties": {
             "id": {
               "type": "string",
@@ -106,9 +103,6 @@
               "pattern": "^sha256:[a-f0-9]{64}$"
             }
           }
-        },
-        "host_python": {
-          "$ref": "#/$defs/path"
         },
         "container_work_root": {
           "$ref": "#/$defs/path",
@@ -181,7 +175,8 @@
             },
             "task": {
               "enum": [
-                "gpqa_gen_0_shot_str"
+                "gpqa_gen_0_shot_str",
+                "gsm8k_gen_0_shot_cot_str"
               ]
             },
             "path": {

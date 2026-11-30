@@ -11,12 +11,17 @@ from .json_io import load_json
 from .protocol import ProtocolError
 
 
-def check_accuracy_imports():
-    """Require the native task classes so an AISBench version drift fails early."""
-    from ais_bench.benchmark.datasets import GPQADataset, GPQAEvaluator
-    from ais_bench.benchmark.utils.postprocess.text_postprocessors import first_option_postprocess
-    return dict(dataset=GPQADataset.__name__, evaluator=GPQAEvaluator.__name__,
-                postprocessor=first_option_postprocess.__name__)
+def check_accuracy_imports(task):
+    """Require the native task imports so an AISBench version drift fails early."""
+    import importlib
+    checked = []
+    for module_name, names in aisbench_cli.accuracy_imports(task):
+        module = importlib.import_module(module_name)
+        missing = [name for name in names if not hasattr(module, name)]
+        if missing:
+            raise ProtocolError('INVALID_INPUT: AISBench task import missing: '+', '.join(missing))
+        checked.extend(sorted(names))
+    return dict(task=task, imports=checked)
 
 
 def inspect_environment(tester,case,*,config_path=None):
@@ -36,8 +41,8 @@ def inspect_environment(tester,case,*,config_path=None):
         raise ProtocolError('INVALID_INPUT: AISBench console entry point ownership ambiguous or absent')
     if aisbench_cli.task_mode(case) == aisbench_cli.ACC_MODE:
         data=aisbench_cli.accuracy_dataset_for(tester['datasets'][case['dataset_id']])
-        dataset_evidence=aisbench_cli.check_accuracy_dataset(data)
-        dataset_evidence['imports']=check_accuracy_imports()
+        dataset_evidence=aisbench_cli.check_accuracy_dataset(data, case.get('num_prompts'))
+        dataset_evidence['imports']=check_accuracy_imports(data['task'])
     else:
         data=aisbench_cli.dataset_for({'datasets':tester['datasets']},case,check_files=True)
         if data.get('type')=='aisbench_synthetic':
@@ -64,10 +69,22 @@ def main():
     result=inspect_environment(request['tester'],request['case'],config_path=request['config'])
     if request.get('endpoint'):
         from urllib.request import urlopen
-        with urlopen(request['endpoint'].rstrip('/')+request.get('health_path', '/health'), timeout=10) as response:
-            if response.status != 200:
-                raise ProtocolError('INVALID_INPUT: service unhealthy from tester environment')
-        result['service_health'] = 'VERIFIED_FROM_TESTER'
+        paths=[request['health_path']] if request.get('health_path') else ['/health','/healthcheck']
+        attempts=[]
+        for path in paths:
+            try:
+                with urlopen(request['endpoint'].rstrip('/')+path, timeout=10) as response:
+                    if response.status == 200:
+                        result['service_health'] = 'VERIFIED_FROM_TESTER'
+                        result['service_health_path'] = path
+                        if attempts:
+                            result['service_health_attempts'] = attempts
+                        break
+                    attempts.append(dict(path=path,status=response.status))
+            except OSError as exc:
+                attempts.append(dict(path=path,error=type(exc).__name__))
+        else:
+            raise ProtocolError('INVALID_INPUT: service unhealthy from tester environment')
     atomic_json(Path(args.result),result)
 
 

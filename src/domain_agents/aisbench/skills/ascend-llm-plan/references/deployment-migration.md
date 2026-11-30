@@ -22,6 +22,14 @@
 
 完整KV JSON可放launch.kv_transfer_config，保留所有参考键和值，仅将现场绑定值换为上述占位符；不得只保留connector名称。模型launch以preserve_reference语义编译：不隐式增加性能环境默认值；部署拓扑仍管理设备可见性、HTTP/RPC地址端口、served model和KV一致性。显式参数与绑定冲突会拒绝冻结；不要用删参数解决冲突。布尔true产生--key，false产生--no-key；例如参考--no-disable-hybrid-kv-cache-manager对应disable-hybrid-kv-cache-manager=false。JSON对象/list参数保持结构，最终作为一个JSON argv值传递。
 
+### PD KV 参数集与镜像核验
+
+connector 名和 connector 私有参数是**目标镜像的属性**，不是跨版本常量：不同 vLLM / vllm-ascend 版本可能注册 `MooncakeConnector`、`MooncakeConnectorV1`、`MooncakeHybridConnector` 等不同实现，私有键也不同（例如有的版本用 `kv_connector_extra_config.prefill/decode`，有的版本用平铺的 `kv_rank`/`kv_buffer_device`/`kv_parallel_size`）。实际值以派单随镜像 tag 给出的 connector + 目标节点镜像注册表为准，不得把其他现场或示例里的名字当通用值。
+
+通用骨架固定为 `kv_connector`/`kv_role`/`kv_port`/`engine_id` 四键，`kv_connector_extra_config` 可选。只给 connector 名时，CLI 只合成与具体 connector 无关的 `prefill/decode` dp/tp，不注入任何 connector 私有键。私有键必须来自已确认的参考启动配置或派单明确值，原样进入 `launch.kv_transfer_config`，并随 `compiled.json` 暴露给审阅；不得按示例或经验自造。
+
+冻结前在 PD 两侧节点的镜像内分别做只读核验（两个节点镜像可能不同）：确认 `deployment.kv_transfer.connector` 在该节点已注册且可加载，参考配置中的私有键与该侧 `compiled.json` 逐键一致。任一侧核验不了记 `UNVERIFIED` 并回问派单方，禁止用猜测值冻结。
+
 placement.devices是物理设备ID；同一物理主机只使用一个node身份，各模型实例设备集合不可重叠。实例ports值是端口跨度宽度，bindings同名值是基址，所有跨度必须无冲突；不要将基址误写成跨度。
 
 ### 容器设备与挂载的实际契约
@@ -34,7 +42,7 @@ nodes[slot].mount_profiles 的 ascend-runtime 展开为 /usr/local/Ascend/driver
 
 proxy实例不占设备。launch.proxy_program_key指向nodes[slot].paths中的代理文件键（默认proxy_program）。编译器从connections.routing和各实例绑定生成--host、--port、--prefiller-hosts/ports、--decoder-hosts/ports；这些参数不得再写入proxy.launch.args。workers、重试等其余参考参数需保留在args，参考source/unset保留bootstrap。P_IP/D_IP及P_HTTP_PORT/D_HTTP_PORT由路由引用的实例绑定表示，不支持跨实例{{ports.other.http}}语法。
 
-用户提供的proxy.py若现场不存在，可在授权工作根中的本轮独立assets目录用文件传输发布原文件并核验本地/远端SHA256，将该绝对路径记入paths和只读mounts。这是部署输入准备，不是启动旁路；不要直接运行参考脚本或手工拉起模型。任务根本身保留给publish-task，避免预先填入文件导致发布冲突。镜像/权重/通信目录与用户资产的挂载都须在bindings明确记录；comm/hixl路径不能从历史现场推断。
+用户提供的proxy.py若现场不存在，可在授权工作根中的本轮独立assets目录用文件传输发布原文件并核验本地/远端SHA256，将该绝对路径记入paths和只读mounts。这是部署输入准备，不是启动旁路；不要直接运行参考脚本或手工拉起模型。节点运行根本身保留给publish-task，避免预先填入文件导致发布冲突；交付根只放请求、冻结与证据，不参与发布。镜像/权重/通信目录与用户资产的挂载都须在bindings明确记录；comm/hixl路径不能从历史现场推断。
 
 先按上述规则形成完整plan/bindings，再draft-review、freeze-inputs、check-ready；核对冻结编译产物中的实际argv、env、bootstrap、设备、挂载、端口及参考差异。部署+评测可以使用deploy-plan的evaluation与deploy-bindings的testers；prepare-inputs的stage=deploy专供只部署，拒绝内嵌评测。是否收到deployment.ready后进入eval由用户意图和router交接决定。
 
@@ -43,11 +51,11 @@ proxy实例不占设备。launch.proxy_program_key指向nodes[slot].paths中的�
 
 | 原始命令参数 | 结构化位置（不要重复放launch.args） |
 | --- | --- |
-| --host | bindings.nodes[slot].deployments[deployment.id].network.ip |
+| --host | bindings.nodes[slot].deployments[deployment.id].network.ip（记录为 endpoint；编译时模型与 proxy 一律监听 `0.0.0.0`，使同容器回环 `127.0.0.1` 与节点 IP 均可访问；对外地址、peer 地址与健康探测仍用 network.ip；HCCL/VLLM_HOST_IP 仍用 network.ip） |
 | --port | bindings.nodes[slot].deployments[deployment.id].ports[instance.id].http |
 | --served-model-name | deployment.model.served_name，须保留参考实际名称 |
 | --kv-transfer-config | instance.launch.kv_transfer_config，保留完整JSON |
 
 以上四个键在launch.args中出现即拒绝冻结。data-parallel-rpc-port/data-parallel-address可以省略，由rpc绑定生成；若显式保留则必须与绑定一致。device-ids或ASCEND_RT_VISIBLE_DEVICES/ASCEND_VISIBLE_DEVICES如果参考显式给出，需要与placement.devices一致；否则编译器按placement补设备选择，不改DP/TP/PCP规模。容器基线环境里的 `ASCEND_RT_VISIBLE_DEVICES` 不是本次授权：与 `placement.devices` 不一致时，以派单授权为准，并在本次 launch 环境中覆盖，不得复用基线值。preserve_reference会保留其余环境及参数，不取消上述结构化字段的一致性管理。
 
-完整KV JSON中的kv_port必须匹配本实例ports.kv，kv_role和connector必须匹配connections.kv_transfer；engine_id在launch.engine_id与完整KV JSON之间必须保留一致，且遵循参考。不要将JSON参数同时放在launch.args和专用launch.kv_transfer_config中。所有受管理参数迁移都需在审阅差异中记录原参考值、目标字段和值及编译结果。
+完整KV JSON中的kv_port必须匹配本实例ports.kv，kv_role和connector必须匹配connections.kv_transfer；engine_id在launch.engine_id与完整KV JSON之间必须保留一致，且遵循参考。不要将JSON参数同时放在launch.args和专用launch.kv_transfer_config中。所有受管理参数迁移都需在审阅差异中记录原参考值、目标字段和值及编译结果。编译器只合成与具体 connector 无关的字段，其中 `kv_connector_extra_config` 按实例规模写入 prefill/decode 的 dp/tp，属预期行为；其余 connector 私有键必须来自确认过的参考启动配置或 bootstrap，CLI 不注入、不猜测，确认不了记 `UNVERIFIED`。

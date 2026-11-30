@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import math
 import time
+from pathlib import Path
 
 from domain_agents.common.model_service.plan import fingerprint
-from tuner.executors import aisbench_baseline as ais
+from tuner.executors import aisbench_baseline as ais, aisbench_baseline_result
 from tuner.executors.post_run_target import document
+from tuner.resources.aisbench_release import _cli
 from tuner.state.artifacts import atomic_write_json
 
 TASK_LEDGER_LIMIT = 90000  # Dispatcher backstop; evaluation uses the frozen item deadline.
@@ -34,6 +36,8 @@ def prepare(root, workspace, book, item, resolved, state, deadline):
     folder = workspace / mode
     folder.mkdir(exist_ok=True)
     top = folder / "top_input.json"
+    if (folder / "aisbench-task.json").exists():
+        raise ValueError("This verification used the previous AISBench contract; do not resume it on this version")
     frozen = ais.read(top)
     if frozen is not None:
         receipt = ais.read(folder / "service.json") or {}
@@ -55,6 +59,8 @@ def prepare(root, workspace, book, item, resolved, state, deadline):
                                delivery=workspace, spec=spec, accuracy_load=acc,
                                timeout_seconds=max(1, math.floor(deadline - time.time())),
                                service_prefix="candidate")
+        request["evaluation"]["service"] = {key: state["service"][key]
+                                            for key in ("service_id", "endpoint", "model", "health_path")}
         from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.top_input import validate
 
         checked = validate(request)
@@ -63,19 +69,51 @@ def prepare(root, workspace, book, item, resolved, state, deadline):
         atomic_write_json(folder / "service.json", {"session_id": state["session_id"],
                                                      "request_sha256": fingerprint(request)})
         atomic_write_json(top, request)
-    delivery = workspace / request["task"]["id"]
-    delivery.mkdir(exist_ok=True)
-    report = delivery / "aisbench-report.json"
-    envelope = folder / "aisbench-task.json"
-    atomic_write_json(envelope, {"schema_version": 1, "purpose": f"Candidate post-run {mode}",
-                                 "top_input": str(top), "output": {"report": str(report)}})
-    return request, envelope, report
+    config = _control(root, request, create=True)
+    evaluation = request["evaluation"]
+    case = {**evaluation["params"], "case_id": "gpqa" if mode == "acc" else "perf",
+            "dataset_id": "gpqa" if mode == "acc" else "synthetic"}
+    if mode == "acc":
+        case["mode"] = "acc"  # Omit num_prompts: preserve full GPQA.
+    else:
+        case["reset_cache"] = False
+    prepared = folder / "prepare-inputs.json"
+    _freeze(prepared, {"stage": "eval", "destination": str(config.parent / "prepared"),
+                       "task_id": request["task"]["id"], "service": evaluation["service"],
+                       "cases": [case], "tester": evaluation["tester"]})
+    return request, top, config, prepared
+
+
+def _freeze(path, value):
+    prior = ais.read(path)
+    if prior is None:
+        atomic_write_json(path, value)
+    elif prior != value:
+        raise ValueError(f"Frozen AISBench input changed: {path}")
+
+
+def _control(root, request, *, create=False):
+    task_id = request["task"]["id"]
+    runtime = runtime_path(root, request)
+    delivery = Path(request["deliverables"]["local_dir"]) / task_id
+    config = delivery / "control.json"
+    if config.resolve() != config or not delivery.is_relative_to(root) or delivery.is_relative_to(runtime.parent):
+        raise ValueError("Verification AISBench delivery escaped its task directory")
+    node = request["nodes"]["control"]
+    expected = {"tasks": {task_id: {"host": node["host"], "python": node["python"], "self": True,
+                                    "root": str(runtime), "allowed_root": node["allowed_root"],
+                                    "task_root": str(delivery)}}}
+    if create:
+        _freeze(config, expected)
+    elif ais.read(config) != expected:
+        raise ValueError("Verification AISBench control binding changed")
+    return config
 
 
 def runtime_path(root, request):
     work = request["nodes"]["control"]["allowed_root"]
-    path = (root / work / request["task"]["id"]).resolve()
-    if path.parent != root / "a":
+    path = Path(work) / request["task"]["id"]
+    if path.resolve() != path or path.parent != root / "a":
         raise ValueError("Verification AISBench runtime escaped run directory")
     return path
 
@@ -104,76 +142,64 @@ def cleanup(root, request):
     Control and tester are bound to the orchestrator's filesystem by _request.
     A launch receipt without process identity is ambiguous; keep the handoff held.
     """
-    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.launcher import process_identity
-    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.remote_client import relay
-    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.socket_validation import stop_installed
-
     runtime = runtime_path(root, request)
     control = runtime / ".runtime"
     task_id = request["task"]["id"]
     launch = ais.read(control / "launch-receipt.json")
     identity = ais.read(control / "launch-identity.json")
     process = ais.read(control / "process.json")
-    if launch is None and process is None and identity is None:
+    if (launch is None and process is None and identity is None
+            and not (runtime / "task.jsonl").exists() and not (runtime / "state.json").exists()):
         return
-    if not process or not identity or identity["task_id"] != task_id or identity["task_root"] != str(runtime):
+    if not process or not identity or identity.get("task_id") != task_id or identity.get("node_root") != str(runtime):
         raise ValueError("AISBench launch identity is unknown")
-    try:
-        live = process_identity(process["pid"]) == process
-    except (FileNotFoundError, ProcessLookupError):
-        live = False
-    if live:
-        packet = {"protocol_version": "1.0", "task_id": task_id}
-        status = relay(runtime, {**packet, "kind": "get-status"})
-        if status.get("status") == "ERROR":
-            raise ValueError(f"AISBench cleanup status unavailable: {status.get('error')}")
-        # The existing runtime marks cancellation during an active eval as
-        # unverified. Let its bounded runner finish its own process cleanup;
-        # resume queries the same task without submitting another eval.
-        if status.get("operation_id"):
-            raise ValueError("AISBench operation is still active; wait for its native deadline and resume")
-        if status.get("task_state") != "CANCELLED" and not _recorded_cleanup(runtime, task_id):
-            response = relay(runtime, {**packet, "kind": "cancel", "scope": "task", "wait_ms": 10000,
+    config = _control(root, request)
+    deadline = time.monotonic() + CLEANUP_RESERVE
+    status = _cli(config, deadline, "get-status", "--task-ref", task_id)
+    if status.get("task_id") != task_id:
+        raise ValueError("AISBench cleanup status belongs to another task")
+    if status.get("operation_id"):
+        raise ValueError("AISBench operation is still active; wait for its native deadline and resume")
+    if status.get("offline") is True:
+        if status.get("runtime") != "STOPPED" or not _recorded_cleanup(runtime, task_id):
+            raise ValueError("AISBench runtime disappeared without a verified cleanup receipt")
+        return
+    if status["task_state"] != "CANCELLED" and not _recorded_cleanup(runtime, task_id):
+        cancel = config.parent / "cancel-evaluation.json"
+        if not cancel.is_file():
+            atomic_write_json(cancel, {"task_ref": task_id, "scope": "task", "wait_ms": 10000,
                                        "request_id": "post-run-cleanup", "expected_version": status["task_version"]})
-            if response.get("status") == "ERROR":
-                # A previously accepted cancel is asynchronous. Read its original conclusion below.
-                if response.get("error", {}).get("code") not in {"REQUEST_CONFLICT", "INVALID_INPUT", "STALE_VERSION"}:
-                    raise ValueError(f"AISBench cancel failed: {response.get('error')}")
-        if not _recorded_cleanup(runtime, task_id):
-            raise ValueError("AISBench client cleanup has not been confirmed")
-        if not stop_installed(runtime, {"task_id": task_id, "nonce": identity["nonce"]}).get("runtime_stopped"):
-            raise ValueError("AISBench runtime exit has not been confirmed")
-    elif not _recorded_cleanup(runtime, task_id):
-        raise ValueError("AISBench runtime disappeared without a verified cleanup receipt")
+        _cli(config, deadline, "cancel", "--request", str(cancel))
+    if not _recorded_cleanup(runtime, task_id):
+        raise ValueError("AISBench client cleanup has not been confirmed")
+    stop = config.parent / "stop-evaluation-runtime.json"
+    _freeze(stop, {"task_ref": task_id, "nonce": identity["nonce"]})
+    reply = _cli(config, deadline, "stop-runtime", "--request", str(stop))
+    if reply.get("runtime_stopped") is not True:
+        raise ValueError("AISBench runtime exit has not been confirmed")
 
 
-def collect(root, request, report_path):
-    report = ais.read(report_path)
+def collect(root, request, config):
     mode = request["task"]["eval_mode"]
     task_id = request["task"]["id"]
     evaluation = request["evaluation"]
-    roots = (report_path.parent.resolve(), runtime_path(root, request))
-    metrics = ais._normalize(report, mode, task_id, roots, evaluation["service"], evaluation["params"])
-    runtime = roots[1]
-    events = _events(runtime, task_id)
-    (submitted,) = [e for e in events if e["type"] == "command.accepted" and e["data"].get("kind") == "eval"]
-    (completed,) = [e for e in events if e["type"] == "evaluation.completed"]
-    boundary = completed["data"]
-    case_id = report["perf"][0]["case_id"] if mode == "perf" else report["accuracy"]["case_id"]
-    if (completed["operation_id"] != submitted["operation_id"] or boundary.get("case_id") != case_id
-            or boundary.get("service_id") != evaluation["service"]["service_id"]):
+    if config != _control(root, request):
+        raise ValueError("Verification AISBench control path differs from the frozen task")
+    runtime = runtime_path(root, request)
+    doc, (metrics,), refs = aisbench_baseline_result.collect_cases(
+        config, time.monotonic() + REPORT_ALLOWANCE, config.parent, runtime,
+        request["nodes"]["control"], mode, task_id, evaluation["service"], evaluation["params"],
+        retain=False, case_ids=["gpqa" if mode == "acc" else "perf"], pending_cleanup=True,
+    )
+    (submitted,) = [e for e in _events(runtime, task_id)
+                    if e["type"] == "command.accepted" and e["data"].get("kind") == "eval"]
+    (operation,) = [op for op in doc["summary"]["operations"] if op["kind"] == "eval"]
+    if operation["operation_id"] != submitted["operation_id"]:
         raise ValueError("Native evaluation journal does not match the frozen work order")
-    native = ais._evidence(runtime, str(runtime / boundary["result_ref"]))
-    refs = [ais._evidence(roots, ref) for ref in ais._report_refs(report, mode)]
-    stage = refs[0] if mode == "perf" else next(p for p in refs if p.name == "stage-result.json")
-    if mode == "acc" and ais.read(stage)["actual_load"].get("concurrency") != evaluation["params"]["concurrency"]:
-        raise ValueError("Native GPQA concurrency differs from the frozen workload")
-    native_sha = hashlib.sha256(native.read_bytes()).hexdigest()
-    if native_sha != boundary["result_sha256"] or native_sha != hashlib.sha256(stage.read_bytes()).hexdigest():
-        raise ValueError("Native evaluation report does not match its terminal journal receipt")
-    evidence = [report_path, runtime / "task.jsonl", *refs]
-    metrics.update(status="succeeded", aisbench_task_id=task_id, aisbench_operation_id=completed["operation_id"],
-                   evidence_refs=[p.relative_to(root).as_posix() for p in dict.fromkeys(evidence)])
+    summary = config.parent / "measurement-task-summary.json"
+    atomic_write_json(summary, doc)
+    metrics.update(status="succeeded", aisbench_task_id=task_id, aisbench_operation_id=operation["operation_id"],
+                   evidence_refs=[p.relative_to(root).as_posix() for p in dict.fromkeys([summary, *refs])])
     if mode == "acc":
         baseline = ais.read(root / ais.ACCURACY_PATH)
         original = ais.read(root / "baseline/aisbench/acc/top_input.json")

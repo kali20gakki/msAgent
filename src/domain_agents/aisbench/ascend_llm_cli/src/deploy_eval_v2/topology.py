@@ -4,6 +4,7 @@ No SSH or Docker side effects. Node-local execution retains the existing lifecyc
 """
 import copy
 import re
+from .device_map import validate_device_map
 
 
 def context_limit(args):
@@ -23,7 +24,7 @@ def producer_identity_warnings(dep):
     seen = {}; warnings = []
     for link in dep.get('connections', {}).get('kv_transfer', []):
         producer = instances.get(link['producer'], {})
-        if link['connector'] != 'MooncakeConnectorV2' or producer.get('role') != 'prefill':
+        if producer.get('role') != 'prefill':
             continue
         launch = producer['launch']
         engine_id = launch.get('kv_transfer_config', {}).get(
@@ -31,60 +32,46 @@ def producer_identity_warnings(dep):
         key = (link['consumer'], str(engine_id))
         previous = seen.setdefault(key, producer['id'])
         if previous != producer['id']:
-            warnings.append('UNVERIFIED MooncakeConnectorV2 declared producer engine_id duplicate for consumer '+
+            warnings.append('UNVERIFIED '+link['connector']+' declared producer engine_id duplicate for consumer '+
                             link['consumer']+': '+previous+' and '+producer['id']+' use '+repr(engine_id)+
                             '; preserve reference IDs and verify effective identities in the selected image and runtime')
     return warnings
 
 
 
-def container_device_id_map(dep):
-    """Validate an operator-confirmed physical -> container-logical mapping.
-
-    No inference from --device order: the runtime/image must be probed first.
-    Legacy plans without a map retain their original selection semantics.
-    """
-    container = dep.get('runtime', {}).get('container', {})
-    mapping = container.get('device_id_map')
-    if mapping is None:
-        return None
-    if not isinstance(mapping, dict) or not mapping:
-        raise ValueError('device_id_map must be a non-empty physical-to-logical map')
-    if container.get('privileged') is not False:
-        raise ValueError('device_id_map requires non-privileged device isolation')
-    if any(not isinstance(k, str) or not re.fullmatch(r'0|[1-9][0-9]*', k)
-           or type(v) is not int or v < 0 for k, v in mapping.items()):
-        raise ValueError('device_id_map requires canonical physical IDs and non-negative logical IDs')
-    physical = {int(k) for k in mapping}
-    if sorted(mapping.values()) != list(range(len(mapping))):
-        raise ValueError('device_id_map logical IDs must be unique and contiguous from zero')
-    nodes = container.get('devices', [])
-    # Reject Docker source:target remapping here rather than misinterpreting it.
-    if any(not isinstance(node, str) or ':' in node for node in nodes):
-        raise ValueError('device_id_map requires explicit unremapped device paths')
-    mapped = {int(match[1]) for node in nodes
-              if (match := re.fullmatch(r'/dev/davinci(0|[1-9][0-9]*)', node))}
-    if mapped != physical:
-        raise ValueError('device_id_map must exactly cover explicitly mapped physical NPU devices')
+def node_physical_devices(dep):
+    """Physical NPU IDs placed on each node; proxies claim no model devices."""
     by_node = {}
     for item in dep['instances']:
         if item['role'] != 'proxy':
             by_node.setdefault(item['placement']['node'], set()).update(item['placement']['devices'])
-    if not by_node or any(devices != physical for devices in by_node.values()):
-        raise ValueError('device_id_map devices must exactly match physical placement on each model node')
-    return mapping
+    return by_node
+
+
+def normalize_device_maps(dep, device_maps):
+    """Validate operator-confirmed maps per node; placement and claims stay physical."""
+    by_node = node_physical_devices(dep)
+    maps, errors = {}, []
+    for node, mapping in (device_maps or {}).items():
+        if node not in by_node:
+            errors.append('device_id_map declared for a node without model placement: '+node)
+            continue
+        try:
+            maps[node] = validate_device_map(mapping, by_node[node])
+        except ValueError as exc:
+            errors.append(str(exc)+': '+node)
+    return maps, errors
 
 
 def logical_devices(placement, mapping):
-    return [mapping[str(device)] for device in placement['devices']] if mapping is not None else placement['devices']
+    return [mapping[device] for device in placement['devices']] if mapping is not None else placement['devices']
 
 
-def validate_deployment(dep):
+def validate_deployment(dep, device_maps=None):
     errors = []
-    try:
-        device_map = container_device_id_map(dep)
-    except ValueError as exc:
-        return [str(exc)]
+    maps, map_errors = normalize_device_maps(dep, device_maps)
+    if map_errors:
+        return map_errors
     instances = {i['id']: i for i in dep['instances']}
     if len(instances) != len(dep['instances']):
         errors.append('Duplicate instance ID')
@@ -117,7 +104,7 @@ def validate_deployment(dep):
         except ValueError as exc:
             errors.append(str(exc)+': '+item['id'])
         physical_visible = ','.join(map(str, place['devices']))
-        visible = ','.join(map(str, logical_devices(place, device_map)))
+        visible = ','.join(map(str, logical_devices(place, maps.get(place['node']))))
         selection = {'device-ids': args['device-ids']} if 'device-ids' in args else {}
         selection.update({k:v for k,v in item['launch'].get('env',{}).items()
                           if k in ('ASCEND_RT_VISIBLE_DEVICES','ASCEND_VISIBLE_DEVICES')})
@@ -190,12 +177,16 @@ def cli_args(values):
     return result
 
 
-def compile_deployment(dep, nodes):
-    """nodes keyed by logical slot contain network, per-instance ports and paths."""
-    errors = validate_deployment(dep)
+def compile_deployment(dep, nodes, device_maps=None):
+    """nodes keyed by logical slot contain network, per-instance ports and paths.
+
+    ``device_maps`` maps a node slot to its operator-confirmed physical-to-logical
+    NPU map. It is only used for the container selection; placement stays physical.
+    """
+    errors = validate_deployment(dep, device_maps)
     if errors:
         raise ValueError('; '.join(errors))
-    device_map = container_device_id_map(dep)
+    maps, _ = normalize_device_maps(dep, device_maps)
     instances = {i['id']: i for i in dep['instances']}
     addresses = {}
     allocated = set()
@@ -234,7 +225,10 @@ def compile_deployment(dep, nodes):
         env = copy.deepcopy(launch.get('env', {}))
         if item['role'] == 'proxy':
             routing = next(x for x in dep['connections']['routing'] if x['proxy'] == item['id'])
-            argv = ['python3', '{{paths.'+launch.get('proxy_program_key','proxy_program')+'}}', '--host', node['network']['ip'], '--port', str(ports['http'])]
+            # Listen on all interfaces while advertising node.network.ip: the
+            # bound IP keeps remote peers/HCCL working, 0.0.0.0 additionally
+            # serves same-container loopback probes.
+            argv = ['python3', '{{paths.'+launch.get('proxy_program_key','proxy_program')+'}}', '--host', '0.0.0.0', '--port', str(ports['http'])]
             for prefix, peers in [('prefiller', routing['prefillers']), ('decoder', routing['decoders'])]:
                 argv += ['--'+prefix+'-hosts']+[addresses[p]['host'] for p in peers]
                 argv += ['--'+prefix+'-ports']+[str(addresses[p]['ports']['http']) for p in peers]
@@ -255,16 +249,21 @@ def compile_deployment(dep, nodes):
                        GLOO_SOCKET_IFNAME=node['network']['interface'], TP_SOCKET_IFNAME=node['network']['interface'],
                        HCCL_SOCKET_IFNAME=node['network']['interface'])
             args = copy.deepcopy(launch['args'])
-            args.update(host=node['network']['ip'], port=ports['http'])
-            args['served-model-name'] = dep['model']['served_name']
+            # Listen on all addresses so colocated testers can use loopback while
+            # remote peers keep using node.network.ip; HCCL/VLLM_HOST_IP stay on the bound IP.
+            args.update(host='0.0.0.0', port=ports['http'])
+            args['served-model-name'] = dep['model'].get('served_name') or dep['model']['id']
             if launch.get('preserve_reference'):
                 env = copy.deepcopy(launch.get('env',{}))
+            node_map = maps.get(placement['node'])
             # Preserve explicit selection mechanism and spelling. Only an absent
             # selection uses the legacy default for its launch mode.
+            # ASCEND_VISIBLE_DEVICES is a physical container selector and must not
+            # suppress the logical selection the declared map requires.
             has_selection = 'device-ids' in args or 'ASCEND_RT_VISIBLE_DEVICES' in env or (
-                device_map is None and 'ASCEND_VISIBLE_DEVICES' in env)
+                node_map is None and 'ASCEND_VISIBLE_DEVICES' in env)
             if not has_selection:
-                visible=','.join(map(str, logical_devices(placement, device_map)))
+                visible=','.join(map(str, logical_devices(placement, node_map)))
                 if launch.get('preserve_reference'):
                     env['ASCEND_RT_VISIBLE_DEVICES']=visible
                 else:
@@ -284,13 +283,11 @@ def compile_deployment(dep, nodes):
                 args['kv-transfer-config'] = {'kv_connector': link['connector'],
                     'kv_role': 'kv_producer' if item['role'] == 'prefill' else 'kv_consumer',
                     'kv_port': str(ports['kv']), 'engine_id': launch.get('engine_id',dep['id']+'-'+item['id']),
-                    'kv_connector_extra_config': {'ascend_local_comm_res_path': '{{paths.comm}}',
+                    # Connector-specific extra keys come from the confirmed reference
+                    # launch; synthesized config stays connector-neutral.
+                    'kv_connector_extra_config': {
                         'prefill': {'dp_size': p.get('data-parallel-size', 1), 'tp_size': p.get('tensor-parallel-size', 1)},
                         'decode': {'dp_size': d.get('data-parallel-size', 1), 'tp_size': d.get('tensor-parallel-size', 1)}}}
-                if link['connector']=='MooncakeConnectorV2':
-                    # This connector only loads endpoint files when explicitly
-                    # configured. Do not force legacy endpoint-file semantics.
-                    args['kv-transfer-config']['kv_connector_extra_config'].pop('ascend_local_comm_res_path')
                 if 'kv_transfer_config' in launch:
                     exact=copy.deepcopy(launch['kv_transfer_config'])
                     for key in ('kv_connector','kv_role','kv_port','engine_id'):

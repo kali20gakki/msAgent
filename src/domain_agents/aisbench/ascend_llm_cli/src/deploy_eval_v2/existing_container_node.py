@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import time
 from .compiler import digest
+from .device_map import device_map_mismatches, parse_chip_logic_map
 from .docker_node import DockerNode
 from .durable import atomic_json
 from .process_guard import remaining, run_logged
@@ -107,12 +108,21 @@ class ExistingContainerNode(DockerNode):
         else:
             super().__init__(guard, runner)
         is_self = isinstance(container, dict) and container.get('self') is True
-        if (not isinstance(container, dict) or
-                not re.fullmatch('[a-f0-9]{64}', str(container.get('id', ''))) or
-                (not is_self and
-                 not re.fullmatch('sha256:[a-f0-9]{64}', str(container.get('image', ''))))):
+        container_id = container.get('id') if isinstance(container, dict) else None
+        # The self node runs inside the borrowed container and is never
+        # re-entered through docker, so its id is optional. Every remote node
+        # is reached with ``docker exec <id>`` and must carry the full id.
+        if not isinstance(container, dict):
             raise ProtocolError('INVALID_INPUT: existing container identity')
-        self.container = dict(id=container['id'])
+        if container_id is None:
+            if not is_self:
+                raise ProtocolError('INVALID_INPUT: existing container identity')
+        elif not re.fullmatch('[a-f0-9]{64}', str(container_id)):
+            raise ProtocolError('INVALID_INPUT: existing container identity')
+        if not is_self and not re.fullmatch('sha256:[a-f0-9]{64}',
+                                            str(container.get('image', ''))):
+            raise ProtocolError('INVALID_INPUT: existing container identity')
+        self.container = dict(id=container_id)
         if container.get('image'):
             self.container['image'] = container['image']
 
@@ -148,8 +158,12 @@ class ExistingContainerNode(DockerNode):
                     raise ProtocolError('RESOURCE_BUSY: NPU in use')
                 if code != 1 or output.strip() or error.strip():
                     raise ProtocolError('RECOVERY_REQUIRED: NPU occupancy probe inconclusive')
+            self._check_device_map(command_id, group, deadline, cancelled)
             self.inspect_running(self.container['id'], deadline, cancelled)
             self._probe_ports(self.container['id'], group['ports'], deadline)
+            # Everything above is read-only; mark before the first mutation so
+            # a pre-create rejection can release claims safely.
+            self.guard.mark_effect_started(command_id)
             # The borrowed container needs its own script/log directories.
             self.call(['docker', 'exec', self.container['id'], 'mkdir', '-p',
                        group['container_root']+'/scripts', group['container_root']+'/logs'],
@@ -157,6 +171,51 @@ class ExistingContainerNode(DockerNode):
             return dict(container_id=self.container['id'], image_id=self.container['image'],
                         name=self.container['id'], resources=resources)
         return self.guard.command(command_id, dict(kind='create', group=group), action)
+
+    def _read_chip_logic_map(self, deadline):
+        """Probe the container's NPU numbering without creating or starting anything."""
+        return self.runner(['docker', 'exec', self.container['id'], 'npu-smi', 'info', '-m'],
+                           timeout=min(30, remaining(deadline)), limit=8192)
+
+    def _check_device_map(self, command_id, group, deadline, cancelled):
+        """Confirm physical-to-logical numbering before claiming the service start.
+
+        Placement, claims and occupancy probes use host physical IDs. A borrowed
+        container may expose them as different logical IDs, so the operator-declared
+        map is checked against the runtime probe; an undeclared renumbering must be
+        resolved explicitly instead of failing later in the health phase.
+        """
+        declared = group.get('device_id_map')
+        code, output, error = self._read_chip_logic_map(deadline)
+        observed = {}
+        if code == 0:
+            try:
+                observed = parse_chip_logic_map(output.decode(errors='replace'))
+            except ValueError:
+                observed = {}
+        if declared is None:
+            remapped = {device: observed[device] for device in group['npu_ids']
+                        if device in observed and observed[device] != device}
+            status = 'REMAPPED' if remapped else ('IDENTITY' if observed else 'INCONCLUSIVE')
+        elif not observed:
+            status = 'UNVERIFIABLE'
+        else:
+            status = 'MISMATCH' if device_map_mismatches(declared, observed) else 'VERIFIED'
+        atomic_json(self.guard.root/'probes'/(digest([command_id, 'device-map'])+'.json'),
+                    dict(declared=declared, observed=observed, code=code,
+                         stdout=output.decode(errors='replace'),
+                         stderr=error.decode(errors='replace'), status=status))
+        if declared is None:
+            if status == 'REMAPPED':
+                raise ProtocolError('RECOVERY_REQUIRED: container devices remapped; '
+                                    'declare device_id_map')
+            return
+        if status == 'UNVERIFIABLE':
+            raise ProtocolError('RECOVERY_REQUIRED: device_id_map unverifiable; '
+                                'npu-smi info -m failed in the container')
+        if status == 'MISMATCH':
+            raise ProtocolError('RECOVERY_REQUIRED: device_id_map does not match the '
+                                'container chip logic IDs')
 
     def start_container(self, command_id, cid, deadline, cancelled):
         """A borrowed container is already running; only re-verify it."""
@@ -225,12 +284,15 @@ class ExistingContainerNode(DockerNode):
     def release_existing(self, command_id, containers, resources, evidence_path,
                          *, keep_claims=False, timeout=120):
         """Stop this task's in-container process groups; keep the container."""
+        # A self node has no container id: it releases local process groups only.
         if (not containers or len(set(containers)) != len(containers) or
-                any(not isinstance(cid, str) or not re.fullmatch('[a-f0-9]{64}', cid) for cid in containers) or
+                any(cid is not None and (not isinstance(cid, str) or not re.fullmatch('[a-f0-9]{64}', cid))
+                    for cid in containers) or
                 not resources or any(not isinstance(r, str) or not r or len(r) > 256 for r in resources) or
                 isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 3600):
             raise ProtocolError('INVALID_INPUT: release inventory')
-        payload = dict(containers=sorted(containers), resources=sorted(set(resources)),
+        payload = dict(containers=sorted(containers, key=lambda cid: cid or ''),
+                       resources=sorted(set(resources)),
                        timeout=timeout, keep_claims=keep_claims,
                        evidence_path=str(Path(evidence_path).absolute()))
 

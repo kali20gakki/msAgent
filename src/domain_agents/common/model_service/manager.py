@@ -364,10 +364,34 @@ class DeploymentManager:
         return result
 
 
-def cleanup_workspace(workspace):
-    """Collect-side fallback after a domain crash, scoped to its own registry."""
-    workspace = Path(workspace)
-    registry = workspace / "evidence" / "model-service"
-    if registry.is_symlink() or not registry.resolve().is_relative_to(workspace.resolve()):
-        raise PlanError("domain service registry escapes workspace")
-    return DeploymentManager(registry).stop()
+def cleanup_workspace(workspace, run_root=None):
+    """Stop the legacy deployment and the services identified by this workspace's AISBench dispatches."""
+    from .aisbench_cleanup import read_record, release_deployments
+
+    workspace = Path(workspace).resolve()
+    run_root = Path(run_root).resolve() if run_root is not None else workspace
+    if not workspace.is_relative_to(run_root):
+        raise PlanError("service workspace escapes run root")
+    registry = workspace / "evidence/model-service"
+    errors = []
+    snapshot = None
+    try:
+        if registry.resolve() != registry:
+            raise PlanError("domain service registry contains a symlink")
+        record = read_record(registry / "service.json")
+        if record is not None:
+            if record.get("schema_version") == "1.0" and record.get("ownership") == "owned":
+                snapshot = record  # Historical Kernel copied the AISBench receipt here.
+            elif isinstance(record.get("state"), str):
+                DeploymentManager(registry).stop()
+            else:
+                raise PlanError("unrecognized domain service registry format")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        errors.append(PlanError(f"Legacy service cleanup: {exc}"))
+    try:
+        stopped = release_deployments(workspace, run_root, snapshot)
+    except PlanError as exc:
+        errors.insert(0, exc)
+    if errors:
+        raise errors[0]
+    return {"stopped": True, "aisbench_tasks": stopped}

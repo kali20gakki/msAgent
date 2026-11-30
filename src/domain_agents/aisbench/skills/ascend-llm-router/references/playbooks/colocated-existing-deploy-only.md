@@ -35,7 +35,7 @@
 
 ## 证据
 
-- 容器内 `/.dockerenv`、`hostname`、`/dev/davinci*` 与 `npu-smi info`；不对自身容器做 SSH 或 `docker inspect`，ID/镜像仅格式核验并标 `UNVERIFIED`。
+- 容器内 `/.dockerenv`、`hostname`、`/dev/davinci*` 与 `npu-smi info`；不对自身容器做 SSH 或 `docker inspect`；`container.id` 可省略，给出时仅格式校验；`image` 仅格式核验并标 `UNVERIFIED`。
 - `deployment.ready` 事件与冒烟请求的原始响应。
 
 ## 常见错误

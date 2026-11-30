@@ -118,9 +118,18 @@ def _stub_baseline_measurements(coordinator):
         })
         return succeeded()
 
-    coordinator.dispatcher.registry.register(ais.PERF, lambda _: measure(ais.PERF_PATH, {
-        "throughput_median": 180, "metric_stage": "stable", "evidence_refs": [],
-    }))
+    def perf(_):
+        # 起服并入 perf 派单：stub 也要落 AISBench 的服务登记（BL-1/BL-5 读它），
+        # 否则门禁恒假——与真机「service_lease 无产出方」是同一类坑
+        atomic_write_json(coordinator.run_dir / "a" / ais.DEPLOY_TASK_ID / "service.json", {
+            "service_id": "original", "ownership": "owned",
+            "endpoint": "http://127.0.0.1:8000", "model": "model",
+        })
+        return measure(ais.PERF_PATH, {
+            "throughput_median": 180, "metric_stage": "stable", "evidence_refs": [],
+        })
+
+    coordinator.dispatcher.registry.register(ais.PERF, perf)
     coordinator.dispatcher.registry.register(ais.GPQA, lambda _: measure(ais.ACCURACY_PATH, {"accuracy_pct": 20}))
 
 
@@ -848,33 +857,34 @@ OPERATOR_DETAILS_HEADER = (
 
 
 def test_baseline_replans_service_when_not_alive(tmp_path):
-    """服务不存活时重新规划启动，即使任务史中已成功过。
+    """起服并入 perf 派单：perf 未成功即派 perf（内含部署），不看服务死活。
 
-    真机缺陷：resume --unblock 后服务已被外部停掉（租约与 PID 文件被 Reconciler
-    清理），但 service.start 在史中为成功，于是不重启，golden 直接打到没在监听
-    的端口。
+    真机缺陷的对应面：旧设计里 service.start 成功过、服务被外部停掉后，规划器
+    要看 ``service_healthy`` 决定重起。新设计里 perf **未成功**就一律派 perf——
+    派单内含部署，AISBench 见已登记且健康的同身份服务会复用、不重起；服务死
+    了它就重起。规划器不再单独判活。
     """
     from tuner.phases import handlers
 
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
-        done=[("service.start", 1)],
+        done=[],
         inputs={"service_healthy": False, "serve_pid_present": False},
     )
     planned = [t.kind for t in handlers.plan_tasks(context)]
     context.store.close()
-    assert planned == ["service.start"], f"服务已死应重启，实际规划：{planned}"
+    assert planned == ["baseline.aisbench_perf"], f"perf 未成功应派 perf，实际规划：{planned}"
 
 
 def test_baseline_does_not_replan_when_service_alive(tmp_path):
-    """服务存活时不重复启动，继续推进度量。"""
+    """perf 成功后不重派——基线读数已落盘，重跑会覆盖基线（量具纪律）。"""
     from tuner.phases import handlers
 
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
-        done=[("service.start", 1)],
+        done=[("baseline.aisbench_perf", 1)],
         inputs={"service_healthy": True, "serve_pid_present": True},
         params={"custom_dataset_path": "qa.jsonl"},
     )
@@ -884,18 +894,22 @@ def test_baseline_does_not_replan_when_service_alive(tmp_path):
 
 
 def test_baseline_stops_replanning_after_repeated_starts(tmp_path):
-    """反复重启仍不存活时停止规划，交由 BL-1 门禁判阻塞而非无限重启。"""
+    """perf 成功后服务死了也不重派 perf：服务死活归 gpqa/后续轮次各自报「服务不健康」。
+
+    旧设计的「重启上限 MAX_SERVICE_STARTS」随 service.start 派发一并退场——
+    反复起不活现在由 perf 任务自身的失败计数熔断（L4），不再有单独的起服计数。
+    """
     from tuner.phases import handlers
 
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
-        done=[("service.start", handlers.MAX_SERVICE_STARTS)],
+        done=[("baseline.aisbench_perf", 1), ("env.snapshot", 1)],
         inputs={"service_healthy": False, "serve_pid_present": False},
     )
-    planned = handlers.plan_tasks(context)
+    planned = [t.kind for t in handlers.plan_tasks(context)]
     context.store.close()
-    assert planned == []
+    assert planned == ["baseline.aisbench_gpqa"], "perf 成功过就往下走，不回头重派 perf"
 
 
 def test_golden_reports_service_unreachable_not_missing_artifacts(tmp_path):

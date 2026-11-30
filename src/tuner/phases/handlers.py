@@ -37,10 +37,6 @@ __all__ = [
     "plan_tasks",
 ]
 
-# 单阶段单轮内允许的服务启动次数。服务被外部停掉或异常退出时需重启，但反复
-# 重启仍不存活说明环境有问题，应交由 BL-1 门禁判阻塞而非无限重启。
-MAX_SERVICE_STARTS = 3
-
 
 class PlanContext:
     """规划所需的上下文。
@@ -351,44 +347,25 @@ def _preflight(context: PlanContext) -> list[Task]:
 
 
 def _baseline(context: PlanContext) -> list[Task]:
-    """BASELINE：起服务 → 环境快照 → AISBench 性能和 GPQA → 基线摘要。
+    """BASELINE：AISBench 起服并测性能 → 环境快照 → GPQA → 基线摘要。
 
-    基线完成后由角色接管资源，profiling 采集和解析由角色自行组织。
+    原始服务由 ``baseline.aisbench_perf`` 一次派单「起服 + 评测」（AISBench
+    ``deploy_and_eval``，见 :mod:`tuner.executors.aisbench_baseline`）——起服代码
+    只此一份，本规划器不再派 ``service.start``。perf 未成功即重派：派单内含
+    部署，AISBench 见已登记且健康的同身份服务会复用、不重起。
+
+    ``env.snapshot`` 排在 perf 之后、GPQA 之前：快照采服务常驻内存与显存占用，
+    服务没起时读数无意义，不能再放在测量之前（旧序「起服 → 快照 → perf」里
+    起服是独立任务，现在并进了 perf）。此时服务在线且刚经历满载 perf，读数
+    与后续轮次的「复测前」快照同口径。
     """
     resolved = context.resolved
-    # 服务须按**当前是否存活**规划，不能只看任务史：恢复时服务可能已被外部停掉
-    # （或被 Reconciler 当孤儿清理），此时 service.start 虽在史中为成功，服务却
-    # 不在——若不重启，后续度量会打到一个没在监听的端口，表现为"产物缺失"而非
-    # "服务未运行"，真因被掩盖。
-    service_alive = bool(context.inputs.get("service_healthy")) and bool(
-        context.inputs.get("serve_pid_present")
-    )
-    if not context.done("service.start") or not service_alive:
-        # 反复重启仍不存活时不再规划，交由 BL-1 门禁判阻塞——那才是正确结局。
-        # 上限只数这份代码下的启动：换了代码重装后旧的启动次数不该压死重启额度
-        if context.count_since_code("service.start") < MAX_SERVICE_STARTS:
-            return [
-                context.task(
-                    "service.start",
-                    {
-                        "resolved": resolved,
-                        "health_timeout_sec": _health_timeout(context),
-                        # 已有存活实例时复用；此处是"不存活"路径，故需真正启动
-                        "reuse_running": True,
-                    },
-                    resources=["service", "port"],
-                    side_effects=["service_lifecycle"],
-                )
-            ]
-        return []
-
     params = {"resolved": resolved, "scope": "baseline"}
+    if not context.done("baseline.aisbench_perf"):
+        return [context.task("baseline.aisbench_perf", params, resources=["service", "port"],
+                             side_effects=["evaluation", "service_lifecycle"], timeout_sec=86400)]
     if not context.done("env.snapshot"):
         return [context.task("env.snapshot", {"scope": "baseline", "phase": "before"})]
-
-    if not context.done("baseline.aisbench_perf"):
-        return [context.task("baseline.aisbench_perf", params, resources=["service"],
-                             side_effects=["evaluation"], timeout_sec=86400)]
     if not context.done("baseline.aisbench_gpqa"):
         return [context.task("baseline.aisbench_gpqa", params, resources=["service"],
                              side_effects=["evaluation"], timeout_sec=86400)]
@@ -411,91 +388,6 @@ def _declared_latency_slo(params: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             declared[key] = float(value)
     return declared
-
-
-def _ensure_service(context: PlanContext) -> Task | None:
-    """出：服务不活时的重启任务；已活或重启额度耗尽时为 None。
-
-    模型基准与性能任务打在推理服务上：服务死了它们不会报"服务未运行"，
-    只会以命令失败或产物缺失收场，真因被掩盖（BASELINE 里的注释说的正是这件事）。
-    服务启停本就是控制面专属动作（见 service.py 模块头），死掉的服务由控制面自己
-    拉起。重启有界：本阶段至多 ``MAX_SERVICE_STARTS`` 次，耗尽后不再规划、交门禁
-    判阻塞——反复起不活说明环境已不适合继续，无限重试只是换个姿势重复失败。
-
-    配方参数经 :func:`executors.service.ensure_start_request` 与 run_test 触发器
-    的 perf 代起共用：reuse 语义、就绪等待、解析来源这条「怎么起」只写
-    一份，两处同源。资源与副作用照旧以字面量声明——目录才是它们的事实源，
-    一致性由目录契约测试静态钉住（``handler_declarations`` 抓的就是这里的
-    字面量），不塞进共享函数里躲开钉子。
-    """
-    service_alive = bool(context.inputs.get("service_healthy")) and bool(
-        context.inputs.get("serve_pid_present")
-    )
-    if service_alive:
-        return None
-    # 上限只数这份代码下的启动（与 BASELINE 那处同一条分界语义）
-    if context.count_since_code("service.start") >= MAX_SERVICE_STARTS:
-        return None
-    from tuner.executors import service as svc
-
-    request = svc.ensure_start_request(
-        context.resolved,
-        health_timeout_sec=_health_timeout(context),
-    )
-    return context.task(
-        "service.start",
-        request["params"],
-        resources=["service", "port"],
-        side_effects=["service_lifecycle"],
-    )
-
-
-def _health_timeout(context: PlanContext) -> float:
-    """出：服务就绪等待窗口（秒）。窗口按体量可配＋自校准。
-
-    优先级：run 级参数 ``health_timeout_sec``（既有路径，保留）> 配置
-    ``resolved["kernel"]["health_timeout_sec"]``（兼容旧 tuning；数即返回，``None``/缺省走
-    自校准）> 自校准 > 缺省 900。
-
-    自校准＝成功的 ``service.start`` 行里最长一次的执行耗时（任务内含
-    ``wait_healthy``，执行时长≈就绪等待）×2——×2 是给重启后的首请求与冷缓存
-    留量；下限 900（缺省不因一次快启动而缩水）、上限 3600（护栏：观测异常如
-    时钟漂移不该把窗口推到小时级）。27B 级冷加载实测 931s，超缺省
-    900s——大模型起不活不是环境坏了，是窗口没按体量给。
-
-    读**任务史**而非本 tick 现测：窗口要在起服**之前**就知道，唯一可用的先验
-    就是上一次起服实测。无任何成功起服记录时回落缺省（首轮/全新 run）。
-    """
-    override = context.params.get("health_timeout_sec")
-    if isinstance(override, (int, float)) and not isinstance(override, bool) and override > 0:
-        return float(override)
-    kernel_options = context.resolved.get("kernel", context.resolved.get("tuning")) or {}
-    configured_timeout = kernel_options.get("health_timeout_sec")
-    if (
-        isinstance(configured_timeout, (int, float))
-        and not isinstance(configured_timeout, bool)
-        and configured_timeout > 0
-    ):
-        return float(configured_timeout)
-    observed = 0.0
-    for row in context.store.tasks_by_state("succeeded"):
-        if row.get("kind") != "service.start":
-            continue
-        started = row.get("started_at")
-        finished = row.get("finished_at")
-        if not started or not finished:
-            continue
-        try:
-            elapsed = (
-                datetime.fromisoformat(str(finished))
-                - datetime.fromisoformat(str(started))
-            ).total_seconds()
-        except ValueError:
-            continue
-        observed = max(observed, elapsed)
-    if observed <= 0:
-        return 900.0
-    return max(900.0, min(3600.0, 2.0 * observed))
 
 
 def _close(context: PlanContext) -> list[Task]:

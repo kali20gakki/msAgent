@@ -404,7 +404,7 @@ def test_cleanup_reaps_local_children_even_when_remote_cleanup_fails(tmp_path):
          patch("domain_agents.common.model_service.manager.cleanup_workspace", side_effect=PlanError("offline")), \
          patch("tuner.executors.domain.reap_by_mark") as reap:
         with pytest.raises(PlanError):
-            asyncio.run(kernel_cleanup(SimpleNamespace(workspace=tmp_path)))
+            asyncio.run(kernel_cleanup(SimpleNamespace(workspace=tmp_path, run_root=tmp_path)))
         reap.assert_called_once_with("own-mark")
 
 
@@ -418,7 +418,7 @@ def test_malformed_kernel_result_still_stops_registered_deployment(tmp_path):
         result = _collect_result(brief, result_path, pid=123, record={}, deps=ExecutorDeps(run_dir=tmp_path))
     assert not result.ok
     assert result.metrics["result_unparseable"]
-    cleanup.assert_called_once_with(tmp_path)
+    cleanup.assert_called_once_with(tmp_path, tmp_path)
 
 
 def test_pd_template_validates_and_independent_cpu_host_is_rejected_by_handoff():

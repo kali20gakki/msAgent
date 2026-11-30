@@ -17,6 +17,7 @@ SITE_BINDINGS = {
     "gpu.0": "6",
     "gpu.1": "7",
     "dataset.gpqa.root": "/home/baoyifan/dataset/gpqa",
+    "dataset.gsm8k.root": "/home/baoyifan/dataset/gsm8k",
 }
 
 
@@ -51,6 +52,16 @@ class TemplateTest(unittest.TestCase):
     def test_acc_case_matches_schema(self):
         validator("external-eval-plan.schema.json", "case").validate(load("eval-acc-gpqa.case.json"))
 
+    def test_acc_mini_case_matches_schema(self):
+        case = load("eval-acc-gpqa-mini.case.json")
+        validator("external-eval-plan.schema.json", "case").validate(case)
+        self.assertEqual(case["num_prompts"], 30)
+
+    def test_acc_gsm8k_mini_case_matches_schema(self):
+        case = load("eval-acc-gsm8k-mini.case.json")
+        validator("external-eval-plan.schema.json", "case").validate(case)
+        self.assertEqual((case["dataset_id"], case["num_prompts"]), ("gsm8k", 30))
+
     def test_perf_case_matches_schema(self):
         validator("external-eval-plan.schema.json", "case").validate(load("eval-perf-synthetic.case.json"))
 
@@ -68,6 +79,7 @@ class TemplateTest(unittest.TestCase):
 
     def test_dataset_binding_matches_schema_after_fill(self):
         validator("eval-bindings.schema.json", "dataset").validate(fill(load("dataset-aisbench-task.json")))
+        validator("eval-bindings.schema.json", "dataset").validate(fill(load("dataset-aisbench-gsm8k.json")))
         validator("eval-bindings.schema.json", "dataset").validate(load("dataset-synthetic.json"))
 
     def test_templates_carry_no_site_values(self):
@@ -151,7 +163,9 @@ def check_example(data):
     if data["task"]["action"] in EVAL_ACTIONS:
         hosts.append(data["evaluation"]["tester"]["host"].split("@")[-1])
     for host in hosts:
-        assert host.startswith("192.0.2."), "example host must be illustrative: " + host
+        # Illustrative only: TEST-NET-1 IPs or RFC 2606 ``.example`` hostnames.
+        assert (host.startswith("192.0.2.") or host.endswith(".example")), \
+            "example host must be illustrative: " + host
 
 
 class TopInputDocTest(unittest.TestCase):
@@ -187,6 +201,13 @@ class TopInputDocTest(unittest.TestCase):
             self.assertIn(name, self.doc)
         for name in ("contract.md", "derivation.md", "validation.md"):
             self.assertTrue((TOP_DIR / name).is_file(), name)
+
+    def test_derived_defaults_must_be_written_back(self):
+        derivation = (TOP_DIR / "derivation.md").read_text(encoding="utf-8")
+        self.assertIn("写回 top_input", derivation)
+        self.assertIn("不读缺省", self.doc)
+        for field in ("guard_root", "on_idle", "authorization", "deliverables.local_dir"):
+            self.assertIn(field, derivation)
 
     def test_section_2_links_resolve(self):
         section = self.doc.split("## 2.", 1)[1].split("## 3.", 1)[0]
@@ -448,14 +469,34 @@ class TopInputValidatorTest(unittest.TestCase):
 
     def test_self_node_may_omit_image(self):
         data = json.loads(json.dumps(self.example))
-        data["nodes"]["n1"]["container"].pop("image")
+        self.assertNotIn("image", data["nodes"]["n1"]["container"])
         codes = {issue["code"] for issue in validate_top_input(data)["issues"]}
         self.assertNotIn("CONTAINER_SHAPE", codes)
         self.assertNotIn("CONTAINER_IMAGE", codes)
 
+    def test_self_node_may_omit_id(self):
+        data = json.loads(json.dumps(self.example))
+        data["nodes"]["n1"]["container"].pop("id")
+        codes = {issue["code"] for issue in validate_top_input(data)["issues"]}
+        self.assertNotIn("CONTAINER_SHAPE", codes)
+        self.assertNotIn("CONTAINER_ID", codes)
+
+    def test_non_self_node_must_keep_id(self):
+        def mutate(data):
+            data["nodes"]["n1"]["container"].pop("id", None)
+            data["nodes"]["n1"]["container"].pop("self")
+        self.assertIn("CONTAINER_SHAPE", self.codes(mutate))
+
+    def test_self_node_without_id_accepts_same_host_tester_without_id(self):
+        data = json.loads(json.dumps(self.example))
+        data["nodes"]["n1"]["container"].pop("id")
+        data["evaluation"]["tester"]["container"].pop("id", None)
+        codes = {issue["code"] for issue in validate_top_input(data)["issues"]}
+        self.assertNotIn("TESTER_CONTAINER", codes)
+
     def test_non_self_node_must_keep_image(self):
         def mutate(data):
-            data["nodes"]["n1"]["container"].pop("image")
+            data["nodes"]["n1"]["container"].pop("image", None)
             data["nodes"]["n1"]["container"].pop("self")
         self.assertIn("CONTAINER_SHAPE", self.codes(mutate))
 
@@ -474,6 +515,30 @@ class TopInputValidatorTest(unittest.TestCase):
         data["nodes"]["n2"]["network"]["ip"] = "192.0.2.39"
         codes = {issue["code"] for issue in validate_top_input(data)["issues"]}
         self.assertIn("SELF_DUPLICATE", codes)
+
+    def test_mixed_container_mode_is_rejected(self):
+        data = json.loads((EXAMPLES / "pd-dual-host-existing-deploy-only.json").read_text(encoding="utf-8"))
+        data["nodes"]["n2"].pop("container")
+        data["nodes"]["n2"].pop("container_work_root")
+        codes = {issue["code"] for issue in validate_top_input(data)["issues"]}
+        self.assertIn("MODE_MIXED", codes)
+
+    def test_existing_tester_must_stay_in_container(self):
+        def mutate(data):
+            data["evaluation"]["tester"].pop("container")
+            data["evaluation"]["tester"].pop("container_work_root")
+        self.assertIn("TESTER_CONTAINER_REQUIRED", self.codes(mutate))
+
+    def test_existing_tester_must_use_that_hosts_node_container(self):
+        codes = self.codes(lambda data: data["evaluation"]["tester"]["container"].update(id="f" * 64))
+        self.assertIn("TESTER_CONTAINER", codes)
+
+    def test_owned_tester_must_not_use_container(self):
+        data = json.loads((EXAMPLES / "colocated-owned-deploy-eval-acc.json").read_text(encoding="utf-8"))
+        data["evaluation"]["tester"]["container"] = {"id": "a" * 64}
+        data["evaluation"]["tester"]["container_work_root"] = "/srv/work"
+        codes = {issue["code"] for issue in validate_top_input(data)["issues"]}
+        self.assertIn("TESTER_CONTAINER_FORBIDDEN", codes)
 
     def test_scenario_id_does_not_encode_self(self):
         report = validate_top_input(self.example)
@@ -495,6 +560,66 @@ class TopInputValidatorTest(unittest.TestCase):
         codes = self.codes(mutate)
         self.assertIn("SCHEMA_VERSION", codes)
         self.assertIn("ACTION", codes)
+
+
+class TopInputCompletenessTest(unittest.TestCase):
+    """校验不读缺省：派单方可省的字段必须先写回具体值，缺失即缺口。"""
+
+    def setUp(self):
+        source = (EXAMPLES / "colocated-existing-deploy-eval-acc.json").read_text(encoding="utf-8")
+        self.example = json.loads(source)
+
+    def codes(self, mutate):
+        data = json.loads(json.dumps(self.example))
+        mutate(data)
+        return {issue["code"] for issue in validate_top_input(data)["issues"]}
+
+    def test_missing_guard_root_is_a_gap(self):
+        self.assertIn("GUARD_ROOT", self.codes(lambda data: data["nodes"]["n1"].pop("guard_root")))
+
+    def test_missing_node_python_is_a_gap(self):
+        self.assertIn("NODE_PYTHON", self.codes(lambda data: data["nodes"]["n1"].pop("python")))
+
+    def test_missing_node_host_is_a_gap(self):
+        self.assertIn("HOST", self.codes(lambda data: data["nodes"]["n1"].pop("host")))
+
+    def test_authorization_requires_both_keys(self):
+        self.assertIn("AUTHORIZATION", self.codes(
+            lambda data: data["nodes"]["n1"]["authorization"].pop("create_work_root")))
+
+    def test_missing_on_idle_is_a_gap(self):
+        self.assertIn("ON_IDLE", self.codes(lambda data: data["task"].pop("on_idle")))
+
+    def test_missing_local_dir_is_a_gap(self):
+        self.assertIn("LOCAL_DIR", self.codes(lambda data: data.pop("deliverables")))
+
+    def test_local_dir_must_be_the_parent_of_task_root(self):
+        def mutate(data):
+            data["deliverables"]["local_dir"] += "/" + data["task"]["id"]
+        self.assertIn("LOCAL_DIR", self.codes(mutate))
+
+    def test_local_dir_must_not_live_under_allowed_root(self):
+        self.assertIn("LOCAL_DIR_IN_ALLOWED_ROOT", self.codes(
+            lambda data: data["deliverables"].update(
+                local_dir=data["nodes"]["n1"]["allowed_root"] + "/deliverables")))
+
+    def test_local_dir_must_not_equal_allowed_root(self):
+        self.assertIn("LOCAL_DIR_IN_ALLOWED_ROOT", self.codes(
+            lambda data: data["deliverables"].update(
+                local_dir=data["nodes"]["n1"]["allowed_root"])))
+
+    def test_local_dir_is_normalized_before_comparison(self):
+        self.assertIn("LOCAL_DIR_IN_ALLOWED_ROOT", self.codes(
+            lambda data: data["deliverables"].update(
+                local_dir=data["nodes"]["n1"]["allowed_root"] + "/../work/deliverables")))
+
+    def test_tester_machine_id_is_required(self):
+        self.assertIn("TESTER_MACHINE_ID", self.codes(
+            lambda data: data["evaluation"]["tester"].pop("machine_id")))
+
+    def test_tester_machine_id_must_be_32_hex(self):
+        self.assertIn("TESTER_MACHINE_ID", self.codes(
+            lambda data: data["evaluation"]["tester"].update(machine_id="not-a-machine-id")))
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ class TesterEnvironmentContractTest(unittest.TestCase):
         validator = Draft202012Validator(
             schema['properties']['nodes']['additionalProperties']['properties']['container'])
         self.assertFalse(list(validator.iter_errors({'id': 'a'*64, 'self': True})))
+        self.assertFalse(list(validator.iter_errors({'self': True})))
         self.assertFalse(list(validator.iter_errors(
             {'id': 'a'*64, 'image': 'sha256:'+'b'*64, 'self': True})))
         self.assertTrue(list(validator.iter_errors({'id': 'a'*64})))
@@ -42,3 +43,4 @@ class TesterEnvironmentContractTest(unittest.TestCase):
                 validator = Draft202012Validator(
                     schema['$defs']['tester']['properties']['container'])
                 self.assertFalse(list(validator.iter_errors({'id': 'a'*64})))
+                self.assertFalse(list(validator.iter_errors({})))

@@ -1,14 +1,17 @@
-"""推理服务启停的执行器（BASELINE 与回灌后重启）。
+"""推理服务启停的执行器（多目标部署与停服）。
 
 两个动作：
 
-- ``service.start`` 按显式传入的阶段配置中的启动命令拉起服务，等待健康检查
-  通过后登记生效态的服务字段。
-- ``service.stop`` 终止服务进程组。
+- ``service.start`` 只处理 ``resolved["deployment"]`` 在场的多目标形态：
+  ``ServiceManager.start_resolved`` 使用共享生命周期。**单机 ``serve_command``
+  形态不再在这里起服**——BASELINE 的原始服务由 ``baseline.aisbench_perf`` 一次
+  派单「起服 + 评测」（AISBench ``deploy_and_eval``，见
+  :mod:`tuner.executors.aisbench_baseline`）；BASELINE 规划器也不再派本动作。
+  旧任务账若仍有单机 ``service.start`` 行，明确拒收并指向 AISBench 起服。
+- ``service.stop`` 终止服务（多目标走 registry；AISBench 起的由原任务释放；
+  旧单机按 PID 文件）。
 
-服务启动属不可自动回收的副作用，故这两个动作只能由协调器派发，不接受提案。启动
-前若已有存活服务，按参数决定复用还是先停后起——重复拉起会造成端口冲突与显存
-不足，而非简单失败。
+服务启停属不可自动回收的副作用，故这两个动作只能由协调器派发，不接受提案。
 """
 
 from __future__ import annotations
@@ -24,19 +27,17 @@ from tuner.executors.base import (
 )
 from tuner.tasks.model import RunnerContext, TaskResult
 
-__all__ = ["register", "start", "stop", "ensure_start_request"]
+__all__ = ["register", "start", "stop"]
 
 DEFAULT_HEALTH_TIMEOUT_SEC = 900.0
 
 
 def start(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """启动推理服务并等待就绪。
+    """启动多目标推理服务并等待就绪。
 
     入：``context.task.params`` 支持 ``resolved``（已解析配置，缺省时从
-    ``baseline/resolved.json`` 读取）、``health_timeout_sec``（等待就绪上限，模型加载
-    通常需数分钟）、``reuse_running``（已有服务存活时是否直接复用，默认复用）。
-    出：成功时指标含进程号、进程组号与端口，供生效态登记与后续对账使用；
-    启动或健康检查失败时，共享生命周期先停止已尝试的服务，再返回环境失败。
+    ``baseline/resolved.json`` 读取）、``health_timeout_sec``、``reuse_running``。
+    出：成功时指标含 session_id 与端口。
     """
     params: dict[str, Any] = context.task.params
     manager = deps.service_manager()
@@ -51,6 +52,13 @@ def start(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if resolved.get("deployment") is None and not resolved.get("serve_command"):
         return failed("已解析配置缺 serve_command——请在 e2e 配置中补齐启动命令后重跑基线", ERROR_CONTRACT)
 
+    if resolved.get("deployment") is None:
+        return failed(
+            "单机 serve_command 形态的起服已并入 baseline.aisbench_perf（AISBench "
+            "deploy_and_eval 派单），service.start 不再承担——该任务行不应出现在新 run；"
+            "旧 run resume 遇到此行请按 BASELINE 规划器重派 perf",
+            ERROR_CONTRACT,
+        )
     from domain_agents.common.model_service import PlanError
     try:
         result = manager.start_resolved(
@@ -74,34 +82,16 @@ def stop(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """
     params: dict[str, Any] = context.task.params
     manager = deps.service_manager()
+    from tuner.resources.service import ServiceManager
+
+    aisbench_owned = isinstance(manager, ServiceManager) and manager.deployed_service() is not None
     try:
         acted = manager.stop(timeout_sec=float(params.get("timeout_sec", 30.0)))
     except (OSError, ValueError) as exc:
         return failed(f"服务未全部确认停止：{exc}", ERROR_ENVIRONMENT)
-    if manager.is_running():
+    if not aisbench_owned and manager.is_running():
         return failed("服务在强制终止后仍存活", ERROR_ENVIRONMENT)
     return succeeded(metrics={"stopped": acted})
-
-
-def ensure_start_request(
-    resolved: dict[str, Any] | None,
-    *,
-    health_timeout_sec: float | None = None,
-) -> dict[str, Any]:
-    """出：「确保服务在运行」的派发配方。
-
-    入：``resolved`` 已解析配置、``health_timeout_sec`` 就绪等待上限
-    （``None`` 时省略，执行器按自身缺省处置）。
-    出：服务启动任务的参数、资源与副作用标记。
-    """
-    params: dict[str, Any] = {"resolved": resolved, "reuse_running": True}
-    if health_timeout_sec is not None:
-        params["health_timeout_sec"] = health_timeout_sec
-    return {
-        "params": params,
-        "requires_resources": ["service", "port"],
-        "side_effects": ["service_lifecycle"],
-    }
 
 
 def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:

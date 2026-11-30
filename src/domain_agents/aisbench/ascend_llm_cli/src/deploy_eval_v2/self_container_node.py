@@ -1,12 +1,13 @@
-"""Borrow the container the control process itself runs in.
+"""Borrow the container this worker process runs in.
 
-Selected only for the reviewed node whose container is flagged ``self``: the
-runtime is already inside the borrowed container, so neither SSH nor docker is
-available. Every effect mirrors ``ExistingContainerNode`` with local processes
-instead of docker exec: the container is never created, started, stopped or
-removed and no container file is deleted. Release stops exactly the process
-groups this task started, recognised by an execution marker in the leader's
-environment.
+Used for every existing node: the control container runs this adapter locally,
+and each remote node runs the same adapter inside its own container after
+``ssh <host> docker exec -i <container> <python>``. The runtime is therefore
+already inside the borrowed container, so neither SSH nor docker is available.
+Every effect mirrors ``ExistingContainerNode`` with local processes instead of
+docker exec: the container is never created, started, stopped or removed and no
+container file is deleted. Release stops exactly the process groups this task
+started, recognised by an execution marker in the leader's environment.
 """
 import os
 from pathlib import Path
@@ -29,6 +30,8 @@ class SelfContainerNode(ExistingContainerNode):
     self_container = True
 
     def _require_inside(self):
+        # docker exec enters the container's namespaces, so /.dockerenv is the
+        # same evidence for a remote node's container and for the control one.
         if not DOCKERENV.exists():
             raise ProtocolError('INVALID_INPUT: self container evidence unavailable')
 
@@ -38,8 +41,8 @@ class SelfContainerNode(ExistingContainerNode):
         if cancelled.is_set():
             from .process_guard import Cancelled
             raise Cancelled('Operation cancelled')
-        if cid != self.container['id']:
-            raise ProtocolError('INVALID_INPUT: existing container identity')
+        # The self node has no id to compare against: it runs in the borrowed
+        # container by construction, so ``/.dockerenv`` is the only evidence.
         self._require_inside()
         # The image digest in the reviewed binding cannot be re-derived here.
         return dict(Id=cid, Image=self.container.get('image'), Running=True, ImageVerified=False)
@@ -58,8 +61,11 @@ class SelfContainerNode(ExistingContainerNode):
                     raise ProtocolError('RESOURCE_BUSY: NPU in use')
                 if probe['busy'] is None:
                     raise ProtocolError('RECOVERY_REQUIRED: NPU occupancy probe inconclusive')
+            self._check_device_map(command_id, group, deadline, cancelled)
             self.inspect_running(self.container['id'], deadline, cancelled)
             self._probe_ports(self.container['id'], group['ports'], deadline)
+            # Everything above is read-only; mark before the first mutation.
+            self.guard.mark_effect_started(command_id)
             for directory in ('scripts', 'logs'):
                 Path(group['container_root'], directory).mkdir(parents=True, exist_ok=True)
             # Without docker the running image cannot be re-derived, so the
@@ -88,6 +94,11 @@ class SelfContainerNode(ExistingContainerNode):
         if source.resolve() != target.resolve():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
+
+    def _read_chip_logic_map(self, deadline):
+        """Inside the borrowed container the runtime is local; no docker exec."""
+        return self.runner(['npu-smi', 'info', '-m'],
+                           timeout=min(30, remaining(deadline)), limit=8192)
 
     def _npu_probe(self, device, deadline):
         """Ask the driver, not the process table: other containers are invisible here.

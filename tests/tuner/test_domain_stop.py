@@ -18,7 +18,9 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
 from test_coordinator import make_coordinator
+
 from tuner.executors.domain import ENV_REAP_MARK, SPAWN_FILE_NAME
 from tuner.graceful_stop import StopRequested
 from tuner.kernel_stop import stop_domain_attempts, stop_spawned_children
@@ -892,3 +894,29 @@ def test_stop_orphan_service_covers_domain_workspace_registries(tmp_path):
         '{"state": "run', encoding="utf-8"
     )
     assert cli._stop_orphan_service(run_dir4) is False  # noqa: SLF001
+
+
+@pytest.mark.parametrize("baseline_released", [False, True])
+def test_orphan_cleanup_checks_registered_aisbench_and_domain_workspace(tmp_path, monkeypatch, baseline_released):
+    from tuner import cli, kernel_stop
+    from tuner.resources.service import ServiceManager
+
+    workspace = tmp_path / "domains/kernel/c0-r1"
+    workspace.mkdir(parents=True)
+    calls = []
+
+    def stop_baseline(_):
+        calls.append("baseline")
+        return baseline_released
+
+    def stop_domain(path, run_root):
+        assert (path, run_root) == (workspace, tmp_path)
+        calls.append("domain")
+        return {"stopped": True}
+
+    monkeypatch.setattr(ServiceManager, "is_running", lambda _: False)
+    monkeypatch.setattr(ServiceManager, "deployed_service", lambda _: {"service_id": "baseline"})
+    monkeypatch.setattr(ServiceManager, "stop", stop_baseline)
+    monkeypatch.setattr(kernel_stop, "stop_workspace_services", stop_domain)
+    assert cli._stop_orphan_service(tmp_path)
+    assert calls == ["baseline", "domain"]

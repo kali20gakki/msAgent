@@ -11,7 +11,7 @@ description: Deploy and Eval v2 的资源释放审阅、归属核验及结果交
 
 同服务测试与释放互斥；如果仍有活动操作，按授权使用 cancel 并等待真实清理结果，不把取消已接纳当释放成功。保留原 request_id 做幂等恢复；版本冲突先重读事实。
 
-release.completed 后检查逐资源结果及 resource_results_ref。release.unverified、通信未知或部分失败时保留现场，停止复用资源，不删锁、不重放部署来试探。任务目录和证据默认保留，不随容器释放删除。
+release.completed 后检查逐资源结果及 resource_results_ref。release.unverified、通信未知或部分失败时保留现场，停止复用资源，不删锁、不重放部署来试探。任务目录和证据默认保留，不随容器释放删除；交付根与节点运行根都不作为释放对象。
 
 交付已释放、未释放、未知资源清单及证据位置。整体 CLI 退出码 0、operation.cancelled、task.expired 都不能代替资源释放核验。
 
@@ -19,6 +19,6 @@ release.completed 后检查逐资源结果及 resource_results_ref。release.unv
 
 资源归属与终态语义见 [生命周期边界](references/lifecycle-boundaries.md)，部分创建失败见 [创建前清理](references/precreate-cleanup.md)。共享命令格式见已安装 ascend-llm-router 的 references/cli-contract.md；停止观察 runtime 见 ascend-llm-deployment 的 references/launcher.md。本阶段请求体见 [阶段请求](references/requests.md)。
 
-get-status 后按当前版本提交 release，活动测试需先按授权 cancel 并等待清理证据。资源释放核验完成后，使用原 task_ref 和 nonce 执行 stop-runtime，核对 runtime_stopped=true。runtime 停止通过认证 socket 请求完成，不猜 PID 或运行系统服务命令。保留任务日志、请求、冻结包和结果，交付已释放/未知资源清单。
+get-status 后按当前版本提交 release，活动测试需先按授权 cancel 并等待清理证据。deploy_only 且 `state=READY` 的保留服务可直接提交 release：existing 容器只停止本任务自有服务，不删除容器；release 核验通过后用原 nonce stop-runtime。资源释放核验完成后，使用原 task_ref 和 nonce 执行 stop-runtime，核对 runtime_stopped=true。runtime 停止通过认证 socket 请求完成，不猜 PID 或运行系统服务命令。保留任务日志、请求、冻结包和结果，交付已释放/未知资源清单。
 
-失败任务仅在无活动操作且终态持久证据cleanup_status=VERIFIED时可stop-runtime；FAILED不自动代表仍占资源，也不代表已释放。RECOVERY_REQUIRED仍需先恢复核验，不能删锁或猜PID。owner 可提交 task 范围 cancel 触发核验：仅当该任务无 create/unknown 命令历史时释放 claims 并进入 CANCELLED，否则保持 RECOVERY_REQUIRED。
+失败任务仅在无活动操作且终态持久证据cleanup_status=VERIFIED时可stop-runtime；FAILED不自动代表仍占资源，也不代表已释放。cleanup_status=VERIFIED的RECOVERY_REQUIRED可收尾：create 在首个副作用前被前置校验拒绝时已释放 claims，不再需要人工。cleanup_status=UNVERIFIED的RECOVERY_REQUIRED仍需先恢复核验，不能删锁或猜PID。owner 可提交 task 范围 cancel 触发核验：仅当该任务无 create/unknown 命令历史，或 create 记录存在但无副作用标记时释放 claims 并进入 CANCELLED，否则保持 RECOVERY_REQUIRED。

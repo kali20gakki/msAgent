@@ -4,11 +4,12 @@ import json
 import re
 import socket
 import sys
-from pathlib import Path
 from .protocol import encode, envelope,ProtocolError
 from .json_io import unique_object,reject_constant
 from .contracts import validate_command,validate_query,exit_code
 from .wire_contracts import validate_response
+from .runtime_socket import socket_address
+from .task_snapshot import offline_identity as _offline_identity,offline_status as _offline_status
 
 
 def relay(root,request,*,socket_factory=socket.socket):
@@ -24,34 +25,42 @@ def relay(root,request,*,socket_factory=socket.socket):
     try:
         with socket_factory(socket.AF_UNIX,socket.SOCK_STREAM) as client:
             client.settimeout(request.get('wait_ms',30000)/1000+5)
-            client.connect(str(Path(root)/'.runtime/control.sock'))
+            with socket_address(root) as address:
+                client.connect(address)
             client.sendall(encode(request)+b'\n')
             with client.makefile('rb') as reader:
                 raw=reader.readline(limit+2)
     except OSError as error:
-        if request['kind']=='read-result':
-            from .json_io import load_json
-            from .artifacts import read_result
-            try:
-                identity=load_json(Path(root)/'.runtime/identity.json')
-                if identity.get('task_id')!=request['task_id'] or identity.get('task_root')!=str(Path(root)):
-                    raise ProtocolError('RECOVERY_REQUIRED: offline artifact identity mismatch')
-            except (OSError,ValueError) as identity_error:
-                raise ProtocolError('UNKNOWN_OUTCOME: offline artifact identity unavailable') from identity_error
-            fields={key:value for key,value in request.items() if key not in ('kind','protocol_version','task_id')}
-            return read_result(root,request['task_id'],**fields)
-        raise ProtocolError('UNKNOWN_OUTCOME: runtime socket observation failed') from error
+        if request['kind'] not in ('read-result','get-status'):
+            raise ProtocolError('UNKNOWN_OUTCOME: runtime socket observation failed') from error
+        _offline_identity(root,request['task_id'])
+        if request['kind']=='get-status':
+            return _offline_status(root,request['task_id'])
+        from .artifacts import read_result
+        fields={key:value for key,value in request.items() if key not in ('kind','protocol_version','task_id')}
+        return read_result(root,request['task_id'],**fields)
     if not raw.endswith(b'\n') or len(raw)>limit+1:
         raise ProtocolError('TRANSPORT_PROTOCOL_ERROR: runtime response framing or budget')
+    schema_error = None
     try:
         response=json.loads(raw,object_pairs_hook=unique_object,parse_constant=reject_constant)
-        validate_response(response,limit=limit)
+        try:
+            validate_response(response,limit=limit)
+        except ImportError as error:
+            if request['kind']=='get-status':
+                _offline_identity(root,request['task_id'])
+                return _offline_status(root,request['task_id'])
+            schema_error = error
         if (response['protocol_version']!='1.0' or response['task_id']!=request['task_id'] or
                 response['status'] not in ('EVENTS','RUNNING','WAIT_TIMEOUT','ERROR') or
                 len(encode(response))>limit):
             raise ValueError('runtime response identity')
     except (ValueError,TypeError,KeyError) as error:
+        if schema_error is not None:
+            raise ProtocolError('OBSERVER_UNAVAILABLE: runtime response schema unavailable') from schema_error
         raise ProtocolError('TRANSPORT_PROTOCOL_ERROR: invalid runtime response') from error
+    if schema_error is not None:
+        raise ProtocolError('OBSERVER_UNAVAILABLE: runtime response schema unavailable') from schema_error
     return response
 
 
@@ -79,7 +88,8 @@ def main():
         if type(cursor) is not int or not 0<=cursor<2**63:
             cursor=0
         response=envelope(task,cursor,'ERROR')
-        response['error']=dict(code=reason,message=reason,retryable=False)
+        detail=str(error)[:300] if reason=='OBSERVER_UNAVAILABLE' else reason
+        response['error']=dict(code=reason,message=detail,retryable=False)
         if isinstance(request,dict):
             for key in ('request_id','operation_id'):
                 value=request.get(key)
