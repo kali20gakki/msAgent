@@ -76,6 +76,9 @@ PREFLIGHT_OK = {
     "model_path_exists": True,
     "tools_available": True,
     "port_available": True,
+    "msprof_mcp_available": True,
+    "msprof_analyze_available": True,
+    "hyperparam_env_ok": True,
 }
 
 
@@ -1033,11 +1036,22 @@ def test_preflight_blocks_after_checks_fail(tmp_path):
     assert "PF-2" in decision.detail
 
 
-def test_loop_reaches_baseline_without_injected_facts(tmp_path):
+def test_loop_reaches_baseline_without_injected_facts(tmp_path, monkeypatch):
     """不注入任何谓词覆盖项，循环也能靠实际查到的环境事实走到基线阶段。
 
     这是真机可跑通的最小证明：三项环境事实全部由 env.preflight_check 查明。
     """
+    from tuner.executors import env as env_exec
+
+    msmodeling = tmp_path / "msmodeling"
+    (msmodeling / ".agents" / "skills" / "optix-assistant").mkdir(parents=True)
+    optix_py = tmp_path / "optix_python"
+    optix_py.write_text("", encoding="utf-8")
+    monkeypatch.setenv("MSMODELING_ROOT", str(msmodeling))
+    monkeypatch.setenv("OPTIX_PYTHON", str(optix_py))
+    monkeypatch.setattr(env_exec.shutil, "which", lambda name: f"/bin/{name}" if name in {"python", "msprof-mcp"} else None)
+    monkeypatch.setattr(env_exec.importlib.util, "find_spec", lambda name: object() if name == "msprof_analyze" else None)
+
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (tmp_path / "gpqa_diamond.csv").touch()
