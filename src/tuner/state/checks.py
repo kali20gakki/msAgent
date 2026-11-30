@@ -48,6 +48,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from tuner.executors.probe import port_bind_available, probe_cards
 from tuner.state.artifacts import atomic_write_json
@@ -96,11 +97,24 @@ def _check_service(
 ) -> dict[str, Any]:
     """查1：本 run 服务进程的 pid 与活性（判定面＝既有 service_healthy，此处只入快照）。"""
     from domain_agents.common.model_service import DeploymentManager
+    from tuner.resources.aisbench_process import marked_groups
+    from tuner.resources.service import aisbench_service_record
+
     manager = DeploymentManager(run_dir / "baseline/deployment")
     if manager.read():
         state = manager.status()
         return {"pid": None, "alive": state["state"] in {"running", "ready"},
                 "deployment_state": state["state"], "receipts": state.get("receipts", {})}
+    if (record := aisbench_service_record(run_dir)) is not None:
+        runtime, service = record
+        try:
+            endpoint = urlsplit(service.get("endpoint") or "")
+            port = endpoint.port if endpoint.hostname else None
+        except (TypeError, ValueError):
+            port = None
+        groups = marked_groups(runtime.name) if port is not None else set()
+        return {"pid": None, "alive": bool(groups), "aisbench_task_id": runtime.name,
+                "endpoint_port": port}
     try:
         pid = int((run_dir / "baseline" / "serve.pid").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
@@ -137,7 +151,8 @@ def _check_cards(runner: Any, run_dir: Path | None = None) -> dict[str, Any]:
 
 
 def _check_port(
-    run_dir: Path, *, service_expected: bool, holder_alive: bool | None
+    run_dir: Path, *, service_expected: bool, holder_alive: bool | None,
+    service: dict[str, Any],
 ) -> dict[str, Any]:
     """查3 端口面：绑定失败 × 本 run 持有者不活 ＝ 他人占。
 
@@ -160,6 +175,9 @@ def _check_port(
     face["port"] = port_no
     if not service_expected:
         return face
+    # A live AISBench task only accounts for its registered endpoint port.
+    if "aisbench_task_id" in service and service.get("endpoint_port") != port_no:
+        holder_alive = False
     resolved = _read_json(run_dir / "baseline/resolved.json") or {}
     if resolved.get("deployment") is not None:
         from domain_agents.common.model_service import DeploymentManager
@@ -246,6 +264,7 @@ def run_world_checks(
                 run_dir,
                 service_expected=service_expected,
                 holder_alive=holder_alive,
+                service=service,
             )
         ),
         "tree": _guard(lambda: _check_tree(run_dir)),

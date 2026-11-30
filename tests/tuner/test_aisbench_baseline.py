@@ -146,6 +146,8 @@ def test_generated_eval_orders_pass_native_contract(dispatch_inputs, mode, confi
     tester = request["evaluation"]["tester"]
     control = request["nodes"]["control"]
     assert tester["host"] == control["host"] == baseline.socket.gethostname()
+    assert control["python"] == baseline.sys.executable
+    assert tester["python"] == resolved["aisbench_args"]["python"]
     assert not {"container", "container_work_root"} & tester.keys()
     assert request["evaluation"]["service"]["endpoint"] == SERVICE["endpoint"]
     for document, keys in ((control, ("allowed_root", "python")),

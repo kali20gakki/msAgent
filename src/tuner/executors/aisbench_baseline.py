@@ -307,7 +307,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
     return {"schema_version": "top-input/2", "task": {"id": task_id, "action": "eval_only", "eval_mode": mode,
                                                       "control_node": "control"},
             "nodes": {"control": {"host": host, "allowed_root": str(work),
-                                  "python": str(python)}},
+                                  "python": sys.executable}},
             "evaluation": evaluation, "deliverables": {"local_dir": str(delivery)}, "constraints": []}
 
 

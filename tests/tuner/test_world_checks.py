@@ -150,6 +150,38 @@ def test_held_by_other_needs_binding_failure_and_dead_holder(
     assert world["port"]["held_by_other"] is False
 
 
+@pytest.mark.parametrize(
+    ("endpoint_port", "marked", "released", "conflict"),
+    [(18930, True, False, False), (18930, False, False, True),
+     (18931, True, False, True), (18930, True, True, True)],
+)
+def test_aisbench_baseline_port_ownership(
+    tmp_path, monkeypatch, cards_unprobed, endpoint_port, marked, released, conflict,
+):
+    from tuner.resources import aisbench_process
+    from tuner.resources.service import baseline_task_id
+
+    run = _resolved_run(tmp_path)
+    task_id = baseline_task_id(run)
+    runtime = run / "a" / task_id
+    _write_json(runtime / "service.json", {
+        "ownership": "owned", "service_id": "baseline-service",
+        "endpoint": f"http://127.0.0.1:{endpoint_port}",
+    })
+    if released:
+        _write_json(runtime / "tuner-release-confirmed.json", {
+            "service_id": "baseline-service", "task_state": "RELEASED",
+        })
+    monkeypatch.setattr(aisbench_process, "marked_groups",
+                        lambda task: {12345} if marked and task == task_id else set())
+    monkeypatch.setattr(checks, "port_bind_available", lambda port: False)
+
+    world = checks.run_world_checks(run, intent_mode="full_loop", monotonic=lambda: 0.0)
+
+    assert world["port"]["bindable"] is False
+    assert world["port"]["held_by_other"] is conflict
+
+
 # ---------------------------------------------------------------- 租借让渡时的端口门
 def test_leased_handoff_active_does_not_probe_the_port(
     tmp_path, monkeypatch, cards_unprobed
