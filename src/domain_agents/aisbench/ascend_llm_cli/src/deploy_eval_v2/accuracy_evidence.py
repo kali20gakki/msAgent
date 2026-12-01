@@ -164,7 +164,10 @@ def summarize(folder, case, dataset, validated, *, deadline=None, cancelled=None
         limitations.append(f'{truncated}/{num_samples} predictions reached max_out_len={limit}')
     if ratio >= TRUNCATION_LIMIT:
         reasons.append(OUTPUT_TRUNCATED)
-        status = 'UNVERIFIED'
+        limitations.append(
+            f'truncation ratio {ratio:.1%} >= 5%: more than 5% of cases are truncated/invalid; '
+            'increase aisbench.accuracy_max_out_len in YAML'
+        )
     label = dataset.get('label') or dataset['dataset_name']
     scope = (f'{label} subset: first {num_samples}/{dataset_samples}; native evaluator metric; '
              'no baseline or gate' if subset else

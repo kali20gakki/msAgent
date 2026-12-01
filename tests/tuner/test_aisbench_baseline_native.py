@@ -209,3 +209,29 @@ def test_baseline_handoff_uses_original_release_without_extra_probe(tmp_path, mo
     assert ('stop-runtime' in commands) is released
     assert (manager.deployed_service() is None) is released
     assert (runtime / 'service.json').is_file()
+
+
+def test_accuracy_truncation_fields_and_progress_summary(tmp_path):
+    import json
+    from tuner.executors.aisbench_baseline_result import accuracy_truncation_fields
+    from tuner.state.progress import _summarize_baseline
+
+    fields = accuracy_truncation_fields({
+        "num_samples": 198,
+        "truncated_samples": 125,
+        "truncation_ratio": 0.631313,
+        "validity_reasons": ["ACC_OUTPUT_TRUNCATED"],
+    })
+    assert fields["truncation_ratio"] == 0.631313
+    assert fields["truncated_samples"] == 125
+    assert "aisbench.accuracy_max_out_len" in fields["truncation_warning"]
+
+    (tmp_path / "baseline").mkdir()
+    (tmp_path / "baseline" / "baseline.json").write_text(json.dumps({
+        "throughput_median": 199.4,
+        "gpqa": {"accuracy_pct": 21.21, **fields},
+    }), encoding="utf-8")
+    summary, metrics = _summarize_baseline(tmp_path, None)
+    assert "5%以上case输出被截断无效" in summary
+    assert "aisbench.accuracy_max_out_len" in summary
+    assert metrics["gpqa_truncation_ratio"] == 0.631313

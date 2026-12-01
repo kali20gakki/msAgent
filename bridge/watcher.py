@@ -417,6 +417,9 @@ class Watcher:
             if status == "succeeded":
                 self.state.succeeded += 1
                 self._count_measure(str(row.get("taskKind") or ""), row)
+                trunc_warn = row.get("truncationWarning")
+                if isinstance(trunc_warn, str) and trunc_warn.strip():
+                    self.emitter.emit("bridge_warning", message=trunc_warn.strip())
             elif status in ("failed", "error"):
                 self.state.failed += 1
             else:

@@ -308,3 +308,19 @@ def test_post_run_eval_uses_native_inputs_and_registered_candidate(dispatch_inpu
         assert case["dataset_id"] == "gpqa" and "num_prompts" not in case
     else:
         assert case["dataset_id"] == "synthetic" and case["reset_cache"] is False
+
+
+def test_pd_deployment_capacity_ignores_unused_serve_args_default(dispatch_inputs, monkeypatch):
+    root, resolved, session = dispatch_inputs
+    resolved["serve_args"]["max_model_len"] = 5120
+    resolved["deployment"] = {
+        "services": [
+            {"id": "prefill", "argv": ["vllm", "serve", "m", "--max-model-len", "8000"]},
+            {"id": "decode", "argv": ["vllm", "serve", "m", "--max-model-len=8000"]},
+        ]
+    }
+    resolved["aisbench_args"]["accuracy_max_out_len"] = 6000
+    import domain_agents.common.model_service.inputs as ms_inputs
+    monkeypatch.setattr(ms_inputs, "benchmark_inputs", lambda *_: {})
+    order = baseline._request(root, "acc", resolved, session, spec={"concurrency": 16})
+    assert order["evaluation"]["params"]["max_out_len"] == 6000

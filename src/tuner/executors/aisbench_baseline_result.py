@@ -49,6 +49,33 @@ def _perf(stage, stage_path, params):
             "noise_band_pct": None, "latency": latency}, refs
 
 
+
+def accuracy_truncation_fields(acc):
+    """Extract truncation metadata and user-facing warning when >= 5% of samples are truncated."""
+    ratio = acc.get("truncation_ratio")
+    reasons = acc.get("validity_reasons") or []
+    over_limit = (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and ratio >= 0.05) or (
+        "ACC_OUTPUT_TRUNCATED" in reasons
+    )
+    if not over_limit:
+        return {}
+    truncated = acc.get("truncated_samples")
+    num_samples = acc.get("num_samples")
+    pct = f"{ratio * 100:.1f}%" if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) else ">=5%"
+    count = f"（{truncated}/{num_samples}）" if isinstance(truncated, int) and isinstance(num_samples, int) else ""
+    fields = {
+        "truncation_warning": (
+            f"精度评测有 {pct}{count} 的case输出被截断，5%以上的case是无效的，"
+            "应该提高YAML中 aisbench.accuracy_max_out_len 的值"
+        )
+    }
+    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
+        fields["truncation_ratio"] = ratio
+    if isinstance(truncated, int) and not isinstance(truncated, bool):
+        fields["truncated_samples"] = truncated
+    return fields
+
+
 def _accuracy(stage, stage_path, params):
     acc = stage["accuracy"]
     value = acc.get("value")
@@ -60,7 +87,8 @@ def _accuracy(stage, stage_path, params):
     validated = _path(evidence.parent, "validated.json")
     predictions = _path(evidence.parent, _read(validated)["predictions_ref"])
     return {"dataset": "gpqa_diamond", "accuracy_pct": value, "num_samples": 198,
-            "max_out_len": params["max_out_len"]}, [evidence, validated, predictions]
+            "max_out_len": params["max_out_len"],
+            **accuracy_truncation_fields(acc)}, [evidence, validated, predictions]
 
 
 def collect(config, deadline, delivery, runtime, node, mode, task_id, service, params, *, retain):

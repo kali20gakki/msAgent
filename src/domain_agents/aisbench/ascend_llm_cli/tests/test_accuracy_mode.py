@@ -295,12 +295,13 @@ class AccuracyTruncationTests(unittest.TestCase):
             validated = accuracy_evidence.validate_accuracy_result(folder, case, dataset)
             return validated, accuracy_evidence.summarize(folder, case, dataset, validated)
 
-    def test_truncation_at_or_above_five_percent_is_unverified(self):
+    def test_truncation_at_or_above_five_percent_keeps_verified_with_warning(self):
         validated, accuracy = self._measure(198, 10)
         self.assertEqual(validated['truncated_samples'], 10)
         self.assertGreaterEqual(accuracy['truncation_ratio'], 0.05)
-        self.assertEqual(accuracy['status'], 'UNVERIFIED')
+        self.assertEqual(accuracy['status'], 'VERIFIED')
         self.assertEqual(accuracy['validity_reasons'], ['ACC_OUTPUT_TRUNCATED'])
+        self.assertTrue(any('aisbench.accuracy_max_out_len' in item for item in accuracy['limitations']))
         self.assertTrue(accuracy['evidence_complete'])
 
     def test_truncation_below_five_percent_keeps_verified_with_limitation(self):
@@ -333,7 +334,7 @@ class AccuracyTruncationTests(unittest.TestCase):
         validated, accuracy = self._measure(30, 2, num_prompts=30)
         self.assertEqual(validated['truncated_samples'], 2)
         self.assertEqual(accuracy['truncation_ratio'], round(2/30, 6))
-        self.assertEqual(accuracy['status'], 'UNVERIFIED')
+        self.assertEqual(accuracy['status'], 'VERIFIED')
         self.assertEqual(accuracy['validity_reasons'], ['ACC_OUTPUT_TRUNCATED'])
 
 

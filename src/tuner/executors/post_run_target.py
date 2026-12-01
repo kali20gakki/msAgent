@@ -307,7 +307,7 @@ def load(root, workspace, target, lease_seconds):
         caps = [int(n) for files in payloads.values() for name, content in files.items() if name.endswith(".sh")
                 for n in re.findall(r"--max-model-len(?:=|[ \t]+)['\"]?([0-9]+)\b", content)]
         if caps:
-            resolved["serve_args"]["max_model_len"] = min(resolved["serve_args"]["max_model_len"], *caps)
+            resolved["serve_args"]["max_model_len"] = min(caps)
     endpoint = plan["endpoint"]
     resolved["aisbench_args"].update(host=endpoint["host"], port=endpoint["port"], model_name=endpoint["model"])
     if proposal["kind"] == "config_snapshot" and len(plan["services"]) == 1:
