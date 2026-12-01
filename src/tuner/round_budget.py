@@ -93,6 +93,9 @@ def verify_usage(run_dir, brief, result):
     if brief["process"].get("round_budget") != expected or result.get("brief_id") != brief["brief_id"]:
         raise ValueError("round allocation or invocation identity mismatch")
     value = validate_usage(result.get("round_usage"))
+    if value["shortfall_reason"] == "partial_delivery" and not (
+            brief.get("domain") == "kernel" and result.get("status") == "partial"):
+        raise ValueError("partial_delivery is only valid for a Kernel partial result")
     if expected.get("semantics") == "cap":
         if value["quota_status"] != "finished" or not value["shortfall_reason"]:
             raise ValueError("final cap result requires finished usage and a stop reason")
@@ -105,7 +108,8 @@ def verify_usage(run_dir, brief, result):
         if (status == "needs_input" and reason != "needs_input"
                 or status == "failed" and reason != "execution_failed"
                 or status in {"completed", "partial", "exhausted"} and reason not in {
-                    "time_exhausted", "candidates_exhausted", "attempt_limit"}):
+                    "time_exhausted", "candidates_exhausted", "attempt_limit"}
+                and not (brief.get("domain") == "kernel" and status == "partial" and reason == "partial_delivery")):
             raise ValueError("result status differs from round shortfall reason")
     if (value["allocation_id"], value["assigned_rounds"]) != (expected["allocation_id"], expected["assigned_rounds"]):
         raise ValueError("result allocation mismatch")

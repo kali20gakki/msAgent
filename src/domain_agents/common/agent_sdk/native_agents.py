@@ -71,7 +71,7 @@ class NativeAgents:
             call = replace(
                 self.root.call, role_id=name, backend=child.backend, system_prompt=child.system_prompt,
                 skills=child.skills, mcp_servers=child.mcp_servers, tool_policy=child.tool_policy,
-                tool_registry=child.tool_registry, subagents=child.subagents, resume=None,
+                tool_registry=child.tool_registry, subagents=child.subagents, resume=None, result_path=None,
             )
             template = type(state)(call, self.root.trace, None)
             self.templates[name] = template

@@ -333,6 +333,9 @@ def validate_attempt(context, *, resume):
 
 def begin_attempt(context, *, resume):
     with exclusive_lock(_store(context) / "write.lock"):
+        from .runtime_install import recover_install
+        if recover_install(context) is not None:
+            raise ContractError("kernel already installed its delivery; collect instead of restoring a checkpoint")
         state = validate_attempt(context, resume=resume)
         if not resume:
             # A published quota checkpoint must always have its original timer.

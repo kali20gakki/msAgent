@@ -47,6 +47,7 @@ class InvocationTrace:
                 "resume": call.resume,
                 "timeout_sec": call.timeout_sec,
                 "max_turns": call.max_turns,
+                "result_path": str(call.result_path) if call.result_path is not None else None,
                 "approval_policy": call.approval_policy,
                 "tool_policy": asdict(call.tool_policy),
                 "skills": [asdict(skill) for skill in call.skills],

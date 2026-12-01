@@ -6,9 +6,10 @@ import json
 import math
 import os
 import sys
+from dataclasses import is_dataclass, replace
 
 from .artifacts import inspect_output
-from .checkpoints import begin_attempt, last_completed_round
+from .checkpoints import begin_attempt
 from .context import KernelContext, digest
 from .contracts import ContractError, atomic_json, read_json
 from .delivery import result_object
@@ -47,7 +48,8 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
         )
         kwargs = {"prompt": prompt, "workspace": context.workspace, "run_dir": run_dir,
                   "run_id": context.brief["run_id"], "timeout_sec": invocation_timeout,
-                  "max_turns": None if maximum is None else maximum - used}
+                  "max_turns": None if maximum is None else maximum - used,
+                  "result_path": context.result_path}
         if cooperative:
             kwargs["cooperative_budget"] = True
         if session is not None:
@@ -77,13 +79,14 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
             if valid_turns:
                 result.usage["num_turns"] = used
             return result, attempts
-        # A mismatched file is a contract failure, never erase it to force a retry.
-        if context.result_path.exists() and result.data != read_json(context.result_path):
-            raise ContractError("SDK data differs from the delivered result file")
         try:
             from .knowledge import validate_knowledge
             await validate_knowledge(context, result.data)
-            validate_model_stop(context, result.data)
+            if result.data.get("status") in {"completed", "partial"}:
+                from .model_loop import delivery_stop_report
+                delivery_stop_report(context, result.data)
+            else:
+                validate_model_stop(context, result.data)
         except ContractError as exc:
             if not valid_turns or turns == 0 or maximum is not None and used >= maximum:
                 raise ContractError(f"premature model delivery; cannot resume within turn budget: {exc}") from exc
@@ -107,8 +110,6 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
                 "stop 时恢复并复验最终 best、清场后再交付；真实缺料或故障如实报告。"
             )
             continue
-        if result.data != read_json(context.result_path):
-            raise ContractError("SDK data differs from the delivered result file")
         if valid_turns:
             result.usage["num_turns"] = used
         return result, attempts
@@ -162,8 +163,6 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         knowledge_bootstrap = prepare_knowledge(context)
         atomic_json(context.writable(context.evidence / "workflow/effective-kernel-config.json"), kernel_config)
         # On resume this must use the recovered manifest, not the interrupted worktree.
-        previous_base = context.scratch / "baseline-source/manifest.json"
-        legacy = previous_base.is_file() and "source_commit" not in read_json(previous_base)
         # The CLI is also available to production roles with no kernel-local plan.
         progress = {k: state[k] for k in ("round", "decision", "best_round", "summary", "evidence")}
         progress["model_best_round"] = state.get("model_best_round", 0 if state["round"] >= 0 else None)
@@ -250,17 +249,9 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             })
             return result
         raise SDKInvocationError(result.status, result.error)
-    if result.data != read_json(context.result_path):
-        raise ContractError("SDK data differs from the delivered result file")
     check = inspect_output(context, result.data)
     if not check["contract_validated"]:
         raise ContractError(f"invalid domain delivery: {check}")
-    log_ref = result.data.get("iteration_log")
-    if log_ref and not any(w.startswith("iteration history unavailable") for w in check["warnings"]):
-        from .artifacts import relative_path
-        rounds = read_json(relative_path(context.workspace, log_ref))["rounds"]
-        if isinstance(rounds, list) and len(rounds) > (last_completed_round(context) or 0):
-            raise ContractError("delivery claims optimization rounds without completed kernel checkpoints")
     turns = result.usage.get("num_turns")
     if type(turns) is not int or turns < 0:
         raise ContractError("runtime did not provide a valid actual turn count")
@@ -268,21 +259,23 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
     if not context.brief["process"].get("budget_control") and max_turns is not None and turns > max_turns:
         raise ContractError("runtime exceeded the turn budget")
     review_result = None
+    process_check = {"warnings": [], "patch": None}
     if result.data["status"] in {"completed", "partial"}:
         if review is None:
             raise ContractError("positive delivery requires an independent review callback")
-        from .artifacts import verify_source_history
-        verify_source_history(context, result.data, legacy=legacy)
+        from .delivery_checks import normalize_delivery
+        normalized, process_check = normalize_delivery(context, result.data)
+        atomic_json(context.writable(context.result_path), normalized)
+        if is_dataclass(result):
+            result = replace(result, data=normalized)
+        else:
+            result.data = normalized
+        check = inspect_output(context, normalized)
         # Only the delivery/evidence goes to the reviewer, never the model transcript.
         review_result = await review(context, result.data, check)
         if not isinstance(review_result, dict) or review_result.get("verdict") != "approve":
             raise ContractError(f"independent review did not approve delivery: {review_result}")
-        # Cleanup has stopped owned services; publish only independently approved best.
-        from .runtime_install import install_best
-        install_best(context, result.data)
-    # Actual final usage is unavailable to a model before its own final reply.
-    # Keep the model/file mirror immutable and record host accounting separately.
-    atomic_json(context.evidence / "invocation_receipt.json", {
+    receipt = {
         "attempt_id": _attempt_id(context), "result_sha256": digest(result.data),
         "domain_status": result.data["status"],
         "invocation_id": result.invocation_id, "turns_used": turns,
@@ -290,6 +283,11 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         "invocations": invocations,
         "reported_turns_used": result.data["provenance"]["timing"]["turns_used"],
         "independent_review": review_result,
+        "process_check": process_check,
         "framework_accepted": False,
-    })
+    }
+    if result.data["status"] in {"completed", "partial"}:
+        from .runtime_install import install_best
+        install_best(context, result.data, completion=receipt)
+    atomic_json(context.evidence / "invocation_receipt.json", receipt)
     return result

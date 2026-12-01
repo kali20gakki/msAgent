@@ -206,6 +206,18 @@ class KernelSupportTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             pack(self.context, self.ref, "candidate-001", summary="duplicate")
 
+    def test_restore_uses_measured_copy_when_git_is_missing(self):
+        self.measure_pair()
+        measured = read_json(self.context.evidence / "tests/candidate-001/validation.json")
+        self.assertIn("source_commit", measured)
+        # Retain the history for diagnosis, but make it unavailable to restore.
+        (self.context.evidence / "operator.git").rename(self.context.evidence / "operator.git.saved")
+        (self.context.workspace / "source/kernel.py").write_text("FACTOR = 3\n")
+        recovered = restore(self.context, self.ref, "candidate-001")
+        self.assertFalse(recovered["runtime_revalidation_required"])
+        self.assertIn("FACTOR = 2", (self.context.workspace / "source/kernel.py").read_text())
+        self.assertNotIn("source_commit", recovered)
+
     def test_negative_gain_restores_baseline_and_cannot_deliver(self):
         prepare(self.context, self.ref)
         self_test(self.context, self.ref, "baseline", allow_execution=True)

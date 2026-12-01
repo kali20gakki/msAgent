@@ -311,6 +311,16 @@ def test_pd_owned_perf_passes_native_freeze_and_readiness(pd_recipe, tmp_path, m
                                     'runtime_sha256': runtime_digest, 'bundle_sha256': digest}, config)
     assert result['readiness']['blockers'] == []
     assert result['readiness']['publication_targets'] == 2
+    from domain_agents.kernel.aisbench import _verify_deployed_inputs
+    from domain_agents.kernel.contracts import ContractError
+    atomic_write_json(tmp_path / 'deploy-plan.json', plan)
+    atomic_write_json(tmp_path / 'deploy-bindings.json', bindings)
+    doc = {'summary': {'task': {'frozen': {'directory': 'frozen'}}}}
+    registration = {'bundle_sha256': digest, 'runtime_sha256': runtime_digest}
+    _verify_deployed_inputs(tmp_path, tmp_path, doc, registration)
+    atomic_write_json(tmp_path / 'deploy-plan.json', {**plan, 'task_id': 'other'})
+    with pytest.raises(ContractError, match='deployment differs'):
+        _verify_deployed_inputs(tmp_path, tmp_path, doc, registration)
 
 
 def _kernel_context(tmp_path, recipe, grant, site, monkeypatch):
@@ -338,6 +348,9 @@ def _kernel_context(tmp_path, recipe, grant, site, monkeypatch):
     if getattr(aisbench_deploy.validate, '__name__', '') != 'portable_validate':
         monkeypatch.setattr(aisbench_deploy, 'validate', portable_validate)
     monkeypatch.setattr(kernel_order, '_site', lambda *_: site.copy())
+    # Deployment translation uses virtual Linux nodes. Source probing executes
+    # real interpreters and has separate local-package coverage.
+    monkeypatch.setattr(kernel_order, '_source_binding', lambda *_: None)
     monkeypatch.setattr(kernel_order, '_deployment_location', lambda ctx, sequence: (ctx.workspace, sequence))
     context.writable = lambda path: '/srv/' + path.name if path.name == 'a-guard' else path
     return kernel_order, context, perf
@@ -390,6 +403,7 @@ def test_kernel_single_and_pd_share_one_aisbench_dispatch(tmp_path, pd_recipe, m
         if topology != 'colocated':
             assert binding['nodes']['decode']['container']['id'] == 'b' * 64
         command = compiled['groups'][group]['commands'][0]
+        assert '--profiler-config' in command['argv']
         assert command['env']['PYTHONPATH'] == cwd
         assert command['bootstrap'] == f'cd {cwd}'
         assert request['evaluation']['tester']['container'] == {'id': site['container_id']}

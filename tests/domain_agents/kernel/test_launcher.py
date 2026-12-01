@@ -23,7 +23,7 @@ class LauncherTests(unittest.TestCase):
         self.context = KernelContext.load(self.brief, self.root)
         self.events = []
 
-    def sdk(self, *, status="completed", mismatch=False, crash=False, positive=False, record_source=True):
+    def sdk(self, *, status="completed", mismatch=False, crash=False, positive=False, record_source=True, measured=True):
         owner = self
 
         class FakeSDK:
@@ -48,6 +48,18 @@ class LauncherTests(unittest.TestCase):
                         "rationale": "fixture", "evidence_refs": [], "expected_effect": {"metric": "latency", "delta_pct": -1, "confidence": "low", "conditions": "fixture"},
                         "internal_validation": {"self_tested": False, "protocol": None, "observed": None}, "reversible": True, "artifacts": []}
                     atomic_json(owner.context.workspace / "proposal.json", proposal)
+                    if measured:
+                        sha = hashlib.sha256(b"fixture").hexdigest()
+                        base = {"brief_id": owner.context.brief["brief_id"], "ok": True,
+                                "precision_pass": True, "plan_sha256": "plan", "measurement_protocol": {"repeat": 3},
+                                "kernel_avg_us": 10, "source_files": {"kernel.py": "original"}}
+                        atomic_json(owner.context.evidence / "tests/baseline/validation.json", base)
+                        directory = owner.context.evidence / "tests/candidate-001"
+                        atomic_json(directory / "validation.json", {**base, "label": "candidate-001",
+                                    "kernel_avg_us": 8, "source_files": {"kernel.py": sha}})
+                        (directory / "files").mkdir()
+                        (directory / "files/kernel.py").write_bytes(b"fixture")
+                        atomic_json(owner.context.evidence / "selection.json", {"best_label": "candidate-001"})
                     data = result_object(owner.context, status="completed", detail="fixture", proposals=["proposal.json"], turns_used=0, runtime="fixture", budget_exhausted=False)
                     atomic_json(owner.context.result_path, data)
                 else:
@@ -75,9 +87,41 @@ class LauncherTests(unittest.TestCase):
         result = self.run_launcher(self.sdk(positive=True), review=review)
         self.assertEqual(result.status, "completed")
 
-    def test_sdk_code_delivery_requires_local_git_history(self):
-        with self.assertRaisesRegex(ContractError, "operator.git"):
-            self.run_launcher(self.sdk(positive=True, record_source=False), review=lambda *_: None)
+    def test_sdk_code_delivery_requires_measured_source(self):
+        with self.assertRaisesRegex(ContractError, "measured candidate"):
+            self.run_launcher(self.sdk(positive=True, record_source=False, measured=False), review=lambda *_: None)
+
+    def test_missing_git_uses_measured_snapshot_and_delivers_partial(self):
+        async def review(*args):
+            return {"verdict": "approve"}
+        result = self.run_launcher(self.sdk(positive=True, record_source=False), review=review)
+        self.assertEqual(result.data["status"], "partial")
+        receipt = read_json(self.context.evidence / "invocation_receipt.json")
+        self.assertEqual(receipt["process_check"]["warnings"][0]["code"], "source_history_incomplete")
+
+    def test_checkpoint_lag_does_not_prevent_install_of_verified_partial(self):
+        from domain_agents.kernel import runtime_install
+        sdk = self.sdk(positive=True, record_source=False)
+        run = sdk.run_role
+        async def deliver(*args, **kwargs):
+            result = await run(*args, **kwargs)
+            atomic_json(self.context.workspace / 'rounds.json', {'rounds': [{'round': 1}]})
+            result.data['iteration_log'] = 'rounds.json'
+            atomic_json(self.context.result_path, result.data)
+            return result
+        sdk.run_role = deliver
+        async def review(*args):
+            return {'verdict': 'approve'}
+        installed = []
+        def install(context, result, *, completion):
+            self.assertEqual(result['status'], 'partial')
+            self.assertEqual(read_json(context.result_path), result)
+            installed.append(completion)
+        with patch.object(runtime_install, 'install_best', install):
+            result = self.run_launcher(sdk, review=review)
+        self.assertEqual(result.data['status'], 'partial')
+        warnings = installed[0]['process_check']['warnings']
+        self.assertIn('checkpoint_incomplete', {row['code'] for row in warnings})
 
     def test_cancellation_still_calls_cleanup(self):
         owner = self
@@ -98,10 +142,10 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result.data, read_json(self.context.result_path))
         self.assertEqual(read_json(self.context.evidence / "invocation_receipt.json")["turns_used"], 3)
 
-    def test_mirror_mismatch_is_rejected_after_cleanup(self):
+    def test_invalid_sdk_result_is_rejected_by_schema_after_cleanup(self):
         async def cleanup(context):
             self.events.append("cleanup")
-        with self.assertRaisesRegex(ContractError, "differs"):
+        with self.assertRaisesRegex(ContractError, "invalid domain delivery"):
             self.run_launcher(self.sdk(mismatch=True), cleanup)
         self.assertEqual(self.events[-1], "cleanup")
 

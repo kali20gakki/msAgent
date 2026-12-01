@@ -804,6 +804,22 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 闸①见卷→collect 验账拒→retry……插件从未真重跑）——坏卷隔离改名
     # 留证、发新车；隔离动作本身失败才契约拒（证据不能覆盖、重跑不能带坏卷）
     quarantine_metrics: dict[str, Any] | None = None
+    install_evidence = Path(deps.run_dir) / brief["process"].get("evidence_dir", str(workspace / "evidence"))
+    if (supervised and (prior_exit or {}).get("state") != "succeeded"
+            and (install_evidence / "workflow/runtime-install.json").is_file()):
+        from domain_agents.kernel.context import KernelContext
+        from domain_agents.kernel.lifecycle import exclusive_lock
+        from domain_agents.kernel.runtime_install import recover_install
+        try:
+            kernel_context = KernelContext.load(brief_path, Path(deps.run_dir))
+            with exclusive_lock(workspace / ".kernel-attempt.lock"):
+                recovered = recover_install(kernel_context, attempt_id=previous.get("reap_mark"))
+            if recovered is not None:
+                return succeeded(metrics={"already_finished": True, "result_path": str(result_path),
+                                           "gate": "runtime_install_recovery"})
+        except (ValueError, OSError, KeyError) as exc:
+            return failed(f"Kernel 安装恢复失败：{exc}", ERROR_CONTRACT,
+                          metrics={"human_required": "kernel_install_recovery_pending"})
     if result_path.is_file():
         kernel_failure = None
         if previous.get("kernel_exit_protocol") == 1:

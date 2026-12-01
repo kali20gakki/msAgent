@@ -17,7 +17,7 @@ from domain_agents.kernel.context import KernelContext
 from domain_agents.kernel.contracts import ContractError, atomic_json, read_json
 from domain_agents.kernel.delivery import negative_result, result_object
 from domain_agents.kernel.launcher import invoke_kernel
-from domain_agents.kernel.model_loop import evaluate_model_loop, validate_model_stop, start_operator, finish_operator, request_handoff
+from domain_agents.kernel.model_loop import evaluate_model_loop, validate_model_stop, start_operator, finish_operator, request_handoff, delivery_stop_report
 from domain_agents.kernel.config import load_config, check_cann_source
 from test_support import create_fixture
 
@@ -399,6 +399,17 @@ class ModelLoopTests(unittest.TestCase):
     def test_cli_records_verified_continue(self):
         self.assertEqual(main(["--brief", str(self.brief_path), "--run-root", str(self.root), "workflow-evaluate"]), 0)
         self.assertEqual(read_json(self.directory / "decision.json")["action"], "continue")
+
+    def test_positive_delivery_can_report_continue_and_stale_stop_as_process_gaps(self):
+        evaluate_model_loop(self.context)
+        for mutate in (False, True):
+            if mutate:
+                self.ledger['candidates'][0]['reason'] = 'updated search plan'
+                self.save()
+            warning = delivery_stop_report(self.context, {'status': 'partial'})
+            self.assertEqual(warning[0]['code'], 'search_incomplete')
+            with self.assertRaises(ContractError):
+                delivery_stop_report(self.context, {'status': 'exhausted'})
 
     def test_launcher_continues_second_hotspot_in_same_session_and_shared_budget(self):
         owner, calls, cleanup_events = self, [], []
