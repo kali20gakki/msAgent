@@ -232,6 +232,78 @@ def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candid
         baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
 
 
+def test_capacity_reads_deployment_argv_not_stale_top_level_serve_args(dispatch_inputs):
+    """deployment 模式下 GPQA 容量取 deployment argv 的 max-model-len，不吃顶层 serve_args。
+
+    真机实锤（1.95 11301438/12010110）：PD 起服按 deployment argv --max-model-len
+    8000 跑，顶层 serve_args.max_model_len=5120 是单机形态的残留值——旧算式
+    min(顶层-1024, 32768)=4096 把 accuracy_max_out_len 顶死，真实容量 8000-1024=6976
+    够不着。修法＝deployment 在场时容量只认 deployment argv（顶层值是它派生时的
+    过期影子，不是权威面）。
+    """
+    root, resolved, session = dispatch_inputs
+    resolved["deployment"] = {"schema_version": "model-service-v1", "mechanism": "single",
+        "endpoint": {"service": "prefill", "host": "127.0.0.1", "port": 8100, "model": "model"},
+        "nodes": [{"id": "n", "host": "h", "transport": "local", "python": "/usr/bin/python3",
+                   "workspace": "/srv/tuner-work/services", "cards": [0], "runtime_device_ids": [0],
+                   "ports": [8000, 8100, 8101]}],
+        "services": [
+        {"id": "prefill", "node": "n", "role": "model", "cards": [0], "ports": [8100],
+         "readiness": {"kind": "http", "url": "http://127.0.0.1:8100/v1/models"},
+         "argv": ["vllm", "serve", "--max-model-len", "8000"]},
+        {"id": "decode", "node": "n", "role": "model", "cards": [0], "ports": [8101],
+         "readiness": {"kind": "http", "url": "http://127.0.0.1:8101/v1/models"},
+         "argv": ["vllm", "serve", "--max-model-len=8000"]},
+    ]}
+    resolved["serve_args"]["max_model_len"] = 5120  # 过期顶层残留（真实服务按 8000 跑）
+    resolved["aisbench_args"]["accuracy_max_out_len"] = 6976
+    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+    assert request["evaluation"]["params"]["max_out_len"] == 6976, (
+        "deployment argv 8000 是权威面——6976=8000-1024 必须放行"
+    )
+    # 顶层残留值只兜底：deployment 不在场时仍按旧算式
+    del resolved["deployment"]
+    resolved["aisbench_args"]["accuracy_max_out_len"] = 4096
+    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+    assert request["evaluation"]["params"]["max_out_len"] == 4096
+    resolved["aisbench_args"]["accuracy_max_out_len"] = 4097
+    with pytest.raises(ValueError, match="accuracy_max_out_len"):
+        baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+
+
+def test_restart_reconciles_only_service_identity(dispatch_inputs):
+    """冻结单与现请求只差服务身份面＝重起可调和；workload 面变了照旧拒。
+
+    真机实锤（1.95 11301438 resume --unblock）：服务释放后重起，会话身份哈希
+    必变，冻结 gpqa 单里的 evaluation.service.service_id 对不上新会话——这不
+    是评测口径漂移，是「同配置新进程」的服务面事实。endpoint/model 跟着登记
+    漂移同面放行；params（workload）与 tester 面逐项等价才可调和。
+    """
+    root, resolved, session = dispatch_inputs
+    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+    request["constraints"] = []
+    drifted = {**request, "evaluation": {**request["evaluation"], "service": {
+        **request["evaluation"]["service"], "service_id": "baseline-oldsession",
+        "endpoint": "http://127.0.0.1:8000", "model": "model"}}}
+    assert baseline._restart_reconciles(drifted, request), (
+        "只差 service/身份面：重起后的新会话必须能按原冻结单续派"
+    )
+    workload = {**request, "evaluation": {**request["evaluation"],
+                "params": {**request["evaluation"]["params"], "concurrency": 8}}}
+    assert not baseline._restart_reconciles(workload, request), (
+        "workload 面被改过：重起救不了口径漂移，照旧拒"
+    )
+    tester = {**request, "evaluation": {**request["evaluation"],
+              "tester": {**request["evaluation"]["tester"], "python": "/other/python"}}}
+    assert not baseline._restart_reconciles(tester, request), (
+        "tester 面被改过：同样拒"
+    )
+    draft = {k: v for k, v in request.items() if k != "constraints"}
+    assert not baseline._restart_reconciles(draft, request), (
+        "旧版未派单草稿（无 constraints 键）走 _undispatched 窄通道，不在此面误吞"
+    )
+
+
 @pytest.mark.parametrize("prior", [None, "draft", "envelope", "runtime", "delivery", "workload"])
 def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, monkeypatch, prior):
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import top_input
