@@ -1,0 +1,211 @@
+import time
+from hashlib import sha256
+from types import SimpleNamespace
+
+import pytest
+
+from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.durable import atomic_json
+from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.event_journal import Journal
+from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.task_summary import summarize
+from tuner.executors import aisbench_baseline_result, service
+from tuner.resources import aisbench_release
+from tuner.resources.service import ServiceManager, baseline_task_id, pd_task_id
+from tuner.tasks.model import RunnerContext, Task
+
+
+@pytest.mark.parametrize(('mode', 'problem'), [
+    ('perf', None), ('perf', 'wrong_window'), ('perf', 'wrong_service'), ('perf', 'offline'),
+    ('perf', 'different_workload'), ('perf', 'tampered'),
+    ('acc', None), ('acc', 'subset'), ('acc', 'cleanup'), ('acc', 'unverified'),
+])
+def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, mode, problem):
+    task = 'base'
+    runtime, delivery = tmp_path / 'a' / task, tmp_path / 'delivery' / task
+    config = delivery / 'control.json'
+    node = {'host': 'worker', 'python': '/usr/bin/python3', 'allowed_root': str(runtime.parent)}
+    binding = {**node, 'self': True, 'root': str(runtime), 'task_root': str(delivery)}
+    atomic_json(config, {'tasks': {task: binding}})
+    owned = mode == 'perf'
+    original = {'service_id': 'svc-original', 'endpoint': 'http://192.0.2.10:8000', 'model': 'model'}
+    if owned:
+        atomic_json(delivery / 'results/deploy/stage-result.json', {
+            'execution_status': 'SUCCEEDED', 'endpoint': original['endpoint'], 'cleanup_status': 'NOT_REQUESTED',
+        })
+    else:
+        (delivery / 'progress.log').write_text('PHASE stop-runtime 0 0.1 2026-11-28T03:00:00Z\n', encoding='utf-8')
+    validity = 'performance_validity' if owned else 'accuracy_validity'
+    identity = dict(task_id=task, operation_id='eval', service_id=original['service_id'], case_id=mode,
+                    evaluation_type=mode)
+    if problem == 'wrong_service':
+        identity['service_id'] = 'unrelated'
+    result = {**identity, 'execution_status': 'SUCCEEDED', 'evidence_status': 'COMPLETE',
+              validity: 'UNVERIFIED' if problem == 'unverified' else 'VERIFIED'}
+    native_path = runtime / 'results/eval/stage-result.json'
+    benchmark = native_path.parent / 'benchmark'
+    if owned:
+        params = dict(steady_state=False, concurrency=4, formal_requests=40)
+        # The verified total window must be used even if the JSON also has stable values.
+        atomic_json(benchmark / 'outputs/run/performances/service/dataset.json', {
+            'Output Token Throughput': {'stable': '13 token/s', 'total': '21 token/s'},
+        })
+        groups = [dict(stage='stable' if problem == 'wrong_window' else 'total', status='VERIFIED', requests=40,
+                       summary_ref='outputs/run/performances/service/dataset.json')]
+        evidence = benchmark / 'performance-evidence.json'
+        atomic_json(evidence, {'groups': groups})
+        result.update(performance={'groups': groups}, performance_evidence={'path': str(evidence)},
+                      actual_load={'planned': {**params, 'concurrency': 8 if problem == 'different_workload' else 4}})
+    else:
+        params = dict(concurrency=4, max_out_len=512)
+        evidence = benchmark / 'accuracy-evidence.json'
+        atomic_json(evidence, {})
+        atomic_json(benchmark / 'validated.json', {'predictions_ref': 'native/predictions.jsonl'})
+        atomic_json(benchmark / 'native/predictions.jsonl', {})
+        result.update(actual_load=params, accuracy_evidence={'path': str(evidence)},
+                      accuracy=dict(dataset='gpqa_diamond', dataset_samples=198,
+                                    num_samples=30 if problem == 'subset' else 198, value=22.0,
+                                    subset=problem == 'subset', unit='percent'))
+    atomic_json(native_path, result)
+    artifact_ref = native_path.relative_to(runtime).as_posix()
+    checksum = sha256(native_path.read_bytes()).hexdigest()
+    atomic_json(delivery / artifact_ref, {**result, 'artifact_ref': artifact_ref, 'node_root': str(runtime),
+                                         'sha256': checksum})
+    journal = Journal(runtime, task)
+    journal.append('evaluation.completed', 'eval', 1, 'EVALUATED', dict(
+        service_id=identity['service_id'], case_id=mode, result_ref=artifact_ref, result_sha256=checksum,
+        execution_status='SUCCEEDED', **{validity: result[validity]},
+    ))
+    if not owned:
+        journal.append('operation.cancelled', 'cancel', 2, 'CANCELLED', {
+            'cleanup_status': 'UNVERIFIED' if problem == 'cleanup' else 'VERIFIED',
+            'evidence_ref': 'results/terminal/cancel.json',
+        })
+    if problem == 'tampered':
+        atomic_json(native_path, {**result, 'other': 'modified'})
+    status = {'task_state': 'EVALUATED' if owned else 'CANCELLED', 'offline': not owned or problem == 'offline'}
+
+    def cli(bound, _deadline, action, *args):
+        assert bound == config and action == 'task-summary' and args == ('--task-ref', task)
+        return summarize(binding, task, status=status)
+
+    monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
+    args = (config, time.monotonic() + 10, delivery, runtime, node, mode, task, original, params)
+    if problem:
+        with pytest.raises(ValueError):
+            aisbench_baseline_result.collect(*args, retain=owned)
+    else:
+        _, metrics, refs = aisbench_baseline_result.collect(*args, retain=owned)
+        assert native_path in refs
+        assert metrics['throughput_median' if owned else 'accuracy_pct'] == (21.0 if owned else 22.0)
+
+
+@pytest.mark.parametrize('problem', [None, 'missing_case', 'wrong_service', 'duplicate_case'])
+def test_kernel_collects_three_native_cases_for_one_service(tmp_path, monkeypatch, problem):
+    from domain_agents.common.model_service.aisbench_cleanup import DELIVERY, DISPATCH, kernel_task_id
+    from domain_agents.kernel.aisbench import collect
+
+    workspace = tmp_path / 'kernel/c0-r1'
+    task = kernel_task_id(workspace, 'o0', shared=True)
+    runtime = tmp_path / 'a' / task
+    delivery = workspace / DELIVERY / task
+    folder = workspace / DISPATCH / 'o0'
+    config = delivery / 'control.json'
+    node = {'host': 'worker', 'python': '/usr/bin/python3', 'allowed_root': str(runtime.parent)}
+    binding = {**node, 'self': True, 'root': str(runtime), 'task_root': str(delivery)}
+    params = {'steady_state': False, 'formal_requests': 40}
+    atomic_json(folder / 'top_input.json', {
+        'task': {'id': task, 'control_node': 'control', 'action': 'deploy_and_eval'},
+        'nodes': {'control': node}, 'deliverables': {'local_dir': str(delivery.parent)},
+        'evaluation': {'params': params},
+    })
+    atomic_json(config, {'tasks': {task: binding}})
+    atomic_json(runtime / 'service.json', {
+        'task_id': task, 'ownership': 'owned', 'service_id': 'original',
+        'endpoint': 'http://192.0.2.10:8000', 'model': 'model',
+    })
+    atomic_json(delivery / 'results/deploy/stage-result.json', {
+        'execution_status': 'SUCCEEDED', 'endpoint': 'http://192.0.2.10:8000', 'cleanup_status': 'NOT_REQUESTED',
+    })
+    journal = Journal(runtime, task)
+    # Write in a different order; filesystem iteration must not dictate the result order.
+    for serial, index in enumerate((3, 1, 2), 1):
+        if index == 3 and problem == 'missing_case':
+            continue
+        operation, case = f'op-{serial}', f'perf-{index}'
+        if index == 3 and problem == 'duplicate_case':
+            case = 'perf-2'
+        service_id = 'other' if index == 3 and problem == 'wrong_service' else 'original'
+        ref = f'results/{operation}/stage-result.json'
+        native = runtime / ref
+        benchmark = native.parent / 'benchmark'
+        atomic_json(benchmark / 'dataset.json', {'Output Token Throughput': {'total': f'{20 + index} token/s'}})
+        evidence = benchmark / 'performance-evidence.json'
+        group = {'stage': 'total', 'status': 'VERIFIED', 'requests': 40, 'summary_ref': 'dataset.json'}
+        atomic_json(evidence, {'groups': [group]})
+        stage = dict(task_id=task, operation_id=operation, service_id=service_id, case_id=case,
+                     evaluation_type='perf', execution_status='SUCCEEDED', evidence_status='COMPLETE',
+                     performance_validity='VERIFIED', performance={'groups': [group]},
+                     performance_evidence={'path': str(evidence)}, actual_load={'planned': params})
+        atomic_json(native, stage)
+        checksum = sha256(native.read_bytes()).hexdigest()
+        atomic_json(delivery / ref, {**stage, 'artifact_ref': ref, 'node_root': str(runtime), 'sha256': checksum})
+        journal.append('evaluation.completed', operation, serial, 'EVALUATED', dict(
+            service_id=service_id, case_id=case, result_ref=ref, result_sha256=checksum,
+            execution_status='SUCCEEDED', performance_validity='VERIFIED',
+        ))
+
+    def cli(actual, _deadline, verb, *args):
+        assert (actual, verb, args) == (config, 'task-summary', ('--task-ref', task))
+        return summarize(binding, task, status={'task_state': 'EVALUATED'})
+
+    monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
+    context = SimpleNamespace(workspace=workspace, run_root=tmp_path, writable=lambda p: p, remaining=lambda: 60)
+    if problem:
+        with pytest.raises(ValueError, match='frozen evaluation cases|original service'):
+            collect(context, 'o0')
+        assert not (folder / 'perf-results.json').exists()
+    else:
+        output = collect(context, 'o0')
+        assert output['service_json'] == str(runtime / 'service.json')
+        assert [(m['case_id'], m['throughput_median']) for m in output['measurements']] == [
+            ('perf-1', 21.0), ('perf-2', 22.0), ('perf-3', 23.0),
+        ]
+        assert (folder / 'perf-results.json').is_file()
+
+
+@pytest.mark.parametrize('task_id', [baseline_task_id, pd_task_id], ids=['single', 'pd'])
+@pytest.mark.parametrize('released', [True, False])
+def test_baseline_handoff_uses_original_release_without_extra_probe(tmp_path, monkeypatch, task_id, released):
+    task = task_id(tmp_path)
+    runtime = tmp_path / 'a' / task
+    config = tmp_path / 'baseline/aisbench/delivery' / task / 'control.json'
+    registration = {'task_id': task, 'service_id': 'svc-original', 'ownership': 'owned'}
+    atomic_json(runtime / 'service.json', registration)
+    atomic_json(runtime / '.runtime/launch-identity.json', {'task_id': task, 'nonce': 'baseline-original'})
+    atomic_json(config, {'tasks': {task: {'self': True, 'root': str(runtime), 'task_root': str(config.parent)}}})
+    manager = ServiceManager(tmp_path)
+    monkeypatch.setattr(manager, 'is_running', lambda: pytest.fail('Tuner should trust the release verdict'))
+    commands = []
+
+    def cli(actual, _deadline, action, *args):
+        assert actual == config
+        if action == 'get-status':
+            state = ('RELEASED' if released else 'RECOVERY_REQUIRED') if 'release' in commands else 'EVALUATED'
+            reply = dict(task_id=task, service_id='svc-original', task_version=5, task_state=state)
+        elif action == 'release':
+            assert aisbench_release._read(runtime / 'tuner-release.json')['task_ref'] == task
+            reply = {}
+        elif action == 'stop-runtime':
+            assert aisbench_release._read(runtime / 'tuner-stop-runtime.json')['nonce'] == 'baseline-original'
+            reply = {'runtime_stopped': True}
+        else:
+            pytest.fail(action)
+        commands.append(action)
+        return reply
+
+    monkeypatch.setattr(aisbench_release, '_cli', cli)
+    context = RunnerContext(Task('stop', 'service.stop', 'CLOSE', 0, {}), tmp_path)
+    result = service.stop(context, SimpleNamespace(service_manager=lambda: manager))
+    assert result.ok is released
+    assert ('stop-runtime' in commands) is released
+    assert (manager.deployed_service() is None) is released
+    assert (runtime / 'service.json').is_file()

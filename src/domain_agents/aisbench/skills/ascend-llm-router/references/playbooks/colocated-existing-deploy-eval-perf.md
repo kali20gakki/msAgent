@@ -18,10 +18,11 @@
 | `task.action` / `task.eval_mode` | `deploy_and_eval` / `perf` |
 | `task.on_idle` | `release_owned` 或 `keep_service` |
 | `nodes.<id>.container` / `container_work_root` | 借用容器的 ID、镜像摘要与容器内可写根 |
+| `nodes.<id>.python` | 容器内解释器绝对路径；bindings 与 control.json 同值，node_worker 由它启动 |
 | `nodes.<id>.container.self` | `true`（单机唯一节点；表示当前就在该容器内） |
 | `nodes.<id>.network` | `{ip, interface}` |
 | `deployment.instances` | 1 个 `mixed`，`ports` 只写 `http` |
-| `evaluation.tester` | `host`、`work_root`、`python`、`aisbench`、`model_path`、`machine_id`、`datasets.synthetic` 必填；`host_python` 建议显式给出（容器内缺省 `/usr/bin/python3`）；容器内测试再加 `container` 与 `container_work_root` |
+| `evaluation.tester` | `host`、`work_root`、`python`、`aisbench`、`model_path`、`machine_id`、`datasets.synthetic` 必填；`machine_id` 在容器内运行 `deploy-eval-v2 identity` 取证；tester 与节点同规则，`container` 与 `container_work_root` 必填，全部路径按容器内取值 |
 | 不写 | `evaluation.dataset`、`evaluation.service`、`deployment.image` |
 
 网络取证：容器内可能没有 `ip`/`ss`。用 `hostname -I` 与 `ls /sys/class/net` 列出地址和接口，再用 `cat /sys/class/net/<if>/address` 或 `ifconfig <if>` 交叉确认；`network.ip` 取与派单 `host` 同一张网卡的地址，不能选 `docker0`、`calico` 或其它物理口。

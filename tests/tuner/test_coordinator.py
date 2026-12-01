@@ -27,7 +27,7 @@ from tuner.executors.base import ExecutorDeps
 from tuner.executors.script import ScriptResult
 from tuner.phases import handlers
 from tuner.phases import model as pm
-from tuner.resources.service import ServiceHandle
+from tuner.resources.service import AISBENCH_DEPLOY_TASK, ServiceHandle
 from tuner.state.store import StateStore
 
 RESOLVED: dict[str, Any] = {
@@ -76,6 +76,9 @@ PREFLIGHT_OK = {
     "model_path_exists": True,
     "tools_available": True,
     "port_available": True,
+    "msprof_mcp_available": True,
+    "msprof_analyze_available": True,
+    "hyperparam_env_ok": True,
 }
 
 
@@ -171,6 +174,12 @@ class FakeService:
         self.run_dir = run_dir
 
     def is_running(self) -> bool:
+        # 与真实 ServiceManager 同款：AISBench 起的服登记在 a/<task>/service.json，
+        # 在场即视为在线（健康由 coordinator 的 service_probe 桩判）。起服并入
+        # baseline.aisbench_perf 后，BASELINE 不再经 FakeService.start 起服，
+        # 不认这份登记 BL-1 会恒假。
+        if self.run_dir is not None and (self.run_dir / "a" / AISBENCH_DEPLOY_TASK / "service.json").exists():
+            return True
         return self.running
 
     def read_pid(self) -> int | None:
@@ -270,10 +279,16 @@ def make_coordinator(
     scripts: Any = None,
     service: Any = None,
     params: dict[str, Any] | None = None,
+    fail_kind: str | None = None,
 ) -> Coordinator:
     """入：``tmp_path`` 临时目录、``scripts`` 假脚本执行器、``service`` 假服务管理器、
-    ``params`` 覆盖的 run 级参数。
+    ``params`` 覆盖的 run 级参数、``fail_kind`` 让指定类型的任务永远以**普通失败**
+    收场（不带人工类判据——走 L4 熔断账而非一败即停）。
     出：已接好假依赖的 :class:`Coordinator`。
+
+    ``fail_kind`` 是熔断回归钉的失败源：起服并入 ``baseline.aisbench_perf`` 后，
+    BASELINE 首个派发的就是它；而它的真实失败带 ``human_required``（一败即停），
+    验不了「同动作 N 败才熔断」——所以熔断用例用它注入一个可重试的普通失败。
     """
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir(exist_ok=True)
@@ -300,7 +315,22 @@ def make_coordinator(
         http_post=lambda url, timeout: 200,
         service_probe=lambda port: True,
     )
-    return Coordinator(run_dir, "tuner-demo", params=merged, deps=deps)
+    coordinator = Coordinator(run_dir, "tuner-demo", params=merged, deps=deps)
+    if fail_kind:
+        original_execute = coordinator.dispatcher.execute
+
+        def execute(task, extra=None):
+            if task.kind == fail_kind:
+                from tuner.tasks.model import TaskResult
+
+                result = TaskResult(status="failed", error="注入的普通失败（可重试）",
+                                    error_class="environment")
+                coordinator.dispatcher._commit(task, result)
+                return result
+            return original_execute(task, extra=extra)
+
+        coordinator.dispatcher.execute = execute
+    return coordinator
 
 
 def make_plan_context(
@@ -412,7 +442,7 @@ def test_preflight_plans_nothing_when_complete(tmp_path):
 
 def test_baseline_follows_fixed_order(tmp_path):
     progress: list[tuple[str, int]] = []
-    for step in ("service.start", "env.snapshot", "baseline.aisbench_perf",
+    for step in ("baseline.aisbench_perf", "env.snapshot",
                  "baseline.aisbench_gpqa", "report.baseline_summary"):
         context = make_plan_context(tmp_path, pm.BASELINE, done=list(progress))
         assert kinds_of(handlers.plan_tasks(context)) == [step]
@@ -442,9 +472,8 @@ def test_baseline_summary_carries_the_run_level_latency_declaration(tmp_path):
         tmp_path,
         pm.BASELINE,
         done=[
-            ("service.start", 1),
-            ("env.snapshot", 1),
             ("baseline.aisbench_perf", 1),
+            ("env.snapshot", 1),
             ("baseline.aisbench_gpqa", 1),
         ],
         params={
@@ -464,9 +493,8 @@ def test_baseline_summary_latency_declaration_is_empty_without_run_params(tmp_pa
         tmp_path,
         pm.BASELINE,
         done=[
-            ("service.start", 1),
-            ("env.snapshot", 1),
             ("baseline.aisbench_perf", 1),
+            ("env.snapshot", 1),
             ("baseline.aisbench_gpqa", 1),
         ],
     )
@@ -519,15 +547,15 @@ def test_loop_writes_intent_artifact(tmp_path):
 
 def test_loop_blocks_after_repeated_failures(tmp_path):
     """同一动作反复失败即判阻塞：规划器每 tick 会重派同一步，不设限会一直空转。"""
-    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=False))
+    coordinator = make_coordinator(tmp_path, fail_kind="baseline.aisbench_perf")
     try:
         outcome = coordinator.run(max_ticks=20)
         assert outcome.stop_reason == "blocked"
-        assert "service.start" in outcome.detail
+        assert "baseline.aisbench_perf" in outcome.detail
         failures = [
             row
             for row in coordinator.store.tasks_by_state("failed")
-            if row["kind"] == "service.start"
+            if row["kind"] == "baseline.aisbench_perf"
         ]
         assert len(failures) == MAX_KIND_FAILURES
         # 文案契约钉（S2 验收面发现）：停泊文案须携带真实失败文本。隐式拼接
@@ -550,7 +578,7 @@ def test_unblocked_retry_gets_a_fresh_failure_account(tmp_path):
     零 agent 会话——量具修复环（#51/#53 窗的停派递修法）结构性轮不到开。新账
     下重试要再烧满 ``MAX_KIND_FAILURES`` 才回阻塞，修复环有机会在两连败时接管。
     """
-    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=False))
+    coordinator = make_coordinator(tmp_path, fail_kind="baseline.aisbench_perf")
     try:
         first = coordinator.run(max_ticks=20)
         assert first.stop_reason == "blocked"
@@ -560,7 +588,7 @@ def test_unblocked_retry_gets_a_fresh_failure_account(tmp_path):
                 [
                     row
                     for row in coordinator.store.tasks_by_state("failed")
-                    if row["kind"] == "service.start"
+                    if row["kind"] == "baseline.aisbench_perf"
                 ]
             )
 
@@ -589,7 +617,7 @@ def test_unblocked_boundary_tie_does_not_resurrect_old_account(tmp_path, monkeyp
     """
     from tuner.state import store as store_module
 
-    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=False))
+    coordinator = make_coordinator(tmp_path, fail_kind="baseline.aisbench_perf")
     try:
         first = coordinator.run(max_ticks=20)
         assert first.stop_reason == "blocked"
@@ -610,7 +638,7 @@ def test_unblocked_boundary_tie_does_not_resurrect_old_account(tmp_path, monkeyp
             [
                 row
                 for row in coordinator.store.tasks_by_state("failed")
-                if row["kind"] == "service.start"
+                if row["kind"] == "baseline.aisbench_perf"
             ]
         )
         assert total == 2 * MAX_KIND_FAILURES, (
@@ -622,7 +650,7 @@ def test_unblocked_boundary_tie_does_not_resurrect_old_account(tmp_path, monkeyp
 
 def test_unblocked_event_snapshots_stale_failure_ids(tmp_path):
     """run_unblocked 落点名快照：解除时刻已在账的失败行 id 全集进事件 payload。"""
-    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=False))
+    coordinator = make_coordinator(tmp_path, fail_kind="baseline.aisbench_perf")
     try:
         first = coordinator.run(max_ticks=20)
         assert first.stop_reason == "blocked"
@@ -1008,11 +1036,22 @@ def test_preflight_blocks_after_checks_fail(tmp_path):
     assert "PF-2" in decision.detail
 
 
-def test_loop_reaches_baseline_without_injected_facts(tmp_path):
+def test_loop_reaches_baseline_without_injected_facts(tmp_path, monkeypatch):
     """不注入任何谓词覆盖项，循环也能靠实际查到的环境事实走到基线阶段。
 
     这是真机可跑通的最小证明：三项环境事实全部由 env.preflight_check 查明。
     """
+    from tuner.executors import env as env_exec
+
+    msmodeling = tmp_path / "msmodeling"
+    (msmodeling / ".agents" / "skills" / "optix-assistant").mkdir(parents=True)
+    optix_py = tmp_path / "optix_python"
+    optix_py.write_text("", encoding="utf-8")
+    monkeypatch.setenv("MSMODELING_ROOT", str(msmodeling))
+    monkeypatch.setenv("OPTIX_PYTHON", str(optix_py))
+    monkeypatch.setattr(env_exec.shutil, "which", lambda name: f"/bin/{name}" if name in {"python", "msprof-mcp"} else None)
+    monkeypatch.setattr(env_exec.importlib.util, "find_spec", lambda name: object() if name == "msprof_analyze" else None)
+
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (tmp_path / "gpqa_diamond.csv").touch()
@@ -1243,12 +1282,12 @@ def test_pause_takes_effect_between_ticks(tmp_path, monkeypatch):
 def _blocked_with_injected_metrics(tmp_path, *, human_required):
     """同一条真失败（服务起不来）跑两遍，只差执行器回执里有没有人工类判据。"""
     tmp_path.mkdir(parents=True, exist_ok=True)
-    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=False))
+    coordinator = make_coordinator(tmp_path, fail_kind="baseline.aisbench_perf")
     original = coordinator.dispatcher.execute
 
     def execute(task, extra=None):
         result = original(task, extra=extra)
-        if task.kind == "service.start" and human_required and not result.ok:
+        if task.kind == "baseline.aisbench_perf" and human_required and not result.ok:
             result.metrics["human_required"] = "驱动缺失——重试换不出结果"
         return result
 
@@ -1258,7 +1297,7 @@ def _blocked_with_injected_metrics(tmp_path, *, human_required):
         failures = [
             row
             for row in coordinator.store.tasks_by_state("failed")
-            if row["kind"] == "service.start"
+            if row["kind"] == "baseline.aisbench_perf"
         ]
         return outcome, failures
     finally:

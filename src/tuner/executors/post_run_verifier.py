@@ -122,7 +122,7 @@ def _execute_legacy(context, deps):
     return failed(metrics.get("detail", metrics["status"]), f"verification_{metrics['status']}", metrics=metrics)
 
 
-async def _run_aisbench(workspace, root, book, invocation, timeout, request, envelope):
+async def _run_aisbench(workspace, root, book, invocation, timeout, top, config_path, prepared):
     from domain_agents.common.agent_sdk.config import AgentConfig
     from domain_agents.common.agent_sdk.models import AgentCall
     from domain_agents.common.agent_sdk.sdk import AgentSDK
@@ -135,23 +135,22 @@ async def _run_aisbench(workspace, root, book, invocation, timeout, request, env
     backend = replace(backend, env={**backend.env, ENV_REAP_MARK: _reap_mark(book)})
     # Its endpoint and files come from the frozen order; the model cannot change them.
     pkg = files("domain_agents.aisbench")
-    runtime = Path(request["nodes"]["control"]["allowed_root"]) / request["task"]["id"]
-    delivery = Path(request["deliverables"]["local_dir"]) / request["task"]["id"]
-    # The runtime has its own durable identity for cleanup after an interruption.
-    # Unset the SDK reap mark only for the native runtime startup command.
-    locality = "Use the local tester and set self=true on the control publication target."
     call = AgentCall(role_id="post_run_verifier", backend=backend,
                      system_prompt=evaluator.system_prompt, skills=evaluator.skills,
                      mcp_servers=evaluator.mcp_servers, tool_policy=evaluator.tool_policy,
                      tool_registry=evaluator.tool_registry, subagents={}, run_id=book["run_id"],
                      invocation_id=invocation, workspace=workspace, run_dir=root,
                      approval_policy="approve", timeout_sec=timeout,
-                     prompt=f"AISBench package root: {pkg}. Read frozen envelope {envelope}. "
-                            f"Runtime task root: {runtime}. Delivery directory: {delivery}. {locality} "
-                            "Execute exactly one eval_only case against the already deployed candidate. "
-                            "Never submit a duplicate operation. Do not start or stop the candidate service. "
-                            f"Run the start-task CLI with env -u {ENV_REAP_MARK} so its owned runtime "
-                            "can be reconciled independently after interruption.")
+                     prompt=f"AISBench package root: {pkg}. Follow AGENTS.md and the router. "
+                            f"Use frozen top_input {top} and control config {config_path}. "
+                            f"Run prepare-inputs using {prepared} as written, then review, freeze, publish and "
+                            "execute its one eval_only case. Keep the task ID, paths, service and load unchanged. "
+                            "Use the already installed CLI; do not install or upgrade during this run. "
+                            "Do not repeat an accepted operation or deploy, restart, release or reset the candidate. "
+                            f"Run start-task with env -u {ENV_REAP_MARK} so Tuner can reconcile this evaluation runtime. "
+                            "Save the evaluation stage summary with native status, identity, node_root, artifact_ref "
+                            "and native sha256, then read task-summary. Leave the evaluation runtime for Tuner to "
+                            "cancel and stop; do not release the candidate.")
     async with AgentSDK() as sdk:
         return await sdk.run(call)
 
@@ -188,35 +187,34 @@ def _item_deadline(workspace, item, book, settings, run_deadline, now):
     return min(saved, run_deadline - CLEANUP_RESERVE - REPORT_ALLOWANCE)
 
 
-def _measure(root, workspace, book, item, resolved, manager, state, deadline):
+def _measure(root, workspace, book, item, resolved, state, deadline):
     from tuner.executors import post_run_aisbench as ais
 
-    request, envelope, report_path = ais.prepare(root, workspace, book, item, resolved, state, deadline)
-    report = read(report_path)
-    if report is None or (report.get("status") or {}).get("cleanup") == "UNKNOWN":
-        calls_path = workspace / "calls.json"
-        calls = read(calls_path) or []
-        prefix = f"post-run:{book['invocation_id']}:{item}:"
-        # Reconcile the existing task during cleanup without relaunching the SDK.
-        if any(call.startswith(prefix) for call in calls):
-            raise ValueError("Previous verifier invocation ended without a usable AISBench report")
-        if deadline <= time.time():
-            raise TimeoutError("Verification budget exhausted before AISBench launch")
-        sdk_deadline = min(deadline + ais.REPORT_ALLOWANCE,
-                           state.get("deadline_epoch", float("inf")) - ais.CLEANUP_RESERVE)
-        if sdk_deadline <= time.time():
-            raise TimeoutError("Verification item budget exhausted")
-        invocation = f"{prefix}{len(calls)}"
-        atomic_write_json(calls_path, [*calls, invocation])
-        result = run_coroutine(_run_aisbench(workspace, root, book, invocation,
-                                         max(0.01, sdk_deadline - time.time()), request, envelope))
-        if result.status == "timed_out" and read(report_path) is None:
-            raise TimeoutError("AISBench verification timed out")
-    metrics = ais.collect(root, request, report_path)
-    observed = manager.status(health=True)
-    if observed.get("session_id") != state["session_id"] or observed.get("state") != "ready":
-        raise ValueError("Candidate deployment changed or became unhealthy during verification")
-    return metrics
+    request, top, config, prepared = ais.prepare(root, workspace, book, item, resolved, state, deadline)
+    calls_path = workspace / "calls.json"
+    calls = read(calls_path) or []
+    prefix = f"post-run:{book['invocation_id']}:{item}:"
+    if any(call.startswith(prefix) for call in calls):
+        # The original task is authoritative; an interrupted SDK is never relaunched.
+        return ais.collect(root, request, config)
+    if ais.runtime_path(root, request).exists():
+        raise ValueError("Verification already has a native runtime; reconcile the original task")
+    if deadline <= time.time():
+        raise TimeoutError("Verification budget exhausted before AISBench launch")
+    sdk_deadline = min(deadline + ais.REPORT_ALLOWANCE,
+                       state.get("deadline_epoch", float("inf")) - ais.CLEANUP_RESERVE)
+    if sdk_deadline <= time.time():
+        raise TimeoutError("Verification item budget exhausted")
+    invocation = f"{prefix}{len(calls)}"
+    atomic_write_json(calls_path, [*calls, invocation])
+    result = run_coroutine(_run_aisbench(workspace, root, book, invocation,
+                                       max(0.01, sdk_deadline - time.time()), top, config, prepared))
+    try:
+        return ais.collect(root, request, config)
+    except (OSError, ValueError, KeyError) as exc:
+        if result.status == "timed_out":
+            raise TimeoutError("AISBench verification timed out") from exc
+        raise
 
 
 def _marked_processes(book):
@@ -237,7 +235,7 @@ def _reap_verifier(workspace, book):
             raise ValueError("A previous verifier process is still alive")
 
 
-def _finish_item(workspace, root, book, item, manager, metrics):
+def _finish_item(workspace, root, book, item, deployment, metrics):
     from tuner.executors import post_run_aisbench as ais
 
     mode = "acc" if item == "accuracy" else "perf"
@@ -245,38 +243,23 @@ def _finish_item(workspace, root, book, item, manager, metrics):
     if request is not None:
         ais.cleanup(root, request)
         metrics["aisbench_cleanup"] = "verified"
-        evidence = [workspace / mode / name for name in ("top_input.json", "aisbench-task.json")]
+        evidence = [workspace / mode / name for name in ("top_input.json", "prepare-inputs.json")]
         runtime = ais.runtime_path(root, request)
-        evidence.extend([runtime / "task.jsonl", workspace / request["task"]["id"] / "aisbench-report.json"])
+        delivery = workspace / request["task"]["id"]
+        evidence.extend([runtime / "task.jsonl", delivery / "control.json", delivery / "measurement-task-summary.json"])
         existing = metrics.get("evidence_refs", [])
         metrics["evidence_refs"] = list(dict.fromkeys([
             *existing, *(p.relative_to(root).as_posix() for p in evidence if p.is_file()),
         ]))
     _reap_verifier(workspace, book)
     if item == book["enabled"][-1]:
-        state = manager.stop()
-        if state["state"] != "stopped":
-            raise ValueError("Candidate service has not stopped")
+        deployment.stop()
         metrics["deployment_cleanup"] = "verified"
     (workspace / "cleanup-pending.json").unlink(missing_ok=True)
 
 
-def _probe_candidate(manager, plan):
-    from tuner.executors.domain import busy_cards_from_smi
-
-    report = manager.probe(plan)
-    for node in report["deployment"]["nodes"]:
-        observed = report["nodes"][node["id"]]
-        unavailable = [port for port in node["ports"] if observed["ports"].get(str(port)) is not True]
-        if unavailable:
-            raise ValueError(f"Verification ports are unavailable on {node['id']}: {unavailable}")
-        busy = busy_cards_from_smi(observed["npu_smi"], node["runtime_device_ids"])
-        if any(value is True for value in busy.values()):
-            raise ValueError(f"Verification devices are busy on {node['id']}: {busy}")
-
-
 def _execute_real(context, deps):
-    from domain_agents.common.model_service.manager import DeploymentManager
+    from tuner.executors.post_run_deployment import CandidateDeployment
     from tuner.executors import post_run_aisbench as ais
     from tuner.executors.post_run_target import document, load
 
@@ -290,7 +273,9 @@ def _execute_real(context, deps):
     if not brief.exists():
         atomic_write_json(brief, book)
     marker = workspace / f"{item}.json"
-    manager = DeploymentManager(workspace / "deployment")
+    deployment = CandidateDeployment(root, workspace, book)
+    if (workspace / "deployment/service.json").is_file():
+        return _cleanup_pending(workspace, ValueError("Existing verification uses the previous deployment backend"))
     metrics = read(marker)
     if metrics is None and _marked_processes(book):
         # The previous SDK may still be writing to the original runtime. Never
@@ -323,32 +308,23 @@ def _execute_real(context, deps):
                 frozen = workspace / mode / "top_input.json"
                 if hard - now <= ais.CLEANUP_RESERVE + ais.REPORT_ALLOWANCE and not frozen.exists():
                     raise TimeoutError("No verification time remains after reserving cleanup")
-                resolved, grant, candidate, fingerprint, payloads = load(root, workspace, book["target"], horizon)
-                manager.payloads = payloads
+                resolved, _, candidate, fingerprint, payloads = load(root, workspace, book["target"], horizon)
                 metrics.update(candidate_id=candidate, candidate_sha256=fingerprint)
-                old = manager.read()
-                if frozen.exists():
-                    if not old:
-                        raise ValueError("Interrupted evaluation is missing its candidate deployment receipt")
-                    # The old operation cannot move to a newly started service.
-                    state = manager.status(health=True)
-                    if state["state"] != "ready":
-                        raise ValueError("Interrupted evaluation no longer has its original candidate service")
-                else:
-                    if old and old["state"] not in {"ready", "stopped"}:
-                        manager.stop()  # Recover an interrupted start before a fresh service can own the grant.
-                    if not old or old["state"] != "ready":
-                        _probe_candidate(manager, resolved["deployment"])
-                    state = manager.start(resolved["deployment"], grant=grant)
+                connector = None
+                if resolved["deployment"]["mechanism"] == "pd_disaggregated":
+                    from domain_agents.optix.pd_guard import baseline_connector
+
+                    connector = baseline_connector(recipe["deployment"])
+                state = deployment.ready(resolved, payloads, connector, deadline_epoch=hard, existing=frozen.exists())
                 metrics["service_session"] = state["session_id"]
                 deadline = _item_deadline(workspace, item, book, settings, hard, time.time())
-                metrics.update(_measure(root, workspace, book, item, resolved, manager, state, deadline))
+                metrics.update(_measure(root, workspace, book, item, resolved, state, deadline))
             except Exception as exc:
                 metrics.update(status="timeout" if isinstance(exc, TimeoutError) else "failed", detail=str(exc))
         metrics["elapsed_sec"] = round(time.monotonic() - started, 2)
         atomic_write_json(marker, metrics)  # Persist the outcome before any cleanup side effect.
     try:
-        _finish_item(workspace, root, book, item, manager, metrics)
+        _finish_item(workspace, root, book, item, deployment, metrics)
     except Exception as exc:
         return _cleanup_pending(workspace, exc)
     metrics["cleanup_confirmed"] = True

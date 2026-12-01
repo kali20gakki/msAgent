@@ -1,0 +1,157 @@
+# `e2e_config.yaml` 配置参考
+
+`e2e_config.yaml` 是 msAgent Tuner 编排器的唯一用户配置入口，在 `PREFLIGHT` 阶段的 `env.resolve`（由 [`resolve_e2e_config.py`](../../src/domain_agents/common/skills/tuner/vllm-model-service/scripts/resolve_e2e_config.py) 执行）解析并冻结为 `baseline/resolved.json`。
+
+- 单机混部模板：[`e2e_config.example.yaml`](../../src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.example.yaml)
+- PD 分离 / 多机模板：[`e2e_config.multi-node.example.yaml`](../../src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.multi-node.example.yaml)
+
+---
+
+## 1. 顶层基础字段
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `model_path` | `str` | **必填** | 模型权重目录路径（单机模式下预检 `PF-2` 校验本地存在） |
+| `port` | `int` | `8000` | 对外服务监听端口（`PF-5` 校验可用；配了 `deployment` 时不可用 CLI `--port` 覆盖） |
+| `npu_devices` | `str` | `"auto"` | 可见 NPU 卡号（如 `"0,1"`），`"auto"` 时按 HBM 占用 `< 8192 MB` 自动选卡 |
+| `tensor_parallel_size` | `int` | `2` | TP 并行度（同时决定 `npu_devices: auto` 时的选卡数量） |
+| `served_model_name` | `str \| null` | `model_path` 末段 | `--served-model-name` 值 |
+| `tokenizer` | `str \| null` | `model_path` | Tokenizer 路径 |
+| `soc` | `str` | `""` | 芯片代际（`a2` / `a3` / `a5`），算子性能记账用 |
+| `vllm_ascend_root` | `str \| null` | `null` | `vllm-ascend` 源码根目录（Kernel 域改码与回灌用） |
+| `vllm_root` | `str \| null` | `null` | 上游 `vllm` 源码根目录（可选，修改上游算子时用于路径核对） |
+| `torch_npu_python` | `str` | `""` | 带 `torch_npu` 的 Python 解释器路径；留空由预检自动探测，供版本快照使用 |
+| `with_profiler_config` | `bool` | `false` | 是否在 `serve_command` 中附带 `--profiler-config` |
+| `profiler_output_dir` | `str` | `"./model_profiler/e2e_pf"` | `--profiler-config` 的输出目录（仅 `with_profiler_config: true` 时生效） |
+| `extra_serve_args` | `list[str] \| null` | `null` | 原样追加到 `vllm serve` 命令尾部的额外参数列表 |
+
+---
+
+## 2. `serve_args`（单机 `vllm serve` 默认参数覆盖）
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `gpu_memory_utilization` | `float` | `0.85` | `--gpu-memory-utilization` |
+| `max_model_len` | `int` | `5120` | `--max-model-len` |
+| `max_num_batched_tokens` | `int` | `8192` | `--max-num-batched-tokens` |
+| `max_num_seqs` | `int` | `8` | `--max-num-seqs` |
+| `block_size` | `int` | `16` | `--block-size` |
+| `dtype` | `str` | `"auto"` | `--dtype` |
+
+---
+
+## 3. `aisbench`（基线与复测工具配置）
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `aisbench.gpqa_dataset_dir` | `str` | 无（**正式 run 必填**） | 包含 `gpqa_diamond.csv` 的目录，预检 `PF-8` 强制校验 |
+| `aisbench.python` | `str` | `""` | AISBench 所在 Python 解释器绝对路径；留空则自动探测 |
+| `aisbench.env_cmd` | `str` | `""` | AISBench 环境激活命令（如 `"conda activate ais_bench"`） |
+| `aisbench.work_dir` | `str` | `"./aisbench_out"` | AISBench 结果输出根目录 |
+| `aisbench.model_path` | `str` | 继承顶层 `model_path` | 控制端压测使用的模型/Tokenizer 路径 |
+| `aisbench.accuracy_max_out_len` | `int` | `512` | GPQA 精度评测最大输出长度 |
+| `aisbench.performance_metric_stage` | `str` | `"stable"` | 性能提取阶段：`stable`（稳态）或 `total` |
+| `aisbench.post_run_accuracy_timeout_seconds` | `int` | `7200` | 收尾精度评测超时（秒） |
+| `aisbench.post_run_performance_timeout_seconds` | `int` | `1800` | 收尾性能评测超时（秒） |
+| `aisbench.pd_guard_root` | `str` | `"/var/lib/deploy-eval-v2/guard"` | PD 模式下 AISBench 守卫目录（须为绝对路径） |
+| `aisbench.perf.num_prompts` | `int` | `200` | 每轮压测请求总数（建议 `>= 3-5 × batch_size`） |
+| `aisbench.perf.input_len` | `int` | `128` | 合成请求输入长度 |
+| `aisbench.perf.output_len` | `int` | `32` | 合成请求输出长度 |
+| `aisbench.perf.batch_size` | `int` | `16` | 并发批大小 |
+| `aisbench.perf.num_warmups` | `int` | — | 跳过前 N 个请求再计稳态 |
+| `aisbench.perf.request_rate` | `int \| float` | `0` | 发压速率，`0` 表示满并发一次性全发 |
+| `aisbench.perf.seed` | `int` | `0` | 随机种子 |
+| `aisbench.perf.temperature` | `int \| float` | `0` | 采样温度 |
+
+---
+
+## 4. `deployment`（PD 分离 / 多机显式服务图，可选）
+
+配置 `deployment` 后，不再使用顶层 `serve_command` 起单机混部服务，而是由 [`plan.py`](../../src/domain_agents/common/model_service/plan.py) 与 [`aisbench_pd.py`](../../src/tuner/executors/aisbench_pd.py) 校验并经 `aisbench-agent` 部署。
+
+### 4.1 顶层与 `nodes[]`
+
+| 字段 | 说明 |
+|---|---|
+| `schema_version` | 固定 `"model-service-v1"` |
+| `mechanism` | AISBench PD 部署固定为 `"pd_disaggregated"` |
+| `lease_seconds` / `health_timeout_seconds` | 租约与就绪超时（秒） |
+| `interconnect` | 互联声明，如 `{type: ethernet, hccl: null}` |
+| `nodes[].id` / `host` | 节点标识与 IP/主机名 |
+| `nodes[].transport` | `"local"`（当前容器内）或 `"ssh"`（跨机 Docker） |
+| `nodes[].ssh` | `transport: ssh` 时必填 `{destination, port}` |
+| `nodes[].container` | `transport: ssh` 时写 `{name: ...}` 或 `{id: <64位hex>}`；**单机 `transport: local` 请勿填写此字段** |
+| `nodes[].python` | 该节点 Python 解释器路径 |
+| `nodes[].workspace` | 该节点专用工作目录（须为绝对路径且至少 4 段） |
+| `nodes[].cards` / `runtime_device_ids` | 物理卡号与容器内逻辑卡号 |
+| `nodes[].ports` | 该节点允许使用的全部端口列表（`PF-5` 校验可用性） |
+
+### 4.2 `services[]` 与 `endpoint`（PD 校验硬约束）
+
+- **服务数量与角色**：须恰包含 1 个 `prefill`、1 个 `decode`、1 个 `router`（共 3 个服务）。
+- **`prefill` / `decode`**：
+  - `argv` 必须以 `["vllm", "serve", <model_path>, ...]` 开头，**禁止 `/bin/bash` 等包装脚本**；
+  - `--kv-transfer-config` JSON 必须包含 `kv_connector`、`kv_role`（`kv_producer` / `kv_consumer`）、`kv_port` 以及非空字符串 **`engine_id`**；
+  - `ports` 列表必须与 `{--port, kv_port}`（若环境变量含 `HCCL_IF_BASE_PORT` 则再加该端口）**严格一致**。
+- **`router`**：
+  - `cards` 必须为空 `[]`，且 `depends_on` 覆盖 `prefill` 和 `decode`；
+  - `argv[0]` 须为 Python 解释器（如 `python3` 或 `/usr/local/.../python3`）；
+  - `argv[1]` 为 `.py` 脚本路径（可写绝对路径，或写相对路径并配合 `cwd` 自动拼接）；
+  - 须包含 `--host`、`--port`、`--prefiller-hosts/ports`、`--decoder-hosts/ports`，且与 `endpoint` 及对端绑定一致。
+
+---
+
+## 5. 预算与域策略配置
+
+### 5.1 `round_budget` / `time_budget`（可选，默认不设上限）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `round_budget.total_rounds` | `int` | 全局业务轮次上限（与 `kernel.max_rounds` 及 `--max-rounds` 互斥） |
+| `round_budget.weights` | `dict[str, float]` | 按域分配轮次权重，如 `{kernel: 0.25, quant: 0.50, hyperparam: 0.25}` |
+| `round_budget.exact_rounds` | `dict[str, int]` | 指定某域固定轮次 |
+| `time_budget.total_minutes` | `float` | 全局时间预算（分钟） |
+| `time_budget.weights` / `exact_minutes` | `dict` | 按域分配时间权重或固定分钟数 |
+
+### 5.2 `kernel`（Kernel 域内部控制）
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `goal_throughput_pct` | `float \| null` | `null` | 吞吐提升目标（%）；`null` 沿用 run 级目标 |
+| `max_rounds` | `int \| null` | `null` | 算子优化任务数上限（`< 3` 会触发冒烟口径告警） |
+| `no_gain_rounds` | `int \| null` | `3` | 连续 N 个完成算子无整网收益则停止；`null` 禁用（`< 2` 告警） |
+| `no_gain_pct` | `float` | `2.0` | 判定有收益的最小净增量阈值（%） |
+| `op_gain_threshold_pct` | `float` | `0.0` | 单算子局部净收益超过该值才回灌整网复测 |
+| `cann_auto_clone` | `bool` | `true` | 命中 CANN 算子时是否允许自动克隆配套源码 |
+| `candidate_readmission_ban` | `bool` | `true` | 是否禁止上一轮非构建原因被拒的算子在下一轮重入 |
+| `accuracy_suite_error_codes` | `list[int]` | `[]` | 精度套件自身异常退出码列表 |
+| `health_timeout_sec` | `float \| null` | `null` | 服务就绪等待超时（秒）；`null` 为自校准（900–3600s） |
+| `baseline_max_age_hours` | `float \| null` | `null` | 基线新鲜度有效期（小时）；`null` 不限制 |
+| `env_tolerances` | `dict[str, float]` | `{}` | 环境采样容差覆盖（`npu_temp_max_c`、`host_loadavg_1m`、`npu_hbm_used_mb`、`service_rss_mb`） |
+
+### 5.3 `optix`（`hyperparam` 域）
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `optix.search_trials` | `int \| null` | `null` | OptiX 搜索候选尝试上限（不含基线与独立复测） |
+| `optix.allow_concurrency_search` | `bool` | `false` | 是否允许探索压测并发 |
+| `optix.forbidden_changes` | `list[str]` | `[]` | 禁止调整的启动参数名列表 |
+
+---
+
+## 6. 预检门禁对照表（`PREFLIGHT`）
+
+配置解析后，编排器在 `PREFLIGHT` 阶段按以下门禁拦截异常环境：
+
+| 门禁 | 对应配置 / 依赖 | 说明 |
+|---|---|---|
+| `PF-1` | `model_path` / `serve_command` | `e2e_config.yaml` 解析成功且含启动命令 |
+| `PF-2` | `model_path` | 模型权重目录存在 |
+| `PF-3` | `vllm`、`npu-smi`（多机含 `torch_npu`） | 基础命令行工具与环境就绪 |
+| `PF-4` | `npu_devices` | 卡号配置非空 |
+| `PF-5` | `port` / `deployment.nodes[].ports` | 所需端口未被占用 |
+| `PF-7` | `aisbench.python` / `aisbench.env_cmd` | AISBench 运行时与 `ais_bench` CLI 可用 |
+| `PF-8` | `aisbench.gpqa_dataset_dir` | 目录内存在 `gpqa_diamond.csv` |
+| `PF-10` | `env.versions` | 版本快照 `baseline/env_versions.json` 生成完成 |
+| `PF-11` | `msprof-mcp`、`msprof-analyze` | 控制面画像分析工具可用 |
+| `PF-12` | `MSMODELING_ROOT`、`OPTIX_PYTHON` | `hyperparam` 域依赖就绪（`--skip-domains hyperparam` 时跳过） |

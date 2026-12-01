@@ -13,7 +13,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -148,6 +150,43 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
 
 
+def _probe_msprof_env() -> dict[str, Any]:
+    """探测控制面上的 msprof-mcp 与 msprof-analyze 是否可用。"""
+    mcp_path = shutil.which("msprof-mcp")
+    analyze_available = (
+        importlib.util.find_spec("msprof_analyze") is not None
+        or shutil.which("msprof-analyze") is not None
+    )
+    return {
+        "msprof_mcp_available": mcp_path is not None,
+        "msprof_mcp_path": mcp_path,
+        "msprof_analyze_available": analyze_available,
+    }
+
+
+def _probe_hyperparam_env() -> dict[str, Any]:
+    """探测 hyperparam（OptiX）域运行所需的环境变量与 skill/解释器。"""
+    missing: list[str] = []
+    msmodeling_root = (os.environ.get("MSMODELING_ROOT") or "").strip()
+    if not msmodeling_root or not Path(msmodeling_root).expanduser().is_dir():
+        missing.append("MSMODELING_ROOT")
+    else:
+        skill_dir = Path(msmodeling_root).expanduser() / ".agents" / "skills" / "optix-assistant"
+        if not skill_dir.is_dir():
+            missing.append("MSMODELING_ROOT/.agents/skills/optix-assistant")
+
+    optix_python = (os.environ.get("OPTIX_PYTHON") or "").strip()
+    if not optix_python or (
+        not Path(optix_python).expanduser().is_file() and shutil.which(optix_python) is None
+    ):
+        missing.append("OPTIX_PYTHON")
+
+    return {
+        "hyperparam_env_ok": not missing,
+        "hyperparam_missing": missing,
+    }
+
+
 def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """核对环境事实并落盘预检报告。
 
@@ -184,7 +223,9 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                   "torch_npu_available": all(n["torch_npu_available"] for n in compute),
                   "torch_npu_python": None, "torch_npu_probed": [],
                   "dataset": params.get("dataset"), "dataset_present": bool(params.get("dataset")) and Path(params["dataset"]).is_file(),
-                  "profiler_enabled": profiler_enabled(resolved)}
+                  "profiler_enabled": profiler_enabled(resolved),
+                  **_probe_msprof_env(),
+                  **_probe_hyperparam_env()}
         output_path = deps.run_dir / PREFLIGHT_REPORT_REL_PATH
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -228,6 +269,8 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "torch_npu_python": npu_python,
         "torch_npu_available": npu_python is not None,
         "torch_npu_probed": npu_probed,
+        **_probe_msprof_env(),
+        **_probe_hyperparam_env(),
     }
 
     output_path = deps.run_dir / PREFLIGHT_REPORT_REL_PATH
@@ -365,6 +408,16 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             " package_version——spec 的 tool_version 无从钉住，量具口径不能冻结",
             ERROR_ENVIRONMENT,
         )
+    if resolved.get("deployment") is not None:
+        from tuner.executors.aisbench_pd import validate_recipe
+
+        try:
+            validate_recipe(resolved)
+
+            if not shutil.which("deploy-eval-v2"):
+                raise ValueError("deploy-eval-v2 不在 PATH；请在开跑前装好，run 内不安装")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return failed(f"无法用 AISBench 部署冻结的 PD 配方：{exc}", ERROR_CONTRACT)
     try:
         spec_path = bench_spec.freeze(resolved, deps.run_dir, tool_version)
     except ValueError as exc:

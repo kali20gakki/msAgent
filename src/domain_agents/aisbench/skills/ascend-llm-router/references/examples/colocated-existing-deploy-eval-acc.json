@@ -9,7 +9,7 @@
   },
   "nodes": {
     "n1": {
-      "host": "example@192.0.2.11",
+      "host": "node-01.example",
       "allowed_root": "/srv/work",
       "python": "/srv/venvs/deploy-eval/bin/python",
       "guard_root": "/srv/guard",
@@ -22,7 +22,6 @@
       },
       "container": {
         "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        "image": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "self": true
       },
       "container_work_root": "/srv/containers/work",
@@ -57,13 +56,12 @@
   },
   "evaluation": {
     "tester": {
-      "host": "example@192.0.2.11",
+      "host": "node-01.example",
       "work_root": "/srv/work",
       "python": "/workspace/venvs/aisbench/bin/python",
       "aisbench": "/workspace/venvs/aisbench/bin/ais_bench",
       "model_path": "/models/Qwen3-8B",
       "machine_id": "0123456789abcdef0123456789abcdef",
-      "host_python": "/usr/bin/python3",
       "container": {
         "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "image": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -84,7 +82,7 @@
     }
   },
   "deliverables": {
-    "local_dir": "/srv/work/deliverables"
+    "local_dir": "/srv/deliverables"
   },
   "constraints": [
     "不修改 .agents/ 下的技能与 CLI 源码",

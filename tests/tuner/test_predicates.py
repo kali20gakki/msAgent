@@ -326,3 +326,109 @@ def test_legacy_profile_checkpoint_enters_kernel_without_profile_requirements(le
     assert decision.target == pm.DOMAIN_KERNEL
     assert decision.reason == pm.ExitReason.PROFILE_RETIRED
     assert decision.gate_results == {}
+
+
+def _preflight_ready(**overrides):
+    base = dict(
+        resolved_present=True,
+        resolved_has_serve_command=True,
+        preflight_checked=True,
+        aisbench_env_ok=True,
+        gpqa_dataset_present=True,
+        model_path_exists=True,
+        tools_available=True,
+        resolved_npu_devices="0,1",
+        port_available=True,
+        versions_snapshot_present=True,
+        msprof_mcp_available=True,
+        msprof_analyze_available=True,
+        hyperparam_env_ok=True,
+    )
+    base.update(overrides)
+    return _inputs(pm.PREFLIGHT, **base)
+
+
+def test_preflight_blocks_when_msprof_missing():
+    decision = decide_next_phase(_preflight_ready(msprof_mcp_available=False))
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_ENV"
+    assert "PF-11" in decision.detail
+    assert "msprof-mcp" in decision.detail
+
+    decision2 = decide_next_phase(_preflight_ready(msprof_analyze_available=False))
+    assert decision2 is not None
+    assert decision2.target == pm.BLOCKED
+    assert "PF-11" in decision2.detail
+    assert "msprof-analyze" in decision2.detail
+
+
+def test_preflight_blocks_hyperparam_unless_skipped():
+    decision = decide_next_phase(
+        _preflight_ready(hyperparam_env_ok=False, hyperparam_missing=["MSMODELING_ROOT", "OPTIX_PYTHON"])
+    )
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_ENV"
+    assert "PF-12" in decision.detail
+    assert "MSMODELING_ROOT" in decision.detail
+
+    skipped = decide_next_phase(
+        _preflight_ready(hyperparam_env_ok=False, skip_domains=["hyperparam"])
+    )
+    assert skipped is not None
+    assert skipped.target == pm.BASELINE
+    assert skipped.gate_results["PF-12"] is True
+
+
+def test_preflight_check_probes_msprof_and_hyperparam_env(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tuner.executors import env as env_exec
+    from tuner.executors.base import ExecutorDeps
+    from tuner.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    msmodeling = tmp_path / "msmodeling"
+    (msmodeling / ".agents" / "skills" / "optix-assistant").mkdir(parents=True)
+    optix_py = tmp_path / "optix_python"
+    optix_py.write_text("", encoding="utf-8")
+
+    monkeypatch.setenv("MSMODELING_ROOT", str(msmodeling))
+    monkeypatch.setenv("OPTIX_PYTHON", str(optix_py))
+    monkeypatch.setattr(env_exec.shutil, "which", lambda name: f"/bin/{name}" if name == "msprof-mcp" else None)
+    monkeypatch.setattr(env_exec.importlib.util, "find_spec", lambda name: object() if name == "msprof_analyze" else None)
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=SimpleNamespace())
+    ctx = RunnerContext(
+        task=Task(
+            task_id="t1",
+            kind="env.preflight_check",
+            params={
+                "resolved": {"model_path": str(model_dir), "port": 0, "serve_command": ["vllm"]},
+                "tools": [],
+                "probe_torch_npu": False,
+            },
+        ),
+        run_dir=run_dir,
+        extra={},
+    )
+    res = env_exec.preflight_check(ctx, deps)
+    assert res.ok
+    assert res.metrics["msprof_mcp_available"] is True
+    assert res.metrics["msprof_analyze_available"] is True
+    assert res.metrics["hyperparam_env_ok"] is True
+    assert res.metrics["hyperparam_missing"] == []
+
+    monkeypatch.delenv("MSMODELING_ROOT")
+    monkeypatch.delenv("OPTIX_PYTHON")
+    monkeypatch.setattr(env_exec.shutil, "which", lambda name: None)
+    monkeypatch.setattr(env_exec.importlib.util, "find_spec", lambda name: None)
+    res_missing = env_exec.preflight_check(ctx, deps)
+    assert res_missing.ok
+    assert res_missing.metrics["msprof_mcp_available"] is False
+    assert res_missing.metrics["msprof_analyze_available"] is False
+    assert res_missing.metrics["hyperparam_env_ok"] is False
+    assert set(res_missing.metrics["hyperparam_missing"]) == {"MSMODELING_ROOT", "OPTIX_PYTHON"}

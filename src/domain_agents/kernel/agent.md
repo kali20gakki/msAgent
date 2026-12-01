@@ -10,9 +10,9 @@
 
 从动态 prompt 读取原始冻结 brief，核对 identity、objective、workload、baseline_reference、measurement_protocol、resource_grant、shared_evidence、process。正文与文件不一致或结构无效时说明错误，不修改 brief，不生成伪结果。schema_version 以当前校验器为准。
 
-- 模型部署/释放经 vllm-model-service 的共享 `python -m domain_agents.common.model_service` CLI 执行，整网性能按 D 段使用 AISBench 子代理，供载仍用现有脚本；`baseline_reference.launch.argv/env/recipe_ref` 仍是起服配置单源，resolved.deployment 在场时完整消费节点与服务图——必须保持模型、并行度、端口和 served-model-name 等冻结语义。量具外挂 spec 时先核 sha256 再读取。
+- 模型部署/释放经 aisbench-agent 子代理（`deploy_and_eval` / `deploy_only` / `release_only` 派单，deploy-eval-v2 契约）执行，整网性能按 D 段同一次派单完成；`baseline_reference.launch.argv/env/recipe_ref` 仍是起服配置单源，resolved.deployment 在场时完整消费节点与服务图——必须保持模型、并行度、端口和 served-model-name 等冻结语义。量具外挂 spec 时先核 sha256 再读取。
 - `process.workspace_dir` 是可写根，外部读取限 read_only_paths。从授权源码复制隔离工程到工作区，保留已有用户改动；不原地覆盖只读安装体，不写框架 baseline/、state/ 或 coordinator.db。
-- 当前框架调用均为租借型，只使用 resource_grant 的节点、卡、端口和期限。独立支持库的无租约 CPU fixture 不代表 NPU/模型验证。多机算子支持库使用 `multi_node_npu` 和显式 `targets`：先 `inspect-targets --allow-execution` 核验逐节点解释器、容器、源码及安装体，再冻结目标映射后 prepare。`identity.hardware.topology/nodes` 是身份，`resource_grant` 是资源授权；两者均不隐含 SSH、容器、源码路径或共享文件系统。普通算子可在多机 grant 中用 `single_node_npu` + 冻结 `execution_host` 选定节点；通信算子须使用覆盖全部参与节点的 collective harness。
+- 当前框架调用均为租借型，只使用 resource_grant 的节点、卡和端口。独立支持库的无租约 CPU fixture 不代表 NPU/模型验证。多机算子支持库使用 `multi_node_npu` 和显式 `targets`：先 `inspect-targets --allow-execution` 核验逐节点解释器、容器、源码及安装体，再冻结目标映射后 prepare。`identity.hardware.topology/nodes` 是身份，`resource_grant` 是资源授权；两者均不隐含 SSH、容器、源码路径或共享文件系统。普通算子可在多机 grant 中用 `single_node_npu` + 冻结 `execution_host` 选定节点；通信算子须使用覆盖全部参与节点的 collective harness。
 - `process.budget_control` 是显式业务预算单源，没有配置的维度不限。旧 lease、deadline_wall_clock_s 和环境中的自停期限不再限制执行。模型服务持续运行到显式停止、交卷清场或故障；就绪等待、单次命令和停止清理仍有各自的操作超时。
 - 预算是最长允许时间，不是必须运行的时长。禁止用 sleep、定时轮询空文件或无实验的后台进程等待租约到期；模型感觉“预算不足”不能伪造 budget_exhausted。仍有可执行候选就继续工作；有真实阻塞则按 R 的 workflow-handoff 及时交接，不修改会话时钟或冻结 brief。
 
@@ -33,7 +33,7 @@ entry=reloop 时先核对前槽位的正式产物、同角色历史索引与当�
 
 | 工作 | Skill | 输出 |
 |---|---|---|
-| 模型部署、健康/冒烟、服务释放与切换 | vllm-model-service | service.json（session_id/endpoint/逐节点容器及 PID 归属）、健康与冒烟证据、版本与实现 |
+| 模型部署、健康/冒烟、服务释放与切换 | aisbench-agent（`deploy_*` / `release_only` 派单，契约见 ascend-llm-router 的 top-input 文档） | 原生 `task-summary` 与 `service.json`（服务身份、地址与健康路径）、健康与冒烟证据、AISBench 释放结果 |
 | 整网性能测量、结果证据核验、持续供载 | aisbench-agent（测量）、aisbench-model-benchmark（供载） | 原始结果、归一化 JSON、有效性依据、逐轮指标、口径与噪声 |
 | 整网 profiling 采集与分析 | profile-agent 子代理（Agent 按注册名调起，统一 profiling-task.json） | report.md、热点与证据清单、逐 rank 原始数据路径 |
 | 热点排序、能力映射、源码定位与真实 shape | hotspot-op-attribution | 带证据的候选与源码/调用链 |
@@ -47,17 +47,16 @@ entry=reloop 时先核对前槽位的正式产物、同角色历史索引与当�
 
 vllm-operator-e2e-test 负责回灌和集成验证；完整 E2E 流程由本文件组织，保留/回退及继续/正常停止判定必须执行 Kernel workflow-evaluate（内部调用共享判定脚本），不能由报告文本或模型主观决策替代。共享技能中直接运行脚本、--checkpoint/--policy 的示例不用于本角色交卷。
 
-部署计划使用 model-service-v1，支持 local/SSH、既有 Docker 容器、独立进程组及显式停止的 supervisor。prefill/decode/router、跨节点 worker 或其他角色均由显式服务图和 depends_on 表达；PD 的 KV connector 和路由 argv 必须来自当前框架版本支持的真实配方，不能把启动进程当作已实现 KV 传输。容器名预检时解析成不可变 ID，节点内卡/端口按 grant 校验。
+单机混部、单机 PD 和双机 PD **统一经 aisbench-agent 部署**。首次起服、候选和回退都用同一个 `aisbench-prepare` 命令生成 `deploy_and_eval/perf` 工单（`on_idle=keep_service`），不走旧的 model-service 启停。不同拓扑只影响工单里的实例和目标节点；无法转换的冻结配方交 needs_input，不另起一套服务。
 
-aisbench-agent 经 subagents 注册为原生子代理，按其 AGENT.md 的派单信封与 deploy-eval-v2 的 top_input 契约派单，每次调起只做一个 `eval_only`（仅 perf），对象是本角色经 vllm-model-service 部署的服务，等待真实报告。派单要点：
-
-1. **定位包根**：`python -c "from importlib.resources import files; from pathlib import Path; print(Path(str(files('domain_agents.kernel'))).parent / 'aisbench')"` 得 `<pkg>`。派单前读 `<pkg>/dispatch-kit/README.md` 和 `<pkg>/skills/ascend-llm-router/references/top-input.md` 及其 `top-input/contract.md`；按 `eval_only/perf` 的契约组装，不照抄示例里的 host、路径或端口。
-2. **被测服务**：`evaluation.service` 取 service.json 的 endpoint/model（`service_id` 键名照契约写，health_path 取部署的健康路径）；服务必须已健康、冒烟通过且加载验证完成后才派单。
-3. **事实与授权只收紧**：`task.control_node` 是本角色所在节点；`nodes.<id>` 只写 host、allowed_root、python（须能 `from jsonschema import Draft202012Validator`）。tester 的 `machine_id` 取 CLI 实际执行位置的 `/etc/machine-id`：本角色在容器内时取容器内值。该文件为空（常见于借用容器）时不得用宿主值代替，交 needs_input 说明需由操作者为容器写入 32 位十六进制 machine-id。tester 在编排器所在容器内直接执行 `eval_only`，host 写 `local`（与控制节点一致），不写 `container` 或 `container_work_root`；子代理按 AGENT.md 使用本地发布。可写根由本角色在工作区内分配（resource_grant 不提供可写根），两者分开：
-   - `allowed_root`（及 `evaluation.tester.work_root`）＝`<workspace>/a`：**真实短目录**，不能是软链接，祖先路径也不能含软链接（deploy-eval-v2 发布时会拒收）。runtime 的控制 socket 落在 `<allowed_root>/<task.id>/.runtime/control.sock`，Linux 规定这个路径不得超过 107 字节，所以不能放在证据区的深层目录下。
-   - `deliverables.local_dir`＝`<evidence_dir>/workflow/aisbench/deliverables`：报告与证据落这里，可相对 evidence_dir 引用；不受 socket 长度限制。
-4. **校验与调起**：写 `evidence/workflow/aisbench/dispatch/<seq>-eval-<mode>/top_input.json` 与 `aisbench-task.json`，先运行 `deploy-eval-v2 validate-top-input --request <top_input>`（CLI 未装时按 `<pkg>/skills/ascend-llm-router/references/installation.md` 安装到控制节点解释器），`valid=false` 时修正事实后重校，不带缺口派单。每次评测用新的**短** task.id：`p-`（perf）＋ `o`/`b`/`c`（original/model_best/candidate）＋ 轮号，如 `p-o0`、`p-c3`；重派用新后缀（`p-o0b`）。派单前计算 `len("<allowed_root>/<task.id>/.runtime/control.sock")`（按字节）：超过 107 时不派单，也不用软链接或别的目录绕开——交 needs_input，说明 run_root 过深、需操作者缩短。调起（Agent 用注册名 aisbench-agent）时在提示中写明包根 `<pkg>` 与信封路径，不附历史对话。
-5. **验收报告**：核对 `status` 四项、task_id、逐 case `performance_validity` 与 `metric_stage`，以及证据路径实在落盘；报告只是 claim，派单方据原始件复核后才写入工作账。子代理不部署、不释放、不改源码、不做 profiling、不决定保留/回退/停止——这些归本角色。
+1. **生成部署工单**：
+   ```bash
+   python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" aisbench-prepare --sequence o0
+   ```
+   每次部署用不同的短 `--sequence`（如 `o0`、`c3`、`b4`）；结果未知时复用原工单，按原任务身份查状态。命令从冻结 recipe 和 brief 读取起服参数并校验资源授权：单机混部取 `resource_grant.nodes[0].cards`；PD 保留每个节点、P/D 和代理的参数、KV 配置、路由、卡和端口。候选隔离用 `--overlay <workspace内的JSON>`，格式 `{"<服务ID>": {"cwd": "<目标隔离目录>", "env": {"PYTHONPATH": "<同一目标的隔离路径>"}}}`。单机混部的服务 ID 是 `model`，PD 使用冻结 `deployment.services[].id`。只允许覆盖对应服务 `cwd` 以及 `PYTHONPATH`/`LD_LIBRARY_PATH`/`ASCEND_CUSTOM_OPP_PATH`/`TRITON_CACHE_DIR`；路径须位于本次 `scratch_dir`（混部）或对应冻结 `node.workspace`（PD）。命令会把隔离目录转换成 `launch.bootstrap` 的 `cd`，不得改节点、旗标或资源。多机产物先分发到对应目标。
+2. **派单**：把 `aisbench-prepare` 返回的 `prompt` 原样交给 `aisbench-agent`，不附历史对话。它引用本轮冻结的 `top_input.json`、`deploy-plan.json`、`deploy-bindings.json`、`control.json`。只起一次服，按序对同一服务执行三条冻结 perf case；每次用原任务状态与版本提交，已完成的不重跑。双机仅控制容器标 `self`，远端按冻结的 SSH 目标与容器发布。保留原 `control.json`、交付根和节点运行根（可能在 `<run>/a`），不移动、不改写，也不通过软链接替代原路径。CLI 缺失报告 needs_input，不在运行中安装。
+3. **使用结果**：执行 `python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" aisbench-collect --sequence <原序号>`。它用原 `control.json` 读取 `task-summary` 和原生结果，核对三条 case 都完整有效且属于同一服务；以返回的 `perf-results.json` 和原生证据做 D/Q 判定。用返回的 `service_json` 原始路径取服务 ID、endpoint、模型和健康路径，供 profiling、验证和释放。`keep_service` 时保留原 runtime 与 nonce。部署后仍从真实 worker 验证载体/hash 和无 fallback。
+4. **释放**：对原部署派 `release_only` 给 AISBench，给出 AISBench 包根、原 `top_input.json` 和原 `control.json` 的绝对路径，以及原 `task.id`、服务 ID、节点运行根和交付根。原 `top_input.json` 仅用于定位，不执行其中的部署动作。按 `AGENTS.md` 和 release 技能续接原任务：使用同一 runtime 与 nonce，通过 CLI 释放，释放成功后再停 runtime。不新建任务，不改原工单或控制配置。以 AISBench 原生 `get-status` 的 `RELEASED` 为准，保留 `task-summary` 与释放回执；未确认释放时不要复用资源。
 
 profile-agent 经 subagents 注册为原生子代理，用 Agent 按注册名调起并等待真实报告；任务书按其统一 JSON 契约写（purpose/data_source/workload/requirements/constraints/output），服务与负载的真实参数来自本次部署与冻结口径。其包级 references（collection_scenarios/data_guide/db_queries/msprof-analyze-cli）不随技能物化，调起时在提示中给出基准路径。子代理不改部署与负载、不重启服务、不决定模型循环停止——这些归本角色。
 
@@ -93,27 +92,27 @@ flowchart TD
 
 开始时 `report_progress(enter, intake)`；核对完成后 `complete`。以下阶段切换同样先上报再执行，不能只在会话开始上报一次。
 
-在 evidence/workflow/ 建任务账：输入引用/hash、目标、预算截止、版本、允许路径、源码/载体快照、现役面及缺口。按 vllm-model-service 逐目标 probe，核对解释器、实际容器 ID、驱动、模型挂载、端口和版本；按 aisbench-model-benchmark 核对控制端量具、tokenizer、依赖与冻结负载。远端模型路径不能由控制端 Path.exists 判断。
+在 evidence/workflow/ 建任务账：输入引用/hash、目标、预算截止、版本、允许路径、源码/载体快照、现役面及缺口。按 vllm-model-service 核对逐目标环境，核对解释器、实际容器 ID、驱动、模型挂载、端口和版本；按 aisbench-model-benchmark 核对控制端量具、tokenizer、依赖与冻结负载。远端模型路径不能由控制端 Path.exists 判断。
 
-有 brief 时从 launch/recipe_ref 取配置组装部署计划，不能重解析 YAML 并用默认值覆盖冻结事实。采集需要的 profiler 启动配置必须在冻结配方内核对；缺少时报告缺料，不能绕过共享 CLI 修改冻结的角色 argv。
+有 brief 时从 launch/recipe_ref 取配置组装部署计划，不能重解析 YAML 并用默认值覆盖冻结事实。采集需要的 profiler 启动配置必须在冻结配方内核对；缺少时报告缺料，不能修改冻结的角色 argv。
 
 ### C 部署模型
 
 进入 `source_mapping/model_start`，D 切换 `model_baseline`，E 切换 `model_profile`，F–G 切换 `attribution`；这些步骤属于模型准备，不能误报为算子 baseline。
 
-按 vllm-model-service，用 `python -m domain_agents.common.model_service start --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service` 部署本次服务。所有后续 probe/status/smoke/stop 都使用同一 state-dir；部署状态禁止写脊柱 baseline。先 validate/probe，start 按依赖层并发发车、逐目标健康检查、全体就绪，再 smoke 验证公网入口真实请求。保存 service.json 的部署计划、session_id、全部目标 PID/PGID/namespace 与日志。HTTP 200 不证明候选实现加载，仍须从真实 worker 验证当前载体/hash 及无 fallback。
+按前文用 `aisbench-prepare` 生成并派发 `deploy_and_eval/perf`：起服与 D 段首测一次完成，服务留给后续 profiling。后续都引用 AISBench 原始登记 `<allowed_root>/<task.id>/service.json`；禁止写框架 baseline 或旧 model-service 的状态目录。健康和冒烟由 AISBench 完成，候选载体是否加载仍按原流程验证。
 
-失败读取逐目标 receipt 和日志；卡/端口冲突不得自动换资源。start 部分失败自动逆依赖停止全部已尝试服务，状态未知不能继续。释放用同一 CLI stop，目标 supervisor 只收回本次进程组，不按租约到期自动停止；SSH 中断不等于服务停止，必须核实全部 stopped。切换实现时：stop 并确认全目标停止 → 切换明确载体/overlay → 部署候选计划 → 重新健康、冒烟和加载验证。保留冻结原始 recipe，候选计划仅写本工作区并做逐角色审阅；当前共享 CLI --brief 读取本阶段 recipe_ref，并消费冻结 launch argv/env；多服务图以该 recipe 为准，默认只接受冻结 recipe，不绕过校验自行放宽授权。
+起服失败查看 AISBench 的 `task-summary` 和原始日志；清理未知交 needs_input，端口或卡冲突不得自行换资源。切换实现时先派 `release_only`，收到释放成功后切换载体，再用同一入口为新实现派 `deploy_and_eval`。
 
 ### D 模型性能基线：建立双锚
 
-执行前上报 `source_mapping/model_baseline`；完成后更新消息并引用实际基线产物。调用共享 AISBench 脚本时传 `--brief <本次任务书> --run-root <run>`，脚本读取本阶段 recipe 的 endpoint、控制机 tokenizer 和测试参数；显式参数与冻结配置冲突时拒绝执行，并自动观察实际命令的测量步骤；退出成功不代替结果有效性与精度判定。
+执行前上报 `source_mapping/model_baseline`；完成后更新消息并引用实际基线产物。按前文派单并读取原生测量证据；命令退出成功不代替结果有效性。
 
 区分三个模型实现：**任务开始态 original、上一整网验证保留态 model_best、本轮试验态 candidate**。算子内层另有 op_best，不能混淆。
 
 已有框架基线时，从 `baseline_reference.artifacts_dir` 下的 `e2e/perf_summary.json` 核对量具、原始数据和实现可比性，保存只读引用，在本次部署补足缺失或过期测量。`original` 判定基线沿用 brief。
 
-- D/Q 的新测量派 `eval_only/perf`。复用同一基线目录下 `aisbench/perf/top_input.json` 的 `evaluation.params`、合成数据集口径与 tester 环境，只按本次部署更新服务身份、endpoint 和授权路径。信封 `measurement.repeats` 至少为 3，预热与每个 case 的负载沿用基线；用基线 `metric_stage` 核对每个 case（`steady_state=true` 对应 `stable`，`false` 对应 `total`）。`shared_prefix_ratio` 为 0 时省略，冻结口径大于 0 时报告不支持。统计段、负载或证据不匹配时报告缺口，不混算新旧读数。
+- D/Q 的新测量派 `deploy_and_eval/perf`。三个原生 case 都复用基线 `aisbench/perf/top_input.json` 的负载、合成数据集和 tester 环境；不填 `evaluation.service`。断点续测从原 AISBench 任务补完未完成的 case。对于已在线服务的独立 `eval_only/perf` 补测，按新版 `prepare-inputs` 用原登记的服务身份和 endpoint 冻结 case；本地 tester 不填 `container` 或 `container_work_root`，以原生 `task-summary` 和结果取证，收尾只终结自己的评测会话。用基线 `metric_stage` 核对每个 case（`steady_state=true` 对应 `stable`，`false` 对应 `total`）。`shared_prefix_ratio=0` 省略，大于 0 时报告不支持；证据或口径不匹配的读数不混算。
 
 基线与复测共同遵守：
 
@@ -158,7 +157,7 @@ flowchart TD
 
 按 ops-performance-tuning Step 0–8 完整执行，不以 smoke 替代：
 
-E/G 结束后，若 H–L 不依赖在线服务，先按 C 的释放流程停止本次模型服务及供载并核验资源释放，保留部署/实现快照。不能让整网模型占卡导致单算子 OOM；O/Q 前按 C 重新部署。依赖在线抓取时先完成所需调用证据再停服。
+E/G 结束后，若 H–L 不依赖在线服务，先派 `release_only`（复用当前部署的 task.id/nonce）停止本次模型服务及供载，使用 AISBench 回报的释放结果，保留部署/实现快照。不能让整网模型占卡导致单算子 OOM；O/Q 前按 C 重新 `deploy_and_eval`。依赖在线抓取时先完成所需调用证据再停服。
 
 算子 profiling 优先 device；无设备或工具不支持时按 msot-msopprof-operator-profiler 的真实支持条件选择 simulator，仅作为机制/指令分析，不把仿真时间当上板收益。两者均不可用时报告指标缺口，不生成性能数字。
 
@@ -184,7 +183,7 @@ Python 核 import；Triton 用独立 cache/新进程证明 JIT；AscendC/C++ 核
 
 更新 `e2e_self_test/model_perf`；测完且处理 R 的保留/恢复后才完成该阶段。继续探索时回到 source_mapping。
 
-按 C 部署 candidate；复制冻结 recipe 到 workspace，经 `--candidate-resolved` 仅覆盖逐服务隔离加载/cache/cwd 路径。多目标产物先分发并核验载体指纹，节点、资源、argv 和通信配方不能漂移。按 D 完全同口径 perf。至少三轮有效样本、同一节点集同窗双侧对照；需要时按 C 释放 candidate、部署 original/model_best 测对照后切回，不能用数小时前单侧读数归因小收益。
+按 C 用 `aisbench-prepare --overlay` 为 candidate 派 `deploy_and_eval`，单机和双机都只覆盖对应服务的隔离加载/cache 路径和 cwd。多目标产物先分发并核验载体指纹。按 D 完全同口径 perf。至少三轮有效样本、同一节点集同窗双侧对照；需要时按 C `release_only` 释放 candidate、`deploy_and_eval` 部署 original/model_best 测对照后再切回，不能用数小时前单侧读数归因小收益。
 
 - 整网精度未测如实披露：本角色不执行整网精度测量（评测工具不提供精度测试），进入 Q 的前提是本轮算子全集精度与 O 段集成验证已通过；精度门禁失败不进 Q、不产生带 metrics 的历史记录，不以健康/冒烟冒充精度证据。
 - 记录累计吞吐变化 `(candidate/original-1)*100` 与本轮增量 `(candidate/model_best-1)*100`；时延方向相反。核对 objective 的绝对 SLO 和无回退轴，记录 TTFT/TPOT/ITL、尾延迟。
@@ -358,7 +357,7 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
 
 进入 `delivery` 后整理交付；未执行的阶段保留 pending 或附原因 skip，不能批量补成 completed。执行终态及清场验账由 launcher 记录。
 
-按 vllm-model-service 的共享 CLI stop 逆依赖停止本次全部目标服务，核对各 supervisor 的 stopped 回执；停止本次负载、编译与解析子进程，核对端口/卡释放。只清可归属资源，不删历史 profiling 或共享 cache。连接不可达或恢复失败保留 unknown 与目标清单，不能宣称恢复完成。
+在 Z 段按前文派 `release_only`（复用当前部署的 task.id/runtime/nonce）。服务是否释放以 AISBench 的结果为准；另外停止 Kernel 自己的负载、编译与解析子进程。只清可归属资源，不删历史 profiling 或共享 cache。连接不可达、`release.unverified` 或恢复失败保留 unknown 与目标清单，不能宣称恢复完成。
 
 先写证据和唯一 config_snapshot 提案，最后原子写 process.result_path。正结果只交一支，包含**全部保留热点的累计文件、完整 serving_flags/env 和所需载体引用**，能从约定原始基点重放。files 协议表达不了删除/二进制时使用正式支持载体或报缺口，不漏交、不私加键。
 

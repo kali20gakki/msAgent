@@ -8,7 +8,7 @@
   },
   "nodes": {
     "n1": {
-      "host": "example@192.0.2.32",
+      "host": "node-01.example",
       "allowed_root": "/srv/work",
       "python": "/srv/venvs/deploy-eval/bin/python",
       "guard_root": "/srv/guard",
@@ -24,7 +24,6 @@
       },
       "container": {
         "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        "image": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "self": true
       },
       "container_work_root": "/srv/containers/work",
@@ -64,7 +63,7 @@
       "served_name": "qwen3-8b"
     },
     "kv_transfer": {
-      "connector": "MooncakeHybridConnector"
+      "connector": "REPLACE_WITH_REGISTRY_CONNECTOR"
     },
     "instances": [
       {
@@ -102,7 +101,7 @@
     }
   },
   "deliverables": {
-    "local_dir": "/srv/work/deliverables"
+    "local_dir": "/srv/deliverables"
   },
   "constraints": [
     "不修改 .agents/ 下的技能与 CLI 源码",

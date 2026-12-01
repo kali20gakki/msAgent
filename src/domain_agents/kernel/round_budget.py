@@ -39,7 +39,8 @@ def state(context):
         raise ContractError("invalid completed business rounds")
     if type(value.get("attempts_started")) is not int or not value["completed_rounds"] <= value["attempts_started"] <= (grant["attempt_limit"] if grant["attempt_limit"] is not None else float("inf")):
         raise ContractError("invalid cumulative operator attempts")
-    if type(value.get("turns_used")) is not int or not 0 <= value["turns_used"] <= (float("inf") if context.brief["process"].get("budget_control") else context.brief["process"]["budget"]["max_turns"]):
+    max_turns = context.brief["process"]["budget"]["max_turns"]
+    if type(value.get("turns_used")) is not int or not 0 <= value["turns_used"] <= (float("inf") if (context.brief["process"].get("budget_control") or max_turns is None) else max_turns):
         raise ContractError("invalid shared turn usage")
     active = value.get("active_attempt")
     if active is not None and (not isinstance(active, dict) or active.get("attempt") != value["attempts_started"]

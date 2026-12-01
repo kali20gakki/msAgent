@@ -125,25 +125,24 @@ roles:
       mcp: []
     limits: {}
 
-  # 整网评测子代理：提示词随 aisbench 包分发（AGENT.md），技能取该包的
-  # router/plan/eval 三个阶段技能（只做 eval_only，不装部署/释放技能）；
-  # 需写请求/计划文件，工具面含写与编辑。不给 MCP 与下级子代理；
-  # 部署/释放与保留/回退/循环停止判定留在 kernel 角色。
+  # 整网部署/评测/释放子代理：提示词直接加载 aisbench 包的 AGENTS.md，技能取该包的
+  # router/plan/deployment/eval/release 五个阶段技能——按 top_input 的 task.action
+  # 只做指定的一件（eval_only / deploy_only / deploy_and_eval / release_only），
+  # 保留/回退/循环停止判定留在 kernel 角色。需写请求/计划文件，工具面含写与编辑。
+  # 不给 MCP 与下级子代理。
   aisbench-agent:
     description: >-
-      Ascend vLLM 模型服务评测子代理（deploy-eval-v2 CLI，只做 eval_only）。
-      输入为派单信封 aisbench-task.json（指向已校验的 eval_only top_input，
-      可附 perf 重复次数）；对已在运行的服务跑性能（归一化
-      throughput_qps/ttft/tpot/itl，核对统计段）或 GPQA-Diamond 全量精度。
-      输出 aisbench-report（四项状态、perf、accuracy、证据路径）。
-      不部署/释放服务、不决定保留/回退/停止、不做 profiling、不改源码。
+      Ascend vLLM 模型服务子代理（deploy-eval-v2 CLI），负责部署、评测和释放。
+      按 AISBench 包的任务契约执行；不决定保留/回退/停止、不做 profiling、不改源码。
     system_prompt:
       files:
-      - ../aisbench/AGENT.md
+      - ../aisbench/AGENTS.md
     skills:
     - aisbench:ascend-llm-router
     - aisbench:ascend-llm-plan
+    - aisbench:ascend-llm-deployment
     - aisbench:ascend-llm-eval
+    - aisbench:ascend-llm-release
     tools:
       builtin:
       - read_file

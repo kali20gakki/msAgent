@@ -18,12 +18,13 @@ class EvaluateTests(unittest.TestCase):
         from unittest.mock import patch
         from deploy_eval_v2.evaluate import execute_external_case
         from deploy_eval_v2.durable import atomic_json
-        for prefix_requested,native_status,expected in ((False,'VERIFIED','VERIFIED'),
-                (True,'VERIFIED','UNVERIFIED'),(False,'UNVERIFIED','UNVERIFIED')):
-            with self.subTest(prefix=prefix_requested,native=native_status), tempfile.TemporaryDirectory() as root:
+        for ratio,native_status,expected in ((None,'VERIFIED','VERIFIED'),
+                (0,'VERIFIED','VERIFIED'),(.5,'VERIFIED','UNVERIFIED'),
+                (None,'UNVERIFIED','UNVERIFIED')):
+            with self.subTest(ratio=ratio,native=native_status), tempfile.TemporaryDirectory() as root:
                 root=Path(root); tool=root/'tool';tool.touch();folder=root/'case'
                 case=dict(case_id='c',timeout_seconds=10,reset_cache=False,dataset_id='d',num_warmups=1)
-                if prefix_requested: case['shared_prefix_ratio']=.5
+                if ratio is not None: case['shared_prefix_ratio']=ratio
                 tester=dict(host='h',python=sys.executable,aisbench=str(tool),model_path=str(root),
                             datasets={'d':dict(type='jsonl',generation_manifest='manifest')})
                 plan=dict(unresolved=[],test_binding='t',cases=[case],service=dict(
@@ -38,7 +39,7 @@ class EvaluateTests(unittest.TestCase):
                         ('normalize_external_plan',dict(return_value=(plan,[]))),
                         ('validate_eval_bindings',dict(return_value=None)),
                         ('require_linux',dict(return_value=None)),
-                        ('wait_health',dict(return_value=[])),
+                        ('wait_health_any',dict(return_value=[dict(url='http://unused/health',status=200)])),
                         ('prepare_case',dict(side_effect=prepare)),
                         ('run_logged',dict(side_effect=run)),
                         ('validate_native_result',dict(return_value={})),
@@ -57,7 +58,11 @@ class EvaluateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root)/'case'
             case, tester, argv = prepare_case(plan, eval_bindings(), 'c', folder, check_files=False)
-            ast.parse((folder/'aisbench-config.py').read_text())
+            text = (folder/'aisbench-config.py').read_text()
+            ast.parse(text)
+            self.assertIn('type=VLLMCustomAPI', text)
+            # 性能 case 必须忽略 EOS，输出定长才可与目标长度对比。
+            self.assertIn("'ignore_eos': True", text)
             self.assertEqual(argv[argv.index('--num-prompts')+1], '17')
             self.assertEqual(argv[argv.index('--num-warmups')+1], '1')
             self.assertNotIn('--debug', argv)
@@ -110,28 +115,22 @@ class EvaluateTests(unittest.TestCase):
 
 class RunnerSelectionTests(unittest.TestCase):
     def test_self_tester_runs_locally_without_docker(self):
-        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as root:
             root=Path(root); tool=root/'ais_bench'; tool.touch()
             tester=dict(container=dict(id='c'*64),python=sys.executable,
                         aisbench=str(tool),model_path=str(root))
-            with patch('deploy_eval_v2.container_tester.ContainerTester') as docker:
-                self.assertIs(select_runner(tester,root,time.monotonic()+60,'c'*64),run_logged)
-            docker.assert_not_called()
+            self.assertIs(select_runner(tester,root,time.monotonic()+60),run_logged)
 
-    def test_self_mode_rejects_a_different_container(self):
-        tester=dict(container=dict(id='d'*64),aisbench='unused',model_path='unused')
-        with self.assertRaisesRegex(ProtocolError,'tester container must be the control container'):
-            select_runner(tester,Path('.'),time.monotonic()+60,'c'*64)
-
-    def test_other_containers_still_use_docker(self):
-        from unittest.mock import patch
-        tester=dict(container=dict(id='d'*64),aisbench='unused',model_path='unused')
-        with patch('deploy_eval_v2.container_tester.ContainerTester') as docker:
-            self.assertIs(select_runner(tester,Path('.'),time.monotonic()+60,None),
-                          docker.return_value.run)
+    def test_container_tester_runs_locally_inside_its_container(self):
+        with tempfile.TemporaryDirectory() as root:
+            root=Path(root); tool=root/'ais_bench'; tool.touch()
+            tester=dict(container=dict(id='d'*64),python=sys.executable,
+                        aisbench=str(tool),model_path=str(root))
+            # Remote container testers execute inside their own container via
+            # RemoteEvaluation; select_runner never shells out to docker.
+            self.assertIs(select_runner(tester,root,time.monotonic()+60),run_logged)
 
     def test_local_tester_needs_real_assets(self):
         with self.assertRaisesRegex(ProtocolError,'AISBench or tokenizer assets unavailable'):
             select_runner(dict(aisbench='/missing/tool',model_path='/missing/model'),
-                          Path('.'),time.monotonic()+60,None)
+                          Path('.'),time.monotonic()+60)

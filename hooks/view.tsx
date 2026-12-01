@@ -46,6 +46,8 @@ export type PaneActions = {
   toggleCall: (toolUseId: string) => void
   toggleThink: (thinkId: string) => void
   toggleStep: (key: string) => void
+  collapseAgents?: () => void
+  expandAgents?: () => void
   stop: () => void
   /** What the drawing seated its window at, and the body's last offset: the scroll that moves it reads these. */
   noteScroll?: (offset: number, max: number) => void
@@ -680,15 +682,22 @@ function activityRowsOf(
 function troubleRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildren[] {
   const { Box, Text } = kit
   const skin = frame.skin
-  // Clipped to the pane's own width at draw time: a trouble line that wrapped
-  // would take rows the pane never counted for it.
-  const lines = [...state.errors.map(message => `! ${message}`), ...state.warnings.map(message => `· ${message}`)]
-    .map(line => clip(line, frame.columns))
+  const lines: { text: string; isError: boolean }[] = []
+  for (const message of state.errors) {
+    for (const part of wrappedStepLines(`! ${message}`, frame.columns, { color: skin.bad })) {
+      lines.push({ text: part.text, isError: true })
+    }
+  }
+  for (const message of state.warnings) {
+    for (const part of wrappedStepLines(`· ${message}`, frame.columns, { color: skin.warn })) {
+      lines.push({ text: part.text, isError: false })
+    }
+  }
 
-  return lines.slice(-3).map((line, index) => (
+  return lines.slice(-6).map((line, index) => (
     <Box key={`trouble-${index}`} {...fill(skin)}>
-      <Text {...paint(skin, line.startsWith('!') ? skin.bad : skin.warn)} wrap="truncate-end">
-        {line}
+      <Text {...paint(skin, line.isError ? skin.bad : skin.warn)} wrap="truncate-end">
+        {line.text}
       </Text>
     </Box>
   ))
@@ -1035,6 +1044,24 @@ function runningLineOf(state: PaneState, task: PaneState['running'][number], now
  * not by not having run. A failed step keeps its detail open too: which round
  * failed, and how, is what the ⚠ is for.
  */
+function wrappedStepLines(
+  text: string,
+  width: number,
+  style: Omit<StepLine, 'text'>,
+  indent = '  ',
+): StepLine[] {
+  const safeWidth = Math.max(8, width)
+  const wrapWidth = indent === '' ? safeWidth : Math.max(4, safeWidth - widthOf(indent))
+  const wrapped = wrapPieces([{ text: text.replace(/\s+/g, ' ').trim() }], wrapWidth)
+  return wrapped
+    .map((pieces, index) => {
+      const joined = pieces.map(p => p.text).join('')
+      const lineText = index === 0 ? joined : `${indent}${joined}`
+      return { text: clip(lineText, safeWidth), ...style }
+    })
+    .filter(line => line.text !== '')
+}
+
 function checklistBodyOf(
   state: PaneState,
   step: StepView,
@@ -1072,12 +1099,22 @@ function checklistBodyOf(
       tail = ` · ${item.result}`
     }
 
-    lines.push({
-      text: clip(`${mark} ${item.title}${tail}`, room),
-      dim: isPending || isSkipped,
-      bold: isRunning,
-      color: isFailed || isInterrupted ? skin.bad : undefined,
-    })
+    if (isFailed || isInterrupted) {
+      lines.push(
+        ...wrappedStepLines(`${mark} ${item.title}${tail}`, room, {
+          dim: false,
+          bold: false,
+          color: skin.bad,
+        }),
+      )
+    } else {
+      lines.push({
+        text: clip(`${mark} ${item.title}${tail}`, room),
+        dim: isPending || isSkipped,
+        bold: isRunning,
+        color: undefined,
+      })
+    }
 
     if (!isRunning && !isFailed && !isInterrupted) {
       continue
@@ -1188,7 +1225,7 @@ function accountBodyOf(account: KernelAccount | OptixAccount, room: number, skin
   }
 
   if (account.error !== '') {
-    lines.push({ text: clip(`⚠ ${account.error}`, room), color: skin.bad })
+    lines.push(...wrappedStepLines(`⚠ ${account.error}`, room, { color: skin.bad }))
   }
 
   return lines
@@ -1288,11 +1325,17 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
 
         for (const output of done.outputs.slice(-STEP_OPEN_OUTPUTS)) {
           if (output.text !== '') {
-            body.push({
-              text: clip(`⎿ ${output.text}`, bodyRoomWidth),
-              dim: true,
-              color: /失败/.test(output.text) ? skin.bad : undefined,
-            })
+            if (/失败/.test(output.text)) {
+              body.push(
+                ...wrappedStepLines(`⎿ ${output.text}`, bodyRoomWidth, { dim: true, color: skin.bad }, ''),
+              )
+            } else {
+              body.push({
+                text: clip(`⎿ ${output.text}`, bodyRoomWidth),
+                dim: true,
+                color: undefined,
+              })
+            }
           }
         }
 
@@ -1655,18 +1698,27 @@ function footer(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActio
   const isOver = state.endedReason !== '' || (!state.isLive && state.errors.length > 0)
   const stopLabel = frame.isStopArmed ? 'press again to stop' : 'stop'
   const canAct = !isOver && state.runDir !== ''
-  // What the one button takes, measured: `press again to stop` doubles it, and
+  const hasExpanded = state.expanded.size > 0
+  const canFoldAgents = state.agents.size > 0 && (hasExpanded ? actions.collapseAgents !== undefined : actions.expandAgents !== undefined)
+  const foldLabel = hasExpanded ? 'collapse agents' : 'expand agents'
+  // What the buttons take, measured: `press again to stop` doubles it, and
   // the run directory on the right keeps what is left rather than pushing the
-  // row onto a second line. The button carries its own `[ ]` chrome.
-  const labels = canAct ? [stopLabel] : []
+  // row onto a second line. Each button carries its own `[ ]` chrome.
+  const labels = [...(canAct ? [stopLabel] : []), ...(canFoldAgents ? [foldLabel] : [])]
   const leftWidth = labels.reduce((total, label) => total + widthOf(label) + 4, 0) + Math.max(0, labels.length - 1)
 
   return (
-    <Box justifyContent="space-between" {...fill(skin)}>
-      <Box columnGap={1} {...fill(skin)}>
+    <Box flexDirection="row" justifyContent="space-between" width={frame.columns} {...fill(skin)}>
+      <Box flexDirection="row" {...fill(skin)}>
         {canAct ? (
           <Button key="stop" onPress={actions.stop}>
             <Text {...paint(skin, frame.isStopArmed ? skin.bad : skin.accent)}>{stopLabel}</Text>
+          </Button>
+        ) : null}
+        {canAct && canFoldAgents ? <Text {...paint(skin)}>{' '}</Text> : null}
+        {canFoldAgents ? (
+          <Button key="fold-agents" hotkey="c" onPress={hasExpanded ? actions.collapseAgents : actions.expandAgents}>
+            <Text {...paint(skin, skin.head)}>{foldLabel}</Text>
           </Button>
         ) : null}
       </Box>

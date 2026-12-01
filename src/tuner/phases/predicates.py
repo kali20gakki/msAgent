@@ -41,6 +41,7 @@ from tuner.phases.model import (
     inner_of,
     outer_of,
 )
+from tuner.resources.service import aisbench_service_record
 from tuner.state import schema
 
 __all__ = [
@@ -103,6 +104,7 @@ def freeze_predicate_inputs(
         inputs["intent_has_goal"] = bool(intent.get("goal"))
         inputs["intent_has_budget"] = intent.get("budget_minutes") is not None
         inputs["user_goal_resolved"] = True  # 11-25 D5：--goal 下线后 intent 在场即已解析
+        inputs["skip_domains"] = list(intent.get("skip_domains") or [])
 
     resolved = _json_or_none(baseline_dir / "resolved.json")
     inputs["resolved_present"] = resolved is not None
@@ -142,6 +144,10 @@ def freeze_predicate_inputs(
         inputs["torch_npu_available"] = preflight.get("torch_npu_available")
         inputs["torch_npu_python"] = preflight.get("torch_npu_python")
         inputs["torch_npu_probed"] = preflight.get("torch_npu_probed") or []
+        inputs["msprof_mcp_available"] = preflight.get("msprof_mcp_available")
+        inputs["msprof_analyze_available"] = preflight.get("msprof_analyze_available")
+        inputs["hyperparam_env_ok"] = preflight.get("hyperparam_env_ok")
+        inputs["hyperparam_missing"] = preflight.get("hyperparam_missing") or []
     # 软件版本快照（env.versions 的产物）在场与否——PF-10 的读源。快照是
     # brief 装配的必经单源（版本快照刀 d31e589），缺席时 KERNEL 入口装配
     # 会具名停车，在 PREFLIGHT 门拦住比事后停便宜
@@ -149,12 +155,20 @@ def freeze_predicate_inputs(
         baseline_dir / "env_versions.json"
     ) is not None
 
-    # 服务登记（BL-5）：进程、端口与卡的占用记录，由 service.start 落盘
+    # 服务登记（BL-5）：进程、端口与卡的占用记录。三种登记形态按优先级：
+    # ① 旧单机 service.start 写的 service_lease.json（pid）；② 多目标 deployment
+    #    的 session_id；③ AISBench 起服写的 <run>/a/bd/service.json（owned，
+    #    baseline.aisbench_perf 的 deploy_and_eval 派单落盘）。
     lease = _json_or_none(baseline_dir / "service_lease.json")
-    inputs["service_lease_registered"] = bool(lease and (lease.get("pid") or (lease.get("deployment") and lease.get("session_id"))))
+    deployed = aisbench_service_record(run_dir)
+    inputs["service_lease_registered"] = bool(
+        (lease and (lease.get("pid") or (lease.get("deployment") and lease.get("session_id"))))
+        or deployed
+    )
     if lease:
         inputs["service_lease_port"] = lease.get("port")
         inputs["service_pid_namespace"] = lease.get("pid_namespace")
+    inputs["aisbench_deployed_service"] = bool(deployed)
 
     # --- BASELINE / FINAL_BENCH ---
     _freeze_baseline_fields(baseline_dir, "baseline/baseline.json", "baseline", inputs)
@@ -165,7 +179,7 @@ def freeze_predicate_inputs(
         inputs,
     )
     inputs["serve_pid_present"] = _nonempty(baseline_dir / "serve.pid") or bool(
-        lease and lease.get("deployment") and lease.get("session_id"))
+        lease and lease.get("deployment") and lease.get("session_id")) or inputs["aisbench_deployed_service"]
 
     # --- 五查（世界重推导）---
     # state/world_checks.json 由协调器在每 tick 头部落盘（state.checks.
@@ -326,6 +340,20 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
     if inputs.get("aisbench_env_ok") is None:
         return None
 
+    skip_domains = set(inputs.get("skip_domains") or ())
+    msprof_mcp_raw = inputs.get("msprof_mcp_available")
+    msprof_analyze_raw = inputs.get("msprof_analyze_available")
+    msprof_ok = (
+        (True if msprof_mcp_raw is None else bool(msprof_mcp_raw))
+        and (True if msprof_analyze_raw is None else bool(msprof_analyze_raw))
+    )
+    hyperparam_raw = inputs.get("hyperparam_env_ok")
+    hyperparam_ok = (
+        True
+        if ("hyperparam" in skip_domains or hyperparam_raw is None)
+        else bool(hyperparam_raw)
+    )
+
     gates = {
         "PF-1": bool(inputs.get("resolved_present"))
         and bool(inputs.get("resolved_has_serve_command")),
@@ -343,6 +371,10 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         # 转移先于链尾派发＝快照永不生成、KERNEL 入口 brief 装配断线
         # （005059 三发真机实锤）。
         "PF-10": bool(inputs.get("versions_snapshot_present")),
+        # PF-11：msprof-mcp 与 msprof-analyze 在控制面可用（kernel 域必需）。
+        "PF-11": msprof_ok,
+        # PF-12：hyperparam（OptiX）域所需环境变量与工具链就绪（跳过该域时放行）。
+        "PF-12": hyperparam_ok,
     }
     if all(gates.values()):
         return _decision(BASELINE, ExitReason.ENV_READY, gates, inputs)
@@ -364,6 +396,31 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             gates,
             "PF-7：AISBench 环境不可用，基线与各轮复测都无从进行；"
             "详见 state/preflight.log",
+        )
+    if blocking == ["PF-11"]:
+        missing_msprof = [
+            name
+            for name, raw in (
+                ("msprof-mcp", msprof_mcp_raw),
+                ("msprof-analyze", msprof_analyze_raw),
+            )
+            if raw is False
+        ]
+        return _blocked(
+            "BLOCKED_ENV",
+            inputs,
+            gates,
+            f"PF-11：缺少画像分析工具（{', '.join(missing_msprof) or 'msprof-mcp / msprof-analyze'}），"
+            "请确认控制面 venv 已安装并加入 PATH",
+        )
+    if blocking == ["PF-12"]:
+        missing_hp = ", ".join(inputs.get("hyperparam_missing") or []) or "MSMODELING_ROOT / OPTIX_PYTHON"
+        return _blocked(
+            "BLOCKED_ENV",
+            inputs,
+            gates,
+            f"PF-12：hyperparam（OptiX）域依赖未就绪（缺少 {missing_hp}）；"
+            "请配置环境变量或使用 --skip-domains hyperparam 跳过",
         )
     return _blocked(
         "BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(blocking)}"

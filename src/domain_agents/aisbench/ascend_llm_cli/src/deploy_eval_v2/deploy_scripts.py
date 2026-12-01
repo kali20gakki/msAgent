@@ -28,8 +28,9 @@ def render_service_script(command, log_path):
     return '\n'.join(lines)+'\n'
 
 
-def render_dependency_script(command, log_path):
+def render_dependency_script(command, log_path, python='python3'):
     env = command['env']
+    python_exe = python or 'python3'
     if command['role'] == 'proxy':
         argv = command['argv']
         if len(argv) < 2 or argv[0] != 'python3':
@@ -37,7 +38,7 @@ def render_dependency_script(command, log_path):
         check = 'from pathlib import Path; p=Path('+repr(argv[1])+'); assert p.is_file(); p.open("rb").read(1)'
     else:
         check = 'import torch_npu; import vllm; print(torch_npu.__file__); print(vllm.__file__)'
-    return render_service_script(dict(argv=['python3', '-c', check], env=env,
+    return render_service_script(dict(argv=[python_exe, '-c', check], env=env,
                                       bootstrap='', role=command['role']), log_path)
 
 
@@ -48,12 +49,16 @@ def compile_service_scripts(compiled):
         # Borrowed containers execute from their own root; owned groups are
         # byte-identical to the previous contract (no extra keys).
         container_root = group.get('container_root')
+        node_python = group.get('python') or 'python3'
         scripts = []
         for command in group['commands']:
             name = command['name']
             if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', name):
                 raise ProtocolError('INVALID_INPUT: instance script name')
-            for purpose, renderer in [('service', render_service_script), ('dependency', render_dependency_script)]:
+            for purpose, renderer in [
+                ('service', render_service_script),
+                ('dependency', lambda cmd, log: render_dependency_script(cmd, log, python=node_python)),
+            ]:
                 path = group['root']+'/scripts/'+name+'.'+purpose+'.sh'
                 log = (container_root or group['root'])+'/logs/'+name+'.service.log'
                 content = renderer(command, log)

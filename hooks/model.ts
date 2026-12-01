@@ -1601,6 +1601,18 @@ export function foldAgent(state: PaneState, invocationId: string): void {
   state.expanded.delete(invocationId)
 }
 
+/** Close every agent's activity in one action. */
+export function collapseAllAgents(state: PaneState): void {
+  state.expanded.clear()
+}
+
+/** Open every agent's activity in one action. */
+export function expandAllAgents(state: PaneState): void {
+  for (const invocationId of state.agents.keys()) {
+    state.expanded.add(invocationId)
+  }
+}
+
 /**
  * Open or close one tool call under the line that made it.
  *

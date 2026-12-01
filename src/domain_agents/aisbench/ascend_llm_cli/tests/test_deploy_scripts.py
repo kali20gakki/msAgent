@@ -49,6 +49,14 @@ class DeployScriptTests(unittest.TestCase):
         self.assertIn('import torch_npu', dependency['content'])
         self.assertEqual(dependency['log']['host'], 'user@benchmark-host.example')
 
+    def test_dependency_script_uses_configured_node_python(self):
+        bound = bindings()
+        bound['nodes']['node_a']['python'] = '/usr/local/python3.12.16/bin/python3'
+        compiled = compile_bound_deployment(deploy_plan(), bound)
+        scripts = compile_service_scripts(compiled)['node_a/model']
+        dependency = next(s for s in scripts if s['instance']=='prefill' and s['purpose']=='dependency')
+        self.assertIn('exec /usr/local/python3.12.16/bin/python3 -c', dependency['content'])
+
     def test_shell_metacharacters_in_bound_arguments_are_preserved(self):
         command = dict(argv=['server', "a'$(touch /tmp/bad)", '中文'],
                        env={'TOKEN': '$HOME; echo bad'}, bootstrap='')

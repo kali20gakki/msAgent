@@ -1,25 +1,28 @@
-# e2e_config.yaml 示例 — vllm-model-service 独立配置解析（可选）
+# e2e_config.yaml 示例 — vllm-model-service 独立配置解析
 #
-# 无冻结 brief 的独立任务可用本技能 scripts/resolve_e2e_config.py
-# 解析（校验 + 默认值 + 自动选卡）。租借任务使用冻结 launch/资源，不运行自动选卡。
-# 本模板的默认值不覆盖冻结 brief；完整流程由 kernel/agent.md 组织。
-# 只有 model_path 必填，其余全部可省略。
+# 本模板覆盖单机混部场景；多机 / PD 分离模板见 e2e_config.multi-node.example.yaml。
+# 完整字段说明见 docs/tuner/e2e_config_reference.md。
+# 只有 model_path 必填（正式 run 另需 aisbench.gpqa_dataset_dir 满足 PF-8）。
 
-# ==================== 服务环境（B–C 阶段消费） ====================
+# ==================== 1. 模型与服务环境（PREFLIGHT / BASELINE） ====================
 
 # 【必填】模型路径（HF snapshot 目录）
-model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
+model_path: /models/Qwen3-0.6B
 
 # 【可选】tokenizer 路径，默认 = model_path
-# tokenizer: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
+# tokenizer: /models/Qwen3-0.6B
 
 # 【可选】对外服务名，默认 = model_path 的 basename
-# served_model_name: Qwen3.5-35B-A3B
+# served_model_name: Qwen3-0.6B
 
-# 【可选】vLLM-Ascend 工程根目录（回灌改 kernel 时定位源码树用）
+# 【可选】芯片代际（a2 / a3 / a5），用于算子性能记账（--soc）
+# soc: a2
+
+# 【可选】vLLM-Ascend / 上游 vLLM 工程根目录（算子调优定位源码与回灌用）
 # vllm_ascend_root: /vllm-workspace/vllm-ascend
+# vllm_root: /vllm-workspace/vllm
 
-# 【可选】NPU 卡号："auto"（按 HBM 占用自动挑空闲卡）或显式 "2,3"；默认 auto
+# 【可选】NPU 卡号："auto"（按 HBM 占用自动挑空闲卡）或显式 "0,1"；默认 auto
 # npu_devices: auto
 
 # 【可选】服务端口，默认 8000
@@ -28,7 +31,10 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 # 【可选】TP 并行度（同时决定自动选卡张数），默认 2
 # tensor_parallel_size: 2
 
-# 【可选】vllm serve 参数覆写（以下为脚本默认值）
+# 【可选】带 torch_npu 的 Python 解释器（用于环境版本快照；留空则自动探测）
+# torch_npu_python: /usr/local/python3.12.16/bin/python3
+
+# 【可选】vllm serve 参数覆写（以下为 resolve_e2e_config.py 默认值）
 # serve_args:
 #   dtype: auto
 #   gpu_memory_utilization: 0.85
@@ -37,114 +43,89 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   max_num_seqs: 8
 #   block_size: 16
 
-# 【可选】是否在 serve 命令里附带 --profiler-config（采集轮建议 true），默认 false
-# with_profiler_config: true
+# 【可选】是否在 serve 命令里附带 --profiler-config（默认 false；kernel 域已支持在派单中按需补充）
+# with_profiler_config: false
 # profiler_output_dir: ./model_profiler/e2e_pf
 
-# 【可选】vllm serve 任意附加参数透传（如社区优化项），默认无。
-# 值为参数列表，原样追加到 serve 命令尾部。
+# 【可选】vllm serve 任意附加参数透传（原样追加到 serve 命令尾部）
 # extra_serve_args:
 #   - "--enable-expert-parallel"
 #   - "--compilation-config"
 #   - '{"cudagraph_mode":"FULL"}'
 
-# 【可选】AISBench 基准配置（golden 精度 / perf 性能 / pressure 负载）。
-# perf 口径即"闭环口径锁定"字段：D 基线与 Q 复验前后两轮必须逐项一致，改任何一项都要两侧重跑。
-# aisbench:
-#   # AISBench 环境激活命令（AISBench 要求 Python 3.10-3.12，通常独立 conda 环境）；
-#   # 空 = 当前环境。先用 aisbench-model-benchmark/scripts/check_aisbench_env.py 复核通过
-#   env_cmd: "conda activate ais_bench"
-#   gpqa_dataset_dir: /datasets/gpqa  # 新 run 的精度基线；目录含 gpqa_diamond.csv
-#   accuracy_max_out_len: 512  # GPQA 输出上限，默认 512；可按服务上下文调高
-#   performance_metric_stage: total  # 可选：默认 stable；联调可用 total，适用于基线和后置性能
-#   post_run_accuracy_timeout_seconds: 7200
-#   post_run_performance_timeout_seconds: 1800
-#   # AISBench 与编排器、被测模型服务在同一 Docker 容器内运行，tester 走本地。
-#   # AISBench 所在的 python 解释器（绝对路径）。留空 = 控制面自动探测：
-#   # 优先 ais_bench 可执行文件的同目录解释器，再退回 PATH 里的 python3/python。
-#   # 仅在自动探测选错时才需显式指定——不要靠调整 PATH 来影响它。
-#   python: "/usr/local/python3.12.13/bin/python3"
-#   # AISBench 输出根目录（每轮运行在其下建时间戳子目录）
-#   work_dir: "./aisbench_out"
-#   # golden prompts 数据集（qa 类型 jsonl，见 aisbench-model-benchmark/assets/golden_prompts.example.jsonl）；
-#   # 缺 golden 必须提供明确且可执行的替代精度参考，不自动回退 loss，不可假报精度通过
-#   golden_dataset: "./golden_prompts.jsonl"
-#   perf:
-#     num_prompts: 200      # 每轮请求总数（>= 3-5 x batch_size 才能达到稳态）
-#     input_len: 128        # 合成数据集输入长度（定长）
-#     output_len: 32        # 合成数据集输出长度（定长，ignore_eos=True）
-#     batch_size: 16        # 请求并发数
-#     request_rate: 0       # 0 = 一次性全发（满并发压测）
-#     seed: 0               # 采样种子，前后两轮锁定
-#     temperature: 0        # 采样温度，固定 0
+# ==================== 2. AISBench 基准配置（PF-7 / PF-8 / BASELINE） ====================
+# perf 口径即"闭环口径锁定"字段：基线与各轮复测保持一致。
 
-# ==================== workflow 轮次与时间上限 ====================
-# 默认均不设上限。按需取消下面注释；轮次与时间同时配置时先到上限就收尾。
-# 轮次默认 kernel:0.25 / quant:0.50 / hyperparam:0.25；时间默认均分。
-# 未注册／跳过的角色不参与分配，serving 不参与。角色内部消费，workflow 不杀进程。
-# 当前只有 Kernel 内部已接入，其他角色收到字段后由各负责人后续实现。
+aisbench:
+  # 【推荐】GPQA-Diamond 全量数据集目录（含 gpqa_diamond.csv），预检 PF-8 必查
+  gpqa_dataset_dir: /workspace/datasets/gpqa
+  # AISBench 环境激活命令（AISBench 要求 Python 3.10-3.12）；空 = 当前环境
+  # env_cmd: ""
+  # AISBench 所在的 python 解释器（绝对路径）；留空 = 控制面自动探测
+  # python: /usr/local/python3.12.16/bin/python3
+  # AISBench 输出根目录
+  # work_dir: ./aisbench_out
+  # accuracy_max_out_len: 512
+  # performance_metric_stage: stable   # 可选：stable（默认）或 total
+  # post_run_accuracy_timeout_seconds: 7200
+  # post_run_performance_timeout_seconds: 1800
+  perf:
+    num_prompts: 200      # 每轮请求总数（建议 >= 3-5 x batch_size，过小会告警）
+    input_len: 128        # 合成数据集输入长度
+    output_len: 32        # 合成数据集输出长度（强制 ignore_eos=True）
+    batch_size: 16        # 请求并发数
+    num_warmups: 16       # 跳过前 N 个请求再计稳态
+    request_rate: 0       # 0 = 一次性全发（满并发压测）
+    seed: 0               # 采样种子
+    temperature: 0        # 采样温度
+
+# ==================== 3. 编排预算（可选，默认不设上限） ====================
+
 # round_budget:
 #   total_rounds: 12
 #   # weights: {kernel: 0.25, quant: 0.50, hyperparam: 0.25}
-#   # exact_rounds: {kernel: 3}  # 与该角色显式 weights 二选一；也可不设总量
+#   # exact_rounds: {kernel: 3}
 # time_budget:
 #   total_minutes: 240
 #   # weights: {kernel: 1, quant: 1, hyperparam: 1}
 #   # exact_minutes: {kernel: 60}
-# 总时间先扣准备／基线耗时、20分钟最终测量和10分钟收尾，再分配。
-# 固定角色时间不包含准备和基线，若和总时间冲突会报预算不足，不默默缩小。
 
-# ==================== Kernel 内部循环控制 ====================
-# OptiX PD 搜索预算独立于 Tuner --max-rounds；复测不计入搜索预算。
+# ==================== 4. 域策略配置 ====================
+
+# OptiX (hyperparam 域) 内部策略
 optix:
   search_trials: 15
   allow_concurrency_search: false
   forbidden_changes: []
 
-# 解析后冻结在 resolved.json，由 Kernel 读取；以下展示默认值。
-
+# Kernel 域内部策略（以下为 resolve_e2e_config.py 默认值）
 kernel:
-  # 整网吞吐提升百分比；null 沿用 brief 目标，配置数值时覆盖本角色目标。
-  goal_throughput_pct: null
-  # round_budget 与 kernel.max_rounds 不混用。上限模式允许达标、收敛提前结束。
-  # no_gain_rounds: 3          # 连续完成的算子任务无整网提升则结束；null 禁用
-  # 无提升阈值（%），实际使用 max(此值, 冻结噪声)；单算子 speedup 不计。
-  no_gain_pct: 2.0
-  # 选中 CANN 算子且需要源码时，允许自动获取配套版本；缺失默认 true。
-  # false 时换可执行候选或 needs_input；不自动升级 CANN。
-  cann_auto_clone: true
-  # 只要单算子有正向收益即可回灌模型；整网保留仍由整网测量决定。
-  op_gain_threshold_pct: 0.0
+  goal_throughput_pct: null        # 整网吞吐提升目标（%）；null = 沿用 run 级目标
+  max_rounds: null                 # 算子优化任务上限；null = 不限（与 round_budget 互斥）
+  no_gain_rounds: 3                # 连续 N 个算子任务无整网提升则结束；null = 禁用
+  no_gain_pct: 2.0                 # 无提升阈值（%），实际取 max(此值, 冻结噪声带)
+  op_gain_threshold_pct: 0.0       # 单算子净收益 > 该值才回灌整网复测
+  cann_auto_clone: true            # TOP1 为 CANN 算子时是否自动克隆配套源码
+  candidate_readmission_ban: true  # 上一轮非构建原因被拒的算子是否禁止下一轮再选
+  # accuracy_suite_error_codes: [] # 精度套件自身报错退出码白名单
+  # health_timeout_sec: null       # 服务就绪等待窗口（秒）；null = 自校准（900–3600s）
+  # baseline_max_age_hours: null   # 基线新鲜度门（小时）；null = 不限制
+  # env_tolerances: {}             # 环境容差覆盖（npu_temp_max_c/host_loadavg_1m 等）
 
-# ==================== E2E bench 口径（D/E/Q 阶段消费） ====================
-# golden/perf 基准与复测的请求参数。前后两轮必须完全同口径（D 锁定后 Q 复用）。
-# temperature 固定 0（确定性生成），不开放配置。
-#
+# ==================== 5. 辅助口径（bench / profiling） ====================
+
 # bench:
-#   golden/perf 的 prompt 数，默认 64（<64 会告警：golden 一致率置信区间过宽）
 #   num_prompts: 64
-#   基准负载输入长度，默认 128
 #   input_len: 128
-#   基准负载输出长度，默认 128
 #   output_len: 128
-#   随机种子（前后两轮必须一致），默认 0
 #   seed: 0
-#   perf 并发，默认 8
 #   max_concurrency: 8
-#   perf 重复轮数（取中位；判定口径要求 ≥3），默认 3
 #   perf_rounds: 3
-#   warmup 请求数（不计结果），默认 3
 #   num_warmups: 3
 
-# ==================== 整网 profiling 采集口径（E 阶段消费） ====================
-# 采集和分析见已装载 model-profiling-analysis/SKILL.md。
-#
 # profiling:
-#   采集窗口时长秒；推荐 30–120，>300 报错禁止，默认 60
 #   window_seconds: 60
-#   采集前 warmup 轮次，默认 3
 #   warmup_rounds: 3
-#   负载形状列表（至少覆盖 decode 型与 prefill 型，各自独立采集窗口）：
 #   loads:
 #     - name: decode_128
 #       input_len: 128

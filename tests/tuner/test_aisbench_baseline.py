@@ -1,5 +1,5 @@
-import json
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,6 +46,29 @@ def test_perf_requires_verified_requested_window(tmp_path, steady, stage, count,
     else:
         with pytest.raises(ValueError, match="verified (stable|total) window"):
             baseline._normalize(doc, "perf", "case", tmp_path, SERVICE, params)
+
+
+@pytest.mark.parametrize("cleanup,alive,accepted", [
+    ("NOT_APPLICABLE", True, True), ("NOT_APPLICABLE", False, False), ("VERIFIED", True, False),
+])
+def test_deploy_and_eval_accepts_a_verified_result_with_retained_service(tmp_path, cleanup, alive, accepted):
+    case, normalized = tmp_path / "stage-result.json", tmp_path / "normalized.json"
+    params = {"steady_state": False, "formal_requests": 48}
+    atomic_write_json(case, {"task_id": "case", "service_id": "original", "case_id": "perf",
+                             "evaluation_type": "perf", "performance_validity": "VERIFIED",
+                             "actual_load": {"planned": params}, "performance": {"groups": [
+                                 {"stage": "total", "status": "VERIFIED", "requests": 48}]}})
+    atomic_write_json(normalized, {"metric_stage": "total", "output_throughput": 20})
+    doc = report("perf")
+    doc["status"]["cleanup"] = cleanup
+    doc["service"].update(deployed=True, retained=True, runtime_alive=alive)
+    doc["perf"] = [{"case_id": "perf", "result": str(case), "normalized": str(normalized),
+                    "performance_validity": "VERIFIED", "metric_stage": "total"}]
+    if accepted:
+        assert baseline._normalize(doc, "perf", "case", tmp_path, SERVICE, params, retain=True)["throughput_median"] == 20
+    else:
+        with pytest.raises(ValueError, match="retained|not verified"):
+            baseline._normalize(doc, "perf", "case", tmp_path, SERVICE, params, retain=True)
 
 
 @pytest.mark.parametrize("samples,validity,max_out_len,accepted", [
@@ -122,11 +145,13 @@ def test_generated_eval_orders_pass_native_contract(dispatch_inputs, mode, confi
     # The native contract checks POSIX paths; translate only filesystem paths on the test host.
     tester = request["evaluation"]["tester"]
     control = request["nodes"]["control"]
-    assert tester["host"] == control["host"] == "local"
+    assert tester["host"] == control["host"] == baseline.socket.gethostname()
+    assert control["python"] == baseline.sys.executable
+    assert tester["python"] == resolved["aisbench_args"]["python"]
     assert not {"container", "container_work_root"} & tester.keys()
     assert request["evaluation"]["service"]["endpoint"] == SERVICE["endpoint"]
     for document, keys in ((control, ("allowed_root", "python")),
-                           (tester, ("work_root", "host_python", "model_path")),
+                           (tester, ("work_root", "python", "model_path")),
                            (request["deliverables"], ("local_dir",))):
         for key in keys:
             if key in document:
@@ -176,7 +201,8 @@ def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, m
     top = tmp_path / "baseline/aisbench/perf/top_input.json"
     delivery.mkdir(parents=True)
     params = {"steady_state": True, "concurrency": 2}
-    request = {"task": {"id": "case"}, "nodes": {"control": {"allowed_root": str(runtime.parent)}},
+    request = {"task": {"id": "case"}, "nodes": {"control": {"host": "tester", "python": "/usr/bin/python3",
+                                                            "allowed_root": str(runtime.parent)}},
                "deliverables": {"local_dir": str(delivery)}, "constraints": [],
                "evaluation": {"service": SERVICE, "params": params, "tester": {}}}
     if prior:
@@ -193,28 +219,26 @@ def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, m
         elif prior == "delivery":
             atomic_write_json(delivery / "case/aisbench-report.json", {})
     monkeypatch.setattr(top_input, "validate", lambda _: {"valid": True})
-    monkeypatch.setattr(baseline, "_request", lambda *_: request)
-    monkeypatch.setattr(baseline, "_service_session", lambda *_: {"id": "original"})
+    monkeypatch.setattr(baseline, "_request", lambda *_, **__: request)
+    monkeypatch.setattr(baseline, "_service_session", lambda *_, **__: {"id": "original"})
     calls = []
 
     async def invoke(_config, _root, folder, _prompt, task_id, _timeout):
         calls.append(task_id)
-        envelope = json.loads((folder / "aisbench-task.json").read_text(encoding="utf-8"))
         assert "First dispatch" in _prompt
-        assert baseline.read(Path(envelope["top_input"])) == request
-        case, normalized = runtime / "stage-result.json", runtime / "normalized.json"
-        atomic_write_json(case, {"task_id": task_id, "service_id": "original", "case_id": "perf",
-                                 "evaluation_type": "perf", "performance_validity": "VERIFIED",
-                                 "actual_load": {"planned": params}, "performance": {"groups": [
-                                     {"stage": "stable", "status": "VERIFIED", "requests": 10}]}})
-        atomic_write_json(normalized, {"metric_stage": "stable", "output_throughput": 20})
-        doc = report("perf")
-        doc["perf"] = [{"case_id": "perf", "result": str(case), "normalized": str(normalized),
-                        "performance_validity": "VERIFIED", "metric_stage": "stable"}]
-        atomic_write_json(Path(envelope["output"]["report"]), doc)
+        assert str(top) in _prompt
+        assert str(delivery / "case/control.json") in _prompt
+        assert baseline.read(top) == request
+        assert not (folder / "aisbench-task.json").exists()
+        atomic_write_json(runtime / "finished.json", {"throughput_median": 20})
 
     monkeypatch.setattr(baseline, "_run_role", invoke)
-    context = RunnerContext(Task("perf", baseline.PERF, "BASELINE", 1, {"resolved": {}}), tmp_path)
+    monkeypatch.setattr(baseline.aisbench_baseline_result, "collect", lambda *_a, **_kw: (
+        {"schema_version": "task-summary/1"}, baseline.read(runtime / "finished.json"), [],
+    ))
+    # 本用例验的是「冻结派单的恢复语义」，与起服方式无关：走 eval_only 对已有
+    # 服务评测（perf 缺省会走 deploy_and_eval，那需要容器现场）。
+    context = RunnerContext(Task("perf", baseline.PERF, "BASELINE", 1, {"resolved": {}, "eval_only": True}), tmp_path)
     deps = SimpleNamespace(run_dir=tmp_path)
     first = baseline.execute(context, deps, "perf")
     if prior not in (None, "draft"):
@@ -227,3 +251,60 @@ def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, m
     assert replayed.ok, replayed.error
     assert calls == ["case"]
     assert replayed.metrics == first.metrics
+
+
+@pytest.mark.parametrize("item", ["performance", "accuracy"])
+def test_post_run_eval_uses_native_inputs_and_registered_candidate(dispatch_inputs, item):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import stage_inputs, top_input
+    from tuner.executors import post_run_aisbench
+
+    root, resolved, _ = dispatch_inputs
+    root = root.resolve()
+    workspace = root / "verify"
+    workspace.mkdir()
+    mode = "perf" if item == "performance" else "acc"
+    atomic_write_json(root / "bench_spec.json", {"perf": {"concurrency": 4, "input_tokens": 128,
+        "output_tokens": 32, "formal_requests": 40}})
+    service = {"service_id": "owned", "endpoint": "http://192.0.2.11:8100", "model": "candidate",
+               "health_path": "/healthcheck", "ownership": "owned"}
+    args = (root, workspace, {"invocation_id": "invoke"}, item, resolved,
+            {"session_id": "owned", "service": service}, time.time() + 120)
+    validate = top_input.validate
+
+    def posix(path):
+        return os.path.splitdrive(Path(path).resolve().as_posix())[1]
+
+    def for_linux(document):
+        from copy import deepcopy
+
+        doc = deepcopy(document)
+        for obj, keys in ((doc["nodes"]["control"], ("allowed_root", "python")),
+                          (doc["deliverables"], ("local_dir",)),
+                          (doc["evaluation"]["tester"], ("work_root", "python", "aisbench", "model_path"))):
+            for key in keys:
+                obj[key] = posix(obj[key])
+        if mode == "acc":
+            dataset = doc["evaluation"]["tester"]["datasets"]["gpqa"]
+            dataset["path"] = posix(dataset["path"])
+        return doc
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(top_input, "validate", lambda doc: validate(for_linux(doc)))
+        request, top, control, prepared = post_run_aisbench.prepare(*args)
+        assert post_run_aisbench.prepare(*args) == (request, top, control, prepared)
+    assert request["task"]["action"] == "eval_only"
+    assert request["evaluation"]["service"] == {k: v for k, v in service.items() if k != "ownership"}
+    task_id = request["task"]["id"]
+    assert control == workspace / task_id / "control.json"
+    native_input = baseline.read(prepared)
+    assert Path(native_input["destination"]).parent == control.parent
+    native_input["tester"] = for_linux(request)["evaluation"]["tester"]
+    native = stage_inputs.prepare(native_input)
+    plan = baseline.read(Path(native["plan"]))
+    assert plan["service"]["service_id"] == "owned"
+    assert plan["service"]["permissions"] == {"release": False, "restart": False, "reset_cache": False}
+    case, = plan["cases"]
+    if mode == "acc":
+        assert case["dataset_id"] == "gpqa" and "num_prompts" not in case
+    else:
+        assert case["dataset_id"] == "synthetic" and case["reset_cache"] is False

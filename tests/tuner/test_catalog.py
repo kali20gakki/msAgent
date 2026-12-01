@@ -32,8 +32,10 @@ def test_preflight_skeleton() -> None:
 
 
 def test_baseline_skeleton() -> None:
+    # 起服并入 baseline.aisbench_perf（AISBench deploy_and_eval）；env.snapshot 排在
+    # perf 之后——它采服务常驻内存与显存，服务没起时读数无意义
     assert _keys("baseline") == [
-        "service.start", "env.snapshot", "baseline.aisbench_perf",
+        "baseline.aisbench_perf", "env.snapshot",
         "baseline.aisbench_gpqa", "report.baseline_summary",
     ]
     assert _rounds("baseline", "baseline.aisbench_perf") is None

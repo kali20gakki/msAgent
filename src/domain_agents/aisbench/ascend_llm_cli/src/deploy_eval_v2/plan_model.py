@@ -77,8 +77,10 @@ def validate_eval_bindings(plan, bindings):
     """Validate references and Linux paths, without probing the bound machine."""
     normalize_external_plan(plan)
     schema = load_json(Path(__file__).parent/'schemas/eval-bindings.schema.json')
-    if next(Draft202012Validator(schema).iter_errors(bindings), None) is not None:
-        raise ProtocolError('INVALID_INPUT: eval bindings schema')
+    error = next(Draft202012Validator(schema).iter_errors(bindings), None)
+    if error is not None:
+        raise ProtocolError('INVALID_INPUT: eval bindings schema at '+
+                            error.json_path+': '+error.message)
     if bindings['task_id'] != plan['task_id']:
         raise ProtocolError('INVALID_INPUT: binding task identity mismatch')
     if plan['test_binding'] not in bindings['testers']:
@@ -124,5 +126,5 @@ def validate_eval_bindings(plan, bindings):
             continue
         if native_task:
             raise ProtocolError('INVALID_INPUT: performance case cannot bind an aisbench_task dataset')
-        if 'shared_prefix_ratio' in case and dataset['type'] != 'aisbench_synthetic' and 'generation_manifest' not in dataset:
+        if case.get('shared_prefix_ratio', 0) > 0 and dataset['type'] != 'aisbench_synthetic' and 'generation_manifest' not in dataset:
             raise ProtocolError('INVALID_INPUT: prefix dataset requires generation evidence')

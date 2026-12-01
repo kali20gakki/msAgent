@@ -1050,7 +1050,7 @@ def _stop_orphan_service(run_dir: Path) -> bool:
 
     try:
         manager = ServiceManager(run_dir)
-        if manager.is_running():
+        if manager.deployed_service() or manager.is_running():
             stopped_any = bool(manager.stop()) or stopped_any
     except OSError:
         pass
@@ -1061,7 +1061,7 @@ def _stop_orphan_service(run_dir: Path) -> bool:
         for workspace in sorted(domains_root.glob("*/c*-r*")):
             if workspace.is_symlink() or not workspace.is_dir():
                 continue
-            receipt = stop_workspace_services(workspace)
+            receipt = stop_workspace_services(workspace, Path(run_dir))
             if receipt is not None and receipt.get("stopped"):
                 stopped_any = True
     return stopped_any

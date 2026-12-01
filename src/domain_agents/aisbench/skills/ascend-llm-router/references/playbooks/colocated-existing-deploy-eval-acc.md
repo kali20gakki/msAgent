@@ -18,14 +18,15 @@
 | `task.action` / `task.eval_mode` | `deploy_and_eval` / `acc` |
 | `task.on_idle` | `release_owned` 或 `keep_service` |
 | `nodes.<id>.container` / `container_work_root` | 借用容器的 ID、镜像摘要与容器内可写根 |
+| `nodes.<id>.python` | 容器内解释器绝对路径；bindings 与 control.json 同值，node_worker 由它启动 |
 | `nodes.<id>.container.self` | `true`（单机唯一节点；表示当前就在该容器内） |
 | `nodes.<id>.network` | `{ip, interface}` |
 | `deployment.instances` | 1 个 `mixed`，`ports` 只写 `http` |
-| `evaluation.tester` | 同 perf 的必填字段，另加实际数据集条目 `datasets.<id>`；容器内测试再加 `container` 与 `container_work_root` |
+| `evaluation.tester` | 同 perf 的必填字段，另加实际数据集条目 `datasets.<id>`；`container` 与 `container_work_root` 必填 |
 | `evaluation.dataset` | `{id, split, scope}`，必须与 `datasets` 中的键一致 |
 | 不写 | `evaluation.service`、`deployment.image` |
 
-数据集只能来自派单方：缺失时停止回报，不得自选数据集或缩小 `scope`。
+acc 的 `dataset_id` 缺省 `gpqa`，也支持 `gsm8k`（`gsm8k_gen_0_shot_cot_str`）；派单未写数据集时按默认继续，不得提问。`datasets.<id>` 的路径属现场事实，必须在 tester 侧取证；GPQA 目录需含 `gpqa_diamond.csv`，GSM8K 目录需同时含 `train.jsonl` 与 `test.jsonl`；路径不存在或为空时停止并回报“缺数据文件”，不得改选数据集或缩小 `scope`。
 
 ## 步骤
 
