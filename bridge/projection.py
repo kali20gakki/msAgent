@@ -102,6 +102,7 @@ def control_event(record: dict[str, Any]) -> list[dict[str, Any]]:
                 "loads": _number(metrics.get("loads")),
                 "samples": _number(metrics.get("stable_sample_count")),
                 "failedRequests": _number(metrics.get("failed_requests")),
+                "truncationWarning": clip(metrics.get("truncation_warning"), 240),
                 "round": round_no,
                 "seq": seq,
             }

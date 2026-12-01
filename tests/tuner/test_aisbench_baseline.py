@@ -374,3 +374,19 @@ def test_final_bench_isolates_task_id_delivery_and_service_record(dispatch_input
         perf_path="final_bench/e2e/perf_summary.json",
     )
     assert req["evaluation"]["service"]["service_id"] == "fb-owned-svc"
+
+
+def test_pd_deployment_capacity_ignores_unused_serve_args_default(dispatch_inputs, monkeypatch):
+    root, resolved, session = dispatch_inputs
+    resolved["serve_args"]["max_model_len"] = 5120
+    resolved["deployment"] = {
+        "services": [
+            {"id": "prefill", "argv": ["vllm", "serve", "m", "--max-model-len", "8000"]},
+            {"id": "decode", "argv": ["vllm", "serve", "m", "--max-model-len=8000"]},
+        ]
+    }
+    resolved["aisbench_args"]["accuracy_max_out_len"] = 6000
+    import domain_agents.common.model_service.inputs as ms_inputs
+    monkeypatch.setattr(ms_inputs, "benchmark_inputs", lambda *_: {})
+    order = baseline._request(root, "acc", resolved, session, spec={"concurrency": 16})
+    assert order["evaluation"]["params"]["max_out_len"] == 6000

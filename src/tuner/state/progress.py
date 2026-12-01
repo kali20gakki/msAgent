@@ -329,9 +329,16 @@ def _summarize_baseline(
         if value is not None:
             metrics[key] = value
     consistency = _num(data.get("golden_baseline_consistency"))
-    gpqa = _num((data.get("gpqa") or {}).get("accuracy_pct"))
+    gpqa_info = data.get("gpqa") if isinstance(data.get("gpqa"), dict) else {}
+    gpqa = _num(gpqa_info.get("accuracy_pct"))
     if gpqa is not None:
         metrics["gpqa_accuracy_pct"] = gpqa
+    gpqa_trunc_ratio = _num(gpqa_info.get("truncation_ratio"))
+    gpqa_trunc_warn = gpqa_info.get("truncation_warning")
+    if gpqa_trunc_ratio is not None and gpqa_trunc_ratio >= 0.05:
+        metrics["gpqa_truncation_ratio"] = gpqa_trunc_ratio
+    if isinstance(gpqa_trunc_warn, str) and gpqa_trunc_warn.strip():
+        metrics["gpqa_truncation_warning"] = gpqa_trunc_warn.strip()
     if consistency is not None:
         metrics["golden_consistency"] = consistency
     band = _num(data.get("noise_band_pct"))
@@ -341,7 +348,10 @@ def _summarize_baseline(
     if throughput is not None:
         bits.append(f"吞吐 {throughput:g} tok/s")
     if gpqa is not None:
-        bits.append(f"精度 {gpqa:g}%")
+        acc_text = f"精度 {gpqa:g}%"
+        if "gpqa_truncation_warning" in metrics or "gpqa_truncation_ratio" in metrics:
+            acc_text += "（提醒：5%以上case输出被截断无效，建议提高 aisbench.accuracy_max_out_len）"
+        bits.append(acc_text)
     if consistency is not None:
         bits.append(f"精度一致 {consistency * 100:g}%")
     if "ttft_median_ms" in metrics:

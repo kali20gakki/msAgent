@@ -10,13 +10,15 @@ import shlex
 from .protocol import ProtocolError
 
 
-def render_service_script(command, log_path):
+def render_service_script(command, log_path, python='python3'):
     if (not isinstance(log_path, str) or not log_path.startswith('/') or
             any(ord(c) < 32 for c in log_path)):
         raise ProtocolError('INVALID_INPUT: service log path')
-    argv = command['argv']
+    argv = list(command['argv'])
     if not argv or any(not isinstance(a, str) or '\x00' in a for a in argv):
         raise ProtocolError('INVALID_INPUT: service argv')
+    if command.get('role') == 'proxy' and argv[0] == 'python3':
+        argv[0] = python or 'python3'
     env = command['env']
     if any(not re.fullmatch('[A-Za-z_][A-Za-z0-9_]*', key) for key in env):
         raise ProtocolError('INVALID_INPUT: environment name')
@@ -56,7 +58,7 @@ def compile_service_scripts(compiled):
             if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', name):
                 raise ProtocolError('INVALID_INPUT: instance script name')
             for purpose, renderer in [
-                ('service', render_service_script),
+                ('service', lambda cmd, log: render_service_script(cmd, log, python=node_python)),
                 ('dependency', lambda cmd, log: render_dependency_script(cmd, log, python=node_python)),
             ]:
                 path = group['root']+'/scripts/'+name+'.'+purpose+'.sh'

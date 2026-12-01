@@ -114,8 +114,10 @@ def _normalize(report, mode, task_id, delivery, service, params, *, retain=False
             or native.get("unit") != "percent" or type(value) not in {float, int} or not 0 <= value <= 100
             or stage.get("actual_load", {}).get("max_out_len") != params["max_out_len"]):
         raise ValueError("GPQA requires verified full-dataset results with the requested max_out_len")
+    from tuner.executors.aisbench_baseline_result import accuracy_truncation_fields
+
     return {"dataset": "gpqa_diamond", "accuracy_pct": value, "num_samples": 198,
-            "max_out_len": params["max_out_len"]}
+            "max_out_len": params["max_out_len"], **accuracy_truncation_fields(native)}
 
 
 def _site(root, resolved, *, deliverables_dir=None):
@@ -258,14 +260,15 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
         gpqa = Path(ais["gpqa_dataset_dir"]).expanduser().resolve(strict=True)
         if not (gpqa / "gpqa_diamond.csv").is_file():
             raise ValueError("aisbench.gpqa_dataset_dir must contain the full gpqa_diamond.csv")
-        capacities = [int(resolved["serve_args"]["max_model_len"])]
+        service_capacities = []
         for instance in (resolved.get("deployment") or {}).get("services", []):
             argv = instance.get("argv", [])
             for i, arg in enumerate(argv):
                 if arg == "--max-model-len" and i + 1 < len(argv):
-                    capacities.append(int(argv[i + 1]))
+                    service_capacities.append(int(argv[i + 1]))
                 elif arg.startswith("--max-model-len="):
-                    capacities.append(int(arg.split("=", 1)[1]))
+                    service_capacities.append(int(arg.split("=", 1)[1]))
+        capacities = service_capacities or [int(resolved["serve_args"]["max_model_len"])]
         capacity = min(min(capacities) - 1024, 32768)
         if capacity < 16:
             raise ValueError("Service context is too small for GPQA generation")

@@ -57,6 +57,33 @@ class DeployScriptTests(unittest.TestCase):
         dependency = next(s for s in scripts if s['instance']=='prefill' and s['purpose']=='dependency')
         self.assertIn('exec /usr/local/python3.12.16/bin/python3 -c', dependency['content'])
 
+    def test_proxy_service_script_uses_configured_node_python(self):
+        compiled = {
+            'groups': {
+                'node_a/model': {
+                    'node': 'node_a',
+                    'host': 'host.example',
+                    'root': '/work/t',
+                    'python': '/usr/local/python3.12.16/bin/python3',
+                    'commands': [
+                        {
+                            'name': 'router',
+                            'role': 'proxy',
+                            'argv': ['python3', '/vllm-workspace/proxy.py', '--host', '0.0.0.0', '--port', '18000'],
+                            'env': {'VLLM_HOST_IP': '127.0.0.1'},
+                            'bootstrap': '',
+                        }
+                    ],
+                }
+            }
+        }
+        scripts = compile_service_scripts(compiled)['node_a/model']
+        service = next(s for s in scripts if s['instance'] == 'router' and s['purpose'] == 'service')
+        dependency = next(s for s in scripts if s['instance'] == 'router' and s['purpose'] == 'dependency')
+        self.assertIn('exec /usr/local/python3.12.16/bin/python3 /vllm-workspace/proxy.py', service['content'])
+        self.assertIn('exec /usr/local/python3.12.16/bin/python3 -c', dependency['content'])
+        self.assertEqual(compiled['groups']['node_a/model']['commands'][0]['argv'][0], 'python3')
+
     def test_shell_metacharacters_in_bound_arguments_are_preserved(self):
         command = dict(argv=['server', "a'$(touch /tmp/bad)", '中文'],
                        env={'TOKEN': '$HOME; echo bad'}, bootstrap='')

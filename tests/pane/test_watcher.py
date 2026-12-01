@@ -1775,3 +1775,38 @@ def test_the_quant_invocation_that_wrote_last_is_the_one_said(tmp_path: Path) ->
 
 def test_a_run_with_no_quant_workspace_says_nothing(tmp_path: Path) -> None:
     assert _of(_watch_progress(tmp_path)[0], "quant_progress") == []
+
+
+def test_accuracy_truncation_warning_emits_bridge_warning(tmp_path: Path) -> None:
+    from bridge.projection import control_event
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    events = control_event(
+        {
+            "seq": 10,
+            "type": "task_done",
+            "phase": "BASELINE",
+            "round_no": 1,
+            "payload": {
+                "task_id": "r001-baseline.aisbench_gpqa-0007",
+                "kind": "baseline.aisbench_gpqa",
+                "status": "succeeded",
+                "elapsed_sec": 12.0,
+                "metrics": {
+                    "accuracy_pct": 21.21,
+                    "truncation_ratio": 0.631313,
+                    "truncation_warning": "精度评测有 63.1%（125/198）的case输出被截断，5%以上的case是无效的，应该提高YAML中 aisbench.accuracy_max_out_len 的值",
+                },
+            },
+        }
+    )
+    assert events[0]["truncationWarning"].startswith("精度评测有 63.1%")
+
+    buffer = io.StringIO()
+    watcher = Watcher(run_dir, Emitter(buffer), fresh=True, poll_seconds=0.01)
+    watcher._absorb(events[0])
+    emitted = [json.loads(line) for line in buffer.getvalue().splitlines() if line.strip()]
+    warnings = [item for item in emitted if item.get("kind") == "bridge_warning"]
+    assert len(warnings) == 1
+    assert "aisbench.accuracy_max_out_len" in warnings[0]["message"]
