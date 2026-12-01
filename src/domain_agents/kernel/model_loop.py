@@ -22,6 +22,21 @@ EVALUATOR = (Path(__file__).resolve().parents[1] / "common/skills/tuner/"
              "tuner-workflow-controller/scripts/tuner_workflow_eval.py")
 
 
+class SearchIncomplete(ContractError):
+    """Search bookkeeping cannot establish full completion; patch proof is separate."""
+
+
+def delivery_stop_report(context, result):
+    """Only explicit search-policy gaps may become partial-delivery warnings."""
+    try:
+        validate_model_stop(context, result)
+    except SearchIncomplete as exc:
+        if result.get("status") not in {"completed", "partial"}:
+            raise
+        return [{"code": "search_incomplete", "detail": str(exc)}]
+    return []
+
+
 def _directory(context):
     return context.writable(context.evidence / "workflow")
 
@@ -164,7 +179,7 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
             if quota and allow_running and index == len(attempts) and attempt.get("state") == "running":
                 # Preview adoption before operator-finish can verify final keep/rollback.
                 continue
-            raise ContractError("finish the running operator attempt before model delivery/evaluation")
+            raise SearchIncomplete("finish the running operator attempt before model delivery/evaluation")
         trial = read_json(_evidence(context, [attempt.get("trial")], fingerprints)[0])
         if trial.get("candidate_id") != attempt["candidate_id"] or trial.get("outcome") not in OUTCOMES:
             raise ContractError("operator attempt trial does not match candidate/outcome")
@@ -200,7 +215,7 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
         progress = state(context)
         count = tally(context, attempts, history)
         if count != progress["completed_rounds"]:
-            raise ContractError("operator account is not committed with the business round checkpoint")
+            raise SearchIncomplete("operator account is not committed with the business round checkpoint")
         cap = quota.get("semantics") == "cap"
         limit = quota["assigned_rounds"]
         if cap and options["max_rounds"] is not None:
@@ -430,16 +445,20 @@ def validate_model_stop(context, result):
         reported = validate_usage(result.get("round_usage"))
         if reported != usage(context, reason=reported["shortfall_reason"]):
             raise ContractError("delivery round_usage differs from committed checkpoint")
+        if result.get("status") == "partial" and reported["shortfall_reason"] == "partial_delivery":
+            raise SearchIncomplete("verified partial delivery before full search completion")
         if result.get("status") in {"failed", "needs_input"}:
             expected_reason = "needs_input" if result["status"] == "needs_input" else "execution_failed"
             if reported["quota_status"] != "fulfilled" and reported["shortfall_reason"] != expected_reason:
                 raise ContractError("failure status differs from round shortfall reason")
             return
         if result.get("status") in NORMAL_STATUSES and not requires_model_loop(context):
-            raise ContractError("normal quota delivery requires the persisted model loop")
+            raise SearchIncomplete("normal quota delivery requires the persisted model loop")
     if result.get("status") not in NORMAL_STATUSES or not requires_model_loop(context):
         return
     directory = _directory(context)
+    if not (directory / "decision-receipt.json").is_file():
+        raise SearchIncomplete("workflow-evaluate stop receipt missing; verified patches may be delivered as partial")
     try:
         receipt = read_json(directory / "decision-receipt.json")
         if type(receipt.get("budget_exhausted")) is not bool:
@@ -458,20 +477,22 @@ def validate_model_stop(context, result):
                     "candidates_remaining": remaining}
         expected.update(config_sha256=digest(config), attempts_sha256=_attempts_digest(context))
         if any(receipt.get(key) != value for key, value in expected.items()):
-            raise ContractError("model loop stop receipt is stale or inputs/evidence changed")
+            raise SearchIncomplete("model loop stop receipt is stale or inputs/evidence changed")
         budget = context.remaining(allow_expired=True) <= RESERVE_SECONDS
         # A receipt issued before a new deadline/resume must not claim budget stop.
         if receipt.get("budget_exhausted") and not budget:
-            raise ContractError("model loop budget stop no longer matches the actual deadline")
+            raise SearchIncomplete("model loop budget stop no longer matches the actual deadline")
         if verdict != receipt.get("verdict") or verdict != read_json(directory / "decision.json"):
             raise ContractError("model loop stop verdict does not match replay")
         if verdict.get("action") != "stop":
-            raise ContractError("model loop requires continue: execute directive and return to E/G")
+            raise SearchIncomplete("model loop requires continue: execute directive and return to E/G")
         if verdict.get("stop_reason") == "blocked_candidates" and result.get("status") in {"completed", "exhausted"}:
-            raise ContractError("blocked handoff is partial or needs_input, never completed/full search")
+            raise SearchIncomplete("blocked handoff is partial or needs_input, never completed/full search")
         if context.brief["process"].get("round_budget") and reported["quota_status"] != "fulfilled":
             reason = {"budget": "time_exhausted"}.get(verdict["stop_reason"], verdict["stop_reason"])
             if reported["shortfall_reason"] != reason:
-                raise ContractError("round shortfall reason differs from evaluated stop")
+                raise SearchIncomplete("round shortfall reason differs from evaluated stop")
+    except SearchIncomplete:
+        raise
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise ContractError(f"normal model delivery requires workflow-evaluate stop: {exc}") from exc

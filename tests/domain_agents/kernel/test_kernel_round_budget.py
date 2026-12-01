@@ -51,6 +51,27 @@ def create_kernel(root, *, read_only=(), initialize=True):
     return context
 
 
+@pytest.mark.parametrize('cap', [False, True])
+def test_partial_delivery_preserves_checkpoint_progress_and_verifies_receipt(tmp_path, monkeypatch, cap):
+    from domain_agents.kernel import delivery_checks
+    from domain_agents.kernel.context import digest
+    context = capped_kernel(tmp_path) if cap else create_kernel(tmp_path)
+    atomic_json(context.workspace / 'proposal.json', {'id': 'best', 'change': {
+                'files': [{'path': 'op.py', 'sha256': 'verified'}]}})
+    result = result_object(context, status='partial', detail='verified patch, search unfinished',
+                           proposals=['proposal.json'], turns_used=1, runtime='fixture', budget_exhausted=False)
+    monkeypatch.setattr(delivery_checks, 'verify_patch', lambda *_: {'kind': 'measured', 'files': {'op.py': 'sha'}})
+    normalized, report = delivery_checks.normalize_delivery(context, result)
+    assert normalized['round_usage']['completed_rounds'] == 0
+    assert normalized['round_usage']['shortfall_reason'] == 'partial_delivery'
+    atomic_json(context.result_path, normalized)
+    with pytest.raises(ContractError):
+        verify_usage(context.brief, context.run_root, normalized['round_usage'])
+    atomic_json(context.evidence / 'invocation_receipt.json', {'sdk_status': 'completed',
+                'result_sha256': digest(normalized), 'process_check': report})
+    assert verify_usage(context.brief, context.run_root, normalized['round_usage']) == normalized['round_usage']
+
+
 def complete(context, candidate, metric=110, *, local=False, rejected=False):
     directory = context.evidence / "workflow"
     entry = start_operator(context, candidate)

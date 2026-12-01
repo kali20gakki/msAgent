@@ -640,3 +640,12 @@ test_domain_brief_and_verify.py`（装配对账用例即活文档）。
   再动 `brief.py`/`result.py` 与本档——同 commit 落，不留漂移窗口。
 - 词表封闭是分层的：顶层键、段结构键、枚举值（status/kind/confidence）
   各自封闭，任一层加面都是变更面。
+
+
+## Kernel 补丁安装与部分交付
+
+Kernel 的 SDK 业务返回使用正式结果文件作为唯一来源。模型只生成 text 收尾说明，SDK 自动填充完整 data_json 与 AgentResult.data，不比较两份独立生成的 JSON。宿主在安装前可将 completed 降为 partial 并追加过程缺项说明，最终结果和处理原因保存在已有交付回执。
+
+清场、身份/完整快照、被测源码与交付版本对应、正确性、性能收益、实际安装目标和原始指纹是安装条件。搜索覆盖不足、停止凭证缺失或过期、检查点落后、Git 缺失但可靠测量快照有效时，可记录缺项并以 partial 安装；未知错误、测量损坏、版本冲突不能降级。
+
+沿用 runtime-install.json 与 invocation_receipt.json，安装成功后直接收集。安装中断先核验并收尾或回滚，再决定是否恢复检查点；已安装版本不能被旧检查点覆盖。partial_delivery 是 Kernel 部分交付的轮次缺口原因，额度和已完成轮数仍来自正式检查点。

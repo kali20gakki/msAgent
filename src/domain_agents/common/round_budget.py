@@ -8,7 +8,7 @@ DEFAULT_WEIGHTS = {"kernel": .25, "quant": .5, "hyperparam": .25}
 DEFAULT_TOTAL = None
 SHORTFALL_REASONS = frozenset({"time_exhausted", "candidates_exhausted", "needs_input",
                               "execution_failed", "attempt_limit", "cancelled", "goal_reached", "no_gain",
-                              "insufficient_time_for_next_round", "estimate_unavailable", "global_time_limit"})
+                              "insufficient_time_for_next_round", "estimate_unavailable", "global_time_limit", "partial_delivery"})
 
 
 def positive_int(value, name, minimum=1):

@@ -132,14 +132,11 @@ def self_test(context, plan_ref, plan, label):
     directory = context.writable(context.evidence / "tests" / label)
     if directory.exists():
         raise ContractError("test label already exists")
-    history = SourceGit.open(context) if "source_commit" in prepared else None
+    history = SourceGit.open(context) if (context.evidence / "operator.git").exists() else None
     if history:
         commit = prepared["source_commit"] if label == "baseline" else history.attempt(label)
     directory.mkdir(parents=True)
-    if history:
-        atomic_json(directory / "source.json", before)
-    else:
-        snapshot(context, plan, directory)
+    snapshot(context, plan, directory)
     summary = {"local_profile": plan["local_profile"], "brief_id": context.brief["brief_id"],
                "label": label, "plan_sha256": plan_signature(plan), "execution_mode": plan["execution_mode"],
                "measurement_protocol": plan["measurement_protocol"], "source_files": before,
@@ -239,7 +236,7 @@ def restore(context, plan, label=None, *, rejected=None):
     if not measured.get("ok") or measured["source_files"] != expected or measured["plan_sha256"] != plan_signature(plan):
         raise ContractError("restore requires a successfully measured snapshot with the same plan")
     snapshots = {}
-    history = SourceGit.open(context) if "source_commit" in measured else None
+    history = SourceGit.open(context) if "source_commit" in measured and (context.evidence / "operator.git").exists() else None
     # Validate all source and target snapshots before any mutation.
     if history:
         if history.oid(tag(label)) != measured["source_commit"] or any(

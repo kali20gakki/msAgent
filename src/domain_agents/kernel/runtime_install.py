@@ -132,21 +132,21 @@ def capture_runtime(context, files):
     return old
 
 
-def install_best(context, result, *, rpc=None):
-    """Publish a validated positive delivery to every default install, or undo it."""
-    if not context.brief.get('resource_grant') or result.get('status') not in {'partial','completed'}:
-        return None
+def capture_plan(context, plan):
+    """Capture only supported default-package files, before isolated deployment."""
+    names = [n for n in plan["files"] if n.startswith("vllm_ascend/") and n.endswith(".py")]
+    if names and context.brief.get("resource_grant"):
+        return capture_runtime(context, names)
+
+
+def _jobs(context, result):
     from .artifacts import relative_path
     proposal = read_json(relative_path(context.workspace, result['proposals'][0]))
-    entries = proposal['change']['files']
-    if not entries:
-        return None
     baseline = read_json(context.evidence / 'workflow/runtime-baseline.json')
     if baseline['brief_sha256'] != digest(context.brief):
         raise ContractError('runtime installation baseline differs from this brief')
     files = {}
-    for entry in entries:
-        # Carrier directories are packaging; resolve the module-relative suffix.
+    for entry in proposal['change']['files']:
         parts = PurePosixPath(entry['path']).parts
         if 'vllm_ascend' not in parts:
             raise ContractError('runtime install needs an explicit vllm_ascend source path')
@@ -158,7 +158,6 @@ def install_best(context, result, *, rpc=None):
         if hashlib.sha256(data).hexdigest() != entry['sha256']:
             raise ContractError('delivered runtime file hash differs from proposal')
         files[name] = {'data': base64.b64encode(data).decode(), 'sha256': entry['sha256']}
-    call = rpc or (lambda node, req: _rpc(context, node, req))
     jobs = []
     for node in _plan(context):
         original = baseline['nodes'][node['id']]
@@ -166,11 +165,28 @@ def install_best(context, result, *, rpc=None):
                    'root': original['root'], 'token': digest(context.brief)[:16],
                    'backup': str(PurePosixPath(node['workspace']) / 'kernel-install-backups' / digest(context.brief))}
         jobs.append((node, request))
+    return proposal, jobs, files
+
+
+def install_best(context, result, *, rpc=None, completion=None):
+    """Publish a validated positive delivery to every default install, or undo it."""
+    if not context.brief.get('resource_grant') or result.get('status') not in {'partial','completed'}:
+        return None
+    from .artifacts import relative_path
+    proposal = read_json(relative_path(context.workspace, result['proposals'][0]))
+    entries = proposal['change']['files']
+    if not entries:
+        return None
+    proposal, jobs, files = _jobs(context, result)
+    call = rpc or (lambda node, req: _rpc(context, node, req))
     receipt = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
-               'proposal_sha256': digest(proposal), 'state': 'preparing', 'nodes': {}}
+               'proposal_sha256': digest(proposal), 'state': 'preparing', 'nodes': {},
+               'completion': completion, 'writing_nodes': []}
     path = context.writable(context.evidence / 'workflow/runtime-install.json')
     if path.exists():
         previous = read_json(path)
+        if previous.get('state') in {'preparing', 'rollback_failed'}:
+            raise ContractError('unfinished runtime installation; recover it before another promotion')
         if previous.get('state') == 'installed':
             if any(previous.get(k) != receipt[k] for k in ('brief_sha256','result_sha256','proposal_sha256')):
                 raise ContractError('an earlier installed delivery differs; restore it before promoting another result')
@@ -186,9 +202,11 @@ def install_best(context, result, *, rpc=None):
         for node, req in jobs:
             call(node, {**req, 'action': 'prepare'})
         for node, req in jobs:
+            receipt['writing_nodes'].append(node['id'])
+            atomic_json(path, receipt)  # Persist intent before an unknown transport outcome.
             installed.append((node, req))  # Include unknown transport outcomes in undo.
             observed = call(node, {**req, 'action': 'install'})
-            if observed['files'] != {n:f['sha256'] for n,f in files.items()}:
+            if observed['root'] != req['root'] or observed['files'] != {n:f['sha256'] for n,f in files.items()}:
                 raise ContractError('installed runtime fingerprint mismatch')
             receipt['nodes'][node['id']] = observed
             atomic_json(path, receipt)
@@ -199,7 +217,7 @@ def install_best(context, result, *, rpc=None):
         for node, req in reversed(installed):
             try:
                 restored = call(node, {**req, 'action': 'rollback'})
-                if restored['files'] != {n:f['baseline_sha256'] for n,f in req['files'].items()}:
+                if restored['root'] != req['root'] or restored['files'] != {n:f['baseline_sha256'] for n,f in req['files'].items()}:
                     raise ContractError('rollback fingerprint mismatch')
             except Exception as undo:
                 errors[node['id']] = str(undo)
@@ -207,3 +225,60 @@ def install_best(context, result, *, rpc=None):
         atomic_json(path, receipt)
         raise ContractError(f'runtime promotion failed; inspect {path}: {exc}; rollback={errors}') from exc
     return receipt
+
+
+def recover_install(context, *, attempt_id=None, rpc=None):
+    """Finish a committed install or undo an interrupted write before checkpoint restore.
+
+    Caller owns the Kernel workspace lock. Never invokes a model or restores source.
+    """
+    path = context.evidence / 'workflow/runtime-install.json'
+    if not path.exists():
+        return None
+    saved = read_json(path)
+    if saved.get('state') == 'rolled_back':
+        return None
+    if saved.get('state') == 'rollback_failed':
+        raise ContractError('runtime rollback failed; automatic checkpoint restore is blocked')
+    if saved.get('state') not in {'installed', 'preparing'}:
+        raise ContractError('unknown runtime installation state')
+    result = read_json(context.result_path)
+    proposal, jobs, files = _jobs(context, result)
+    expected = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
+                'proposal_sha256': digest(proposal)}
+    if any(saved.get(k) != v for k, v in expected.items()):
+        raise ContractError('runtime installation record differs from frozen delivery')
+    call = rpc or (lambda node, req: _rpc(context, node, req))
+    if saved['state'] == 'installed':
+        completion = saved.get('completion')
+        # Old installed records can only be recovered with their existing final receipt.
+        final = context.evidence / 'invocation_receipt.json'
+        if completion is None and final.is_file():
+            completion = read_json(final)
+        if (not isinstance(completion, dict) or completion.get('result_sha256') != digest(result)
+                or completion.get('sdk_status') != 'completed'
+                or not completion.get('attempt_id')
+                or attempt_id is not None and completion['attempt_id'] != attempt_id):
+            raise ContractError('installed delivery lacks a matching successful invocation')
+        for node, req in jobs:
+            observed = call(node, {**req, 'action': 'capture'})
+            if observed['root'] != req['root'] or observed['files'] != {n:f['sha256'] for n,f in files.items()}:
+                raise ContractError('installed delivery was modified; checkpoint restore is blocked')
+        atomic_json(final, completion)
+        return completion
+    writing = saved.get('writing_nodes')
+    if not isinstance(writing, list) or any(n not in {node['id'] for node, _ in jobs} for n in writing):
+        raise ContractError('interrupted installation has no reliable write intent')
+    errors = {}
+    for node, req in reversed(jobs):
+        try:
+            observed = call(node, {**req, 'action': 'rollback' if node['id'] in writing else 'capture'})
+            if observed['root'] != req['root'] or observed['files'] != {n:f['baseline_sha256'] for n,f in req['files'].items()}:
+                raise ContractError('interrupted installation baseline mismatch')
+        except Exception as exc:
+            errors[node['id']] = str(exc)
+    saved.update(state='rollback_failed' if errors else 'rolled_back', rollback_errors=errors)
+    atomic_json(path, saved)
+    if errors:
+        raise ContractError(f'interrupted runtime installation rollback failed: {errors}')
+    return None

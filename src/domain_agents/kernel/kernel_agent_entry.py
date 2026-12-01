@@ -12,8 +12,8 @@ domain_agents.kernel.kernel_agent_entry --brief {brief}
 代码走，所以缺省什么都不用配；前两者只是换 profile 的覆盖口。
 
 分工：launcher（:func:`domain_agents.kernel.launcher.invoke_kernel`）自带
-四重收口校验（brief 冻结未被改／SDK data 与盘上 result 同一对象／契约
-验过／轮次不超帽）与预算起算；本弹头补三件——
+brief 冻结、调用预算、交付与补丁验证；SDK data 由正式结果文件填充，
+过程缺项允许已验证成果以 partial 安装。本入口补三件——
 
 * **进程壳**：argv → asyncio.run（launcher 是 async 库函数）；
 * **独立审查回调**：launcher 要求正向交付必须过一道不由模型自证的

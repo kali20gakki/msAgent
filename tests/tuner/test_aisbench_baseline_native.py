@@ -99,9 +99,12 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
 
 
 @pytest.mark.parametrize('problem', [None, 'missing_case', 'wrong_service', 'duplicate_case'])
-def test_kernel_collects_three_native_cases_for_one_service(tmp_path, monkeypatch, problem):
+@pytest.mark.parametrize('source_bound', [False, True])
+def test_kernel_collects_three_native_cases_for_one_service(tmp_path, monkeypatch, problem, source_bound):
     from domain_agents.common.model_service.aisbench_cleanup import DELIVERY, DISPATCH, kernel_task_id
+    from domain_agents.kernel import aisbench
     from domain_agents.kernel.aisbench import collect
+    from domain_agents.kernel.context import digest
 
     workspace = tmp_path / 'kernel/c0-r1'
     task = kernel_task_id(workspace, 'o0', shared=True)
@@ -158,7 +161,19 @@ def test_kernel_collects_three_native_cases_for_one_service(tmp_path, monkeypatc
         return summarize(binding, task, status={'task_state': 'EVALUATED'})
 
     monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
-    context = SimpleNamespace(workspace=workspace, run_root=tmp_path, writable=lambda p: p, remaining=lambda: 60)
+    context = SimpleNamespace(workspace=workspace, run_root=tmp_path, brief={'brief_id': 'native'},
+                              writable=lambda p: p, remaining=lambda: 60)
+    if source_bound:
+        source_binding = {'brief_sha256': digest(context.brief), 'files': {'vllm_ascend/op.py': 'measured'},
+                   'targets': {'worker': {'root': '/package', 'files': {'vllm_ascend/op.py': 'measured'}}},
+                   'service_plan': {'identity': 'frozen'}}
+        source_binding['service_plan_sha256'] = digest(source_binding['service_plan'])
+        atomic_json(folder / 'source-binding.json', source_binding)
+        atomic_json(folder / 'deploy-plan.json', {'plan': 'frozen'})
+        atomic_json(folder / 'deploy-bindings.json', {'bindings': 'frozen'})
+        # Real native frozen verification has its own PD deployment test.
+        monkeypatch.setattr(aisbench, '_verify_deployed_inputs', lambda *_: None)
+        monkeypatch.setattr(aisbench, '_source_binding', lambda *_: source_binding)
     if problem:
         with pytest.raises(ValueError, match='frozen evaluation cases|original service'):
             collect(context, 'o0')
@@ -170,6 +185,16 @@ def test_kernel_collects_three_native_cases_for_one_service(tmp_path, monkeypatc
             ('perf-1', 21.0), ('perf-2', 22.0), ('perf-3', 23.0),
         ]
         assert (folder / 'perf-results.json').is_file()
+        if source_bound:
+            aisbench.verify_binding(context, output)
+            # Cleanup grows the lifecycle journal without changing measurement evidence.
+            journal.append('operation.cancelled', 'cleanup', 4, 'CANCELLED', {
+                'request_id': 'cleanup', 'kind': 'cancel', 'cleanup_status': 'VERIFIED',
+                'evidence_ref': 'results/cleanup.json'})
+            aisbench.verify_binding(context, output)
+            atomic_json(runtime / 'results/op-1/stage-result.json', {'modified': True})
+            with pytest.raises(ValueError, match='artifact changed'):
+                aisbench.verify_binding(context, output)
 
 
 @pytest.mark.parametrize('task_id', [baseline_task_id, pd_task_id], ids=['single', 'pd'])

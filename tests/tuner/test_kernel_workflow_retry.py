@@ -38,6 +38,33 @@ sys.exit(entry.main(sys.argv[1:]))
 """
 
 
+def test_spawn_recovers_install_before_archiving_result(tmp_path, monkeypatch):
+    from domain_agents.kernel import runtime_install
+    deps, run_dir = _deps(tmp_path)
+    brief = build_domain_brief(_sources(run_dir, slot='kernel'))
+    workspace = Path(brief['process']['workspace_dir'])
+    # Exercise a non-default evidence location as well as ordering.
+    evidence = workspace / 'custom-evidence'
+    brief['process']['evidence_dir'] = str(evidence)
+    atomic_json(workspace / domain.BRIEF_FILE_NAME, brief)
+    atomic_json(Path(brief['process']['result_path']), {'saved': 'delivery'})
+    atomic_json(evidence / 'workflow/runtime-install.json', {'state': 'installed'})
+    calls = []
+    def recover(context, **kwargs):
+        assert context.evidence == evidence.resolve()
+        assert read_json(context.result_path) == {'saved': 'delivery'}
+        calls.append('recovered')
+        return {'attempt_id': 'saved'}
+    monkeypatch.setattr(runtime_install, 'recover_install', recover)
+    monkeypatch.setattr(domain, '_launch', lambda *_args, **_kwargs: pytest.fail('must not spawn'))
+    params = _spawn_params(brief, slot='kernel', spawn_attempt=1, invocation=[
+        '{python}', '-m', 'domain_agents.kernel.kernel_agent_entry', '--brief', '{brief}', '--run-root', '{run_root}'])
+    result = domain.spawn(_ctx('recover', 'domain.spawn', params, run_dir), deps)
+    assert result.ok and result.metrics['already_finished']
+    assert calls == ['recovered']
+    assert not list(workspace.glob('kernel_result.json.rejected-*'))
+
+
 def test_existing_retry_resumes_only_dead_attempt_with_same_frozen_brief(tmp_path, monkeypatch):
     deps, run_dir = _deps(tmp_path)
     brief = build_domain_brief(_sources(run_dir, slot="kernel"))

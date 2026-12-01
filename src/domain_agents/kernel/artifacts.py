@@ -16,7 +16,7 @@ from .context import (
 from .contracts import ContractError, atomic_json, finite_number, read_json
 from .domain_contract import validate_proposal, validate_result
 from .iterations import best_label
-from .source_git import SourceGit
+from .source_git import SourceGit, tag
 from .validation import runtime_manifest
 
 
@@ -110,7 +110,7 @@ def identity_echo(context: KernelContext) -> dict:
                       for n in identity["hardware"]["nodes"]]}
 
 
-def verify_source_history(context: KernelContext, result: dict, *, legacy: bool) -> None:
+def verify_source_history(context: KernelContext, result: dict, *, legacy: bool = False, patch=None) -> list:
     """Gate new code delivered by the actual SDK role, including hand-written proposals."""
     inherited = {row.get("path"): row.get("sha256") for row in
                  context.brief["baseline_reference"]["effective_config"]["code_edits"]}
@@ -122,18 +122,27 @@ def verify_source_history(context: KernelContext, result: dict, *, legacy: bool)
                  if row["sha256"] != inherited.get(row["path"])}
         proposals.append((len(result["proposals"]) == 1 or proposal["id"] == primary, edits))
     if (context.evidence / "operator.git").exists():
+        from .source_git import PENDING
+        history = SourceGit.open(context)
+        if history.oid(PENDING, optional=True) and patch is not None:
+            # A measured pending revision is usable, but contradictory Git bytes
+            # for that same measurement must not be hidden by the fallback.
+            from .iterations import best_label
+            label = best_label(context)
+            measurement = context.evidence / "tests" / label / "validation.json"
+            if measurement.is_file():
+                measured = read_json(measurement)
+                if "source_commit" in measured and (history.oid(tag(label)) != measured["source_commit"] or
+                        not history.matches(measured["source_commit"], measured["source_files"])):
+                    raise ContractError("Git revision differs from measured delivery source")
+            return [{"code": "source_history_incomplete", "detail": "pending Git candidate; measured delivery snapshot verified separately"}]
         SourceGit.open(context).verify_delivery(proposals)
     elif any(edits for _, edits in proposals):
-        # Draft-profile runs prepared by an older release only have measured snapshots.
-        if not legacy:
-            raise ContractError("code delivery requires operator.git; use source-init before editing")
-        label = best_label(context)
-        measured = read_json(relative_path(context.evidence / "tests", label) / "validation.json")
-        if label == "baseline" or not measured.get("ok") or any(
-            measured["source_files"].get(name) != digest
-            for _, edits in proposals for name, digest in edits.items()
-        ):
-            raise ContractError("code delivery differs from the existing measured candidate snapshot")
+        if patch is None:
+            from .delivery_checks import verify_patch
+            patch = verify_patch(context, result)
+        return [{"code": "source_history_incomplete", "detail": "operator.git unavailable; measured source snapshot verified"}]
+    return []
 
 
 def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
@@ -164,8 +173,6 @@ def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
         raise ContractError("pack requires the selected best candidate with positive baseline gain")
     if candidate.get("runtime_files") != runtime_manifest(context, plan):
         raise ContractError("runtime artifacts changed after measurement; revalidate")
-    if "error" in candidate.get("stop_evaluation", {}):
-        raise ContractError("candidate has no valid stopping evaluation")
     restoration = context.evidence / "restore.json"
     if restoration.is_file() and read_json(restoration).get("runtime_revalidation_required"):
         raise ContractError("restored runtime has not passed revalidation")
@@ -173,7 +180,7 @@ def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
     if directory.exists():
         raise ContractError("package already exists; choose a new candidate label")
     changes = []
-    history = SourceGit.open(context) if "source_commit" in snapshot else None
+    history = SourceGit.open(context) if (context.evidence / "operator.git").exists() else None
 
     def original_bytes(name):
         if history:
@@ -254,11 +261,14 @@ def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
 
 
 def commit_result(context: KernelContext, result: dict) -> None:
-    from .model_loop import validate_model_stop
-    validate_model_stop(context, result)
     check = inspect_output(context, result)
     if not check["contract_validated"] or any(not p["readable"] for p in check["proposals"]):
         raise ContractError(f"result bundle invalid: {check}")
     if context.result_path.exists():
         raise ContractError("result already exists; refusing to replace a previous delivery")
+    from .delivery_checks import normalize_delivery
+    normalized, _ = normalize_delivery(context, result)
+    if normalized is not result:
+        result.clear()
+        result.update(normalized)
     atomic_json(context.writable(context.result_path), result)

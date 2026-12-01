@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -102,6 +103,7 @@ class AgentSDK:
         resume: str | None = None,
         max_turns: int | None = None,
         cooperative_budget: bool = False,
+        result_path: Path | None = None,
     ) -> AgentResult:
         """Reload YAML and bind tools. Cooperative owners stop internally and keep
         their summary session alive, without an SDK invocation deadline.
@@ -135,6 +137,7 @@ class AgentSDK:
                 timeout_sec=min(budgets) if budgets else None,
                 resume=resume,
                 max_turns=max_turns,
+                result_path=Path(result_path).resolve() if result_path is not None else None,
             )
         )
 
@@ -201,6 +204,20 @@ class AgentSDK:
             async with asyncio.timeout(call.timeout_sec):
                 await gate.acquire()
                 _, data = await state.execute(gate)
+                if call.result_path is not None:
+                    try:
+                        def reject_constant(value):
+                            raise ValueError(f"non-finite JSON constant: {value}")
+                        data = json.loads(Path(call.result_path).read_text(encoding="utf-8"),
+                                          parse_constant=reject_constant)
+                        if not isinstance(data, dict):
+                            raise ValueError("domain result must be a JSON object")
+                        data_json = json.dumps(data, ensure_ascii=False, allow_nan=False)
+                    except (OSError, ValueError) as exc:
+                        data = None
+                        raise ClaudeFailure("result_read_error", f"Cannot read result artifact {call.result_path}: {exc}") from exc
+                    trace.write("structured-output.json", {"text": state.text, "data_json": data_json})
+                    trace.event("result_source", {"path": str(call.result_path)})
         except TimeoutError:
             status, error = "timed_out", {"code": "timeout", "message": "Invocation deadline exceeded"}
         except asyncio.CancelledError:
@@ -256,6 +273,7 @@ class AgentSDK:
                 invocation_id=uuid4().hex,
                 prompt=arguments["prompt"],
                 resume=None,
+                result_path=None,
                 timeout_sec=child.timeout_sec,
             )
             if deadline is not None:

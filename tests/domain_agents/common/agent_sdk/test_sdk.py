@@ -51,6 +51,66 @@ def make_call(tmp_path, **changes):
     )
 
 
+@pytest.mark.parametrize('content,code', [('null', 'result_read_error'), ('[]', 'result_read_error'),
+                                        ('{bad', 'result_read_error'), ('{"x": NaN}', 'result_read_error'),
+                                        (None, 'result_read_error'), ('{"status":"partial","value":7}', None)])
+def test_host_result_artifact_is_the_only_domain_output(tmp_path, monkeypatch, content, code):
+    path = tmp_path / 'kernel_result.json'
+    if content is not None:
+        path.write_text(content, encoding='utf-8')
+    async def execute(self, gate):
+        self.text = 'finished'
+        self.session_id = 'native'
+        self.usage = {'num_turns': 4}
+        return self.text, {'ignored': 'backend data'}
+    monkeypatch.setattr(ClaudeInvocation, 'execute', execute)
+    result = asyncio.run(AgentSDK().run(make_call(tmp_path, result_path=path)))
+    assert result.usage['num_turns'] == 4 and result.backend_session_id == 'native'
+    if code:
+        assert result.status == 'failed' and result.error['code'] == code
+        assert result.data is None
+    else:
+        assert result.data == {'status': 'partial', 'value': 7}
+        envelope = json.loads((result.trace_dir / 'structured-output.json').read_text())
+        assert json.loads(envelope['data_json']) == result.data
+
+
+def test_failed_sdk_does_not_read_a_present_artifact(tmp_path, monkeypatch):
+    from domain_agents.common.agent_sdk.claude import ClaudeFailure
+    path = tmp_path / 'result.json'
+    path.write_text('{"status":"completed"}')
+    async def execute(self, gate):
+        self.usage = {'num_turns': 2}
+        raise ClaudeFailure('error_max_turns', 'interrupted')
+    monkeypatch.setattr(ClaudeInvocation, 'execute', execute)
+    result = asyncio.run(AgentSDK().run(make_call(tmp_path, result_path=path)))
+    assert result.status == 'failed' and result.data is None
+    assert not (result.trace_dir / 'structured-output.json').exists()
+
+
+def test_artifact_output_schema_is_text_only_and_not_inherited(tmp_path, monkeypatch):
+    from domain_agents.common.agent_sdk.trace import InvocationTrace
+    from domain_agents.common.agent_sdk.models import SubagentSpec
+    child = SubagentSpec('child', 'child', BackendSpec('claude', 'model'), '', (), (), ToolPolicy(), ToolRegistry())
+    call = make_call(tmp_path, result_path=tmp_path / 'result.json', subagents={'child': child})
+    state = ClaudeInvocation(call, InvocationTrace(call, None), None)
+    state.structured = {'text': 'finished'}
+    assert state._output() == ('finished', None)
+    assert 'Return only text' in state._system_prompt([])
+    observed = []
+    async def execute(self, gate):
+        observed.append(self.call)
+        if self.call.role_id == 'child':
+            return '', None
+        (tmp_path / 'result.json').write_text('{"ok":true}')
+        async with gate.released():
+            await self.delegate({'role_id': 'child', 'prompt': 'work'})
+        return '', None
+    monkeypatch.setattr(ClaudeInvocation, 'execute', execute)
+    asyncio.run(AgentSDK(max_concurrency=1).run(replace(call, invocation_id='delegate-root')))
+    assert observed[1].result_path is None
+
+
 def write_config(tmp_path, roles=None):
     path = tmp_path / ".tuner" / "agent-sdk.yaml"
     path.parent.mkdir(exist_ok=True)

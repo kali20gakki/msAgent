@@ -30,6 +30,8 @@ RESULT_SCHEMA = {
     "required": ["text", "data_json"],
     "additionalProperties": False,
 }
+TEXT_SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}},
+               "required": ["text"], "additionalProperties": False}
 
 
 class ClaudeFailure(Exception):
@@ -87,7 +89,7 @@ class ClaudeInvocation:
             raise ClaudeFailure("approval_required", "A tool required approval", "needs_approval")
         if self.structured is None:
             raise ClaudeFailure("missing_result", "Claude did not return the required structured result")
-        Draft202012Validator(RESULT_SCHEMA).validate(self.structured)
+        Draft202012Validator(TEXT_SCHEMA if self.call.result_path is not None else RESULT_SCHEMA).validate(self.structured)
         # 此处只保证领域数据是对象/空值，不读取 domain_result.json 或判定业务成功。
         data_json = self.structured.get("data_json")
         data = json.loads(data_json) if data_json is not None else None
@@ -127,6 +129,14 @@ class ClaudeInvocation:
             "the envelope does not replace that artifact. Business instructions need not describe this envelope."
             "\n\n[SDK subagent invocation protocol]\n"
         )
+        if self.call.result_path is not None:
+            start = instructions.index("[SDK output protocol]")
+            end = instructions.index("[SDK subagent invocation protocol]")
+            instructions = (instructions[:start] + "[SDK output protocol]\n"
+                            "Write the domain result once to the host-selected artifact "
+                            f"{self.call.result_path}. Return only text in StructuredOutput. "
+                            "The host fills data_json from that artifact; do not repeat the domain JSON.\n\n"
+                            + instructions[end:])
         if self.native_agents is not None:
             instructions += self.native_agents.subagent_prompt(self)
         elif self.delegate is not None:
@@ -253,7 +263,7 @@ class ClaudeInvocation:
             "permission_mode": "default",
             "can_use_tool": self._permission(cc),
             "hooks": {"PreToolUse": [cc.HookMatcher(hooks=[self._tool_hook])]},
-            "output_format": {"type": "json_schema", "schema": RESULT_SCHEMA},
+            "output_format": {"type": "json_schema", "schema": TEXT_SCHEMA if self.call.result_path is not None else RESULT_SCHEMA},
             "stderr": lambda line: self.trace.event("stderr", line),
         }
         if self.call.resume is not None:

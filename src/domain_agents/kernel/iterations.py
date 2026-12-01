@@ -70,7 +70,7 @@ def restore(context, plan_ref: str, label: str | None = None, *, rejected: str |
     for index, name in enumerate(plan["runtime_files"]):
         if file_hash(directory / f"runtime-{index}") != runtime.get(str(context.writable(name))):
             raise ContractError("runtime snapshot was modified")
-    history = SourceGit.open(context) if "source_commit" in measured else None
+    history = SourceGit.open(context) if "source_commit" in measured and (context.evidence / "operator.git").exists() else None
     if history:
         if history.oid(tag(label)) != measured["source_commit"] or any(
             hashlib.sha256(history.blob(label, name)).hexdigest() != digest for name, digest in expected.items()
