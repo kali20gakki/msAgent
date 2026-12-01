@@ -118,7 +118,7 @@ def _normalize(report, mode, task_id, delivery, service, params, *, retain=False
             "max_out_len": params["max_out_len"]}
 
 
-def _site(root, resolved):
+def _site(root, resolved, *, deliverables_dir=None):
     """出：AISBench 部署派单需要的现场事实（同容器 self 节点）。
 
     起服改由 AISBench 承担后，派单要带容器身份、网络与守卫根——这些是**现场
@@ -156,7 +156,7 @@ def _site(root, resolved):
         "work_root": str(work),
         "guard_root": str(root / "a-guard"),
         "machine_id": machine_id,
-        "deliverables_dir": str(root / "baseline/aisbench/delivery"),
+        "deliverables_dir": deliverables_dir or str(root / "baseline/aisbench/delivery"),
     }
 
 
@@ -233,7 +233,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
               "model_path": ais["model_path"], "machine_id": machine_id}
     service = {"service_id": service_id, "endpoint": f"http://{service_host}:{ais['port']}",
                "model": ais["model_name"], "health_path": health_path}
-    if service_prefix == "baseline" and deploy_site is None:
+    if service_prefix in {"baseline", "final-bench"} and deploy_site is None:
         record = aisbench_service_record(root)
         if record and session["id"] == (deployed := record[1])["service_id"]:
             service = {key: deployed[key] for key in ("service_id", "endpoint", "model", "health_path")}
@@ -425,12 +425,16 @@ def execute(context, deps, mode):
         # 混部与 PD 都由 AISBench 部署并首测；后续 GPQA 复用同一服务。
         deploy_site, pd_order = None, None
         if mode == "perf" and not context.task.params.get("eval_only"):
-            deploy_site = _site(root, resolved)
+            deliverables = str(root / scope / "aisbench/delivery") if is_final else None
+            deploy_site = _site(root, resolved, deliverables_dir=deliverables)
             if resolved.get("deployment") is not None:
                 from tuner.executors.aisbench_pd import prepare
 
-                pd_order = prepare(resolved, deploy_site, pd_task_id(root))
-            session = {"id": pd_order[0]["task"]["id"] if pd_order else baseline_task_id(root), "deployment": None}
+                pd_order = prepare(resolved, deploy_site, pd_task_id(root, scope=scope))
+            session = {
+                "id": pd_order[0]["task"]["id"] if pd_order else baseline_task_id(root, scope=scope),
+                "deployment": None,
+            }
         else:
             session = _service_session(deps, resolved, root=root)
         if is_final:
