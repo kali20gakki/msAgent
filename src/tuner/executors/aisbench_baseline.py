@@ -353,7 +353,10 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
                 raise ValueError(f"aisbench.accuracy_max_out_len must be an integer in 16..{capacity}")
         if accuracy_load is None:
             perf = read(root / perf_path)
-            if perf["service_session"] != session:
+            if (perf["service_session"] != session
+                    and not (session.get("relaunched") and perf["service_session"].get("relaunched") is not True)):
+                # 会话锚的判读面：重起会话（relaunched=True）与 perf 的原会话不
+                # 同属一次启动——同配方重起物理等价，放行；其余漂移照旧拒
                 raise ValueError("Original service changed after baseline performance; start a fresh baseline")
             timeout = max(3600, math.ceil(198 * max_out / perf["throughput_median"] * 1.5))
             params = {"max_out_len": max_out, "timeout_seconds": timeout, "concurrency": int(spec["concurrency"])}

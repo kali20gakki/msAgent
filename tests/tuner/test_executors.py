@@ -1427,6 +1427,41 @@ def write_aisbench_baseline(deps, perf):
     write_json(deps.run_dir / ais.ACCURACY_PATH, {**identity, "accuracy_pct": 10})
 
 
+def test_baseline_summary_tolerates_relaunched_gpqa_session(tmp_path):
+    """重起调和面：gpqa 侧会话带 relaunched 标（服务释放后按冻结配方重起）
+    时身份戳必异——同配方重起物理等价，基线摘要放行；反向漂移（perf 是重起
+    测的而 gpqa 是旧会话）与普通漂移照旧拒。"""
+    from tuner.executors import aisbench_baseline as ais, report
+
+    resolved = {"aisbench_args": {"perf": {"input_len": 128, "output_len": 32, "num_prompts": 48, "batch_size": 4}}}
+
+    def _write(perf_session, gpqa_session):
+        root = tmp_path / perf_session["id"].replace("/", "-")
+        root.mkdir(exist_ok=True)
+        deps = make_deps(root)
+        write_json(deps.run_dir / ais.PERF_PATH, {
+            "baseline_protocol": ais.PROTOCOL, "service_session": perf_session,
+            "metric_stage": "stable", "throughput_median": 100, "evidence_refs": [],
+        })
+        write_json(deps.run_dir / ais.ACCURACY_PATH, {
+            "baseline_protocol": ais.PROTOCOL, "service_session": gpqa_session, "accuracy_pct": 10,
+        })
+        return deps
+
+    # 重起形态：gpqa 带 relaunched 标 → 放行
+    deps = _write({"id": "original"}, {"id": "relaunched-s1", "relaunched": True})
+    result = report.baseline_summary(make_context("report.baseline_summary", {"resolved": resolved}), deps)
+    assert result.ok, result.error
+    # 反向：perf 重起测的，gpqa 旧会话 → 拒
+    deps = _write({"id": "relaunched-s1", "relaunched": True}, {"id": "original"})
+    result = report.baseline_summary(make_context("report.baseline_summary", {"resolved": resolved}), deps)
+    assert not result.ok and "同一原始服务" in result.error
+    # 普通漂移（无 relaunched 标）→ 拒
+    deps = _write({"id": "original"}, {"id": "drifted"})
+    result = report.baseline_summary(make_context("report.baseline_summary", {"resolved": resolved}), deps)
+    assert not result.ok and "同一原始服务" in result.error
+
+
 def test_baseline_summary_records_measured_at(tmp_path):
     """④ 基线新鲜度：baseline.json 落 measured_at（取基线环境快照的 captured_at
     ——与吞吐数字同一场测量的时间）；快照缺失时为 None，年龄门按"量不到"放行。"""
