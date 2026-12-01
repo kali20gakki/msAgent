@@ -41,7 +41,11 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         identity['service_id'] = 'unrelated'
     result = {**identity, 'execution_status': 'SUCCEEDED', 'evidence_status': 'COMPLETE',
               validity: 'UNVERIFIED' if problem == 'unverified' else 'VERIFIED'}
+    # 交付根目录按 agent 的 <kind>-<operation_id> 约定命名（真机 1.95 实证）：
+    # task-summary 的 operation_id 是目录名（eval-eval），journal 事件是裸值（eval）——
+    # 比对真源是摘要内嵌字段，外壳前缀不参与判定。
     native_path = runtime / 'results/eval/stage-result.json'
+    delivery_ref = 'results/eval-eval/stage-result.json'
     benchmark = native_path.parent / 'benchmark'
     if owned:
         params = dict(steady_state=False, concurrency=4, formal_requests=40)
@@ -68,6 +72,9 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
     atomic_json(native_path, result)
     artifact_ref = native_path.relative_to(runtime).as_posix()
     checksum = sha256(native_path.read_bytes()).hexdigest()
+    # 交付摘要落在 kind- 前缀目录下（外壳）——刀④后收集器不读外壳，留场验证
+    # 「外壳形态漂移不影响收账」
+    delivery_ref = 'results/eval-eval/stage-result.json'
     receipt = {**result, 'artifact_ref': artifact_ref, 'node_root': str(runtime), 'sha256': checksum}
     if problem in ('summary_without_service_id', 'nested_native_status_service_id', 'contradicting_native_status_service_id'):
         receipt.pop('service_id')
@@ -75,7 +82,7 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         receipt['native_status'] = {'service_id': identity['service_id']}
     elif problem == 'contradicting_native_status_service_id':
         receipt['native_status'] = {'service_id': 'unrelated'}
-    atomic_json(delivery / artifact_ref, receipt)
+    atomic_json(delivery / delivery_ref, receipt)
     journal = Journal(runtime, task)
     journal.append('evaluation.completed', 'eval', 1, 'EVALUATED', dict(
         service_id=identity['service_id'], case_id=mode, result_ref=artifact_ref, result_sha256=checksum,
