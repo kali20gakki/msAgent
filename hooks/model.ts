@@ -263,7 +263,7 @@ export type QuantAccount = OptixAccount & {
  * run says `… HYPERPARAM ✓ CLOSE ✓` instead of trailing off at the last domain
  * it happened to leave.
  */
-export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'QUANT', 'KERNEL', 'HYPERPARAM', 'FINAL_BASELINE', 'CLOSE'] as const
+export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'QUANT', 'KERNEL', 'HYPERPARAM', 'FINAL_BENCH', 'CLOSE'] as const
 
 /**
  * Where a phase sits on the spine, or null when it does not move: BLOCKED is
@@ -2027,11 +2027,6 @@ function quantReadingOf(
 
   if (isNumberish(best)) {
     bits.push(`优化后精度 ${oneDecimal(best)}%`)
-  }
-
-  const perfDigest = metricDigest(metrics)
-  if (perfDigest !== '') {
-    bits.push(perfDigest)
   }
 
   return bits.join(' · ')

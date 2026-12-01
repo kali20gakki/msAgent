@@ -105,10 +105,10 @@ PHASE_CATALOG: dict[str, dict[str, str]] = {
         "title": "DOMAIN_HYPERPARAM",
         "intro": "",
     },
-    "final_baseline": {
-        "phase": "FINAL_BASELINE",
+    "final_bench": {
+        "phase": "FINAL_BENCH",
         "letter": "FB",
-        "title": "FINAL_BASELINE",
+        "title": "FINAL_BENCH",
         "intro": "",
     },
     "close": {
@@ -621,44 +621,16 @@ def _summarize_hyperparam(
     return " · ".join(bits), metrics
 
 
-def _quant_post_run_perf(run_dir: Path, workspace: Path) -> dict[str, Any]:
-    """读取 quant 槽位后置性能验证（``post-run-verification/*/performance.json``）。"""
-    post_root = run_dir / "post-run-verification"
-    if not post_root.is_dir():
-        return {}
-    spawn = _read_json(workspace / "spawn.json") or {}
-    inv_id = spawn.get("invocation_id")
-    if isinstance(inv_id, str) and inv_id:
-        import hashlib
-
-        candidate = (
-            post_root
-            / hashlib.sha256(inv_id.encode()).hexdigest()[:24]
-            / "performance.json"
-        )
-        doc = _read_json(candidate)
-        if isinstance(doc, dict) and doc.get("status") == "succeeded":
-            return doc
-    matches = sorted(
-        post_root.glob("*/performance.json"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    for path in matches:
-        doc = _read_json(path)
-        if (
-            isinstance(doc, dict)
-            and doc.get("slot") == "quant"
-            and doc.get("status") == "succeeded"
-        ):
-            return doc
-    return {}
-
-
 def _summarize_quant(
     run_dir: Path, round_no: int | None
 ) -> tuple[str, dict[str, Any]]:
-    """出口读数：交卷状态、量化精度（基线 / 最优轮）与后置性能（吞吐/TTFT/TPOT）。"""
+    """出口读数：交卷状态与量化自己的两个精度数（基线 / 最优轮）。
+
+    量化的读数不是吞吐而是精度：``metrics.baseline`` 是 FP 阶段的基线分，
+    ``best`` 是已跑到的最优一轮。两个数由 agent 侧 state.json 说（它的观察
+    协议，与看板同一份源）；state.json 缺席时退回交卷状态与提案数——行不空着，
+    也不编数字。
+    """
     metrics: dict[str, Any] = {}
     workspace = _latest_workspace(run_dir / "domains" / "quant")
     if workspace is None:
@@ -680,18 +652,6 @@ def _summarize_quant(
     if best is not None:
         metrics["quant_best_accuracy_pct"] = best
 
-    perf = _quant_post_run_perf(run_dir, workspace)
-    throughput = _num(perf.get("throughput_median")) or _num(numbers.get("throughput_median"))
-    latency = perf.get("latency") if isinstance(perf.get("latency"), dict) else {}
-    ttft = _num(latency.get("ttft_median_ms")) or _num(numbers.get("ttft_median_ms"))
-    tpot = _num(latency.get("tpot_median_ms")) or _num(numbers.get("tpot_median_ms"))
-    if throughput is not None:
-        metrics["throughput_median"] = throughput
-    if ttft is not None:
-        metrics["ttft_median_ms"] = ttft
-    if tpot is not None:
-        metrics["tpot_median_ms"] = tpot
-
     bits: list[str] = []
     # 与 hyperparam 同一纪律：失败态留 agent 判词在前（读者据此标红），
     # 交卷成功直接说数
@@ -701,12 +661,6 @@ def _summarize_quant(
         bits.append(f"基线精度 {baseline:.2f}%")
     if best is not None:
         bits.append(f"优化后精度 {best:.2f}%")
-    if throughput is not None:
-        bits.append(f"吞吐 {throughput:.2f} tok/s")
-    if ttft is not None:
-        bits.append(f"TTFT {ttft:.1f} ms")
-    if tpot is not None:
-        bits.append(f"TPOT {tpot:.1f} ms")
     if not bits:
         bits.append(f"提案 {len(proposals)} 支")
     return " · ".join(bits), metrics
@@ -749,8 +703,8 @@ SUMMARIZERS: dict[str, Any] = {
     "kernel": _summarize_kernel,
     "quant": _summarize_quant,
     "hyperparam": _summarize_hyperparam,
-    "final_baseline": lambda run_dir, round_no: _summarize_baseline(
-        run_dir, round_no, scope="final_baseline"
+    "final_bench": lambda run_dir, round_no: _summarize_baseline(
+        run_dir, round_no, scope="final_bench"
     ),
     "close": _summarize_close,
 }

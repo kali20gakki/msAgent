@@ -56,7 +56,7 @@ HANDLER_OF_PHASE: dict[str, str] = {
     "_init": "initialization",
     "_preflight": "preflight",
     "_baseline": "baseline",
-    "_final_baseline": "final_baseline",
+    "_final_bench": "final_bench",
     "_close": "close",
 }
 

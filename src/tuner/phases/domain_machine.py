@@ -511,7 +511,7 @@ def _needs_input_park(inputs: dict[str, Any]) -> "pm.Decision" | None:
                     + "——本次调用配额已履行（round_budget_fulfilled），按链序推进下一域",
                 )
             return pm.Decision(
-                target=pm.FINAL_BASELINE,
+                target=pm.FINAL_BENCH,
                 reason=pm.ExitReason.STOP_ROUND_QUOTA,
                 gate_results={"KA-1": False, "round_budget_fulfilled": True},
                 predicate_inputs=inputs,
@@ -637,12 +637,12 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
         )
 
     if inputs.get("budget_caps_active"):
-        return pm.Decision(target=pm.FINAL_BASELINE, reason=pm.ExitReason.STOP_EXHAUSTED,
+        return pm.Decision(target=pm.FINAL_BENCH, reason=pm.ExitReason.STOP_EXHAUSTED,
                            predicate_inputs=inputs, gate_results={"allocation_chain_finished": True},
                            detail="角色链已结束；实际用量见 budget-usage.json；进入优化后基线对比")
     if inputs.get("round_budget_active"):
         reason = pm.ExitReason.STOP_ROUND_QUOTA if inputs.get("round_budget_fulfilled") else pm.ExitReason.STOP_ROUND_SHORTFALL
-        return pm.Decision(target=pm.FINAL_BASELINE, reason=reason,
+        return pm.Decision(target=pm.FINAL_BENCH, reason=reason,
                            predicate_inputs=inputs, gate_results={"allocation_chain_finished": True},
                            detail="已分配域链结束；配额履行情况见 budget-usage.json，进入优化后基线对比")
 
@@ -678,7 +678,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     # 已收口，到不了这里。
     if next_phase is None and status == "completed":
         return pm.Decision(
-            target=pm.FINAL_BASELINE,
+            target=pm.FINAL_BENCH,
             reason=pm.ExitReason.STOP_CHAIN_COMPLETED,
             gate_results=gates,
             predicate_inputs=inputs,
@@ -706,7 +706,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     close_target = (
         pm.CLOSE
         if close_reason in (pm.ExitReason.CLOSE_WITH_ERROR, pm.ExitReason.STOP_BUDGET)
-        else pm.FINAL_BASELINE
+        else pm.FINAL_BENCH
     )
     return pm.Decision(
         target=close_target,

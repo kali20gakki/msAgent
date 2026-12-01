@@ -22,8 +22,6 @@ skill_roots:
   aisbench: ../aisbench/skills
 roles:
   quant:
-    post_run_accuracy_test: false
-    post_run_performance_test: true
     description: 量化域代理：按 handoff_brief 跑量化调优流，自测选优，交一支 config_snapshot 与 result.json。
     system_prompt:
       files:

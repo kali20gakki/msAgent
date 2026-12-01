@@ -152,9 +152,6 @@ BUILTIN_AGENTS: dict[str, dict] = {
     },
     "quant": {
         "entry": "quant-agent",
-        "sdk_config_package": "domain_agents.quant",
-        "sdk_role": "quant",
-        "sdk_config_env": "TUNER_QUANT_AGENT_CONFIG",
         "round_protocol": "round_budget/v1",
         "round_unit": "quant_strategy_iteration/v1",
         "round_validator": "domain_agents.quant.round_usage:verify_usage",

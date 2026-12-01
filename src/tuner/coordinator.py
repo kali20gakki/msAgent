@@ -531,7 +531,7 @@ class Coordinator:
         # BLOCKED 不是步骤：目标为 BLOCKED 时源条目记 blocked、不开新笔
         self._progress_transition(phase, decision, source_round)
 
-        if pm.is_domain_phase(phase) and decision.target == pm.FINAL_BASELINE:
+        if pm.is_domain_phase(phase) and decision.target == pm.FINAL_BENCH:
             self._await_agent_retreat_on_close()
         if decision.target == pm.CLOSE:
             # 收口等活 agent（121 刀 4a）：收口判定成立时上一域 agent 可能

@@ -32,7 +32,7 @@ from tuner.phases.model import (
     DOMAIN_HYPERPARAM,
     DOMAIN_KERNEL,
     DOMAIN_QUANT,
-    FINAL_BASELINE,
+    FINAL_BENCH,
     INIT,
     PREFLIGHT,
     PROFILE,
@@ -156,12 +156,12 @@ def freeze_predicate_inputs(
         inputs["service_lease_port"] = lease.get("port")
         inputs["service_pid_namespace"] = lease.get("pid_namespace")
 
-    # --- BASELINE / FINAL_BASELINE ---
+    # --- BASELINE / FINAL_BENCH ---
     _freeze_baseline_fields(baseline_dir, "baseline/baseline.json", "baseline", inputs)
     _freeze_baseline_fields(
-        run_dir / "final_baseline",
-        "final_baseline/baseline.json",
-        "final_baseline",
+        run_dir / "final_bench",
+        "final_bench/baseline.json",
+        "final_bench",
         inputs,
     )
     inputs["serve_pid_present"] = _nonempty(baseline_dir / "serve.pid") or bool(
@@ -389,9 +389,9 @@ def _freeze_baseline_fields(
 
 
 def _eval_baseline_gates(inputs: dict[str, Any], *, is_final: bool) -> Decision | None:
-    """BASELINE / FINAL_BASELINE 出口门禁（BL-1~BL-5；卡被抢占时自环重试）。"""
-    prefix = "final_baseline" if is_final else "baseline"
-    phase = FINAL_BASELINE if is_final else BASELINE
+    """BASELINE / FINAL_BENCH 出口门禁（BL-1~BL-5；卡被抢占时自环重试）。"""
+    prefix = "final_bench" if is_final else "baseline"
+    phase = FINAL_BENCH if is_final else BASELINE
     completed = inputs.get("completed_kinds", ())
     gates = {
         "BL-1": bool(inputs.get("service_healthy"))
@@ -403,7 +403,7 @@ def _eval_baseline_gates(inputs: dict[str, Any], *, is_final: bool) -> Decision 
     }
     if all(gates.values()):
         if is_final:
-            return _decision(CLOSE, ExitReason.FINAL_BASELINE_READY, gates, inputs)
+            return _decision(CLOSE, ExitReason.FINAL_BENCH_READY, gates, inputs)
         target = inputs.get("domain_next_phase", DOMAIN_KERNEL)
         return _decision(target or CLOSE, ExitReason.BASELINE_READY, gates, inputs)
 
@@ -446,8 +446,8 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
     return _eval_baseline_gates(inputs, is_final=False)
 
 
-def _final_baseline(inputs: dict[str, Any]) -> Decision | None:
-    """FINAL_BASELINE → CLOSE：BL-1~BL-5；卡被抢占时自环重试。"""
+def _final_bench(inputs: dict[str, Any]) -> Decision | None:
+    """FINAL_BENCH → CLOSE：BL-1~BL-5；卡被抢占时自环重试。"""
     return _eval_baseline_gates(inputs, is_final=True)
 
 
@@ -495,7 +495,7 @@ _HANDLERS = {
     DOMAIN_QUANT: _domain_phase,
     DOMAIN_KERNEL: _domain_phase,
     DOMAIN_HYPERPARAM: _domain_phase,
-    FINAL_BASELINE: _final_baseline,
+    FINAL_BENCH: _final_bench,
 }
 
 

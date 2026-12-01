@@ -251,7 +251,7 @@ def execute(context, deps, mode):
     root = deps.run_dir.resolve()
     resolved = context.task.params["resolved"]
     scope = str(context.task.params.get("scope") or "baseline")
-    is_final = scope == "final_baseline"
+    is_final = scope == "final_bench"
     perf_path = f"{scope}/e2e/perf_summary.json" if is_final else PERF_PATH
     acc_path = f"{scope}/e2e/accuracy/gpqa.json" if is_final else ACCURACY_PATH
     rel = perf_path if mode == "perf" else acc_path
@@ -265,7 +265,7 @@ def execute(context, deps, mode):
                 session,
                 task_id=("fbp" if mode == "perf" else "fba"),
                 delivery=root / scope / "aisbench/delivery",
-                service_prefix="final-baseline",
+                service_prefix="final-bench",
                 perf_path=perf_path,
             )
         else:

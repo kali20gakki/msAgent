@@ -61,7 +61,7 @@ def test_decide_performs_no_io(monkeypatch):
         search_space_remaining=True,
         next_domain_phase=None,
     ))
-    assert decision is not None and decision.target == pm.FINAL_BASELINE
+    assert decision is not None and decision.target == pm.FINAL_BENCH
 
 
 def test_decide_is_deterministic():
@@ -247,25 +247,25 @@ def test_kernel_agent_partial_without_measurement_closes_as_no_gain():
         search_space_remaining=True,
         next_domain_phase=None,
     ))
-    assert decision is not None and decision.target == pm.FINAL_BASELINE
+    assert decision is not None and decision.target == pm.FINAL_BENCH
     assert decision.reason == pm.ExitReason.STOP_NO_GAIN
 
 
-def test_final_baseline_gates_transition_to_close():
-    """FINAL_BASELINE 门禁全过时进 CLOSE（FINAL_BASELINE_READY）。"""
+def test_final_bench_gates_transition_to_close():
+    """FINAL_BENCH 门禁全过时进 CLOSE（FINAL_BENCH_READY）。"""
     decision = decide_next_phase(_inputs(
-        pm.FINAL_BASELINE,
+        pm.FINAL_BENCH,
         service_healthy=True,
         serve_pid_present=True,
-        verified_gpqa_final_baseline=True,
+        verified_gpqa_final_bench=True,
         completed_kinds=("baseline.aisbench_gpqa", "baseline.aisbench_perf"),
-        final_baseline_schema_ok=True,
-        final_baseline_has_bench_lock=True,
+        final_bench_schema_ok=True,
+        final_bench_has_bench_lock=True,
         service_lease_registered=True,
     ))
     assert decision is not None
     assert decision.target == pm.CLOSE
-    assert decision.reason == pm.ExitReason.FINAL_BASELINE_READY
+    assert decision.reason == pm.ExitReason.FINAL_BENCH_READY
 
 
 # ---------------------------------------------------------------- 冻结输入
