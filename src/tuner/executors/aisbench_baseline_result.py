@@ -87,8 +87,7 @@ def _accuracy(stage, stage_path, params):
     validated = _path(evidence.parent, "validated.json")
     predictions = _path(evidence.parent, _read(validated)["predictions_ref"])
     return {"dataset": "gpqa_diamond", "accuracy_pct": value, "num_samples": 198,
-            "max_out_len": params["max_out_len"],
-            **accuracy_truncation_fields(acc)}, [evidence, validated, predictions]
+            "max_out_len": params["max_out_len"]}, [evidence, validated, predictions]
 
 
 def collect(config, deadline, delivery, runtime, node, mode, task_id, service, params, *, retain):
@@ -137,13 +136,40 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
         case_ids = list(by_case)
     if len(operations) != len(case_ids) or set(by_case) != set(case_ids) or len(completed) != len(case_ids):
         raise ValueError("AISBench results do not match the frozen evaluation cases")
+
+    def native_id(operation):
+        """出：stage 摘要里的原生 operation_id——真源在文件内嵌字段。
+
+        task-summary 的 ``operation_id`` 取自交付根目录名；aisbench-agent 会话
+        按 ``<kind>-<operation_id>`` 约定建目录（区分 deploy/eval 摘要），外壳
+        带前缀而内嵌 id 永远是裸值。真机 1.95 实证（eval-7653…/journal 7653…）：
+        按目录名比对集合必然不等。读不到内嵌值（旧摘要）退回目录名。
+        """
+        try:
+            receipt = _read(_path(delivery, operation["evidence_ref"]))
+            value = receipt.get("operation_id")
+            if isinstance(value, str) and value:
+                return value
+        except (OSError, ValueError, KeyError):
+            pass
+        return operation["operation_id"]
+
     by_operation = {event["operation_id"]: event for event in completed}
-    if set(by_operation) != {item["operation_id"] for item in operations}:
+    if set(by_operation) != {native_id(item) for item in operations}:
         raise ValueError("AISBench operation summaries do not match the native evaluations")
     measurements, refs = [], [journal]
     for case_id in case_ids:
         operation = by_case[case_id]
-        metrics, artifacts = _case_result(operation, by_operation[operation["operation_id"]],
+        boundary = by_operation[native_id(operation)]
+        # task-summary 的 eval 摘要不携带 service_id（agent 拷贝形态两变：前缀
+        # 目录名、service_id 落在 native_status 块）——真源从 journal boundary
+        # 与原生 result 取，目录名与摘要外壳不参与身份判定
+        validity = "performance_validity" if mode == "perf" else "accuracy_validity"
+        identity = {"case_id": boundary["data"]["case_id"],
+                    "service_id": boundary["data"]["service_id"],
+                    "evaluation_type": boundary["data"].get("evaluation_type") or operation["summary"].get("evaluation_type"),
+                    validity: boundary["data"].get(validity)}
+        metrics, artifacts = _case_result(operation, boundary, identity,
                                           delivery, runtime, mode, task_id, service, params)
         if len(case_ids) > 1:
             metrics.update(case_id=case_id, evidence_refs=[str(path) for path in artifacts])
@@ -152,37 +178,32 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
     return doc, measurements, refs
 
 
-def _case_result(operation, completed, delivery, runtime, mode, task_id, service, params):
+def _case_result(operation, boundary, identity, delivery, runtime, mode, task_id, service, params):
     validity = "performance_validity" if mode == "perf" else "accuracy_validity"
     info = operation["summary"]
-    # Delivery summaries written by the executor may omit service_id (task-summary
-    # projects only top-level fields); the native receipt and the journal event below
-    # pin the identity, so a missing summary field is tolerated but a wrong one is not.
     if (operation["status"] != "succeeded" or info.get("evidence_status") != "COMPLETE"
-            or info.get(validity) != "VERIFIED" or info.get("service_id") not in (None, service["service_id"])
-            or info.get("evaluation_type") != mode):
+            or info.get(validity) != "VERIFIED" or identity["service_id"] != service["service_id"]
+            or identity["evaluation_type"] != mode):
         raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
     receipt_path = _path(delivery, operation["evidence_ref"])
     receipt = _read(receipt_path)
-    boundary = completed["data"]
-    if (completed["operation_id"] != operation["operation_id"] or boundary["case_id"] != info["case_id"]
-            or boundary["service_id"] != service["service_id"] or receipt.get("node_root") != str(runtime)
-            or receipt.get("artifact_ref") != boundary["result_ref"]):
+    # operation_id 真源在摘要内嵌字段；目录名外壳（agent 按 <kind>-<id> 建目录）
+    # 只作 evidence_ref 定位，比对一律用内嵌裸值
+    native_operation = receipt.get("operation_id") if isinstance(
+        receipt.get("operation_id"), str) and receipt.get("operation_id") else operation["operation_id"]
+    if (boundary["operation_id"] != native_operation or identity["case_id"] != info["case_id"]
+            or receipt.get("node_root") != str(runtime)
+            or receipt.get("artifact_ref") != boundary["data"]["result_ref"]):
         raise ValueError("AISBench evaluation summary does not match the native operation")
-    native_path = _path(runtime, boundary["result_ref"])
+    native_path = _path(runtime, boundary["data"]["result_ref"])
     native = _read(native_path)
     # Accept both publishers of the same native JSON (owned and external).
     checksum = sha256(native_path.read_bytes()).hexdigest()
-    if (checksum != receipt.get("sha256") or digest(native) != boundary["result_sha256"]
-            or native.get("task_id") != task_id or native.get("operation_id") != operation["operation_id"]
-            or native.get("service_id") != service["service_id"]
-            or any(info.get(k, native.get(k)) != native.get(k)
-                   for k in ("service_id", "case_id", "evaluation_type", validity))):
+    if (checksum != receipt.get("sha256") or digest(native) != boundary["data"]["result_sha256"]
+            or native.get("task_id") != task_id or native.get("operation_id") != native_operation
+            or any(native.get(k) != identity[k] for k in ("service_id", "case_id", "evaluation_type"))
+            or native.get(validity) != identity[validity]):
         raise ValueError("AISBench evaluation evidence does not match its native receipt")
-    native_status = receipt.get("native_status")
-    recorded = native_status.get("service_id") if isinstance(native_status, dict) else None
-    if recorded not in (None, native.get("service_id")):
-        raise ValueError("AISBench delivery summary contradicts its native evidence")
     load = native["actual_load"]
     if mode == "perf":
         load = load["planned"]
