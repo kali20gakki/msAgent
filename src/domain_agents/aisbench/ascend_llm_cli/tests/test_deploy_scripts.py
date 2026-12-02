@@ -84,6 +84,24 @@ class DeployScriptTests(unittest.TestCase):
         self.assertIn('exec /usr/local/python3.12.16/bin/python3 -c', dependency['content'])
         self.assertEqual(compiled['groups']['node_a/model']['commands'][0]['argv'][0], 'python3')
 
+    def test_dependency_script_falls_back_to_matching_tester_python(self):
+        bound = bindings()
+        bound['testers'] = {
+            'baseline': {
+                'host': bound['nodes']['node_a']['host'],
+                'work_root': '/tmp/work',
+                'python': '/usr/local/python3.12.16/bin/python3',
+                'aisbench': '/usr/local/python3.12.16/bin/ais_bench',
+                'model_path': '/data1/model',
+                'machine_id': '0' * 32,
+                'datasets': {'synthetic': {'type': 'aisbench_synthetic'}},
+            }
+        }
+        compiled = compile_bound_deployment(deploy_plan(), bound)
+        scripts = compile_service_scripts(compiled)['node_a/model']
+        dependency = next(s for s in scripts if s['instance']=='prefill' and s['purpose']=='dependency')
+        self.assertIn('exec /usr/local/python3.12.16/bin/python3 -c', dependency['content'])
+
     def test_shell_metacharacters_in_bound_arguments_are_preserved(self):
         command = dict(argv=['server', "a'$(touch /tmp/bad)", '中文'],
                        env={'TOKEN': '$HOME; echo bad'}, bootstrap='')

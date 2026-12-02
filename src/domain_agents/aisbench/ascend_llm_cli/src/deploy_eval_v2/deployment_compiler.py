@@ -124,8 +124,18 @@ def compile_bound_deployment(plan, bindings):
             binding = bindings['nodes'][group['node']]
             group['host'] = binding['host']
             group['root'] = str(PurePosixPath(binding['work_dir'])/plan['task_id'])
-            if binding.get('python'):
-                group['python'] = binding['python']
+            node_python = binding.get('python')
+            if not node_python:
+                node_cid = (binding.get('container') or {}).get('id')
+                for tester in (bindings.get('testers') or {}).values():
+                    if isinstance(tester, dict) and tester.get('python') and (
+                        (node_cid and (tester.get('container') or {}).get('id') == node_cid)
+                        or tester.get('host') == binding.get('host')
+                    ):
+                        node_python = tester['python']
+                        break
+            if node_python:
+                group['python'] = node_python
             if existing:
                 # The borrowed container is not created or mounted. Scripts and
                 # logs use its own writable root; publishable host state stays
