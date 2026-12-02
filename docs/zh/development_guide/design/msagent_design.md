@@ -267,9 +267,9 @@ flowchart LR
     M --> M4["SubAgents: explorer"]
 
     S --> S1["Prompt: 重采样口径与数据规范"]
- 	  S --> S2["Tools: deepagents"]
- 	  S --> S3["Skills: 预检 / 归一化 / 响应重生成"]
- 	  S --> S4["SubAgents: explorer"]
+    S --> S2["Tools: deepagents"]
+    S --> S3["Skills: 预检 / 归一化 / 响应重生成"]
+    S --> S4["SubAgents: explorer"]
 
     C --> C1["Prompt: 配置阈值 / NUMA 亲和 / 证据降级"]
     C --> C2["Tools: deepagents"]

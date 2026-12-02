@@ -20,7 +20,7 @@ msAgent 中的 Skills 实现遵循 Agent Skills 的通用约定，能在不同 a
 `-a` 参数用于指定目标 agent。执行以下命令前，请将 `<agent>` 替换为目标 agent 名称，例如 `trae`、`opencode`、`claude`、`cursor`、`windsurf` 等，具体支持列表以 `npx skills --help` 的输出为准。
 
 ```bash
-git clone https://gitcode.com/Ascend/msagent.git -b master
+git clone https://gitcode.com/Ascend/msagent.git -b 26.3.0
 cd msagent/skills
 
 # 安装单个 Skill
@@ -38,7 +38,7 @@ npx skills add . --all -a <agent>
 不依赖 `npx`，适用于任意 agent。克隆仓库后将目标 Skill 目录拷贝到 agent 的 skills 扫描路径下：
 
 ```bash
-git clone https://gitcode.com/Ascend/msagent.git -b master
+git clone https://gitcode.com/Ascend/msagent.git -b 26.3.0
 
 # opencode
 cp -r msagent/skills/profiler/ascend-profiler-db-explorer ~/.config/opencode/skills/

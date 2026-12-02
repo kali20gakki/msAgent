@@ -105,10 +105,10 @@ export COLORTERM=truecolor
 
 ```shell
 # Linux / macOS / WSL
-curl -LsSf https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.sh | bash
+curl -LsSf https://raw.gitcode.com/Ascend/msagent/raw/26.3.0/scripts/install.sh | bash
 
 # Windows（PowerShell 5.1+）
-irm https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.ps1 | iex
+irm https://raw.gitcode.com/Ascend/msagent/raw/26.3.0/scripts/install.ps1 | iex
 ```
 
 常见报错对照：
@@ -181,7 +181,7 @@ Windows：PowerShell 用 `$env:PATH = "$(uv tool dir --bin);$env:PATH"`，cmd �
 
 ```powershell
 $env:MSAGENT_PYTHON = '3.11'
-irm https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.ps1 | iex
+irm https://raw.gitcode.com/Ascend/msagent/raw/26.3.0/scripts/install.ps1 | iex
 ```
 
 若必须使用 Python 3.15，则需安装 Visual C++ Build Tools、Rust，并配置 Python 信任当前网络代理的根证书。日志中先出现的 `zstandard` / MSVC 错误是镜像安装失败；继续看切换官方 PyPI 后的错误即可。
