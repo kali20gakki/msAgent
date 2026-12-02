@@ -84,6 +84,7 @@ from tuner.executors.base import (
     succeeded,
 )
 from tuner.phases import model as pm
+from tuner.state.agent_runtime import record_slot
 from tuner.state.health import parse_npu_smi
 from tuner.state.reconcile import _pid_alive
 from tuner.tasks.model import RunnerContext, TaskResult
@@ -1091,10 +1092,41 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         metrics["busy_probe_note"] = busy_note
     if quarantine_metrics:
         metrics.update(quarantine_metrics)
+    _log_runtime(
+        deps.run_dir,
+        slot,
+        phase="running",
+        workspace=_rel(deps, workspace),
+        result_name=result_path.name,
+        attempt=record["spawn_attempt"],
+        detail=f"已发车（pid={pid}）",
+    )
     return succeeded(
         artifacts=[artifact(rel_brief, "domain_brief"), artifact(rel_spawn, "domain_spawn")],
         metrics=metrics,
     )
+
+
+def _log_runtime(run_dir: Path, slot: str, *, phase: str, **fields: Any) -> None:
+    """把本域轮的粗粒度状态 upsert 进 run 根的 agent 运行态账。
+
+    入：``run_dir`` run 根、``slot`` 域槽位名、``phase`` 粗粒度状态
+    （running/delivered/failed）、其余字段透传
+    :func:`tuner.state.agent_runtime.record_slot`。出：无。
+
+    用户实时查看面（``agent_runtime.md``）：每 slot 恒一条最新状态——
+    发车置 running、交卷置 delivered（带申报收益）、异常退出置 failed
+    （带错误类与日志尾）。fail-soft：账是善后，记录面异常吞掉不拦结论。
+    """
+    try:
+        record_slot(
+            run_dir,
+            slot,
+            phase=phase,
+            **fields,
+        )
+    except Exception:  # noqa: BLE001 — fail-soft 与 record_slot 内部同纪律
+        return
 
 
 def _rel(deps: ExecutorDeps, path: Path) -> str:
@@ -1538,6 +1570,29 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
             cleanup_pending = cleanup_receipt is not None and not cleanup_receipt["stopped"]
             if cleanup_pending:
                 human_required = "kernel_service_cleanup_pending"
+            _log_runtime(
+                deps.run_dir,
+                slot,
+                phase="failed",
+                workspace=_rel(deps, workspace),
+                result_name=result_path.name,
+                attempt=spawn_attempt,
+                error_class=error_class,
+                error=kernel_failure_text(
+                    report,
+                    workspace=workspace,
+                    spawn_attempt=spawn_attempt,
+                    stderr_log=str(record["stderr_log"]),
+                ),
+                kernel_exit={
+                    key: report.get(key)
+                    for key in ("reason", "message", "last_completed_round",
+                                "stop_source")
+                    if report.get(key) is not None
+                },
+                **({"stopped_by_human": stopped_by} if stopped_by else {}),
+                stderr_tail=stderr_tail,
+            )
             return failed(
                 kernel_failure_text(
                     report,
@@ -1585,6 +1640,21 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
             return cleanup_failure
         stderr_tail = _tail(Path(str(record.get("stderr_log") or "")))
         error_class = _classify_exit_without_result(stderr_tail)
+        _log_runtime(
+            deps.run_dir,
+            slot,
+            phase="failed",
+            workspace=_rel(deps, workspace),
+            result_name=result_path.name,
+            attempt=int(record.get("spawn_attempt") or 1),
+            error_class=error_class,
+            error=(
+                f"插件进程退出但未交回账件（pid={pid}，{result_path} 不在场）——"
+                "崩溃或被外部收割，域轮无产物"
+            ),
+            **({"stopped_by_human": stopped_by} if stopped_by else {}),
+            stderr_tail=stderr_tail,
+        )
         return failed(
             f"插件进程退出但未交回账件（pid={pid}，{result_path} 不在场）——"
             "崩溃或被外部收割，域轮无产物。stdout/stderr 尾见 metrics"
@@ -1632,17 +1702,37 @@ def _collect_result(
     if cleanup_failure is not None and brief.get("domain") == "kernel":
         return cleanup_failure
     reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+    slot = str(brief.get("domain") or "")
     if cleanup_failure is not None:
         return cleanup_failure
     try:
         raw = result_path.read_text(encoding="utf-8")
     except OSError as exc:
+        _log_runtime(
+            deps.run_dir, slot, phase="failed",
+            workspace=_rel(deps, result_path.parent),
+            result_name=result_path.name,
+            attempt=int(record.get("spawn_attempt") or 1),
+            error_class=ERROR_SCRIPT,
+            error=f"result.json 读不出（{type(exc).__name__}: {exc}）",
+        )
         return failed(
             f"result.json 读不出（{type(exc).__name__}: {exc}）", ERROR_SCRIPT
         )
     try:
         result = json.loads(raw)
     except ValueError as exc:
+        _log_runtime(
+            deps.run_dir, slot, phase="failed",
+            workspace=_rel(deps, result_path.parent),
+            result_name=result_path.name,
+            attempt=int(record.get("spawn_attempt") or 1),
+            error_class=ERROR_SCRIPT,
+            error=(
+                f"result.json 不是合法 JSON（{exc}）——半写的卷"
+                "（插件被杀在 flush 中途）或垃圾输出"
+            ),
+        )
         return failed(
             f"result.json 不是合法 JSON（{exc}）——半写的卷（插件被杀在 flush "
             "中途）或垃圾输出；机器层裁重跑或换轮",
@@ -1650,6 +1740,14 @@ def _collect_result(
             metrics={"result_unparseable": True, "tail": raw[-400:]},
         )
     if not isinstance(result, dict):
+        _log_runtime(
+            deps.run_dir, slot, phase="failed",
+            workspace=_rel(deps, result_path.parent),
+            result_name=result_path.name,
+            attempt=int(record.get("spawn_attempt") or 1),
+            error_class=ERROR_SCRIPT,
+            error=f"result.json 不是 JSON 对象（{type(result).__name__}）",
+        )
         return failed(
             f"result.json 不是 JSON 对象（{type(result).__name__}）",
             ERROR_SCRIPT,
@@ -1658,6 +1756,20 @@ def _collect_result(
 
     errors = verify_domain_result(brief, result)
     if errors:
+        _log_runtime(
+            deps.run_dir, slot, phase="failed",
+            workspace=_rel(deps, result_path.parent),
+            result_name=result_path.name,
+            attempt=int(record.get("spawn_attempt") or 1),
+            error_class=ERROR_CONTRACT,
+            error=(
+                "回账件验账不过（整份拒收）："
+                + "；".join(f"{e.field}: {e.message}" for e in errors[:6])
+            ),
+            agent_status=result.get("status")
+            if isinstance(result.get("status"), str)
+            else None,
+        )
         return failed(
             "回账件验账不过（§3 ①-④，整份拒收——半可信的回账比没有回账危险）；"
             "域代理按 validation_errors 逐条修齐后重提："
@@ -1704,6 +1816,36 @@ def _collect_result(
         delivery_metrics["model_delivery"] = _quant_model_delivery(
             brief, good, deps
         )
+    # 运行态账（用户实时查看面）：正常交卷——agent 自申报终态＋提案面＋
+    # **申报**收益（claimed_summary 是 agent 自报，非脊柱判定；脊柱实测列
+    # 由渲染面实时读 post-run-verification/ 回执，不在此混记）
+    claimed_delta = claimed.get("claimed_e2e_delta_pct")
+    claimed_delta = (
+        claimed_delta
+        if isinstance(claimed_delta, (int, float))
+        and not isinstance(claimed_delta, bool)
+        else None
+    )
+    status_text = result.get("status")
+    detail_bits = [f"agent 交卷（{status_text or '无申报态'}）"]
+    if good:
+        detail_bits.append(f"提案 {len(good)} 支")
+    if claimed_delta is not None:
+        detail_bits.append(f"声明增量 {claimed_delta:+.2f}%")
+    _log_runtime(
+        deps.run_dir,
+        slot,
+        phase="delivered",
+        workspace=_rel(deps, result_path.parent),
+        result_name=result_path.name,
+        attempt=int(record.get("spawn_attempt") or 1),
+        agent_status=status_text if isinstance(status_text, str) else None,
+        detail=" · ".join(detail_bits),
+        proposals=len(good),
+        proposals_rejected=rejected or None,
+        claimed_e2e_delta_pct=claimed_delta,
+        claimed_vs=claimed.get("claimed_vs"),
+    )
     return succeeded(
         artifacts=[artifact(run_rel, "domain_result")],
         metrics={
