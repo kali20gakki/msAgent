@@ -82,10 +82,15 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
     elif problem == 'contradicting_native_status_service_id':
         receipt['native_status'] = {'service_id': 'unrelated'}
     atomic_json(delivery / delivery_ref, receipt)
+    if owned:
+        # runtime 侧服务登记（保留面真源）：service.json + 无 release 回执
+        atomic_json(runtime / 'service.json', {'task_id': task, 'ownership': 'owned',
+                                               **original})
     journal = Journal(runtime, task)
     journal.append('evaluation.completed', 'eval', 1, 'EVALUATED', dict(
         service_id=identity['service_id'], case_id=mode, result_ref=artifact_ref, result_sha256=checksum,
-        execution_status='SUCCEEDED', **{validity: result[validity]},
+        execution_status='SUCCEEDED', evidence_status='COMPLETE', evaluation_type=mode,
+        **{validity: result[validity]},
     ))
     if not owned:
         journal.append('operation.cancelled', 'cancel', 2, 'CANCELLED', {
@@ -166,7 +171,8 @@ def test_kernel_collects_three_native_cases_for_one_service(tmp_path, monkeypatc
         atomic_json(delivery / ref, {**stage, 'artifact_ref': ref, 'node_root': str(runtime), 'sha256': checksum})
         journal.append('evaluation.completed', operation, serial, 'EVALUATED', dict(
             service_id=service_id, case_id=case, result_ref=ref, result_sha256=checksum,
-            execution_status='SUCCEEDED', performance_validity='VERIFIED',
+            execution_status='SUCCEEDED', evidence_status='COMPLETE', evaluation_type='perf',
+            performance_validity='VERIFIED',
         ))
 
     def cli(actual, _deadline, verb, *args):
