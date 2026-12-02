@@ -70,7 +70,7 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 | `precision-debugger` | 分析定位乱码、复读等推理精度问题 | `我遇到了一个推理精度问题` |
 | `msprobe-dump-enable` | 在 PyTorch 动态图训练/推理代码中使能 msProbe PrecisionDebugger 精度数据采集（环境检查、配置逐项确认、打点与验证、开关说明） | `帮我给训练代码使能 dump` |
 | `rl-prefill-consistency-dump` | 训推一致性(prefill)采集侧：单独使用采集训推两侧可比的 prefill dump（输入/参数对齐后接入 msprobe）；配合 `rl-consistency-dump-analysis` 使用时，按其打桩指令做 msprobe `load` 覆盖边界再采，隔离差异 | `根据（训练脚本）拉起训练，然后帮我采集训练和推理两侧可比的 prefill dump` |
-| `rl-consistency-dump-analysis` | 训推一致性(prefill)分析侧：单独使用分析已采集的训推两侧 dump，语义边界映射、定位首差异、产出分析报告；配合 `rl-prefill-consistency-dump` 使用时，输出打桩指令驱动再采集数据，迭代枚举所有独立差异点 | `帮我分析这份训推 prefill dump数据，定位训推不一致的根因` | 
+| `rl-consistency-dump-analysis` | 训推一致性(prefill)分析侧：单独使用分析已采集的训推两侧 dump，语义边界映射、定位首差异、产出分析报告；配合 `rl-prefill-consistency-dump` 使用时，输出打桩指令驱动再采集数据，迭代枚举所有独立差异点 | `帮我分析这份训推 prefill dump数据，定位训推不一致的根因` |
 
 > **`rl-prefill-consistency-dump`与 `rl-consistency-dump-analysis`配合使用，可通过打桩寻找全部的差异点**
 >
@@ -110,7 +110,7 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 | Skill | 作用 | 示例 prompt |
 | --- | --- | --- |
 | `msot-msopprof-operator-profiler` | 做 msprof op 算子分析 | `输出这个算子的瓶颈和优化建议` |
-| `msprof-op-simulator-pipeline-analysis` | 分析 SIMD/SIMT 仿真流水并生成 Markdown 报告和优化建议，经用户确认后修改代码、复测并生成优化对比报告；[案例工程由 msopprof 维护](https://gitcode.com/Ascend/msopprof/tree/master/example/sample_simd_vf_double_buffer) | `分析这个 SIMD/SIMT 算子的流水空泡，生成 Markdown 报告和优化建议，并询问是否实施代码优化` |
+| `msprof-op-simulator-pipeline-analysis` | 分析 SIMD/SIMT 仿真流水并生成 Markdown 报告和优化建议，经用户确认后修改代码、复测并生成优化对比报告；[案例工程由 msopprof 维护](https://gitcode.com/Ascend/msopprof/tree/26.3.0/example/sample_simd_vf_double_buffer) | `分析这个 SIMD/SIMT 算子的流水空泡，生成 Markdown 报告和优化建议，并询问是否实施代码优化` |
 | `ops-performance-tuning` | 对 AscendC/CATLASS/Triton/TileLang/PyPTO/SHMEM 算子做编译、profiling 与性能调优 | `对这个算子做性能分析并给出前后对比报告` |
 | `mssanitizer-basic-usage` | Ascend 算子内存、竞争、初始化、同步异常检测、分析和修复，支持各种昇腾官方算子库和自定义算子 | `检测这个算子是否存在异常` |
 | `msdebug-basic-usage` | Ascend 算子调试和 coredump 解析 | `调试这个算子，分析 coredump` |
@@ -179,7 +179,7 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 适用于已集成 `npx skills` 工作流的 Agent。若目标 Agent 不支持该工具，请使用下方“手动拷贝”方式。
 
 ```bash
-git clone https://gitcode.com/Ascend/msagent.git
+git clone https://gitcode.com/Ascend/msagent.git -b 26.3.0
 cd msagent/skills
 
 # 查看当前仓库包含哪些 skill
@@ -203,7 +203,7 @@ npx skills add . --skill '*' -a trae -a opencode
 适用于支持扫描本地 skills 目录的 Agent。安装前请先确认目标 Agent 的 skills 目录约定。
 
 ```bash
-git clone https://gitcode.com/Ascend/msagent.git
+git clone https://gitcode.com/Ascend/msagent.git -b 26.3.0
 cd msagent/
 
 # opencode

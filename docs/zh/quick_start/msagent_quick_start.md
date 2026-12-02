@@ -8,10 +8,10 @@
 
 ```shell
 # 适用操作系统：Linux、macOS、WSL
-curl -LsSf https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.sh | bash
+curl -LsSf https://raw.gitcode.com/Ascend/msagent/raw/26.3.0/scripts/install.sh | bash
 
 # 适用操作系统：Windows（PowerShell 5.1+）
-irm https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.ps1 | iex
+irm https://raw.gitcode.com/Ascend/msagent/raw/26.3.0/scripts/install.ps1 | iex
 ```
 
 更多安装方式，具体请参见《[msAgent安装指南](../install_guide/msagent_install_guide.md)》。
