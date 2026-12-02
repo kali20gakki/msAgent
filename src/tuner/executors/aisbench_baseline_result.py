@@ -155,8 +155,11 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
 def _case_result(operation, completed, delivery, runtime, mode, task_id, service, params):
     validity = "performance_validity" if mode == "perf" else "accuracy_validity"
     info = operation["summary"]
+    # Delivery summaries written by the executor may omit service_id (task-summary
+    # projects only top-level fields); the native receipt and the journal event below
+    # pin the identity, so a missing summary field is tolerated but a wrong one is not.
     if (operation["status"] != "succeeded" or info.get("evidence_status") != "COMPLETE"
-            or info.get(validity) != "VERIFIED" or info.get("service_id") != service["service_id"]
+            or info.get(validity) != "VERIFIED" or info.get("service_id") not in (None, service["service_id"])
             or info.get("evaluation_type") != mode):
         raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
     receipt_path = _path(delivery, operation["evidence_ref"])
@@ -172,8 +175,14 @@ def _case_result(operation, completed, delivery, runtime, mode, task_id, service
     checksum = sha256(native_path.read_bytes()).hexdigest()
     if (checksum != receipt.get("sha256") or digest(native) != boundary["result_sha256"]
             or native.get("task_id") != task_id or native.get("operation_id") != operation["operation_id"]
-            or any(native.get(k) != info[k] for k in ("service_id", "case_id", "evaluation_type", validity))):
+            or native.get("service_id") != service["service_id"]
+            or any(info.get(k, native.get(k)) != native.get(k)
+                   for k in ("service_id", "case_id", "evaluation_type", validity))):
         raise ValueError("AISBench evaluation evidence does not match its native receipt")
+    native_status = receipt.get("native_status")
+    recorded = native_status.get("service_id") if isinstance(native_status, dict) else None
+    if recorded not in (None, native.get("service_id")):
+        raise ValueError("AISBench delivery summary contradicts its native evidence")
     load = native["actual_load"]
     if mode == "perf":
         load = load["planned"]

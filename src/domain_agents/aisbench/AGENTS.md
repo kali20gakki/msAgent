@@ -71,7 +71,7 @@ control.json  top_input.json  runtime.zip  frozen/  review-draft/
 evidence/  results/  FINAL-REPORT.md  contracts/  requests/  agent-output/
 ```
 
-节点运行根（每节点一份，`<allowed_root>/<task.id>/`）放 runtime、状态、日志与原始结果；`existing` 另有容器运行根 `<container_work_root>/<task.id>/`。`task_root/results` 只放摘要与引用，原始日志通过 `read-result` 读取；每个操作结束后由执行方在 `task_root/results/<operation_id>/stage-result.json` 写摘要副本（节点、`node_root`、`artifact_ref`；`sha256` 取 `node_root` 原始产物的校验值），`task-summary` 的 `operations` 由此派生，缺失即为空。
+节点运行根（每节点一份，`<allowed_root>/<task.id>/`）放 runtime、状态、日志与原始结果；`existing` 另有容器运行根 `<container_work_root>/<task.id>/`。`task_root/results` 只放摘要与引用，原始日志通过 `read-result` 读取；每个操作结束后由执行方在 `task_root/results/<operation_id>/stage-result.json` 写摘要副本（节点、`node_root`、`artifact_ref`；`sha256` 取 `node_root` 原始产物的校验值），`task-summary` 的 `operations` 由此派生，缺失即为空。摘要副本是原生文件的**字段投影**：原生顶层身份与状态字段（至少 `service_id`、`case_id`、`evaluation_type`、`execution_status`、`evidence_status`、`*_validity`、`cleanup_status`）必须原样留在**顶层**，不要只嵌进子对象；`task-summary` 只读取顶层字段，嵌套字段不会进入 `operations[].summary`。
 
 统一全景命令（只读派生，不改状态）：
 

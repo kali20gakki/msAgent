@@ -15,7 +15,8 @@ from tuner.tasks.model import RunnerContext, Task
 
 @pytest.mark.parametrize(('mode', 'problem'), [
     ('perf', None), ('perf', 'wrong_window'), ('perf', 'wrong_service'), ('perf', 'offline'),
-    ('perf', 'different_workload'), ('perf', 'tampered'),
+    ('perf', 'different_workload'), ('perf', 'tampered'), ('perf', 'summary_without_service_id'),
+    ('perf', 'nested_native_status_service_id'), ('perf', 'contradicting_native_status_service_id'),
     ('acc', None), ('acc', 'subset'), ('acc', 'cleanup'), ('acc', 'unverified'),
 ])
 def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, mode, problem):
@@ -67,8 +68,14 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
     atomic_json(native_path, result)
     artifact_ref = native_path.relative_to(runtime).as_posix()
     checksum = sha256(native_path.read_bytes()).hexdigest()
-    atomic_json(delivery / artifact_ref, {**result, 'artifact_ref': artifact_ref, 'node_root': str(runtime),
-                                         'sha256': checksum})
+    receipt = {**result, 'artifact_ref': artifact_ref, 'node_root': str(runtime), 'sha256': checksum}
+    if problem in ('summary_without_service_id', 'nested_native_status_service_id', 'contradicting_native_status_service_id'):
+        receipt.pop('service_id')
+    if problem == 'nested_native_status_service_id':
+        receipt['native_status'] = {'service_id': identity['service_id']}
+    elif problem == 'contradicting_native_status_service_id':
+        receipt['native_status'] = {'service_id': 'unrelated'}
+    atomic_json(delivery / artifact_ref, receipt)
     journal = Journal(runtime, task)
     journal.append('evaluation.completed', 'eval', 1, 'EVALUATED', dict(
         service_id=identity['service_id'], case_id=mode, result_ref=artifact_ref, result_sha256=checksum,
@@ -89,7 +96,7 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
 
     monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
     args = (config, time.monotonic() + 10, delivery, runtime, node, mode, task, original, params)
-    if problem:
+    if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id'):
         with pytest.raises(ValueError):
             aisbench_baseline_result.collect(*args, retain=owned)
     else:
