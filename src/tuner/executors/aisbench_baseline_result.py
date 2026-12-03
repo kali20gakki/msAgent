@@ -181,7 +181,9 @@ def _case_result(boundary, native_path, runtime, mode, task_id, service, params)
 
     boundary 的 data 块由 runtime 在 ``evaluation.completed`` 落笔——它就是
     「这次评测以什么身份跑成」的权威记录；原生 stage-result 必须逐项对上它，
-    再对上派单身份（service）。
+    再对上派单身份（service）。boundary 缺席的字段（runtime 版本间落笔面
+    漂移，真机三形态实证：evaluation_type 时有时无）不参与比对——原生件的
+    同名字段与派单 mode/service 才是判定面，「缺席≠漂移」与验账纪律同源。
     """
     validity = "performance_validity" if mode == "perf" else "accuracy_validity"
     data = boundary["data"]
@@ -194,10 +196,12 @@ def _case_result(boundary, native_path, runtime, mode, task_id, service, params)
         raise ValueError("AISBench evaluation summary does not match the native operation")
     # Accept both publishers of the same native JSON (owned and external).
     checksum = sha256(native_path.read_bytes()).hexdigest()
-    if (checksum != data.get("result_sha256")
-            or any(native.get(k) != data.get(k) for k in ("service_id", "case_id", "evaluation_type"))
+    mismatches = [k for k in ("service_id", "case_id", "evaluation_type")
+                  if data.get(k) is not None and native.get(k) != data.get(k)]
+    if (checksum != data.get("result_sha256") or mismatches
             or native.get(validity) != data.get(validity)):
-        raise ValueError("AISBench evaluation evidence does not match its native receipt")
+        raise ValueError(f"AISBench evaluation evidence does not match its native receipt"
+                         f"（漂移字段：{mismatches or 'checksum/validity'}）")
     load = native["actual_load"]
     if mode == "perf":
         load = load["planned"]
