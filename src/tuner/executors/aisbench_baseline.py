@@ -34,6 +34,10 @@ DEPLOY_TASK_ID = AISBENCH_DEPLOY_TASK
 # deploy_and_eval 派单比 eval_only 多一条准备链 + 模型冷加载（27B 级实测 931s），
 # agent 会话超时在评测超时之上另加这段。
 STARTUP_ALLOWANCE_SEC = 1800.0
+# 收账窗独立余量：评测本体完成后的 cancel/stop-runtime/task-summary 链不在
+# agent 会话窗内连坐（真机 verify run 5：编排 85 分钟吃满 90 分钟窗，收账
+# _cli 越线报 "release timed out"，评测 VERIFIED 的证据被丢弃）。
+COLLECT_ALLOWANCE_SEC = 900.0
 
 
 def read(path):
@@ -663,15 +667,23 @@ def execute(context, deps, mode):
         if registered_control is None:
             atomic_write_json(control_path, {"tasks": {task_id: control}})
         params = request["evaluation"]["params"]
+        # 真机实锤（1.95 verify run 5）：acc 任务窗=timeout_seconds+STARTUP_ALLOWANCE，
+        # 但 agent 会话编排（router 冻结/发布/派单/收尾，240 次工具调用）远比
+        # 评测本体费时——198 题评测 3.5 分钟跑完，编排却吃掉 85 分钟，收账
+        # _cli 越过 deadline 报 "release timed out"。修法＝两窗分离：
+        # agent 会话窗照旧（预算内跑完编排），收账窗另起一段独立余量——
+        # 评测本体已完成时，收账不该被编排窗的消耗连坐。
         deadline = time.monotonic() + float(params.get("timeout_seconds", 3600)) + STARTUP_ALLOWANCE_SEC
+        collect_deadline = deadline + COLLECT_ALLOWANCE_SEC
         if context.extra.get("run_deadline") is not None:
             deadline = min(deadline, context.extra["run_deadline"])
+            collect_deadline = min(collect_deadline, context.extra["run_deadline"])
 
         def collect():
             expected = (_deployed_identity(root, task_id) if deploy_site is not None
                         else request["evaluation"]["service"])
             summary, measures, evidence = aisbench_baseline_result.collect(
-                control_path, deadline, delivery, runtime, control,
+                control_path, collect_deadline, delivery, runtime, control,
                 mode, task_id, expected, params, retain=deploy_site is not None,
             )
             return expected, summary, measures, evidence
