@@ -45,7 +45,6 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
     # task-summary 的 operation_id 是目录名（eval-eval），journal 事件是裸值（eval）——
     # 比对真源是摘要内嵌字段，外壳前缀不参与判定。
     native_path = runtime / 'results/eval/stage-result.json'
-    delivery_ref = 'results/eval-eval/stage-result.json'
     benchmark = native_path.parent / 'benchmark'
     if owned:
         params = dict(steady_state=False, concurrency=4, formal_requests=40)
