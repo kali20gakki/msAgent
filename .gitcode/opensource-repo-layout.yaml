@@ -1,0 +1,103 @@
+project: Ascend/msagent
+version: "1.0"
+
+directories:
+  # 业务源码
+  - path: "./src/"
+    type: source
+  - path: "./skills/"
+    type: source
+
+  # 测试、文档、辅助脚本、打包与构建配置
+  - path: "./tests/"
+    type: test
+  - path: "./docs/"
+    type: docs
+  - path: "./scripts/"
+    type: scripts
+  - path: "./pre-commit/"
+    type: scripts
+  - path: "./resources/"
+    type: packaging
+  - path: "./.devcontainer/"
+    type: build
+  - path: "./.gitcode/"
+    type: build
+  - path: "./.github/"
+    type: build
+  - path: "./.vscode/"
+    type: build
+
+  # 技能内的示例、模板与资产目录
+  - path: "./skills/benchmark/aisbench-dataset-compression-herding/example/"
+    type: examples
+  - path: "./skills/host-cpu/msagent-perf-cpu-bind-tune/resources/"
+    type: examples
+  - path: "./skills/host-cpu/msagent-perf-cpu-config-audit/resources/"
+    type: examples
+  - path: "./skills/host-cpu/msagent-perf-cpu-perf-triage/resources/"
+    type: examples
+  - path: "./skills/profiler/ascend-cluster-compare/templates/"
+    type: examples
+  - path: "./skills/profiler/ascend-fusion-op-replace/assets/"
+    type: examples
+  - path: "./skills/profiler/mindstudio-cpu-binding/assets/"
+    type: examples
+  - path: "./skills/profiler/mindstudio-cpu-binding/templates/"
+    type: examples
+  - path: "./skills/profiler/memory-analysis/assets/"
+    type: examples
+  - path: "./skills/quantizer/gen-evaluation-cfg/assets/"
+    type: examples
+  - path: "./skills/quantizer/msmodelslim-model-adapt/assets/"
+    type: examples
+  - path: "./skills/quantizer/quant-tuning-infer-dit/assets/"
+    type: examples
+  - path: "./skills/quantizer/quant-tuning-quantize-dit/assets/"
+    type: examples
+
+  # 拷贝自 CANN 样例仓的上游代码目录
+  - path: "./skills/operator/msdebug-basic-usage/references/sample_coredump/"
+    type: upstream
+  - path: "./skills/operator/msdebug-basic-usage/references/sample_debug/"
+    type: upstream
+  - path: "./skills/operator/mssanitizer-basic-usage/references/sample_initcheck/"
+    type: upstream
+  - path: "./skills/operator/mssanitizer-basic-usage/references/sample_memcheck/"
+    type: upstream
+  - path: "./skills/operator/mssanitizer-basic-usage/references/sample_racecheck/"
+    type: upstream
+  - path: "./skills/operator/mssanitizer-basic-usage/references/sample_synccheck/"
+    type: upstream
+
+files:
+  - path: "./LICENSE"
+    type: license
+  - path: "./.gitcode/opensource-repo-layout.yaml"
+    type: compliance-config
+
+  # 上游/第三方源码（不参与版权头检查）
+  - path: "./src/msagent/cli/bootstrap/timer.py"
+    type: upstream
+  - path: "./src/msagent/cli/completers/router.py"
+    type: upstream
+  - path: "./src/msagent/cli/completers/slash.py"
+    type: upstream
+  - path: "./src/msagent/cli/core/session.py"
+    type: upstream
+  - path: "./src/msagent/cli/handlers/bash.py"
+    type: upstream
+  - path: "./src/msagent/cli/resolvers/base.py"
+    type: upstream
+  - path: "./src/msagent/cli/theme/__init__.py"
+    type: upstream
+  - path: "./src/msagent/cli/theme/base.py"
+    type: upstream
+  - path: "./src/msagent/cli/theme/registry.py"
+    type: upstream
+  - path: "./src/msagent/cli/theme/tokyo_day.py"
+    type: upstream
+  - path: "./src/msagent/cli/theme/tokyo_night.py"
+    type: upstream
+  - path: "./skills/profiler/ascend-npu-snapshot-analyzer/scripts/echarts.min.js"
+    type: upstream
