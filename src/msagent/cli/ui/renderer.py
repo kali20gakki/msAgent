@@ -713,6 +713,16 @@ class Renderer:
     ) -> None:
         """Render an assistant message with optional tool calls."""
         if not message.content and not message.tool_calls:
+            response_metadata = getattr(message, "response_metadata", {}) or {}
+            finish_reason = response_metadata.get("finish_reason")
+            if finish_reason == "length":
+                console.print_error(
+                    "Model output reached the max_tokens limit without producing "
+                    "text or a tool call. Check the max_tokens setting and the model's "
+                    "output limit, then retry."
+                )
+            else:
+                console.print_error("The model returned an empty response without text or a tool call.")
             return
 
         content: str | list[str | dict] = message.content
