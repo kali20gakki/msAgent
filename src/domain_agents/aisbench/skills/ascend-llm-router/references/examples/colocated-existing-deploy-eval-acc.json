@@ -1,5 +1,5 @@
 {
-  "schema_version": "top-input/2",
+  "schema_version": "top-input/3",
   "task": {
     "id": "case-acc-existing-01",
     "action": "deploy_and_eval",
@@ -7,11 +7,18 @@
     "on_idle": "release_owned",
     "control_node": "n1"
   },
+  "envs": {
+    "cli_runtime": {
+      "python": "/srv/venvs/deploy-eval/bin/python"
+    },
+    "aisbench_env": {
+      "python": "/usr/local/bin/python3"
+    }
+  },
   "nodes": {
     "n1": {
       "host": "node-01.example",
       "allowed_root": "/srv/work",
-      "python": "/srv/venvs/deploy-eval/bin/python",
       "guard_root": "/srv/guard",
       "model_paths": {
         "qwen3-8b": "/models/Qwen3-8B"
@@ -43,7 +50,10 @@
         "id": "srv",
         "role": "mixed",
         "node": "n1",
-        "devices": [6, 7],
+        "devices": [
+          6,
+          7
+        ],
         "ports": {
           "http": 8021
         }
@@ -58,8 +68,6 @@
     "tester": {
       "host": "node-01.example",
       "work_root": "/srv/work",
-      "python": "/workspace/venvs/aisbench/bin/python",
-      "aisbench": "/workspace/venvs/aisbench/bin/ais_bench",
       "model_path": "/models/Qwen3-8B",
       "machine_id": "0123456789abcdef0123456789abcdef",
       "container": {

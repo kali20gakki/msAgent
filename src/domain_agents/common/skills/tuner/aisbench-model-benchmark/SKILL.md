@@ -10,7 +10,7 @@ description: 使用 AISBench 执行模型 golden 精度、稳态性能测量和�
 ## 预检与命令
 
 ```bash
-python <skill_dir>/scripts/check_aisbench_env.py --env-cmd '<已配置环境激活命令>'
+python <skill_dir>/scripts/check_aisbench_env.py --python '<envs.aisbench_env.python>' --ais-bench '<aisbench_env>/bin/ais_bench'
 ```
 
 需检查运行时依赖，不以 `ais_bench -h` 成功代替。仅用已授权环境；故障修复见 [aisbench-env-setup.md](references/aisbench-env-setup.md)。不要为修 AISBench 改坏 NPU 栈，不自行换基准工具。

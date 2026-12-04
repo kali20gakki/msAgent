@@ -12,11 +12,13 @@ skills/benchmark/run-aisbench-evaluation/SKILL.md 保持一致：
   # 检查当前环境
   python3 scripts/check_aisbench_env.py
 
-  # 检查独立环境（激活命令来自 e2e_config.yaml 的 aisbench.env_cmd）
-  python3 scripts/check_aisbench_env.py --env-cmd "conda activate ais_bench"
+  # 指定 tester 解释器与 ais_bench 绝对路径（推荐；不依赖 PATH/env_cmd）
+  python3 scripts/check_aisbench_env.py \
+      --python /opt/conda/envs/ais_bench/bin/python \
+      --ais-bench /opt/conda/envs/ais_bench/bin/ais_bench
 
-  # 指定解释器
-  python3 scripts/check_aisbench_env.py --python /opt/conda/envs/ais_bench/bin/python
+  # 旧方式：给激活命令（aisbench.tester.aisbench 未配置时仍可用）
+  python3 scripts/check_aisbench_env.py --env-cmd "conda activate ais_bench"
 
 输出: stdout 一份 JSON（ok / 各检查项 / problems / install_hint）。
 全部通过退出码 0，否则 1。agent 按退出码与 problems 决定：向用户索要
@@ -97,16 +99,44 @@ def run(cmd: list[str], env_cmd: str | None = None) -> tuple[int, str]:
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
-def under_prefix(path: str, prefix: str) -> bool:
-    """判断 path 是否位于 prefix 目录之下（commonpath 语义）。
-
-    不用 startswith：'/usr' 会误匹配 '/usr/local/bin'，'/opt/conda' 会误匹配
-    '/opt/conda2'。跨根路径等 commonpath 失效场景一律视为不在同一环境。"""
-    try:
-        abs_prefix = os.path.abspath(prefix)
-        return os.path.commonpath([abs_prefix, os.path.abspath(path)]) == abs_prefix
-    except ValueError:
+def same_environment(ais_bench: str, prefix: str) -> bool:
+    """出：ais_bench 是否位于该 python 的 scripts 目录（同一 venv/conda 环境）。"""
+    if not prefix:
         return False
+    scripts = os.path.join(prefix, "Scripts" if os.name == "nt" else "bin")
+    return (os.path.normcase(os.path.abspath(os.path.dirname(ais_bench)))
+            == os.path.normcase(os.path.abspath(scripts)))
+
+
+def resolve_ais_bench(explicit: str | None, python: str, prefix: str,
+                      env_cmd: str | None) -> tuple[str | None, str | None, list[str]]:
+    """定位 ais_bench：显式绝对路径 > python 同目录 > PATH > prefix/bin。
+
+    出：``(路径, 来源, 问题)``。给出 ``explicit`` 时它是唯一权威，不存在就报错，
+    不再回退 PATH——避免“配错了却悄悄换了另一个环境”的假通过。
+    """
+    problems: list[str] = []
+    if explicit:
+        if not os.path.isabs(explicit):
+            problems.append(f"--ais-bench 必须是绝对路径: {explicit}")
+            return None, "explicit", problems
+        if not os.path.isfile(explicit):
+            problems.append(f"--ais-bench 指向的文件不存在: {explicit}")
+            return None, "explicit", problems
+        return explicit, "explicit", problems
+
+    sibling = None
+    if os.path.isabs(python):
+        sibling = os.path.join(os.path.dirname(python),
+                               "ais_bench.exe" if os.name == "nt" else "ais_bench")
+    code, out = run(["bash", "-c", "command -v ais_bench"], env_cmd)
+    on_path = out.strip().splitlines()[-1] if code == 0 and out.strip() else None
+    scripts = os.path.join(prefix, "Scripts" if os.name == "nt" else "bin")
+    under_scripts = os.path.join(scripts, "ais_bench.exe" if os.name == "nt" else "ais_bench")
+    for source, candidate in (("sibling", sibling), ("path", on_path), ("prefix", under_scripts)):
+        if candidate and os.path.isfile(candidate):
+            return candidate, source, problems
+    return None, None, problems
 
 
 def parse_runtime_versions(out: str) -> dict[str, str]:
@@ -136,6 +166,8 @@ def detect_version_conflicts(versions: dict[str, str]) -> list[str]:
     numpy<2 通常是被 triton-ascend 3.2.x 硬钉（NPU 推理栈依赖），**不要升级
     numpy**，降 pyarrow 即可：pip install 'pyarrow<21'（实测 pyarrow 20.0.0
     与 pandas 3.0.6 + numpy 1.26.4 共存，AISBench 3.1 全功能可用）。
+    pyarrow 25 起不再声明 numpy 依赖：2026-12 双机 e2e 镜像实测 25.0.1 与
+    numpy 1.26.4 的 numpy→pyarrow→pandas 转换链正常，故 25+ 不判。
 
     规则 2（真机实锤，2026-11 profile-agent 首验）：numpy>=2 且 pyarrow<16
     → pyarrow 15 及更早按 numpy 1.x ABI 编译，import pyarrow 运行时崩溃
@@ -148,7 +180,7 @@ def detect_version_conflicts(versions: dict[str, str]) -> list[str]:
     numpy_major = _major(versions.get("numpy", ""))
     pyarrow_major = _major(versions.get("pyarrow", ""))
     if numpy_major is not None and pyarrow_major is not None:
-        if numpy_major < 2 and pyarrow_major >= 21:
+        if numpy_major < 2 and 21 <= pyarrow_major < 25:
             problems.append(
                 f"依赖冲突：pyarrow {versions['pyarrow']} 要求 numpy>=2，但当前 numpy "
                 f"{versions['numpy']}（通常被 triton-ascend 硬钉，禁止升级 numpy）。"
@@ -207,6 +239,8 @@ def main() -> int:
     parser.add_argument("--python", default=None,
                         help="用于检查的 python 解释器；缺省时自动探测（优先 ais_bench 同目录的解释器，"
                              "再退回 PATH 里的 python3/python）。不要依赖 PATH 顺序")
+    parser.add_argument("--ais-bench", default=None,
+                        help="ais_bench 可执行文件绝对路径；给出时优先使用，不再依赖 PATH/env_cmd")
     args = parser.parse_args()
 
     probed: list[str] = []
@@ -228,6 +262,7 @@ def main() -> int:
         "versions": {},
         "ais_bench_path": None,
         "ais_bench_path_fallback": None,
+        "ais_bench_source": None,
         "same_env": False,
         "cli_ok": False,
         "problems": [],
@@ -280,30 +315,24 @@ def main() -> int:
                 f"运行时依赖导入失败（顶层 import / -h 探活测不到该层）：{out[:300]}；"
                 f"常见根因与修复见 {ENV_SETUP_REF}")
 
-    # 5) ais_bench 命令存在，且与被检查 python 同环境
-    code, out = run(["bash", "-c", "command -v ais_bench"], args.env_cmd)
-    ais_bench_path = out.strip().splitlines()[-1] if code == 0 and out.strip() else None
+    # 5) 定位 ais_bench：显式 --ais-bench > python 同目录 > PATH > prefix/bin
+    ais_bench_path, source, resolve_problems = resolve_ais_bench(
+        args.ais_bench, args.python, prefix, args.env_cmd)
+    problems.extend(resolve_problems)
     result["ais_bench_path"] = ais_bench_path
-    if not ais_bench_path:
-        # PATH 回退探测：CLI 装在解释器 prefix/bin 但未激活环境（PATH 缺失）
-        if prefix:
-            fallback = os.path.join(prefix, "bin", "ais_bench")
-            if os.path.exists(fallback):
-                result["ais_bench_path_fallback"] = fallback
-                problems.append(
-                    f"ais_bench 安装于 {fallback} 但不在 PATH——先激活环境"
-                    f"（source {prefix}/bin/activate）或用 --env-cmd 提供激活命令后复检")
-            else:
-                problems.append("找不到 ais_bench 可执行命令（PATH 与解释器 bin 目录均不存在）")
-        else:
-            problems.append("找不到 ais_bench 可执行命令（PATH 中不存在，且无法探测解释器 prefix）")
-    else:
-        if prefix and under_prefix(ais_bench_path, prefix):
+    result["ais_bench_source"] = source
+    if ais_bench_path:
+        if source in ("sibling", "prefix"):
+            result["ais_bench_path_fallback"] = ais_bench_path
+        if same_environment(ais_bench_path, prefix):
             result["same_env"] = True
         else:
             problems.append(
                 f"ais_bench ({ais_bench_path}) 与 python ({prefix or '未知'}) 不在同一环境；"
-                "请提供该 AISBench 安装环境的激活命令（--env-cmd）")
+                "请把 aisbench.tester.aisbench 指向该 tester venv 的 bin/ais_bench")
+    elif not resolve_problems:
+        problems.append(
+            "找不到 ais_bench 可执行命令（--ais-bench、python 同目录、PATH 与解释器 bin 均不存在）")
 
     # 6) CLI 探活：ais_bench -h 能正常加载（用已定位的绝对路径，避免 PATH 再漂移）
     if ais_bench_path and result["same_env"]:

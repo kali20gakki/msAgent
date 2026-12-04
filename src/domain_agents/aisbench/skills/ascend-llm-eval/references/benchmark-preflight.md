@@ -1,7 +1,7 @@
 # Bound benchmark preflight
 
 The evaluator writes preflight-request.json and runs benchmark_preflight under the
-tester.python path from frozen bindings. Its stdout/stderr go directly to
+`envs.aisbench_env.python` interpreter (the derived tester python) from frozen bindings. Its stdout/stderr go directly to
 preflight.log through the owned process supervisor; the entire preflight shares
 the case deadline and cancellation flag with formal execution. It does not install
 packages, generate a replacement dataset, or contact the model endpoint.
@@ -25,7 +25,7 @@ last event at that concurrency — so an older build keeps `total` intact but
 fails steady verification with `SUMMARY_TIMING_MISMATCH`. The gitee `master`
 snapshot is 3.0.0 and additionally lacks `PrefixLen` in `SyntheticDataset.load`.
 
-Check the capability, not just the version, in `tester.python` before freezing:
+Check the capability, not just the version, in `envs.aisbench_env.python` (the derived tester python) before freezing:
 
 ```
 python -c "import importlib.metadata as m; print(m.version('ais_bench_benchmark'))"
@@ -35,6 +35,18 @@ python -c "import inspect; from ais_bench.benchmark.calculators.stable_perf_metr
 The version must be >= 3.1.0, the second command must print `OK`, and the
 `ais_bench` executable next to that interpreter must come from the same
 distribution, as preflight already enforces.
+
+tester 的解释器统一取 `envs.aisbench_env.python`（部署与评测共用的镜像 venv），
+除 AISBench 外还必须能 `import jsonschema`、`mmengine`、`transformers`
+（配置生成与后处理使用），且 `ais_bench` 控制台与它同一 venv；它同时承担
+serving 与 preflight，但不得装 `deploy-eval-v2`。`envs.cli_runtime.python`
+只承担 `jsonschema` + `deploy-eval-v2`，不得要求它具备上述依赖，也不得用它顶替。
+两者缺失时按缺口回报，不用其他 venv 顶替。
+
+预检定位 `ais_bench` 的顺序固定为：**`tester.aisbench`（= `dirname(envs.aisbench_env.python)/ais_bench`）绝对路径 >
+`envs.aisbench_env.python` 同目录 > PATH > 该 python 的 `prefix/bin`**。显式路径存在时它
+是唯一权威，不存在直接报缺口，不回退 PATH；`env_cmd` 只保留为旧配置兼容，不再
+是定位 `ais_bench` 的必需项。
 
 For `mode=acc`, the data check binds the supported native task catalog
 (`gpqa_gen_0_shot_str`, `gsm8k_gen_0_shot_cot_str`), imports the task's native

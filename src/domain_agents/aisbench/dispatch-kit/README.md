@@ -35,7 +35,10 @@
 | `container_work_root` | 现场 / 派生 | 容器内 `allowed_root` 的可写投影；唯一候选才采用，否则停止；目录允许不存在 |
 | `network` | 现场发现（existing）/ 派单方（owned） | existing 为空时 `ip -o addr`，对端经 `docker exec`；多网卡按对端可达性选择并留证，无法确定则停；owned 无容器可探测，必须在 plan 前给出 |
 | `machine_id` | 现场发现 | 在目标节点/容器内执行 `deploy-eval-v2 identity` 取得（优先 `/etc/machine-id`，为空时按 installation.md 第 5 节用 hostname 派生；禁止复制宿主值） |
-| `host`、`python` | 现场发现 | 对端经 SSH 验证可达 |
+| `host` | 现场发现 | 对端经 SSH 验证可达 |
+| `envs.cli_runtime.python` | 现场发现（派单方可显式覆盖） | CLI 控制面 + 控制节点 worker，复用 msagent；Python>=3.11 + `jsonschema` + `deploy-eval-v2` |
+| `envs.aisbench_env.python` | 现场发现（业务镜像固定路径） | 部署与评测共用：必须能 import `vllm`、`torch_npu`、`ais_bench`、`mmengine`、`transformers`、`jsonschema`；对端 worker、serving、tester 都用它；不得装 `deploy-eval-v2` |
+| `envs.aisbench_env.environment` | 派单方，可省 | 只作用于 preflight/eval/postflight 子进程的字符串映射 |
 | `allowed_root` | 派单方 | 授权边界，执行方不得自行设定、扩大或缩小 |
 | `guard_root` | 派单方，可省 | 派单方未给时取 CLI 默认 `/var/lib/deploy-eval-v2/guard` 写回；宿主机全局，不得落在交付根、节点运行根或 `allowed_root` 内 |
 | `action`、`topology`、`eval_mode` | 派单方 | 决定命令链 |
@@ -47,7 +50,7 @@
 | `ports`（http / kv）、`endpoint` | 派生 | 从空闲端口段分配后写入 top_input |
 | `kv_transfer.connector` | 派单方 | PD 必填；必须与镜像 tag 一起给出（镜像内 connector 名以运行时为准）。执行方在两侧容器按派生/取证文档只读确认存在与参数键，确认不了记 `UNVERIFIED`，不得自行选值或改写参数 |
 | `paths.proxy_program` | 现场 | proxy 节点上确认存在且可执行 |
-| `tester` 归属及其 host、路径、`machine_id` | 派单方（双机）/ 派生（单机或明确同机） | 双机 PD 必须明确测试端，避免与被测服务同机；同机时派生，其余现场取证 |
+| `tester` 归属及其 host、`python`、`aisbench`、路径、`machine_id` | 派单方（双机）/ 派生（单机或明确同机） | 双机 PD 必须明确测试端，避免与被测服务同机；同机时派生，其余现场取证。tester 是独立 venv：`python` 需 `jsonschema`/`mmengine`/`transformers`，`aisbench` 必须与其同 venv；不得复用 runtime 或 serving |
 | `evaluation.dataset` | 派单方 id；`split/scope` 派生 | acc 必填 |
 | `control_node` | 派单方（owned）/ 派生（existing 即 `self` 节点） | 必须是 `nodes` 的键；existing 时等于唯一的 `self` 节点 |
 | `deliverables.local_dir` | 派单方优先，可省 | 派单方未给时缺省 `<控制机当前目录>/deploy-runs` 并写回；必须可写，否则停止，不另选目录 |

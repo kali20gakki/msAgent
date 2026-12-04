@@ -5,6 +5,8 @@
 - 单机混部模板：[`e2e_config.example.yaml`](../../src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.example.yaml)
 - PD 分离 / 多机模板：[`e2e_config.multi-node.example.yaml`](../../src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.multi-node.example.yaml)
 
+> 环境入口只有 `envs.cli_runtime` 与 `envs.aisbench_env` 两个。旧 `runtime` / `serving` / `aisbench.tester` 槽位、`aisbench.python`、`aisbench.env_cmd`、`nodes[].python` 均不再支持；出现即报错。
+
 ---
 
 ## 1. 顶层基础字段
@@ -20,10 +22,24 @@
 | `soc` | `str` | `""` | 芯片代际（`a2` / `a3` / `a5`），算子性能记账用 |
 | `vllm_ascend_root` | `str \| null` | `null` | `vllm-ascend` 源码根目录（Kernel 域改码与回灌用） |
 | `vllm_root` | `str \| null` | `null` | 上游 `vllm` 源码根目录（可选，修改上游算子时用于路径核对） |
-| `torch_npu_python` | `str` | `""` | 带 `torch_npu` 的 Python 解释器路径；留空由预检自动探测，供版本快照使用 |
+| `torch_npu_python` | `str` | `""` | 内部 profiling 解释器覆盖（**不是环境入口**）；留空优先用 `envs.aisbench_env.python`，供版本快照使用 |
 | `with_profiler_config` | `bool` | `false` | 是否在 `serve_command` 中附带 `--profiler-config` |
 | `profiler_output_dir` | `str` | `"./model_profiler/e2e_pf"` | `--profiler-config` 的输出目录（仅 `with_profiler_config: true` 时生效） |
 | `extra_serve_args` | `list[str] \| null` | `null` | 原样追加到 `vllm serve` 命令尾部的额外参数列表 |
+
+### 1.1 `envs`（两个环境入口，AISBench 相关流程必填）
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `envs.cli_runtime.python` | `str` | 当前控制进程 | 控制面 + 控制节点 worker；需 Python≥3.11、`jsonschema`、`deploy-eval-v2`；显式给出时必须与当前控制进程一致 |
+| `envs.aisbench_env.python` | `str` | 无（**AISBench 流程必填**） | 部署与评测共用；需能 import `vllm`/`torch_npu`/`ais_bench`/`mmengine`/`transformers`/`jsonschema`；必须是容器内绝对路径 |
+| `envs.aisbench_env.environment` | `dict` | `{}` | 可选；作用于 preflight / eval / postflight |
+
+派生规则：
+
+- 控制节点 worker = `cli_runtime`；对端 worker、serving、proxy、tester、preflight = `aisbench_env`；
+- `ais_bench` = `dirname(envs.aisbench_env.python)/ais_bench`；
+- 节点与 tester 内不再声明解释器；bindings 中派生出的 `python` / `serving_python` 不是用户入口。
 
 ---
 
@@ -42,11 +58,11 @@
 
 ## 3. `aisbench`（基线与复测工具配置）
 
+> 解释器与环境统一取 `envs.aisbench_env`；`aisbench` 段不再支持 `python` / `env_cmd`。
+
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `aisbench.gpqa_dataset_dir` | `str` | 无（**正式 run 必填**） | 包含 `gpqa_diamond.csv` 的目录，预检 `PF-8` 强制校验 |
-| `aisbench.python` | `str` | `""` | AISBench 所在 Python 解释器绝对路径；留空则自动探测 |
-| `aisbench.env_cmd` | `str` | `""` | AISBench 环境激活命令（如 `"conda activate ais_bench"`） |
 | `aisbench.work_dir` | `str` | `"./aisbench_out"` | AISBench 结果输出根目录 |
 | `aisbench.model_path` | `str` | 继承顶层 `model_path` | 控制端压测使用的模型/Tokenizer 路径 |
 | `aisbench.accuracy_max_out_len` | `int` | `512` | GPQA 精度评测最大输出长度 |
@@ -81,10 +97,11 @@
 | `nodes[].transport` | `"local"`（当前容器内）或 `"ssh"`（跨机 Docker） |
 | `nodes[].ssh` | `transport: ssh` 时必填 `{destination, port}` |
 | `nodes[].container` | `transport: ssh` 时写 `{name: ...}` 或 `{id: <64位hex>}`；**单机 `transport: local` 请勿填写此字段** |
-| `nodes[].python` | 该节点 Python 解释器路径 |
 | `nodes[].workspace` | 该节点专用工作目录（须为绝对路径且至少 4 段） |
 | `nodes[].cards` / `runtime_device_ids` | 物理卡号与容器内逻辑卡号 |
 | `nodes[].ports` | 该节点允许使用的全部端口列表（`PF-5` 校验可用性） |
+
+> 节点内不再声明 `python` / `serving_python`：解析时按 `envs` 派生并写回 bindings，用户配置里出现即报错。
 
 ### 4.2 `services[]` 与 `endpoint`（PD 校验硬约束）
 
@@ -150,7 +167,7 @@
 | `PF-3` | `vllm`、`npu-smi`（多机含 `torch_npu`） | 基础命令行工具与环境就绪 |
 | `PF-4` | `npu_devices` | 卡号配置非空 |
 | `PF-5` | `port` / `deployment.nodes[].ports` | 所需端口未被占用 |
-| `PF-7` | `aisbench.python` / `aisbench.env_cmd` | AISBench 运行时与 `ais_bench` CLI 可用 |
+| `PF-7` | `envs.aisbench_env` / `ais_bench` CLI | AISBench 运行时与 `ais_bench` CLI 可用 |
 | `PF-8` | `aisbench.gpqa_dataset_dir` | 目录内存在 `gpqa_diamond.csv` |
 | `PF-10` | `env.versions` | 版本快照 `baseline/env_versions.json` 生成完成 |
 | `PF-11` | `msprof-mcp`、`msprof-analyze` | 控制面画像分析工具可用 |

@@ -2,6 +2,7 @@
 from pathlib import Path,PurePath,PurePosixPath
 import re
 import tempfile
+from . import environments
 from .compiler import verify_frozen
 from .input_publication import build_input_archive
 from .protocol import ProtocolError,envelope
@@ -145,7 +146,7 @@ def publish(request,config,*,publisher=publish_task,prober=probe_guard_root,veri
             guard=guards.get((target['host'],target['root']))
             if guard is not None:
                 try:
-                    prober(target['host'],target.get('python','/usr/bin/python3'),guard,task,
+                    prober(target['host'],environments.binding_python(target,'publication target'),guard,task,
                            link=link,container=container)
                 except (ProtocolError,OSError) as error:
                     response=envelope(task,0,'ERROR')
@@ -155,7 +156,7 @@ def publish(request,config,*,publisher=publish_task,prober=probe_guard_root,veri
                     response['error']=dict(code='GUARD_ROOT_UNAVAILABLE',message=str(error)[:512],retryable=True)
                     return response
             try:
-                publisher(target['host'],target.get('python','/usr/bin/python3'),target['root'],
+                publisher(target['host'],environments.binding_python(target,'publication target'),target['root'],
                           request['runtime_archive'],inputs,task,request['runtime_sha256'],request['bundle_sha256'],
                           link=link,container=container)
                 completed+=1
@@ -179,7 +180,7 @@ def start_task(request,config,*,transport=exchange):
             raise ProtocolError('INVALID_INPUT: startup digest')
     binding=task_binding(config,request['task_ref'],delivery=True)
     root=binding['root']
-    python=binding.get('python','/usr/bin/python3')
+    python=environments.binding_python(binding,'control')
     if not isinstance(python,str) or not python.startswith('/'):
         raise ProtocolError('INVALID_INPUT: absolute startup Python required')
     bootstrap='import sys; sys.path.insert(0, '+repr(root+'/runtime')+'); from deploy_eval_v2.startup import main; raise SystemExit(main())'

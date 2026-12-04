@@ -77,10 +77,13 @@ def prepare(root, workspace, book, item, resolved, state, deadline):
         case["mode"] = "acc"  # Omit num_prompts: preserve full GPQA.
     else:
         case["reset_cache"] = False
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments
+
     prepared = folder / "prepare-inputs.json"
     _freeze(prepared, {"stage": "eval", "destination": str(config.parent / "prepared"),
                        "task_id": request["task"]["id"], "service": evaluation["service"],
-                       "cases": [case], "tester": evaluation["tester"]})
+                       "cases": [case],
+                       "tester": environments.tester_binding(request.get("envs"), evaluation["tester"])})
     return request, top, config, prepared
 
 
@@ -99,8 +102,13 @@ def _control(root, request, *, create=False):
     config = delivery / "control.json"
     if config.resolve() != config or not delivery.is_relative_to(root) or delivery.is_relative_to(runtime.parent):
         raise ValueError("Verification AISBench delivery escaped its task directory")
-    node = request["nodes"]["control"]
-    expected = {"tasks": {task_id: {"host": node["host"], "python": node["python"], "self": True,
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments
+
+    control = request["task"].get("control_node", "control")
+    node = request["nodes"][control]
+    expected = {"tasks": {task_id: {"host": node["host"],
+                                    "python": environments.node_python(request.get("envs"), control, control),
+                                    "self": True,
                                     "root": str(runtime), "allowed_root": node["allowed_root"],
                                     "task_root": str(delivery)}}}
     if create:
@@ -186,9 +194,14 @@ def collect(root, request, config):
     if config != _control(root, request):
         raise ValueError("Verification AISBench control path differs from the frozen task")
     runtime = runtime_path(root, request)
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments
+
+    control_id = request["task"].get("control_node", "control")
+    control = dict(request["nodes"][control_id])
+    control["python"] = environments.node_python(request.get("envs"), control_id, control_id)
     doc, (metrics,), refs = aisbench_baseline_result.collect_cases(
         config, time.monotonic() + REPORT_ALLOWANCE, config.parent, runtime,
-        request["nodes"]["control"], mode, task_id, evaluation["service"], evaluation["params"],
+        control, mode, task_id, evaluation["service"], evaluation["params"],
         retain=False, case_ids=["gpqa" if mode == "acc" else "perf"], pending_cleanup=True,
     )
     (submitted,) = [e for e in _events(runtime, task_id)

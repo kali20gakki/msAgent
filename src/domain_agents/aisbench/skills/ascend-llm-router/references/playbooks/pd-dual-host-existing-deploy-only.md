@@ -18,7 +18,8 @@
 | 位置 | 值 |
 | --- | --- |
 | `task.action` / `task.on_idle` | `deploy_only` / `keep_service` |
-| `nodes.<id>.*`（每个节点） | `host`、`allowed_root`、`python`、`guard_root`、`model_paths`、`network`、`container`、`container_work_root`、`authorization`；上述路径与解释器**均为容器内值** |
+| `nodes.<id>.*`（每个节点） | `host`、`allowed_root`、`guard_root`、`model_paths`、`network`、`container`、`container_work_root`、`authorization`；上述路径**均为容器内值** |
+| `envs` | `cli_runtime.python`（控制节点 worker）与 `aisbench_env.python`（对端节点 worker、serving、proxy 共用；双机对端没有 msagent）；均为容器内解释器，节点内不再写解释器字段 |
 | `nodes.<control-node>.container.self` | `true`；当前节点本地执行，另一节点经 SSH + `docker exec` 进入容器 |
 | `nodes.<other-node>.container` | 必须给出 `id`；`image` 缺失时由控制端经宿主 `docker inspect` 取证并写回；该节点控制面在容器内 |
 | `nodes.<proxy-node>.paths.proxy_program` | proxy 所在节点必须有 |
@@ -50,7 +51,7 @@
 ## 常见错误
 
 - `endpoint` 指向 `prefill`/`decode` 而不是 proxy。
-- 把远端节点的 `allowed_root`、`guard_root`、`python` 写成宿主路径或宿主解释器；existing 全容器内闭环。
+- 把远端节点的 `allowed_root`、`guard_root` 或 `envs` 解释器写成宿主路径或宿主解释器；existing 全容器内闭环。
 - 两侧设备数不同，KV 并行签名不一致被 CLI 拒绝。
 - `kv` 端口缺失或与 `http` 重叠。
 - proxy 节点漏写 `paths.proxy_program`。

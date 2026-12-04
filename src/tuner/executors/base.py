@@ -11,10 +11,11 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from tuner.executors.script import ScriptRunner
@@ -152,6 +153,11 @@ def torch_npu_candidates(
     candidates: list[str] = []
     if explicit:
         candidates.append(str(explicit))
+    # 两入口模型：aisbench_env 继承镜像推理栈，是 torch_npu 的首选来源。
+    profiles = (resolved.get("environment") or {}).get("profiles") or {}
+    aisbench_python = (profiles.get("aisbench_env") or {}).get("python")
+    if aisbench_python:
+        candidates.append(str(aisbench_python))
     configured = resolved.get("torch_npu_python")
     if configured:
         candidates.append(str(configured))
@@ -199,10 +205,18 @@ def aisbench_env(
     """
     args = resolved.get("aisbench_args")
     config = args if isinstance(args, dict) else {}
+    environment = resolved.get("environment") if isinstance(resolved.get("environment"), dict) else {}
+    aisbench_env = (environment.get("profiles") or {}).get("aisbench_env") or {}
     env_cmd = params.get("env_cmd") or config.get("env_cmd")
     python = (
-        params.get("python") or params.get("aisbench_python") or config.get("python")
+        params.get("python") or params.get("aisbench_python")
+        or aisbench_env.get("python") or config.get("python")
     )
+    if not env_cmd and aisbench_env.get("aisbench"):
+        # 从显式 tester.aisbench 派生 PATH 激活，供 check_aisbench_env / gen_aisbench_cmd
+        # 使用；不新增配置键，也不依赖调用方的 PATH 顺序。
+        bin_dir = str(PurePosixPath(str(aisbench_env["aisbench"])).parent)
+        env_cmd = "export PATH=" + shlex.quote(bin_dir) + ":$PATH"
     return (str(env_cmd) if env_cmd else None, str(python) if python else None)
 
 

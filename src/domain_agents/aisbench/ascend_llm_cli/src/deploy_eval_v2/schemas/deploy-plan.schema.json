@@ -251,6 +251,19 @@
                     "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
                     "default": "proxy_program",
                     "description": "Proxy only: select the physical program path from bindings.nodes[node].paths."
+                  },
+                  "python": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Proxy only: interpreter used to launch the proxy program; defaults to the node binding's serving_python."
+                  },
+                  "imports": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_.]*$"
+                    },
+                    "description": "Proxy only: modules the dependency probe must import with serving_python."
                   }
                 },
                 "required": []

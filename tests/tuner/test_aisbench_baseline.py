@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -119,8 +120,19 @@ def dispatch_inputs(tmp_path, monkeypatch):
     session = {"id": "original"}
     atomic_write_json(root / baseline.PERF_PATH, {"service_session": session, "throughput_median": 20})
     settings = {"host": "127.0.0.1", "port": 8000, "model_name": "model", "model_path": str(tmp_path),
-                "python": str(python), "gpqa_dataset_dir": str(tmp_path)}
-    resolved = {"aisbench_args": settings, "serve_args": {"max_model_len": 4096}}
+                "gpqa_dataset_dir": str(tmp_path)}
+    executable = python.with_name("ais_bench.exe" if os.name == "nt" else "ais_bench")
+    resolved = {
+        "aisbench_args": settings,
+        "serve_args": {"max_model_len": 4096},
+        "environment": {
+            "schema_version": "environment/2",
+            "source": "test",
+            "profiles": {"cli_runtime": {"python": baseline.sys.executable},
+                         "aisbench_env": {"python": str(python), "aisbench": str(executable)}},
+            "unverified": [],
+        },
+    }
     return root, resolved, session
 
 
@@ -145,19 +157,47 @@ def test_generated_eval_orders_pass_native_contract(dispatch_inputs, mode, confi
     # The native contract checks POSIX paths; translate only filesystem paths on the test host.
     tester = request["evaluation"]["tester"]
     control = request["nodes"]["control"]
+    envs = request["envs"]
     assert tester["host"] == control["host"] == baseline.socket.gethostname()
-    assert control["python"] == baseline.sys.executable
-    assert tester["python"] == resolved["aisbench_args"]["python"]
+    assert envs["cli_runtime"]["python"] == baseline.sys.executable
+    assert envs["aisbench_env"]["python"] == resolved["environment"]["profiles"]["aisbench_env"]["python"]
+    assert not {"python", "aisbench", "environment"} & tester.keys()
     assert not {"container", "container_work_root"} & tester.keys()
     assert request["evaluation"]["service"]["endpoint"] == SERVICE["endpoint"]
-    for document, keys in ((control, ("allowed_root", "python")),
-                           (tester, ("work_root", "python", "model_path")),
+    for document, keys in ((control, ("allowed_root",)),
+                           (tester, ("work_root", "model_path")),
                            (request["deliverables"], ("local_dir",))):
         for key in keys:
             if key in document:
                 document[key] = os.path.splitdrive(Path(document[key]).resolve().as_posix())[1]
+    for entry in envs.values():
+        entry["python"] = os.path.splitdrive(Path(entry["python"]).resolve().as_posix())[1]
     checked = validate(request)
     assert checked["valid"], checked["issues"]
+
+
+def test_aisbench_env_drives_the_tester(dispatch_inputs, tmp_path):
+    """tester 环境只取 environment/2 的 aisbench_env。"""
+    root, resolved, session = dispatch_inputs
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    python = bench / "python"
+    python.touch()
+    executable = bench / ("ais_bench.exe" if os.name == "nt" else "ais_bench")
+    executable.touch()
+    resolved["environment"] = {
+        "schema_version": "environment/2",
+        "source": "test",
+        "profiles": {"cli_runtime": {"python": baseline.sys.executable},
+                     "aisbench_env": {"python": str(python), "aisbench": str(executable),
+                                       "environment": {"PATH": "/bench/bin"}}},
+        "unverified": [],
+    }
+    request = baseline._request(root, "perf", resolved, session, spec={})
+    env = request["envs"]["aisbench_env"]
+    assert env["python"] == str(python.absolute())
+    assert env["environment"] == {"PATH": "/bench/bin"}
+    assert "python" not in request["evaluation"]["tester"]
 
 
 def test_eval_order_requires_docker(dispatch_inputs, monkeypatch):
@@ -278,11 +318,13 @@ def test_post_run_eval_uses_native_inputs_and_registered_candidate(dispatch_inpu
         from copy import deepcopy
 
         doc = deepcopy(document)
-        for obj, keys in ((doc["nodes"]["control"], ("allowed_root", "python")),
+        for obj, keys in ((doc["nodes"]["control"], ("allowed_root",)),
                           (doc["deliverables"], ("local_dir",)),
-                          (doc["evaluation"]["tester"], ("work_root", "python", "aisbench", "model_path"))):
+                          (doc["evaluation"]["tester"], ("work_root", "model_path"))):
             for key in keys:
                 obj[key] = posix(obj[key])
+        for entry in doc["envs"].values():
+            entry["python"] = posix(entry["python"])
         if mode == "acc":
             dataset = doc["evaluation"]["tester"]["datasets"]["gpqa"]
             dataset["path"] = posix(dataset["path"])
@@ -296,9 +338,18 @@ def test_post_run_eval_uses_native_inputs_and_registered_candidate(dispatch_inpu
     assert request["evaluation"]["service"] == {k: v for k, v in service.items() if k != "ownership"}
     task_id = request["task"]["id"]
     assert control == workspace / task_id / "control.json"
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments
+
     native_input = baseline.read(prepared)
     assert Path(native_input["destination"]).parent == control.parent
-    native_input["tester"] = for_linux(request)["evaluation"]["tester"]
+    native_input["tester"] = environments.tester_binding(request["envs"], request["evaluation"]["tester"])
+    native_input["tester"].update(work_root=posix(native_input["tester"]["work_root"]),
+                                  model_path=posix(native_input["tester"]["model_path"]),
+                                  python=posix(native_input["tester"]["python"]),
+                                  aisbench=posix(native_input["tester"]["aisbench"]))
+    if mode == "acc":
+        dataset = native_input["tester"]["datasets"]["gpqa"]
+        dataset["path"] = posix(dataset["path"])
     native = stage_inputs.prepare(native_input)
     plan = baseline.read(Path(native["plan"]))
     assert plan["service"]["service_id"] == "owned"
@@ -324,3 +375,26 @@ def test_pd_deployment_capacity_ignores_unused_serve_args_default(dispatch_input
     monkeypatch.setattr(ms_inputs, "benchmark_inputs", lambda *_: {})
     order = baseline._request(root, "acc", resolved, session, spec={"concurrency": 16})
     assert order["evaluation"]["params"]["max_out_len"] == 6000
+
+
+def test_python_prefix_reads_the_target_interpreter_environment():
+    """_python_prefix 返回目标解释器自己的 venv 根，而不是基础解释器路径。"""
+    assert Path(baseline._python_prefix(sys.executable)) == Path(sys.prefix)
+
+
+def test_cli_runtime_accepts_another_entry_of_the_same_venv(monkeypatch):
+    """同一 venv 的不同入口（python / python3）属于同一环境。"""
+    monkeypatch.setattr(baseline, "_python_prefix", lambda _python: sys.prefix)
+    baseline._require_control_runtime("/opt/msagent/.venv/bin/python3")
+
+
+def test_cli_runtime_rejects_a_different_venv_even_with_the_same_base_python(monkeypatch):
+    """不同 venv 即使解析到同一个基础解释器，也必须拒绝。"""
+    monkeypatch.setattr(baseline, "_python_prefix", lambda _python: sys.prefix + "-other")
+    with pytest.raises(ValueError, match="同一 venv"):
+        baseline._require_control_runtime("/tmp/other-venv/bin/python")
+
+
+def test_python_prefix_rejects_an_unrunnable_interpreter(tmp_path):
+    with pytest.raises(ValueError, match="无法执行"):
+        baseline._python_prefix(str(tmp_path / "missing-python"))

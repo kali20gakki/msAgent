@@ -14,6 +14,13 @@ port: 18000
 npu_devices: "4,5,6,7"
 soc: a2
 
+# 两个执行环境入口（容器内绝对路径），只允许这两个。
+envs:
+  cli_runtime:
+    python: /workspace/envs/msagent/bin/python
+  aisbench_env:
+    python: /opt/aisbench-env/bin/python
+
 aisbench:
   model_path: /models/example-model          # 控制端 tokenizer / 模型路径
   gpqa_dataset_dir: /workspace/datasets/gpqa # PF-8 必查：含 gpqa_diamond.csv
@@ -46,7 +53,8 @@ deployment:
         port: 22
       container:
         name: model-runtime
-      python: /usr/local/python3.12.16/bin/python3
+      # model-service 独立使用时的节点事实；经 e2e_config 解析时由 envs.aisbench_env 覆盖。
+      python: /opt/aisbench-env/bin/python
       workspace: /work/tuner/deployment-a
       cards: [0, 1]
       runtime_device_ids: [0, 1]
@@ -60,7 +68,8 @@ deployment:
         port: 22
       container:
         name: model-runtime
-      python: /usr/local/python3.12.16/bin/python3
+      # model-service 独立使用时的节点事实；经 e2e_config 解析时由 envs.aisbench_env 覆盖。
+      python: /opt/aisbench-env/bin/python
       workspace: /work/tuner/deployment-b
       cards: [0, 1]
       runtime_device_ids: [0, 1]

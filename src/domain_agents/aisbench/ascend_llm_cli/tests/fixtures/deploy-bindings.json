@@ -25,6 +25,7 @@
         }
       ],
       "host": "user@benchmark-host.example",
+      "serving_python": "/usr/local/bin/python3",
       "work_dir": "/path/to/task-workspace",
       "benchmark": {
         "datasets": {

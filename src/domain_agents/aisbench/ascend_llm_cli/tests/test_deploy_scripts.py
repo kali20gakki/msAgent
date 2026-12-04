@@ -49,65 +49,35 @@ class DeployScriptTests(unittest.TestCase):
         self.assertIn('import torch_npu', dependency['content'])
         self.assertEqual(dependency['log']['host'], 'user@benchmark-host.example')
 
-    def test_dependency_script_uses_configured_node_python(self):
-        bound = bindings()
-        bound['nodes']['node_a']['python'] = '/usr/local/python3.12.16/bin/python3'
-        compiled = compile_bound_deployment(deploy_plan(), bound)
-        scripts = compile_service_scripts(compiled)['node_a/model']
-        dependency = next(s for s in scripts if s['instance']=='prefill' and s['purpose']=='dependency')
-        self.assertIn('exec /usr/local/python3.12.16/bin/python3 -c', dependency['content'])
-
-    def test_proxy_service_script_uses_configured_node_python(self):
-        compiled = {
-            'groups': {
-                'node_a/model': {
-                    'node': 'node_a',
-                    'host': 'host.example',
-                    'root': '/work/t',
-                    'python': '/usr/local/python3.12.16/bin/python3',
-                    'commands': [
-                        {
-                            'name': 'router',
-                            'role': 'proxy',
-                            'argv': ['python3', '/vllm-workspace/proxy.py', '--host', '0.0.0.0', '--port', '18000'],
-                            'env': {'VLLM_HOST_IP': '127.0.0.1'},
-                            'bootstrap': '',
-                        }
-                    ],
-                }
-            }
-        }
-        scripts = compile_service_scripts(compiled)['node_a/model']
-        service = next(s for s in scripts if s['instance'] == 'router' and s['purpose'] == 'service')
-        dependency = next(s for s in scripts if s['instance'] == 'router' and s['purpose'] == 'dependency')
-        self.assertIn('exec /usr/local/python3.12.16/bin/python3 /vllm-workspace/proxy.py', service['content'])
-        self.assertIn('exec /usr/local/python3.12.16/bin/python3 -c', dependency['content'])
-        self.assertEqual(compiled['groups']['node_a/model']['commands'][0]['argv'][0], 'python3')
-
-    def test_dependency_script_falls_back_to_matching_tester_python(self):
-        bound = bindings()
-        bound['testers'] = {
-            'baseline': {
-                'host': bound['nodes']['node_a']['host'],
-                'work_root': '/tmp/work',
-                'python': '/usr/local/python3.12.16/bin/python3',
-                'aisbench': '/usr/local/python3.12.16/bin/ais_bench',
-                'model_path': '/data1/model',
-                'machine_id': '0' * 32,
-                'datasets': {'synthetic': {'type': 'aisbench_synthetic'}},
-            }
-        }
-        compiled = compile_bound_deployment(deploy_plan(), bound)
-        scripts = compile_service_scripts(compiled)['node_a/model']
-        dependency = next(s for s in scripts if s['instance']=='prefill' and s['purpose']=='dependency')
-        self.assertIn('exec /usr/local/python3.12.16/bin/python3 -c', dependency['content'])
-
     def test_shell_metacharacters_in_bound_arguments_are_preserved(self):
         command = dict(argv=['server', "a'$(touch /tmp/bad)", '中文'],
                        env={'TOKEN': '$HOME; echo bad'}, bootstrap='')
         source = render_service_script(command, '/task/logs/model output.log')
         self.assertEqual(shlex.split(source.splitlines()[-1])[1:], command['argv'])
         self.assertIn("export TOKEN='$HOME; echo bad'", source)
+
+    def test_dependency_probe_and_proxy_use_the_bindings_serving_python(self):
+        """Serving unit is explicit: no PATH `python3` for probes or proxy argv."""
+        plan, bound = deploy_plan(), bindings()
+        bound['nodes']['node_a']['serving_python'] = '/usr/local/bin/python3'
+        compiled = compile_bound_deployment(plan, bound)
+        scripts = compile_service_scripts(compiled)['node_a/model']
+        prefill = next(s for s in scripts if s['instance'] == 'prefill' and s['purpose'] == 'dependency')
+        self.assertIn('/usr/local/bin/python3 -c', prefill['content'])
+        self.assertIn('import torch_npu', prefill['content'])
+        self.assertIn('import vllm', prefill['content'])
+        self.assertIn('vllm executable has no shebang', prefill['content'])
+        self.assertIn('serving python', prefill['content'])
+        self.assertNotIn('exec python3 ', prefill['content'])
+        proxy = compiled['groups']['node_a/model']['commands'][-1]
+        self.assertEqual(proxy['argv'][0], '/usr/local/bin/python3')
+
+    def test_missing_serving_python_is_rejected_at_compile(self):
+        """No PATH fallback: a missing serving interpreter is a hard input gap."""
+        plan, bound = deploy_plan(), bindings()
+        bound['nodes']['node_a'].pop('serving_python')
+        with self.assertRaisesRegex(ProtocolError, 'SERVING_PYTHON_REQUIRED'):
+            compile_bound_deployment(plan, bound)
 
 
 if __name__ == '__main__':

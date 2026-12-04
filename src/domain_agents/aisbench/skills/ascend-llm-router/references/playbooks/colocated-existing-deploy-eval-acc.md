@@ -18,7 +18,7 @@
 | `task.action` / `task.eval_mode` | `deploy_and_eval` / `acc` |
 | `task.on_idle` | `release_owned` 或 `keep_service` |
 | `nodes.<id>.container` / `container_work_root` | 借用容器的 ID、镜像摘要与容器内可写根 |
-| `nodes.<id>.python` | 容器内解释器绝对路径；bindings 与 control.json 同值，node_worker 由它启动 |
+| `envs.cli_runtime.python` / `envs.aisbench_env.python` | 控制节点 worker 用 `cli_runtime`；部署、serving、tester、preflight 用 `aisbench_env`（容器内镜像 venv，能 import vllm/torch_npu/ais_bench）。节点与 tester 内不写解释器字段 |
 | `nodes.<id>.container.self` | `true`（单机唯一节点；表示当前就在该容器内） |
 | `nodes.<id>.network` | `{ip, interface}` |
 | `deployment.instances` | 1 个 `mixed`，`ports` 只写 `http` |

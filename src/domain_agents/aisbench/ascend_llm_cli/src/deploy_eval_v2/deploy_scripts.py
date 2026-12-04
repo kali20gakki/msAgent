@@ -30,16 +30,63 @@ def render_service_script(command, log_path, python='python3'):
     return '\n'.join(lines)+'\n'
 
 
-def render_dependency_script(command, log_path, python='python3'):
+def _model_dependency_check(command):
+    """Return the model dependency probe.
+
+    The service script launches ``vllm`` through PATH.  Checking ``import vllm``
+    with ``serving_python`` alone is not enough: PATH may resolve to a different
+    interpreter whose ``vllm`` shebang points at the system Python.  Resolve the
+    same executable the shell will run and require its shebang to be
+    ``serving_python`` (the process running this probe).
+    """
+    executable = str((command.get('argv') or [''])[0])
+    if executable.rsplit('/', 1)[-1] != 'vllm':
+        return 'import torch_npu; import vllm; print(torch_npu.__file__); print(vllm.__file__)'
+    return (
+        'import os, shutil, sys\n'
+        'from pathlib import Path\n'
+        f'executable = {executable!r}\n'
+        'path = executable if os.path.isabs(executable) else shutil.which(executable)\n'
+        'if not path:\n'
+        '    raise SystemExit("vllm executable not found: " + executable)\n'
+        'with open(path, "rb") as stream:\n'
+        '    first = stream.readline(256).decode("utf-8", "replace").strip()\n'
+        'if not first.startswith("#!"):\n'
+        '    raise SystemExit("vllm executable has no shebang: " + path)\n'
+        'parts = first[2:].split()\n'
+        'interpreter = parts[0] if parts else ""\n'
+        'if interpreter and os.path.basename(interpreter) == "env":\n'
+        '    interpreter = next((item for item in parts[1:] if not item.startswith("-")), "")\n'
+        'resolved = shutil.which(interpreter) if interpreter and not os.path.isabs(interpreter) else interpreter\n'
+        'if not resolved or Path(resolved).resolve() != Path(sys.executable).resolve():\n'
+        '    raise SystemExit("vllm interpreter %r != serving python %r (%s)" % (resolved, sys.executable, path))\n'
+        'import torch_npu\n'
+        'import vllm\n'
+        'print(torch_npu.__file__)\n'
+        'print(vllm.__file__)\n'
+    )
+
+
+def render_dependency_script(command, log_path, python):
+    """Render the import probe with the frozen serving interpreter.
+
+    ``python`` is the node's ``serving_python`` (an absolute container path), so
+    the probe runs inside the same environment that launches vllm / the proxy.
+    A missing value is rejected at compile time; there is no PATH fallback.
+    """
     env = command['env']
     python_exe = python or 'python3'
     if command['role'] == 'proxy':
         argv = command['argv']
-        if len(argv) < 2 or argv[0] != 'python3':
+        if len(argv) < 2:
             raise ProtocolError('INVALID_INPUT: proxy dependency argv')
         check = 'from pathlib import Path; p=Path('+repr(argv[1])+'); assert p.is_file(); p.open("rb").read(1)'
+        imports = command.get('imports') or []
+        if any(not re.fullmatch('[A-Za-z_][A-Za-z0-9_.]*', name) for name in imports):
+            raise ProtocolError('INVALID_INPUT: proxy dependency imports')
+        check += ''.join('; import '+name for name in imports)
     else:
-        check = 'import torch_npu; import vllm; print(torch_npu.__file__); print(vllm.__file__)'
+        check = _model_dependency_check(command)
     return render_service_script(dict(argv=[python_exe, '-c', check], env=env,
                                       bootstrap='', role=command['role']), log_path)
 
@@ -51,15 +98,17 @@ def compile_service_scripts(compiled):
         # Borrowed containers execute from their own root; owned groups are
         # byte-identical to the previous contract (no extra keys).
         container_root = group.get('container_root')
-        node_python = group.get('python') or 'python3'
+        serving_python = group.get('serving_python')
+        if not serving_python:
+            raise ProtocolError('INVALID_INPUT: SERVING_PYTHON_REQUIRED: group '+group_id)
         scripts = []
         for command in group['commands']:
             name = command['name']
             if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', name):
                 raise ProtocolError('INVALID_INPUT: instance script name')
             for purpose, renderer in [
-                ('service', lambda cmd, log: render_service_script(cmd, log, python=node_python)),
-                ('dependency', lambda cmd, log: render_dependency_script(cmd, log, python=node_python)),
+                ('service', lambda cmd, log: render_service_script(cmd, log, python=serving_python)),
+                ('dependency', lambda cmd, log: render_dependency_script(cmd, log, python=serving_python)),
             ]:
                 path = group['root']+'/scripts/'+name+'.'+purpose+'.sh'
                 log = (container_root or group['root'])+'/logs/'+name+'.service.log'

@@ -1,16 +1,23 @@
 {
-  "schema_version": "top-input/2",
+  "schema_version": "top-input/3",
   "task": {
     "id": "case-pd-deploy-only-01",
     "action": "deploy_only",
     "on_idle": "keep_service",
     "control_node": "n1"
   },
+  "envs": {
+    "cli_runtime": {
+      "python": "/srv/venvs/deploy-eval/bin/python"
+    },
+    "aisbench_env": {
+      "python": "/usr/local/bin/python3"
+    }
+  },
   "nodes": {
     "n1": {
       "host": "node-01.example",
       "allowed_root": "/srv/work",
-      "python": "/srv/venvs/deploy-eval/bin/python",
       "guard_root": "/srv/guard",
       "model_paths": {
         "qwen3-8b": "/models/Qwen3-8B"
@@ -35,7 +42,6 @@
     "n2": {
       "host": "example@192.0.2.33",
       "allowed_root": "/srv/work",
-      "python": "/srv/venvs/deploy-eval/bin/python",
       "guard_root": "/srv/guard",
       "model_paths": {
         "qwen3-8b": "/models/Qwen3-8B"
@@ -70,7 +76,10 @@
         "id": "prefill",
         "role": "prefill",
         "node": "n1",
-        "devices": [0, 1],
+        "devices": [
+          0,
+          1
+        ],
         "ports": {
           "http": 8020,
           "kv": 8021
@@ -80,7 +89,10 @@
         "id": "decode",
         "role": "decode",
         "node": "n2",
-        "devices": [0, 1],
+        "devices": [
+          0,
+          1
+        ],
         "ports": {
           "http": 8020,
           "kv": 8021
