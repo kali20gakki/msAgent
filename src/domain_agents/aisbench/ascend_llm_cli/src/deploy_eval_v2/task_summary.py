@@ -162,6 +162,27 @@ def _task_identity(plan, compiled, bindings, top_input, errors):
         nodes=nodes))
 
 
+def _truncation_warning(data):
+    """Return a warning when the only reason for UNVERIFIED is truncation.
+
+    accuracy_evidence already treats truncation as a limitation rather than a
+    hard failure, but older delivery stage-results may still spell
+    ``accuracy_validity: UNVERIFIED``.  Normalize those legacy records while
+    preserving a warning; any other validity reason remains unverified.
+    """
+    if data.get("accuracy_validity") != "UNVERIFIED":
+        return None
+    accuracy = data.get("accuracy") or {}
+    if accuracy.get("status") != "VERIFIED":
+        return None
+    reasons = accuracy.get("validity_reasons") or []
+    if not reasons or set(reasons) != {"ACC_OUTPUT_TRUNCATED"}:
+        return None
+    limitations = accuracy.get("limitations") or []
+    detail = next((str(item) for item in limitations if "truncation" in str(item).lower()), None)
+    return detail or "accuracy output truncated at max_out_len; treat as warning, not a hard failure"
+
+
 def _operation(path, root, data):
     if 'case_id' in data:
         kind = 'eval'
@@ -188,6 +209,10 @@ def _operation(path, root, data):
     for key in keys:
         if data.get(key) is not None:
             summary[key] = data[key]
+    warning = _truncation_warning(data)
+    if warning is not None:
+        summary['accuracy_validity'] = 'VERIFIED'
+        summary['truncation_warning'] = warning
     if isinstance(data.get('containers'), (dict, list)):
         summary['containers'] = len(data['containers'])
     resources = data.get('resources')
