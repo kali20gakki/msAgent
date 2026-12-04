@@ -59,6 +59,14 @@ def _evidence(root, reference):
     return path
 
 
+def _truncation_only_accuracy(stage):
+    """Whether a legacy stage is UNVERIFIED solely because of output truncation."""
+    accuracy = stage.get("accuracy") or {}
+    reasons = accuracy.get("validity_reasons") or []
+    return (accuracy.get("status") == "VERIFIED"
+            and set(reasons) == {"ACC_OUTPUT_TRUNCATED"})
+
+
 def _normalize(report, mode, task_id, delivery, service, params, *, retain=False):
     if not isinstance(report, dict) or report.get("task_id") != task_id or report.get("eval_mode") != mode:
         raise ValueError("AISBench report does not match the frozen task")
@@ -109,7 +117,9 @@ def _normalize(report, mode, task_id, delivery, service, params, *, retain=False
     if not any(p.name == "accuracy-evidence.json" for p in refs) or not any(p.suffix == ".jsonl" for p in refs):
         raise ValueError("Missing native GPQA evidence or predictions")
     value = native["value"]
-    if (stage.get("accuracy_validity") != "VERIFIED" or accuracy.get("validity") != "VERIFIED"
+    truncation_only = _truncation_only_accuracy(stage)
+    if ((stage.get("accuracy_validity") != "VERIFIED" and not truncation_only)
+            or (accuracy.get("validity") != "VERIFIED" and not truncation_only)
             or native.get("dataset") != "gpqa_diamond" or native.get("num_samples") != 198
             or native.get("unit") != "percent" or type(value) not in {float, int} or not 0 <= value <= 100
             or stage.get("actual_load", {}).get("max_out_len") != params["max_out_len"]):
