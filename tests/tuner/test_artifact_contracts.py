@@ -376,7 +376,11 @@ def test_resolved_config_reads_have_producers():
             re.findall(r'_resolved_value\(\s*\w+,\s*"([a-z_]+)"', text)
         )
 
-    orphans = sorted(reads - produced)
+    # ``tuning`` 是旧 frozen resolved.json 的只读回退：解析脚本已把它迁移为
+    # ``kernel``（见 test_legacy_tuning_is_migrated_with_warning），谓词保留回退
+    # 只是为了重放旧 run，不属于“应当产出”的新键。
+    legacy_fallbacks = {"tuning"}
+    orphans = sorted(reads - produced - legacy_fallbacks)
     assert not orphans, (
         f"从 resolved 读取但解析脚本不产出的键：{orphans}。"
         "这类键恒为 None，而读它的那段代码不会报错——只会静默地少做一件事"

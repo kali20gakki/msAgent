@@ -244,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
                           proposal_template=args.proposal_template, result_template=args.result_template)
         elif args.command.startswith("source-"):
             if args.command == "source-init":
+                from .runtime_install import capture_plan
+                capture_plan(context, {"files": args.files})
                 history = SourceGit(context, args.source_dir, args.files)
                 commit = history.init()
             else:

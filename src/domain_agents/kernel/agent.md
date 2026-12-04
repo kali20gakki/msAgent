@@ -94,7 +94,7 @@ flowchart TD
 
 在 evidence/workflow/ 建任务账：输入引用/hash、目标、预算截止、版本、允许路径、源码/载体快照、现役面及缺口。按 vllm-model-service 核对逐目标环境，核对解释器、实际容器 ID、驱动、模型挂载、端口和版本；按 aisbench-model-benchmark 核对控制端量具、tokenizer、依赖与冻结负载。远端模型路径不能由控制端 Path.exists 判断。
 
-有 brief 时从 launch/recipe_ref 取配置组装部署计划，不能重解析 YAML 并用默认值覆盖冻结事实。采集需要的 profiler 启动配置必须在冻结配方内核对；缺少时报告缺料，不能修改冻结的角色 argv。
+有 brief 时从 launch/recipe_ref 取配置组装部署计划，不能重解析 YAML 并用默认值覆盖冻结事实。aisbench-prepare 在冻结本轮工单前补齐模型实例所需的 profiler-config；代理不再自行修改冻结的启动 argv。起服后仍核验 profiling 能力。
 
 ### C 部署模型
 
@@ -198,7 +198,7 @@ Python 核 import；Triton 用独立 cache/新进程证明 JIT；AscendC/C++ 核
 python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-evaluate
 ```
 
-先用 operator-finish 完成本任务，再执行判定。命令固定读取 `evidence/workflow/model-history.json`、`candidates.json`、`operator-attempts.json` 和冻结 Kernel 配置，输出同目录 `decision.json` 与 `decision-receipt.json`；每轮复制判定到轮目录归档。history 可为 []；没有 Q 测量、算子失败后换候选时也执行，不伪造整网测量。候选数由程序统计，预算按 Kernel 实际余量预留 120 秒收尾，不接受手填 `candidates_remaining/budget_exhausted` 或自设 policy。输入、配置、任务账或引用证据有变化必须重跑；程序校验正常交卷时的 stop 及输入 hash，过期、缺失或 continue 均拒收。真实硬超时/SDK turns 截断按异常退出处理。
+先用 operator-finish 完成本任务，再执行判定。命令固定读取 `evidence/workflow/model-history.json`、`candidates.json`、`operator-attempts.json` 和冻结 Kernel 配置，输出同目录 `decision.json` 与 `decision-receipt.json`；每轮复制判定到轮目录归档。history 可为 []；没有 Q 测量、算子失败后换候选时也执行，不伪造整网测量。候选数由程序统计，预算按 Kernel 实际余量预留 120 秒收尾，不接受手填 `candidates_remaining/budget_exhausted` 或自设 policy。输入、配置、任务账或引用证据有变化必须重跑；程序校验搜索完成声明的 stop 及输入 hash。过期、缺失或 continue 不能声明 completed；有独立有效补丁证据时可交 partial，补丁版本/测量损坏不降级。真实硬超时/SDK turns 截断按异常退出处理。
 
 | 脚本返回 | 必须执行的流程 |
 |---|---|
@@ -224,7 +224,7 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
 
 暂留累计试验态用于验证多个微小机制的组合收益，单独记录包含的补丁与最早恢复点；后续画像必须匹配实际暂留实现，不能冒称 model_best 画像。组合仍须 Q 双锚复验，只有超过噪声且精度/约束通过才晋升；失败或预算不足则恢复已验证 model_best。不能交付仅靠多次噪声内正值相加而“达标”的结果。
 
-**脚本 action=continue 必须在当前调用内回 E，重新分析下一热点；不提前写 result，不等框架重新调起。** 算子收敛不等于模型收敛，一轮未达累计目标不等于失败。预算不足开启新实验时先执行检查点判定，再按 stop verdict 恢复最终 best、清场后交卷。用户中断、硬超时或不可恢复故障属于异常退出，尽力恢复/清场并报告真实原因，不伪造正常 stop verdict。
+**正常搜索时 action=continue 回 E 分析下一热点，不等待框架重新调起。确需结束且已有完整、有效验证的补丁时可如实交 partial，列出未完成候选，不声称搜索穷尽。** 算子收敛不等于模型收敛，一轮未达累计目标不等于失败。预算不足开启新实验时先执行检查点判定，再按 stop verdict 恢复最终 best、清场后交卷。用户中断、硬超时或不可恢复故障属于异常退出，尽力恢复/清场并报告真实原因，不伪造正常 stop verdict。
 
 ## 4. 内部产物与恢复
 
@@ -342,7 +342,7 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
   python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" checkpoint --round 1 --decision keep --summary "保留原因、当前 best、下一步" --evidence round-1.json
   ```
 
-- 将示例中的路径、测量摘要和轮号替换为本次真实值。淘汰使用 `--decision rollback`。这里的 checkpoint 保存可恢复文件；R 的候选账由 workflow-evaluate 消费，两处按各自协议写入。支持库的 `test` 在完成决策和回退复验后自动发布，使用该命令的回合无需另调 checkpoint。交付的算子迭代日志只计已发布的算子候选轮。
+- 将示例中的路径、测量摘要和轮号替换为本次真实值。淘汰使用 `--decision rollback`。这里的 checkpoint 保存可恢复文件；R 的候选账由 workflow-evaluate 消费，两处按各自协议写入。支持库的 `test` 在完成决策和回退复验后自动发布，使用该命令的回合无需另调 checkpoint。迭代日志如实记录实测和发布情况；存在未发布记录时披露缺口并交 partial，round_usage 只计正式发布的业务进度。
 
 ### 本地源码 Git
 
@@ -363,14 +363,14 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
 
 使用 tuning-evidence-report 生成 final_report.md，按整网结论、profiling 证据、热点与准入、算子迭代、模型复验五部分交付，注明 stop_reason、based_on_round、最终实现及恢复状态；报告作为证据附件，不增加 result 顶层键。整网精度未测须在报告与 status_detail/claimed_summary 如实披露，不以健康/冒烟或算子精度冒充整网精度证据。
 
-- 完整模型任务的 completed/exhausted，以及预算正常结束的 partial，须有 Kernel workflow-evaluate 的 action=stop 产物、stop_reason 及有效 receipt；模型不得自行判收敛。正常落盘入口与启动器均校验；绕过入口提前交卷将被存档拒绝，启动器在同一 SDK 会话要求继续 E/G，沿用剩余墙钟和 turns，不等编排层重派。completed：完整范围循环正常结束且有提案；partial：预算尽但有 best-so-far 提案；无提案交 exhausted/needs_input/failed，proposals=[]，说明真实原因。SDK 最大轮数/硬超时是异常预算退出，不等于搜索空间穷尽，不补造 stop；记录实际退出原因及已验证 best。
+- completed/exhausted 的完整搜索结束声明须有有效 workflow-evaluate stop 及凭证，模型不得自行判收敛。partial：已有经过正确性、性能和版本对应验证的完整 best-so-far，但搜索或过程记录未完成；列明缺口，不要求伪造 stop、Git 或检查点。正向补丁必须与实际测量相符；缺少有效测量不能以 partial 放行。无提案交 exhausted/needs_input/failed，proposals=[]，说明真实原因。SDK 最大轮数/硬超时是异常预算退出，不等于搜索空间穷尽，不补造 stop；记录实际退出原因及已验证 best。
 - result 仅含 schema_version、brief_id、status、status_detail、identity_echo、proposals、iteration_log、private_state、claimed_summary、provenance。提案路径相对 workspace，附件按协议相对 evidence_dir，hash 对应实际内容。
 - 单算子/模型自测均是 claim，不是框架终审。未测 E2E 时 claimed_e2e_delta_pct/claimed_vs/best_round 为 null。实测延迟写 claimed_summary.claimed_latency 合法键，不自造 single_op_validation 等顶层字段。
 - 实测吞吐的两个绝对读数写 claimed_summary.claimed_throughput（`throughput_qps` 候选侧、`baseline_throughput_qps` 基线侧、`measured_vs` 口径说明），**不要塞进 claimed_vs 的自由文本**——那里的数字机器读不出来，交卷件里就等于没有。百分比仍只写 claimed_e2e_delta_pct 一个位置，该段不要再开 `gain_pct` 之类的键（表外键会被拒收）。
 - iteration_log 按现役路径协议记录保留/淘汰证据，详细 workflow 账作引用。provenance 记真实身份、计时和调用方已知 turns，不能用实验次数/猜测替代 SDK num_turns。
-- SDK 返回 text 与 data_json；后者是已写 result 同一对象的 JSON 字符串，不只返回报告路径或 package_manifest。
+- 正式结果只落盘一次；支持库路径使用现有 deliver CLI，普通工程路径按契约原子写入 process.result_path。模型 StructuredOutput 仅返回 text 收尾说明，不重复生成业务 JSON。SDK 程序从正式 kernel_result.json 自动填充 data_json 和 AgentResult.data，data_json 不设为 null。
 
-launcher 在模型结束后检查清场、brief 不变、文件/SDK.data 一致、契约、轮数和独立审查。你不能自称审查通过/框架采纳。**当前 kernel 外层只做 spawn/collect 与结果路由，尚无独立 E2E 复测链；不能把自测说成框架终审，也不能以“外层会测”为由跳过本次模型循环。**
+launcher 在模型结束后检查清场、brief 不变、交付契约、补丁的测量/正确性和版本对应关系，再执行独立程序评审与安装。搜索未完成、Git 记录缺项或检查点落后可降为 partial，不单独阻塞已验证补丁；源码不匹配、正确性失败或安装基线不明仍阻塞。你不能自称审查通过/框架采纳。**当前 kernel 外层只做 spawn/collect 与结果路由，尚无独立 E2E 复测链；不能把自测说成框架终审，也不能以“外层会测”为由跳过本次模型循环。**
 
 ## 6. 独立支持库
 
@@ -381,3 +381,11 @@ launcher 在模型结束后检查清场、brief 不变、文件/SDK.data 一致�
 多机目标计划和执行约定见仓库 `docs/kernel_agent/multi_node.md`。所有修改以控制端隔离源码为单源，按 target 分发到专属工作区；每个目标独立构建，逐目标证明实际加载的源/载体及无 fallback。一次成功命令或 head 节点的加载证据不能代表全体目标。stage 按目标并发、按阶段设完成门禁；collective harness 自行 rendezvous、同步设备及计时，并报告 rank/world_size/run_id/synchronized。任一目标失败，停止后续测量，恢复全部目标到 op_best 并复验；无法联系或结果未知时标记未恢复并阻止继续候选与交付。支持库回退只覆盖目标工作区内声明的源码/载体，不能在 build 命令里改写全局安装体或启动脱离管理的服务。
 
 模型回灌另按目标清单把选中的累计改动映射至各服务实例的隔离源码、Python overlay、Triton cache 或 custom OPP；使用现有模型部署/释放接口重启所有受影响实例，收集实际 worker/rank 的加载指纹和集成精度证据。多机算子测试通过不等于这些模型进程已采用候选；模型采用/恢复账须单独留证。以上 Kernel 内部工作直接消费现有 handoff 和既有 profiler/AISBench 接口，不要求修改外层资源管理或 profiling 编排。
+
+### 交付源码与原始测量的绑定
+
+沿用 aisbench-prepare/aisbench-collect；程序在实际目标解释器、容器及服务环境中记录整个实际包的 Python 源码指纹，测量后复核，并核对 native frozen plan/bindings。这是部署环境绑定，真实 worker 的加载与无 fallback 证据仍须按 O 段保存。默认安装基线由现有准备入口自动捕获，runtime-capture 保留用于显式操作；不要直接修改默认包。
+
+模型实测历史除原有字段外，填写 measurement_ref（evidence_dir 相对路径，指向本轮 aisbench-collect 的 perf-results.json）、correctness_ref（算子验证结果路径或路径数组）及 source_files（原样取 source_binding.files）。指标取原始测量中位数：throughput_qps 对应 throughput_median，时延轴对应 latency 中的 *_median_ms。正确性证明必须与交付源码一致并覆盖累计修改，不将服务健康冒充精度通过。支持库自动保存 tests/<label>/validation.json 和测量源码快照，缺 Git 时可作为替代证明。未使用可选 kernel_context 时，让现有工程测试脚本在测试时保存 script_accuracy 清单、原始 case 输出、独立参考和源码副本；格式见 references/model_loop_ledger.md，不在交卷时手填通过标志。
+
+partial 的 round_usage 如实保留正式检查点进度，以 partial_delivery 解释未完成搜索；不能补写虚假轮次。已安装并交付的 partial 由编排直接收集，检查点不完整不意味着需要再次从旧版本优化。

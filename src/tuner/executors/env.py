@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import shutil
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -230,7 +231,13 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         # Freeze discovered Docker IDs into the only launch recipe, before baseline.
-        resolved = {**resolved, "deployment": snapshot["deployment"]}
+        # 同时记录每台节点容器探到的 hostname：self 节点允许不带容器 ID，
+        # 多节点 PD 靠它识别“控制进程所在的容器”。
+        probe_hosts = {key: str((value or {}).get("hostname") or "").strip()
+                       for key, value in nodes.items()}
+        probe_hosts = {key: value for key, value in probe_hosts.items() if value}
+        resolved = {**resolved, "deployment": snapshot["deployment"],
+                    "deployment_probe_hosts": probe_hosts}
         (deps.run_dir / RESOLVED_REL_PATH).write_text(json.dumps(resolved, indent=2), encoding="utf-8")
         return succeeded(artifacts=[artifact(PREFLIGHT_REPORT_REL_PATH, "preflight_report"),
                                     artifact(RESOLVED_REL_PATH, "resolved_config")], metrics=report)
@@ -313,6 +320,96 @@ def _port_available(port: int) -> bool:
     return port_bind_available(port)
 
 
+def _shebang_python(path: str) -> str | None:
+    """出：可执行文件 shebang 指向的解释器；非脚本或不可读时为 None。"""
+    try:
+        first = Path(path).read_bytes()[:256].decode("utf-8", "replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+    if not first.startswith("#!"):
+        return None
+    parts = first[2:].strip().split()
+    if not parts:
+        return None
+    interpreter = parts[0]
+    if os.path.basename(interpreter) == "env":
+        interpreter = next((item for item in parts[1:] if not item.startswith("-")), "")
+    return interpreter or None
+
+
+def _same_python(candidate: str, expected: str) -> bool:
+    """出：两个解释器路径是否指向同一个可执行文件。"""
+    resolved = candidate if os.path.isabs(candidate) else shutil.which(candidate)
+    if not resolved:
+        return False
+    try:
+        return Path(resolved).resolve() == Path(expected).resolve()
+    except OSError:
+        return False
+
+
+def _environment_contract(resolved: dict[str, Any]) -> dict[str, Any]:
+    """核对 ``environment/2`` 的两入口契约，返回可落盘的检查事实。
+
+    这里只查事实，不抛错：PF-7 读这些字段决定是否放行。检查覆盖
+    ``unverified``、两入口是否存在且互不相同、``cli_runtime`` 是否就是当前
+    控制进程，以及 PATH 上 ``deploy-eval-v2`` 是否属于 ``cli_runtime``。
+    """
+    environment = resolved.get("environment") if isinstance(resolved.get("environment"), dict) else {}
+    profiles = environment.get("profiles") if isinstance(environment.get("profiles"), dict) else {}
+    if not profiles:
+        return {
+            "environment_contract_ok": False,
+            "environment_contract_issues": ["environment/2 profiles 未声明"],
+            "environment_unverified": [],
+            "cli_runtime_python": None,
+            "aisbench_env_python": None,
+            "cli_runtime_matches_controller": False,
+            "environment_entries_distinct": False,
+            "deploy_eval_v2_path": None,
+            "deploy_eval_v2_matches_cli_runtime": False,
+        }
+    cli = str((profiles.get("cli_runtime") or {}).get("python") or "").strip()
+    aisbench = str((profiles.get("aisbench_env") or {}).get("python") or "").strip()
+    unverified = list(environment.get("unverified") or [])
+    issues: list[str] = []
+    if unverified:
+        issues.append("unverified: " + ",".join(map(str, unverified)))
+    if not cli:
+        issues.append("envs.cli_runtime.python 未声明")
+    if not aisbench:
+        issues.append("envs.aisbench_env.python 未声明")
+    cli_matches = bool(cli) and _same_python(cli, sys.executable)
+    if cli and not cli_matches:
+        issues.append(f"cli_runtime 与控制进程不一致: {cli!r} != {sys.executable!r}")
+    distinct = bool(cli) and bool(aisbench) and not _same_python(cli, aisbench)
+    if cli and aisbench and not distinct:
+        issues.append("cli_runtime 与 aisbench_env 不能是同一环境")
+    deploy_eval = shutil.which("deploy-eval-v2")
+    deploy_eval_matches = False
+    if not deploy_eval:
+        issues.append("deploy-eval-v2 不在 PATH")
+    elif cli:
+        interpreter = _shebang_python(deploy_eval)
+        if not interpreter:
+            issues.append(f"deploy-eval-v2 无可解析 shebang: {deploy_eval}")
+        elif not _same_python(interpreter, cli):
+            issues.append(f"deploy-eval-v2 shebang {interpreter!r} 不属于 cli_runtime")
+        else:
+            deploy_eval_matches = True
+    return {
+        "environment_contract_ok": not issues,
+        "environment_contract_issues": issues,
+        "environment_unverified": unverified,
+        "cli_runtime_python": cli,
+        "aisbench_env_python": aisbench,
+        "cli_runtime_matches_controller": cli_matches,
+        "environment_entries_distinct": distinct,
+        "deploy_eval_v2_path": deploy_eval,
+        "deploy_eval_v2_matches_cli_runtime": deploy_eval_matches,
+    }
+
+
 def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """核对 AISBench 运行环境。
 
@@ -333,6 +430,8 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not isinstance(resolved, dict):
         resolved = {}
     env_cmd, configured = aisbench_env(resolved, params)
+    aisbench_profile = ((resolved.get("environment") or {}).get("profiles") or {}).get("aisbench_env") or {}
+    explicit_ais_bench = aisbench_profile.get("aisbench")
 
     probed: list[str] = []
     interpreter: str | None = None
@@ -345,6 +444,9 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     args: list[str] = []
     if env_cmd:
         args += ["--env-cmd", env_cmd]
+    if explicit_ais_bench:
+        # 显式 tester 可执行文件优先，检查脚本不再依赖 PATH 查找。
+        args += ["--ais-bench", str(explicit_ais_bench)]
     # 探到的优先；一个都没探到时退回配置值（可能需要 env_cmd 激活后才可见），
     # 仍为空则不传，由检查脚本自行处置并在报告里说明
     chosen = interpreter or configured
@@ -366,6 +468,7 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 结果并入预检报告，使 PF-7 门禁可以消费它——只记事实不作判断，与本模块其余
     # 检查一致。解释器与候选一并落盘：PF-7 不通过时，第一个要问的就是"查的是哪个
     # python"，而这个事实事后无法复原。
+    contract = _environment_contract(resolved)
     _merge_preflight_report(
         deps,
         {
@@ -374,6 +477,7 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "aisbench_probed": probed,
             "aisbench_env_cmd": env_cmd,
             "gpqa_dataset_present": gpqa_ready,
+            **contract,
         },
     )
     if not ok:
@@ -385,6 +489,8 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             metrics={
                 "aisbench_env_ok": False,
                 "aisbench_python": chosen,
+                "environment_contract_ok": contract["environment_contract_ok"],
+                "environment_contract_issues": contract["environment_contract_issues"],
                 "detail": result.error_summary(),
             },
         )
@@ -430,6 +536,8 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         metrics={
             "aisbench_env_ok": True,
             "aisbench_python": chosen,
+            "environment_contract_ok": contract["environment_contract_ok"],
+            "environment_contract_issues": contract["environment_contract_issues"],
             "bench_spec_version": tool_version,
             "bench_spec_path": spec_path.name,
         },

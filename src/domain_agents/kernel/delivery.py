@@ -72,6 +72,7 @@ def result_object(context: KernelContext, *, status: str, detail: str,
         decision = read_json(decision_path) if decision_path.exists() else {}
         cap = context.brief["process"]["round_budget"].get("semantics") == "cap"
         reason = ("needs_input" if status == "needs_input" else "execution_failed" if status == "failed"
+                  else "partial_delivery" if status == "partial"
                   else "time_exhausted" if budget_exhausted and not cap
                   else {"budget": "time_exhausted", "candidates_exhausted": "candidates_exhausted",
                         "attempt_limit": "attempt_limit", "max_rounds": "max_rounds", "goal_reached": "goal_reached",
@@ -224,13 +225,13 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
             status: str = "completed", confidence: str = "low") -> dict:
     if status not in {"completed", "partial"}:
         raise ContractError("deliver requires completed/partial; use negative-result for no-proposal statuses")
-    from .model_loop import validate_model_stop, RESERVE_SECONDS
+    from .model_loop import delivery_stop_report, RESERVE_SECONDS
     budget_exhausted = context.remaining(allow_expired=True) <= RESERVE_SECONDS
     if context.brief["process"].get("round_budget"):
-        validate_model_stop(context, result_object(context, status=status, detail=summary, proposals=[],
+        delivery_stop_report(context, result_object(context, status=status, detail=summary, proposals=[],
                             turns_used=turns_used, runtime=runtime, budget_exhausted=budget_exhausted))
     else:
-        validate_model_stop(context, {"status": status})
+        delivery_stop_report(context, {"status": status})
     finite_number(expected_delta_pct, "expected_effect.delta_pct")
     plan = context.plan(plan_ref)
     grant = context.brief["resource_grant"]

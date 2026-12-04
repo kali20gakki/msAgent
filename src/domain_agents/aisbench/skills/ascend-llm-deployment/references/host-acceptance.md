@@ -8,10 +8,13 @@
 
 ## 1. 安装与无模型检查
 
-控制端 Python >=3.11，安装本目录构建出的 wheel（自动安装 jsonschema）。
-所有远端 runtime/node Python 同样需要 jsonschema；代码发布只发布本包，
-不会自动安装第三方依赖。测试端另需计划指定的 AISBench（**tag ≥ `v3.1-20260820-master`**）、数据和 tokenizer。
-不把 Windows 依赖 wheel 上传到 Linux；按目标系统/架构准备依赖。
+按两个入口准备，互不替代，也不互相安装依赖：
+
+- **cli_runtime**（CLI 控制面与控制节点 worker，复用 msagent 环境）：Python >=3.11 + `jsonschema` + `deploy-eval-v2`；不得装 vllm/torch_npu/ais_bench。验收：`<python> -c "import jsonschema, deploy_eval_v2"`。
+- **aisbench_env**（部署与评测共用的镜像 venv）：`--system-site-packages` 继承镜像的 vllm/torch_npu/CANN，再装 `ais_bench`、`mmengine`、`transformers`、`jsonschema`；不得装 `deploy-eval-v2`。服务（vllm/proxy）、tester 与 preflight 都用它；PD proxy 另需 `fastapi`/`uvicorn` 或 `launch.imports`。验收：`/opt/aisbench-env/bin/python -c "import vllm, torch_npu, ais_bench, mmengine, transformers, jsonschema"`。
+- **宿主**：docker / ssh / npu-smi / bash。
+
+代码发布只发布本包，不会自动安装第三方依赖。不把 Windows 依赖 wheel 上传到 Linux；按目标系统/架构准备依赖。
 
 ```powershell
 py -3.11 -m pip wheel --no-deps --wheel-dir dist .
@@ -46,7 +49,7 @@ PD 部署在冻结前还要在两侧节点的镜像内分别只读确认 `deploy
 
 publish.json 的字段：task_ref、runtime_archive、input_directory、
 runtime_sha256、bundle_sha256。control.json 的 tasks[TASK] 包含 host、root、
-allowed_root、绝对 python 路径；附加节点放在 nodes[SLOT]，同样包含上述字段。
+allowed_root、绝对 python 路径（控制节点取 `envs.cli_runtime.python`）；附加节点放在 nodes[SLOT]，同样包含上述字段（`python` 取 `envs.aisbench_env.python`）。
 
 ```sh
 deploy-eval-v2 --config control.json check-ready --request publish.json
@@ -90,6 +93,7 @@ wait-event 的 after-seq 只使用实际交付的 next_cursor。
 | 等待超时 | WAIT_TIMEOUT 不取消执行、不重复历史 |
 | 部分失败/取消 | 客户端停止；逐资源清理证据可核对；不以取消接纳代表清理完成 |
 | 释放 | 仅完整容器 ID 与归属一致时释放；资源占用检查通过后才解锁 |
+| 环境隔离 | `envs.cli_runtime.python` 只需 Python>=3.11 + `jsonschema` + `deploy_eval_v2`，且不能 import `vllm`/`torch_npu`/`ais_bench`；`envs.aisbench_env.python` 必须能 `import vllm, torch_npu, ais_bench, mmengine, transformers, jsonschema`（tester 另核 `ais_bench` 同 venv、proxy 另核 `launch.imports`），且不得装 `deploy-eval-v2`；生成脚本与日志无 `ModuleNotFoundError`，且不夹带 runtime/benchmark 路径 |
 | 崩溃/不明结果 | 进入 RECOVERY_REQUIRED，保留 claims，禁止盲重跑 |
 | 输出 | 普通响应 <=8192 字节；日志按引用读取，原日志保留 |
 

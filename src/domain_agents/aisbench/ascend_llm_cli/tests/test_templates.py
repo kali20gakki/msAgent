@@ -393,9 +393,11 @@ class ContainerModeFixtureTest(unittest.TestCase):
                 continue
             with self.subTest(example=name):
                 tester = data["evaluation"]["tester"]
-                for key in ("host", "work_root", "python", "aisbench",
-                            "model_path", "machine_id", "datasets"):
+                for key in ("host", "work_root", "model_path", "machine_id", "datasets"):
                     self.assertTrue(tester.get(key), key)
+                for moved in ("python", "aisbench", "environment"):
+                    self.assertNotIn(moved, tester)
+                self.assertTrue(data["envs"]["aisbench_env"].get("python"))
                 if "container" in tester:
                     self.assertIn("container_work_root", tester)
 
@@ -577,8 +579,24 @@ class TopInputCompletenessTest(unittest.TestCase):
     def test_missing_guard_root_is_a_gap(self):
         self.assertIn("GUARD_ROOT", self.codes(lambda data: data["nodes"]["n1"].pop("guard_root")))
 
-    def test_missing_node_python_is_a_gap(self):
-        self.assertIn("NODE_PYTHON", self.codes(lambda data: data["nodes"]["n1"].pop("python")))
+    def test_node_python_is_moved_to_envs(self):
+        self.assertIn("NODE_ENV_MOVED", self.codes(
+            lambda data: data["nodes"]["n1"].update(python="/usr/bin/python3")))
+
+    def test_missing_envs_is_a_gap(self):
+        self.assertIn("ENVS", self.codes(lambda data: data.pop("envs")))
+
+    def test_envs_must_have_exactly_two_entries(self):
+        self.assertIn("ENVS", self.codes(lambda data: data["envs"].pop("cli_runtime")))
+
+    def test_envs_python_must_be_absolute(self):
+        self.assertIn("ENVS_PYTHON", self.codes(
+            lambda data: data["envs"]["aisbench_env"].update(python="python3")))
+
+    def test_envs_must_be_distinct(self):
+        self.assertIn("ENVS_DISTINCT", self.codes(
+            lambda data: data["envs"]["aisbench_env"].update(
+                python=data["envs"]["cli_runtime"]["python"])))
 
     def test_missing_node_host_is_a_gap(self):
         self.assertIn("HOST", self.codes(lambda data: data["nodes"]["n1"].pop("host")))
@@ -620,6 +638,38 @@ class TopInputCompletenessTest(unittest.TestCase):
     def test_tester_machine_id_must_be_32_hex(self):
         self.assertIn("TESTER_MACHINE_ID", self.codes(
             lambda data: data["evaluation"]["tester"].update(machine_id="not-a-machine-id")))
+
+    def test_serving_python_is_moved_to_envs(self):
+        self.assertIn("NODE_ENV_MOVED", self.codes(
+            lambda data: data["nodes"]["n1"].update(serving_python="/usr/local/bin/python3")))
+
+    def test_tester_python_is_moved_to_envs(self):
+        self.assertIn("TESTER_ENV_MOVED", self.codes(
+            lambda data: data["evaluation"]["tester"].update(python="/usr/bin/python3")))
+
+    def test_tester_aisbench_is_moved_to_envs(self):
+        self.assertIn("TESTER_ENV_MOVED", self.codes(
+            lambda data: data["evaluation"]["tester"].update(aisbench="/usr/bin/ais_bench")))
+
+    def test_tester_environment_is_moved_to_envs(self):
+        self.assertIn("TESTER_ENV_MOVED", self.codes(
+            lambda data: data["evaluation"]["tester"].update(environment={"PATH": "/bin"})))
+
+    def test_aisbench_env_environment_must_be_a_string_map(self):
+        self.assertIn("ENVS_ENVIRONMENT", self.codes(
+            lambda data: data["envs"]["aisbench_env"].update(environment={"PATH": 1})))
+
+    def test_proxy_paths_must_be_absolute(self):
+        data = json.loads((EXAMPLES / "pd-dual-host-existing-deploy-only.json").read_text(encoding="utf-8"))
+        data["nodes"]["n1"]["paths"]["proxy_program"] = "proxy.py"
+        codes = {issue["code"] for issue in validate_top_input(data)["issues"]}
+        self.assertIn("NODE_PATHS", codes)
+
+    def test_owned_requires_network(self):
+        data = json.loads((EXAMPLES / "colocated-owned-deploy-eval-acc.json").read_text(encoding="utf-8"))
+        data["nodes"]["n1"].pop("network")
+        codes = {issue["code"] for issue in validate_top_input(data)["issues"]}
+        self.assertIn("NETWORK_REQUIRED", codes)
 
 
 if __name__ == "__main__":

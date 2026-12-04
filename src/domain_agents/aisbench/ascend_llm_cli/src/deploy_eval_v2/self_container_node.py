@@ -74,8 +74,9 @@ class SelfContainerNode(ExistingContainerNode):
             atomic_json(self.guard.root/'probes'/(digest([command_id, 'container'])+'.json'),
                         dict(container_id=self.container['id'], image=self.container.get('image'),
                              image_verified=False, dockerenv=DOCKERENV.exists()))
-            outcome = dict(container_id=self.container['id'],
-                           name=self.container['id'], resources=resources)
+            outcome = dict(container_id=self.container['id'], self=True, resources=resources)
+            if self.container['id']:
+                outcome['name'] = self.container['id']
             if self.container.get('image'):
                 outcome['image_id'] = self.container['image']
             return outcome

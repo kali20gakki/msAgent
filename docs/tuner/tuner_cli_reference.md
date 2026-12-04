@@ -96,6 +96,28 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 **目录落位解析序**：`--run-dir` 显式值 ＞ `--runs-root` 下生成 ＞ 当前目录下生成。
 新建要求目录为空（或不存在）；目录已非空＝拒绝创建、退出 1，续跑请用 `resume`。
 
+### 执行环境（existing-container）
+
+当前仓库只承诺 existing-container：两个环境入口都是容器内绝对路径，直接在 `e2e_config.yaml` 声明。
+
+```yaml
+envs:
+  cli_runtime:
+    python: /workspace/envs/msagent/bin/python        # 控制面 + 控制节点 worker（复用 msagent）
+  aisbench_env:
+    python: /opt/aisbench-env/bin/python              # 部署 + 评测共用（镜像 venv）
+    environment: { }                                  # 可选；作用于 preflight/eval/postflight
+```
+
+- `envs` **恰好两个键**：`cli_runtime` 与 `aisbench_env`。
+- `cli_runtime`：Tuner / AISBench agent / CLI / 控制节点 worker（Python ≥3.11 + `jsonschema` + `deploy-eval-v2`）；缺省 `sys.executable`，显式给出时必须与当前控制进程解释器一致。
+- `aisbench_env`：vllm / PD proxy / preflight / AISBench 原生 / postflight 共用；必须能 import `vllm`、`torch_npu`、`ais_bench`、`mmengine`、`transformers`、`jsonschema`，且**不装** `deploy-eval-v2`。
+- 派生规则：控制节点 worker=`cli_runtime`；对端节点 worker、serving、tester 都用 `aisbench_env`；`ais_bench` 由 `aisbench_env.python` 同目录派生。
+- `deployment.nodes[].python` / `serving_python` 仍作为 model-service 配方的现场事实存在，但不再进入 `top_input`；AISBench 派单以 `envs` 为准。若节点 `serving_python` 与 `envs.aisbench_env.python` 冲突，解析时按 envs 覆盖并在 `warnings` 记录。
+- 旧 `runtime` / `serving` / `aisbench.tester` 槽位与 `aisbench.python` / `aisbench.env_cmd` 已删除，出现即报错；缺失 `aisbench_env` 写入 `resolved.environment.unverified`，生产入口拒绝。
+- `torch_npu_python` **不是环境入口**，是可选的 profiling/torch_npu 解释器提示；缺省优先取 `envs.aisbench_env.python`，需要单独解释器时才显式给。
+- 这些字段只做声明与结构校验（绝对路径）；存在性与导入能力由现场 preflight 和依赖探针验证。
+
 **`--skip-domains` 纪律**：逗号分隔，名字必须在代码登记表 `BUILTIN_AGENTS` 内
 （不在＝退出 2，不带着错名单跑）；kernel 可跳过（量化前置后"只跑量化"是常用
 调试跑法，链序入口随首个在场槽位走）。名单随 run 入库，`resume` 自动沿用——

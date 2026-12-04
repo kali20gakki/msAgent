@@ -6,6 +6,8 @@
 import posixpath
 import re
 
+from . import environments
+
 TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 NODE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -16,7 +18,7 @@ ACTIONS = {"deploy_and_eval", "deploy_only", "eval_only", "release_only"}
 DEPLOY_ACTIONS = {"deploy_and_eval", "deploy_only"}
 EVAL_ACTIONS = {"deploy_and_eval", "eval_only"}
 GENERATED_ARGS = {"host", "port", "served-model-name", "kv-transfer-config", "tensor-parallel-size"}
-TOP_KEYS = {"schema_version", "task", "nodes", "deployment", "evaluation",
+TOP_KEYS = {"schema_version", "task", "envs", "nodes", "deployment", "evaluation",
             "deliverables", "constraints"}
 ISSUE_LIMIT = 32
 
@@ -38,6 +40,41 @@ def _within(path, root):
 
 def _container(node):
     return node.get("container") if isinstance(node, dict) else None
+
+
+def _validate_envs(envs, issues):
+    """校验两个环境入口：键集固定、路径绝对、environment 为字符串映射。"""
+    expected = set(environments.PROFILE_NAMES)
+    if not isinstance(envs, dict) or set(envs) != expected:
+        _issue(issues, "ENVS", "envs",
+               "必须且只能有 cli_runtime 与 aisbench_env 两个入口")
+        return
+    for name in environments.PROFILE_NAMES:
+        entry = envs.get(name)
+        base = "envs." + name
+        if not isinstance(entry, dict):
+            _issue(issues, "ENVS", base, "必须是对象")
+            continue
+        allowed = {"python"} if name == environments.CLI_RUNTIME else {"python", "environment"}
+        extra = sorted(set(entry) - allowed)
+        if extra:
+            _issue(issues, "ENVS_FIELD", base,
+                   "未知字段：" + ",".join(extra) + "；只允许 " + "/".join(sorted(allowed)))
+        if not _path(entry.get("python")):
+            _issue(issues, "ENVS_PYTHON", base + ".python", "必须是 POSIX 绝对路径")
+        if name == environments.AISBENCH_ENV and "environment" in entry:
+            value = entry["environment"]
+            if (not isinstance(value, dict)
+                    or any(not isinstance(key, str)
+                           or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+                           or not isinstance(item, str)
+                           for key, item in value.items())):
+                _issue(issues, "ENVS_ENVIRONMENT", base + ".environment",
+                       "必须是 {环境变量名: 字符串}")
+    cli = (envs.get(environments.CLI_RUNTIME) or {}).get("python")
+    aisbench = (envs.get(environments.AISBENCH_ENV) or {}).get("python")
+    if isinstance(cli, str) and isinstance(aisbench, str) and cli == aisbench:
+        _issue(issues, "ENVS_DISTINCT", "envs", "cli_runtime 与 aisbench_env 必须是不同环境")
 
 
 def scenario_id(data):
@@ -69,8 +106,8 @@ def validate(data):
         return {"valid": False, "scenario": None, "issues": [
             {"code": "TOP_INPUT_NOT_OBJECT", "path": "", "message": "top_input 必须是 JSON 对象"}]}
 
-    if data.get("schema_version") != "top-input/2":
-        _issue(issues, "SCHEMA_VERSION", "schema_version", "必须是 top-input/2")
+    if data.get("schema_version") != "top-input/3":
+        _issue(issues, "SCHEMA_VERSION", "schema_version", "必须是 top-input/3")
     for key in sorted(set(data) - TOP_KEYS):
         _issue(issues, "UNKNOWN_FIELD", key, "未知字段")
 
@@ -96,6 +133,11 @@ def validate(data):
     if action not in EVAL_ACTIONS and "eval_mode" in task:
         _issue(issues, "EVAL_MODE", "task.eval_mode", "该 action 不允许 eval_mode")
 
+    # 环境只有两个入口：cli_runtime 复用 msagent，aisbench_env 同时承担部署与评测。
+    # deploy/eval 动作必须声明；release_only 续接原任务，可选但给出即校验。
+    if "envs" in data or action in DEPLOY_ACTIONS or action in EVAL_ACTIONS:
+        _validate_envs(data.get("envs"), issues)
+
     nodes = data.get("nodes")
     if not isinstance(nodes, dict) or not nodes:
         _issue(issues, "NODES_REQUIRED", "nodes", "至少一个节点")
@@ -116,11 +158,18 @@ def validate(data):
             _issue(issues, "HOST", base + ".host", "必填；self 节点填本机 hostname 或 IP")
         if not _path(node.get("allowed_root")):
             _issue(issues, "ALLOWED_ROOT", base + ".allowed_root", "必须是 POSIX 绝对路径")
+        for moved in ("python", "serving_python"):
+            if moved in node:
+                _issue(issues, "NODE_ENV_MOVED", base + "." + moved,
+                       "解释器已收编到顶层 envs.cli_runtime / envs.aisbench_env，节点不再声明")
         if action in DEPLOY_ACTIONS:
             if not _path(node.get("guard_root")):
                 _issue(issues, "GUARD_ROOT", base + ".guard_root", "必须是 POSIX 绝对路径")
-            if not _path(node.get("python")):
-                _issue(issues, "NODE_PYTHON", base + ".python", "必须是 POSIX 绝对路径")
+            paths = node.get("paths")
+            if paths is not None and (not isinstance(paths, dict)
+                                      or any(not _path(value) for value in paths.values())):
+                _issue(issues, "NODE_PATHS", base + ".paths",
+                       "必须是 {名称: POSIX 绝对路径}")
             auth = node.get("authorization")
             if not isinstance(auth, dict) or set(auth) != {"preempt_other_processes", "create_work_root"}:
                 _issue(issues, "AUTHORIZATION", base + ".authorization",
@@ -140,6 +189,9 @@ def validate(data):
             if "container_work_root" in node:
                 _issue(issues, "CONTAINER_MODE", base + ".container_work_root",
                        "owned 模式不允许 container_work_root")
+            if action in DEPLOY_ACTIONS and not node.get("network"):
+                _issue(issues, "NETWORK_REQUIRED", base + ".network",
+                       "owned 与 existing 都必填 network（ip/interface）")
             continue
         has_existing = True
         is_self = isinstance(container, dict) and container.get("self") is True
@@ -358,9 +410,13 @@ def _validate_evaluation(data, task, nodes, issues):
     if not isinstance(tester, dict):
         _issue(issues, "TESTER_REQUIRED", "evaluation.tester", "缺少 tester 对象")
         return
-    for key in ("host", "work_root", "python", "aisbench", "model_path", "datasets"):
+    for key in ("host", "work_root", "model_path", "datasets"):
         if not tester.get(key):
             _issue(issues, "TESTER_FIELD", "evaluation.tester." + key, "必填")
+    for moved in ("python", "aisbench", "environment"):
+        if moved in tester:
+            _issue(issues, "TESTER_ENV_MOVED", "evaluation.tester." + moved,
+                   "已收编到顶层 envs.aisbench_env，tester 不再声明解释器与环境变量")
     if not _path(tester.get("work_root")):
         _issue(issues, "TESTER_FIELD", "evaluation.tester.work_root", "必须是 POSIX 绝对路径")
     if not _path(tester.get("model_path")):

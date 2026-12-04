@@ -92,7 +92,7 @@ Tuner hyperparam 槽位
 
 控制端需要 Tuner Python、可用模型运行时认证、`optix-assistant` Skill，以及与冻结版本一致的 `ais-bench-benchmark`。默认角色 YAML 从 `${MSMODELING_ROOT}/.agents/skills/optix-assistant` 加载知识，因此仍需正确配置 `MSMODELING_ROOT` 和该目录。PD 路径不需要 `OPTIX_PYTHON`、`OPTIX_DEPLOY_PATH`；它不启动外部 OptiX 的单机优化程序。
 
-AISBench 环境遵循 `resolved.aisbench_args.env_cmd`；未指定时可使用其中的 `python`，并将对应 bin 目录放到压测命令 PATH。每次实际执行前检查安装的 `ais-bench-benchmark` 版本。远端 Python、模型路径、SSH 目的地、容器和设备绑定来自部署计划，不从控制端路径猜测。
+AISBench 环境遵循 `envs.aisbench_env`（解析产物为 `resolved.environment.profiles.aisbench_env`），把其 bin 目录放到压测命令 PATH。每次实际执行前检查安装的 `ais-bench-benchmark` 版本。远端解释器、模型路径、SSH 目的地、容器和设备绑定来自部署计划，不从控制端路径猜测。
 
 ### 4.3 预算与延迟约束
 

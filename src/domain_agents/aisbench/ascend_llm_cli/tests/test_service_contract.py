@@ -42,3 +42,14 @@ class ServiceContractTests(unittest.TestCase):
             validate_service(service)
         service['containers']['other/model']['container_id']='d'*64
         validate_service(service)
+
+    def test_self_container_record_may_omit_the_docker_id(self):
+        service=self.fixture()
+        service['containers']['node/model']=dict(container_id=None,self=True,resources=['npu:0'])
+        validate_service(service)
+
+    def test_other_container_records_still_require_the_docker_id(self):
+        service=self.fixture()
+        service['containers']['node/model']=dict(container_id=None)
+        with self.assertRaises(ProtocolError):
+            validate_service(service)

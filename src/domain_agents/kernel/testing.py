@@ -27,6 +27,9 @@ def prepare(context: KernelContext, plan_ref: str) -> dict:
         raise ContractError("baseline snapshot already exists; use a new workspace to reset")
     register_plan(context, plan_ref, plan_signature(plan))
     manifest = source_manifest(plan)
+    from .runtime_install import capture_plan
+    capture_plan(context, plan)
+    save_source(context, plan, root)
     history = SourceGit(context, plan["_source_path"], plan["files"])
     commit = history.init()
     state = {"files": manifest, "source_commit": commit,
@@ -86,15 +89,11 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
     directory = context.writable(context.evidence / "tests" / label)
     if directory.exists():
         raise ContractError(f"test label already exists; choose a fresh candidate label: {label}")
-    history = SourceGit.open(context) if "source_commit" in snapshot else None
+    history = SourceGit.open(context) if (context.evidence / "operator.git").exists() else None
     if history:
         commit = snapshot["source_commit"] if label == "baseline" else history.attempt(label)
     directory.mkdir(parents=True)
-    if history:
-        atomic_json(directory / "source.json", before)
-    else:
-        # Existing workspaces have measured file snapshots predating Git tracking.
-        save_source(context, plan, directory)
+    save_source(context, plan, directory)
     summary = {"local_profile": plan["local_profile"], "label": label,
                "brief_id": context.brief["brief_id"], "execution_mode": mode,
                "source_files": before, "plan_sha256": plan_signature(plan),

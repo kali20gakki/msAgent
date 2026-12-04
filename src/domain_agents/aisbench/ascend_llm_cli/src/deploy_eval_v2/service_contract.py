@@ -28,7 +28,10 @@ def validate_service(service):
         containers=service['containers']
         if len(containers)!=service['deployment_summary']['container_groups']:
             raise ValueError('group count')
-        if len({item['container_id'] for item in containers.values()})!=len(containers):
+        # A self container has no immutable Docker ID by contract; only real
+        # container IDs must be unique.
+        ids=[item['container_id'] for item in containers.values() if item['container_id'] is not None]
+        if len(set(ids))!=len(ids):
             raise ValueError('duplicate container identity')
     except ValueError as error:
         raise ProtocolError('RECOVERY_REQUIRED: inconsistent service evidence') from error

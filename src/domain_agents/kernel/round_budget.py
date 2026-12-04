@@ -263,6 +263,14 @@ def verify_usage(brief, run_root, claimed=None):
     if saved is None:
         raise ContractError("missing published checkpoint")
     reason = claimed["shortfall_reason"] if claimed else None
+    if reason == "partial_delivery":
+        result = read_json(context.result_path)
+        receipt = read_json(context.evidence / "invocation_receipt.json")
+        if (result.get("status") != "partial" or result.get("round_usage") != claimed
+                or receipt.get("result_sha256") != digest(result)
+                or receipt.get("sdk_status") != "completed"
+                or not receipt.get("process_check", {}).get("patch")):
+            raise ContractError("partial delivery requires a matching validated final receipt")
     if reason == "time_exhausted":
         if not (workspace / ".kernel-local-session.json").is_file():
             raise ContractError("time exhaustion requires the original session record")
@@ -307,7 +315,7 @@ def verify_usage(brief, run_root, claimed=None):
         if reason == "attempt_limit" and (progress["attempts_started"] < allocation(context)["attempt_limit"] or progress.get("active_attempt")):
             raise ContractError("attempt limit has not been reached")
         verified = usage(view, reason=reason)
-        if allocation(context).get("semantics") == "cap" and reason not in {None, "execution_failed", "needs_input", "cancelled"}:
+        if allocation(context).get("semantics") == "cap" and reason not in {None, "execution_failed", "needs_input", "cancelled", "partial_delivery"}:
             from .model_loop import validate_model_stop
             validate_model_stop(view, {"status": "exhausted", "round_usage": verified})
     return verified

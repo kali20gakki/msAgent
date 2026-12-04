@@ -124,6 +124,71 @@ def test_missing_baseline_or_tampered_delivery_cannot_be_installed(tmp_path, mon
     assert all((r/'op.py').read_text() == 'VALUE = 1\n' for r in roots.values())
 
 
+def test_installed_delivery_recovers_before_final_receipt_and_rejects_tampering(tmp_path, monkeypatch):
+    ctx, nodes, roots, result, rpc = setup_install(tmp_path, monkeypatch)
+    ctx.result_path = ctx.workspace / 'result.json'
+    atomic_json(ctx.result_path, result)
+    completion = {'attempt_id': 'attempt', 'result_sha256': digest(result), 'sdk_status': 'completed'}
+    install.install_best(ctx, result, completion=completion)
+    assert install.recover_install(ctx, attempt_id='attempt') == completion
+    assert install.recover_install(ctx, attempt_id='attempt') == completion
+    from domain_agents.kernel import lifecycle, checkpoints
+    monkeypatch.setattr(lifecycle.KernelContext, 'load', lambda *_: ctx)
+    observed = lifecycle.observe_exit(tmp_path / 'brief.json', tmp_path, pid=1234,
+                                     attempt_id='attempt', returncode=-9)
+    assert observed['state'] == 'succeeded'
+    with monkeypatch.context() as normal_collect:
+        normal_collect.setattr(install, '_rpc', lambda *_: pytest.fail('normal collection must not probe targets'))
+        assert lifecycle.observe_exit(tmp_path / 'brief.json', tmp_path, pid=1234,
+                                      attempt_id='attempt')['state'] == 'succeeded'
+    assert lifecycle.run_attempt(ctx, lambda _: pytest.fail('must not rerun model'), resume=True) == 0
+    ctx.scratch = ctx.workspace / 'scratch'
+    with pytest.raises(ContractError, match='collect instead'):
+        checkpoints.begin_attempt(ctx, resume=True)
+    assert json.loads(ctx.result_path.read_text()) == result
+    with pytest.raises(ContractError, match='matching successful invocation'):
+        install.recover_install(ctx, attempt_id='other')
+    (roots['decode'] / 'op.py').write_text('VALUE = 99\n')
+    with pytest.raises(ContractError, match='modified'):
+        install.recover_install(ctx, attempt_id='attempt')
+
+
+@pytest.mark.parametrize('stop_node', ['prefill', 'decode'])
+def test_preparing_crash_rolls_back_even_after_last_write(tmp_path, monkeypatch, stop_node):
+    ctx, nodes, roots, result, rpc = setup_install(tmp_path, monkeypatch)
+    ctx.result_path = ctx.workspace / 'result.json'
+    atomic_json(ctx.result_path, result)
+    def crash(node, request):
+        value = rpc(ctx, node, request)
+        if node['id'] == stop_node and request['action'] == 'install':
+            raise KeyboardInterrupt('process lost after write')
+        return value
+    with pytest.raises(KeyboardInterrupt):
+        install.install_best(ctx, result, rpc=crash)
+    assert install.recover_install(ctx) is None
+    assert all((r/'op.py').read_text() == 'VALUE = 1\n' for r in roots.values())
+    assert install.recover_install(ctx) is None
+
+
+def test_interrupted_install_with_concurrent_edit_blocks_retry(tmp_path, monkeypatch):
+    ctx, nodes, roots, result, rpc = setup_install(tmp_path, monkeypatch)
+    ctx.result_path = ctx.workspace / 'result.json'
+    atomic_json(ctx.result_path, result)
+    def crash(node, request):
+        value = rpc(ctx, node, request)
+        if request['action'] == 'install':
+            raise KeyboardInterrupt()
+        return value
+    with pytest.raises(KeyboardInterrupt):
+        install.install_best(ctx, result, rpc=crash)
+    (roots['prefill'] / 'op.py').write_text('VALUE = 99\n')
+    with pytest.raises(ContractError, match='rollback failed'):
+        install.recover_install(ctx)
+    assert (roots['prefill'] / 'op.py').read_text() == 'VALUE = 99\n'
+    with pytest.raises(ContractError, match='rollback failed'):
+        install.recover_install(ctx)
+
+
 @pytest.mark.parametrize('approved', [True, False])
 def test_launcher_installs_only_after_cleanup_and_independent_approval(tmp_path, monkeypatch, approved):
     import asyncio
@@ -144,6 +209,8 @@ def test_launcher_installs_only_after_cleanup_and_independent_approval(tmp_path,
     monkeypatch.setattr(launcher, 'begin_attempt', lambda *args, **kwargs: state)
     monkeypatch.setattr(config, 'load_config', lambda *args: {})
     from domain_agents.kernel import artifacts
+    from domain_agents.kernel import delivery_checks
+    monkeypatch.setattr(delivery_checks, 'normalize_delivery', lambda context, data: (data, {'warnings': [], 'patch': {'files': {}}}))
     monkeypatch.setattr(artifacts, 'verify_source_history', lambda *args, **kwargs: None)
     monkeypatch.setattr(launcher, 'inspect_output', lambda *args: {'contract_validated': True, 'warnings': []})
     class Store:
@@ -160,7 +227,7 @@ def test_launcher_installs_only_after_cleanup_and_independent_approval(tmp_path,
     async def review(*args):
         events.append('review')
         return {'verdict': 'approve' if approved else 'reject'}
-    def promote(context, delivery):
+    def promote(context, delivery, *, completion=None):
         assert events == ['agent', 'cleanup', 'review']
         events.append('install')
     monkeypatch.setattr(install, 'install_best', promote)

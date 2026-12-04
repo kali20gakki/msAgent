@@ -56,10 +56,12 @@
           "$ref": "#/$defs/path"
         },
         "python": {
-          "$ref": "#/$defs/path"
+          "$ref": "#/$defs/path",
+          "description": "Derived from top_input.envs.aisbench_env.python; no longer declared independently."
         },
         "aisbench": {
-          "$ref": "#/$defs/path"
+          "$ref": "#/$defs/path",
+          "description": "Derived from dirname(envs.aisbench_env.python)/ais_bench."
         },
         "model_path": {
           "$ref": "#/$defs/path"

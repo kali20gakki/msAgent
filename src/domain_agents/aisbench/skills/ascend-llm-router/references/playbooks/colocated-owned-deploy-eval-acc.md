@@ -17,10 +17,11 @@
 | --- | --- |
 | `task.action` / `task.eval_mode` | `deploy_and_eval` / `acc` |
 | `task.on_idle` | `release_owned` 或 `keep_service`；`keep_service` 时容器由 CLI 保留，本任务不删除 |
-| `nodes.<id>` | `host`、`allowed_root`、`python`、`guard_root`、`model_paths`、`network`（建议给）、`authorization` |
+| `nodes.<id>` | `host`、`allowed_root`、`guard_root`、`model_paths`、`network`（建议给）、`authorization` |
+| `envs` | `cli_runtime.python`（控制节点 worker，宿主）与 `aisbench_env.python`（部署、serving、tester 共用；owned 由镜像提供，继承 vllm/torch_npu/CANN）；节点与 tester 内不写解释器字段 |
 | `deployment.image` | **owned 必填**：一个部署共用一个 `sha256:` 镜像摘要 |
 | `deployment.instances` | 1 个 `mixed`，`ports` 只写 `http` |
-| `evaluation.tester` | `host`、`work_root`、`python`、`aisbench`、`model_path`、`machine_id`、`datasets.<id>` 必填；测试在宿主上进行，`machine_id` 用 `deploy-eval-v2 identity` 在宿主取证；不写 `container` |
+| `evaluation.tester` | `host`、`work_root`、`model_path`、`machine_id`、`datasets.<id>` 必填；解释器、`aisbench` 与环境取自 `envs.aisbench_env`；测试在宿主上进行，`machine_id` 用 `deploy-eval-v2 identity` 在宿主取证；不写 `container` |
 | `evaluation.dataset` | `{id, split, scope}`，必须与 `datasets` 中的键一致 |
 | 不写 | `nodes.<id>.container`、`nodes.<id>.container_work_root`、`evaluation.service`、`evaluation.tester.container` |
 

@@ -76,6 +76,7 @@ PREFLIGHT_OK = {
     "model_path_exists": True,
     "tools_available": True,
     "port_available": True,
+    "environment_contract_ok": True,
     "msprof_mcp_available": True,
     "msprof_analyze_available": True,
     "hyperparam_env_ok": True,
@@ -1023,6 +1024,7 @@ def test_preflight_blocks_after_checks_fail(tmp_path):
             "resolved_has_serve_command": True,
             "preflight_checked": True,
             "aisbench_env_ok": True,
+            "environment_contract_ok": True,
             "gpqa_dataset_present": True,
             "model_path_exists": False,
             "tools_available": True,
@@ -1077,6 +1079,9 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path, monkeypatch):
             "intent_mode": "full_loop",
             "tools": ["python"],
             "health_timeout_sec": 0.01,
+            # 单测环境没有真实的 deploy-eval-v2/PATH；本用例验证的是不依赖
+            # 本地 profile 解析器，两入口契约作为运行期事实单独注入。
+            "predicate_overrides": {"environment_contract_ok": True},
         },
         deps=deps,
     )

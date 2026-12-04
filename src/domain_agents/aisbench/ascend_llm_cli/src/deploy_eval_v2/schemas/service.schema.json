@@ -104,7 +104,11 @@
         ],
         "properties": {
           "container_id": {
-            "$ref": "#/$defs/digest"
+            "description": "Immutable Docker container ID. Null is allowed only for the self container record, which is never re-entered through docker."
+          },
+          "self": {
+            "const": true,
+            "description": "Self container record: the runtime executes inside this borrowed container and never re-enters it through docker, so a container ID is not required."
           },
           "image_id": {
             "type": "string",
@@ -122,7 +126,42 @@
               "maxLength": 256
             }
           }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "self"
+              ],
+              "properties": {
+                "self": {
+                  "const": true
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "container_id": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/digest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "container_id": {
+                  "$ref": "#/$defs/digest"
+                }
+              }
+            }
+          }
+        ]
       }
     },
     "metrics": {

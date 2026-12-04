@@ -200,6 +200,27 @@ def test_baseline_requires_verified_performance_task():
     assert complete is not None and complete.target == pm.DOMAIN_KERNEL
 
 
+def test_baseline_closes_when_no_domain_remains():
+    """基线完成且无后续域（baseline-only）→ CLOSE；不能因缺 CLOSE 常量崩溃。"""
+    common = dict(
+        service_healthy=True,
+        serve_pid_present=True,
+        baseline_present=True,
+        verified_gpqa_baseline=True,
+        baseline_schema_ok=True,
+        baseline_has_bench_lock=True,
+        service_lease_registered=True,
+    )
+    decision = decide_next_phase(_inputs(
+        pm.BASELINE,
+        completed_kinds=["baseline.aisbench_perf", "baseline.aisbench_gpqa"],
+        domain_next_phase=None,
+        **common,
+    ))
+    assert decision is not None and decision.target == pm.CLOSE
+    assert decision.reason == pm.ExitReason.BASELINE_READY
+
+
 def test_baseline_retries_on_preemption_then_blocks():
     """卡被抢占：换卡重试 ≤2 次，超限 BLOCKED。"""
     args = dict(service_preempted=True, service_healthy=False)
@@ -334,6 +355,7 @@ def _preflight_ready(**overrides):
         resolved_has_serve_command=True,
         preflight_checked=True,
         aisbench_env_ok=True,
+        environment_contract_ok=True,
         gpqa_dataset_present=True,
         model_path_exists=True,
         tools_available=True,

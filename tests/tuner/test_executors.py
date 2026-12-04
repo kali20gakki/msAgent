@@ -448,6 +448,40 @@ def test_env_check_aisbench_merges_into_shared_report(tmp_path):
     assert report["aisbench_env_ok"] is True
 
 
+def test_environment_contract_rejects_missing_and_duplicate_entries():
+    """两入口契约：缺 aisbench_env 或两入口相同都必须在 PF-7 前暴露。"""
+    from tuner.executors import env
+
+    unknown = env._environment_contract({})
+    assert unknown["environment_contract_ok"] is False
+    assert any("environment/2" in issue for issue in unknown["environment_contract_issues"])
+
+    missing = env._environment_contract(
+        {
+            "environment": {
+                "profiles": {"cli_runtime": {"python": env.sys.executable}},
+                "unverified": ["envs.aisbench_env.python"],
+            }
+        }
+    )
+    assert missing["environment_contract_ok"] is False
+    assert any("unverified" in issue for issue in missing["environment_contract_issues"])
+
+    same = env._environment_contract(
+        {
+            "environment": {
+                "profiles": {
+                    "cli_runtime": {"python": env.sys.executable},
+                    "aisbench_env": {"python": env.sys.executable},
+                },
+                "unverified": [],
+            }
+        }
+    )
+    assert same["environment_entries_distinct"] is False
+    assert same["environment_contract_ok"] is False
+
+
 def test_env_versions_writes_snapshot_with_explicit_interpreter(tmp_path):
     """显式解释器及各模块、仓库 HEAD 与 CANN 版本一并落盘。"""
     from tuner.executors import env

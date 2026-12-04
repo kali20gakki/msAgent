@@ -4,6 +4,16 @@
 # 完整字段说明见 docs/tuner/e2e_config_reference.md。
 # 只有 model_path 必填（正式 run 另需 aisbench.gpqa_dataset_dir 满足 PF-8）。
 
+# 【AISBench 相关流程必填】两个执行环境入口，只允许这两个（容器内绝对路径）。
+# cli_runtime 复用 msagent：控制面 + 控制节点 worker（deploy-eval-v2 + jsonschema）；
+# aisbench_env 部署与评测共用：镜像 vllm/torch_npu + ais_bench/mmengine/transformers/jsonschema。
+envs:
+  cli_runtime:
+    python: /workspace/envs/msagent/bin/python
+  aisbench_env:
+    python: /opt/aisbench-env/bin/python
+    # environment: {}   # 可选；作用于 preflight / eval / postflight
+
 # ==================== 1. 模型与服务环境（PREFLIGHT / BASELINE） ====================
 
 # 【必填】模型路径（HF snapshot 目录）
@@ -31,7 +41,7 @@ model_path: /models/Qwen3-0.6B
 # 【可选】TP 并行度（同时决定自动选卡张数），默认 2
 # tensor_parallel_size: 2
 
-# 【可选】带 torch_npu 的 Python 解释器（用于环境版本快照；留空则自动探测）
+# 【可选】内部 profiling 解释器覆盖（不是第三个环境入口；留空则用 envs.aisbench_env.python）
 # torch_npu_python: /usr/local/python3.12.16/bin/python3
 
 # 【可选】vllm serve 参数覆写（以下为 resolve_e2e_config.py 默认值）
@@ -59,10 +69,7 @@ model_path: /models/Qwen3-0.6B
 aisbench:
   # 【推荐】GPQA-Diamond 全量数据集目录（含 gpqa_diamond.csv），预检 PF-8 必查
   gpqa_dataset_dir: /workspace/datasets/gpqa
-  # AISBench 环境激活命令（AISBench 要求 Python 3.10-3.12）；空 = 当前环境
-  # env_cmd: ""
-  # AISBench 所在的 python 解释器（绝对路径）；留空 = 控制面自动探测
-  # python: /usr/local/python3.12.16/bin/python3
+  # 解释器统一取 envs.aisbench_env；aisbench 段不再声明 python / env_cmd。
   # AISBench 输出根目录
   # work_dir: ./aisbench_out
   # accuracy_max_out_len: 512

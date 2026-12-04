@@ -139,6 +139,14 @@ def freeze_predicate_inputs(
         inputs["port_available"] = bool(preflight.get("port_available"))
         inputs["tools_missing"] = preflight.get("tools_missing") or []
         inputs["aisbench_env_ok"] = preflight.get("aisbench_env_ok")
+        inputs["environment_contract_ok"] = preflight.get("environment_contract_ok")
+        inputs["environment_contract_issues"] = preflight.get("environment_contract_issues") or []
+        inputs["cli_runtime_python"] = preflight.get("cli_runtime_python")
+        inputs["aisbench_env_python"] = preflight.get("aisbench_env_python")
+        inputs["cli_runtime_matches_controller"] = preflight.get("cli_runtime_matches_controller")
+        inputs["environment_entries_distinct"] = preflight.get("environment_entries_distinct")
+        inputs["deploy_eval_v2_path"] = preflight.get("deploy_eval_v2_path")
+        inputs["deploy_eval_v2_matches_cli_runtime"] = preflight.get("deploy_eval_v2_matches_cli_runtime")
         inputs["dataset_present"] = bool(preflight.get("dataset_present"))
         inputs["gpqa_dataset_present"] = bool(preflight.get("gpqa_dataset_present"))
         inputs["torch_npu_available"] = preflight.get("torch_npu_available")
@@ -361,9 +369,11 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         "PF-3": bool(inputs.get("tools_available")),
         "PF-4": bool(inputs.get("resolved_npu_devices")),
         "PF-5": bool(inputs.get("port_available")),
-        # PF-7 AISBench 环境可用。基准测试贯穿基线与各轮复测，环境不可用则整个
-        # 度量无从进行，故在预检拦住而非等到跑基准时才发现。
-        "PF-7": bool(inputs.get("aisbench_env_ok")),
+        # PF-7 AISBench 环境可用，且 two-entry 契约成立（unverified 为空、
+        # cli_runtime 就是控制进程、两个入口互不相同、deploy-eval-v2 属于
+        # cli_runtime）。这些约束过去只在 BASELINE 的 _site/top_input 校验，
+        # 配置错了要先跑完预检、到派单才失败；现在在 PREFLIGHT 一次拦住。
+        "PF-7": bool(inputs.get("aisbench_env_ok")) and bool(inputs.get("environment_contract_ok")),
         # PF-8：起服务前确认 GPQA 数据集就绪。
         "PF-8": bool(inputs.get("gpqa_dataset_present")),
         # PF-10 软件版本快照在场（env.versions 任务产物）。它在 handler 链尾
@@ -390,13 +400,14 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         return _blocked("BLOCKED_MISSING_INPUT", inputs, gates,
                         "PF-8：请将 aisbench.gpqa_dataset_dir 指向包含 gpqa_diamond.csv 的目录")
     if blocking == ["PF-7"]:
-        return _blocked(
-            "BLOCKED_ENV",
-            inputs,
-            gates,
-            "PF-7：AISBench 环境不可用，基线与各轮复测都无从进行；"
-            "详见 state/preflight.log",
+        issues = inputs.get("environment_contract_issues") or []
+        detail = (
+            "PF-7：AISBench 环境不可用或两入口契约不成立，基线与各轮复测都无从进行；"
+            "详见 state/preflight.log"
         )
+        if issues:
+            detail += "；契约问题：" + "；".join(map(str, issues))
+        return _blocked("BLOCKED_ENV", inputs, gates, detail)
     if blocking == ["PF-11"]:
         missing_msprof = [
             name

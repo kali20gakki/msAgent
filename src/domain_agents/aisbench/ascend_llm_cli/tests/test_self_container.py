@@ -42,7 +42,7 @@ class SelfContainerNodeTests(unittest.TestCase):
             with patch('deploy_eval_v2.self_container_node.DOCKERENV', marker):
                 result = node.create('create-1', group, time.monotonic()+60, threading.Event())
             self.assertEqual(result['container_id'], CID)
-            self.assertEqual(set(result), {'container_id', 'image_id', 'name', 'resources'})
+            self.assertEqual(set(result), {'container_id', 'image_id', 'name', 'self', 'resources'})
             evidence = guard.root/'probes'/(digest(['create-1', 'container'])+'.json')
             self.assertEqual(load_json(evidence)['image_verified'], False)
             calls = [item.args[0] for item in runner.call_args_list]
@@ -98,7 +98,7 @@ class SelfContainerNodeTests(unittest.TestCase):
             with patch('deploy_eval_v2.self_container_node.DOCKERENV', marker):
                 result = node.create('create-1', group, time.monotonic()+60, threading.Event())
             self.assertNotIn('image_id', result)
-            self.assertEqual(set(result), {'container_id', 'name', 'resources'})
+            self.assertEqual(set(result), {'container_id', 'name', 'self', 'resources'})
 
     def test_create_result_satisfies_the_owned_service_contract(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -112,6 +112,34 @@ class SelfContainerNodeTests(unittest.TestCase):
                          container_root=str(Path(folder)/'container'))
             with patch('deploy_eval_v2.self_container_node.DOCKERENV', marker):
                 created = node.create('create-1', group, time.monotonic()+60, threading.Event())
+            service = dict(schema_version='1.0', task_id='task', service_id='svc-'+'a'*32,
+                           ownership='owned', endpoint='http://127.0.0.1:8022', model='granite',
+                           bundle_sha256='a'*64, runtime_sha256='b'*64,
+                           health_time='2026-11-20T00:00:00Z',
+                           health_evidence_ref='results/deploy/stage-result.json',
+                           policy=dict(idle_timeout_seconds=60, on_idle='keep_service',
+                                       on_failure='release_owned'),
+                           deployment_summary=dict(container_groups=1),
+                           containers={'node-a': created}, metrics=[], health_path='/health')
+            validate_service(service)
+
+    def test_create_without_container_id_satisfies_the_owned_service_contract(self):
+        """self 节点不传 container id 时，服务记录仍是合法契约。"""
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder)/'dockerenv'
+            marker.write_text('')
+            free = (0, b'\tNo process in device.\n', b'')
+            runner = Mock(side_effect=[free, free, (0, b'', b''), (0, b'FREE\n', b'')])
+            guard = HostGuard(Path(folder)/'guard', 'task', 'a'*64)
+            node = SelfContainerNode(guard, dict(self=True), runner)
+            group = dict(npu_ids=[6, 7], ports=[8022],
+                         root=str(Path(folder)/'task'),
+                         container_root=str(Path(folder)/'container'))
+            with patch('deploy_eval_v2.self_container_node.DOCKERENV', marker):
+                created = node.create('create-1', group, time.monotonic()+60, threading.Event())
+            self.assertIsNone(created['container_id'])
+            self.assertTrue(created['self'])
+            self.assertNotIn('name', created)
             service = dict(schema_version='1.0', task_id='task', service_id='svc-'+'a'*32,
                            ownership='owned', endpoint='http://127.0.0.1:8022', model='granite',
                            bundle_sha256='a'*64, runtime_sha256='b'*64,

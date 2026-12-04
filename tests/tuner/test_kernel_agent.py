@@ -666,6 +666,7 @@ def test_preflight_gate_requires_the_versions_snapshot() -> None:
         "resolved_present": True,
         "preflight_checked": True,
         "aisbench_env_ok": True,
+        "environment_contract_ok": True,
         "model_path_exists": True,
         "tools_available": True,
         "port_available": True,

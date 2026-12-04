@@ -35,3 +35,56 @@
 
 允许的 outcome：`gain`、`no_gain`、`precision_failed`、`execution_failed`。
 测试失败允许换热点，不要求为精度失败的候选运行整网性能。
+
+## model-history.json 的交付证据
+
+原有 round、metrics、precision_pass、service_stable、comparable、load_verified 字段照常填写。
+可安装的正向源码交付还需以下三个引用；路径相对 evidence_dir，不能使用报告文字代替：
+
+```json
+{
+  "measurement_ref": "workflow/aisbench/dispatch/c1/perf-results.json",
+  "source_files": {"vllm_ascend/ops/example.py": "<从 source_binding.files 完整复制>"},
+  "correctness_ref": ["tests/candidate-001/validation.json"]
+}
+```
+
+measurement_ref 使用 aisbench-collect 返回的实际路径转换，不能假定 evidence_dir 一定是默认目录。
+source_files 必须保留整个 source_binding.files；metrics 使用三次原生测量中位数，不能填最好单次。
+correctness_ref 可以是单路径，也可以引用多个热点的正确性结果；其源码和依赖必须与被测累计实现一致，合计覆盖所有交付文件。
+
+可选支持库会自动生成 validation.json 与同目录 files/ 源码快照。没有 kernel_context 计划时，
+继续使用现有工程测试脚本；让测试脚本在实际测试时生成以下等价清单，不新增提交工具或 CLI：
+
+```json
+{
+  "kind": "script_accuracy",
+  "brief_id": "<本次 brief_id>",
+  "label": "candidate-001",
+  "ok": true,
+  "precision_pass": true,
+  "source_files": {"vllm_ascend/ops/example.py": "<测试时 SHA-256>"},
+  "cases": [{"id": "case-1", "shape": [16, 64], "dtype": "float16", "atol": 0.001, "rtol": 0.001}],
+  "reference": {"path": "tests/candidate-001/reference.py", "sha256": "<独立参考文件 SHA-256>"},
+  "accuracy_report": {"path": "tests/candidate-001/accuracy.json", "sha256": "<原始输出 SHA-256>"}
+}
+```
+
+清单所在目录的 files/vllm_ascend/ops/example.py 保存实测源码副本（全部 source_files 均须有对应副本）。
+测试脚本先冻结用例、容差、独立参考和源码，运行真实精度与集成测试，再核对源码未改变后生成清单。
+参考必须独立于候选实现；容差沿用任务/工程测试既定标准，不能为通过交付临时放宽。
+原始 accuracy.json 延用支持库的 case 输出格式，例如：
+
+```json
+{
+  "precision": "pass",
+  "reference_sha256": "<同一独立参考 SHA-256>",
+  "implementation": {"source_files": {"vllm_ascend/ops/example.py": "<测试时 SHA-256>"}, "fallback": false},
+  "cases": [{"id": "case-1", "shape": [16, 64], "dtype": "float16", "precision": "pass", "max_abs_error": 0.0001, "reference_abs_max": 1.0}]
+}
+```
+
+程序核对快照、原始输出与参考哈希、逐 case 覆盖/元信息、数值误差和源码绑定；
+只有 ok/precision_pass 布尔值不足以放行。该适配不执行整网 golden，也不能从任意历史日志
+自动推断可信精度；旧产物缺少绑定时，应以固定补丁补测。真实 worker/rank 加载、无 fallback
+及集成正确性仍按 agent.md O 段取证，部署环境探针不能替代实际进程取证。

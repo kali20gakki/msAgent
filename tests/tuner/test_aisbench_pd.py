@@ -1,6 +1,7 @@
 """Exercise both the Tuner and the AISBench sides of the frozen PD contract."""
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,6 +28,7 @@ def pd_recipe(monkeypatch):
     for index, (role, facts) in enumerate(sites.items()):
         http, kv = 8100 + index, 8300 + index
         nodes.append({'id': role, 'host': 'compute-' + role, 'transport': 'ssh', 'python': '/venv/bin/python',
+                      'serving_python': '/usr/local/bin/python3',
                       'workspace': '/work/tuner/' + role, 'container': {'id': facts['container_id']},
                       'cards': [index + 4], 'runtime_device_ids': [0], 'ports': [http, kv], 'model_path': model})
         transfer = {'kv_connector': 'MooncakeConnectorV2', 'kv_port': str(kv), 'engine_id': 'engine-' + role,
@@ -46,24 +48,32 @@ def pd_recipe(monkeypatch):
                               '--decoder-hosts', sites['decode']['ip'], '--decoder-ports', '8101'],
                      'depends_on': ['prefill', 'decode'],
                      'readiness': {'kind': 'http', 'url': 'http://127.0.0.1:8200/health'}})
-    recipe = {'deployment': {'schema_version': 'model-service-v1', 'mechanism': 'pd_disaggregated',
+    recipe = {'environment': {'schema_version': 'environment/2', 'source': 'yaml', 'unverified': [],
+                              'profiles': {
+                                  'cli_runtime': {'python': '/venv/bin/python'},
+                                  'aisbench_env': {'python': '/usr/local/bin/python3',
+                                                   'aisbench': '/usr/local/bin/ais_bench'}}},
+              'deployment': {'schema_version': 'model-service-v1', 'mechanism': 'pd_disaggregated',
                              'lease_seconds': 3600, 'nodes': nodes, 'services': services,
                              'endpoint': {'service': 'router', 'host': 'compute-prefill', 'port': 8200, 'model': 'model'}}}
     local = {**sites['prefill'], 'work_root': '/srv/work', 'guard_root': '/srv/guard',
-             'deliverables_dir': '/srv/delivery', 'python': '/venv/bin/python'}
-    monkeypatch.setattr(aisbench_pd, '_remote_site', lambda node: sites[node['id']])
+             'deliverables_dir': '/srv/delivery', 'cli_runtime_python': '/venv/bin/python',
+             'aisbench_python': '/usr/local/bin/python3'}
+    monkeypatch.setattr(aisbench_pd, '_remote_site', lambda node, python: sites[node['id']])
     return recipe, local
 
 
 def _add_perf(order):
     order['task']['eval_mode'] = 'perf'
     control = order['nodes'][order['task']['control_node']]
-    order['evaluation'] = {'tester': {'host': control['host'], 'work_root': control['allowed_root'],
-                                     'python': control['python'], 'machine_id': control['machine_id'],
-                                     'container': {'id': control['container']['id']},
-                                     'container_work_root': control['container_work_root'],
-                                     'aisbench': '/venv/bin/ais_bench', 'model_path': '/models/model',
-                                     'datasets': {'synthetic': {'type': 'aisbench_synthetic'}}},
+    tester = {'host': control['host'], 'work_root': control['allowed_root'],
+              'machine_id': control['machine_id'], 'container': {},
+              'container_work_root': control['container_work_root'],
+              'model_path': '/models/model',
+              'datasets': {'synthetic': {'type': 'aisbench_synthetic'}}}
+    if control['container'].get('id'):
+        tester['container'] = {'id': control['container']['id']}
+    order['evaluation'] = {'tester': tester,
                            'params': {'concurrency': 1, 'input_tokens': 32, 'output_tokens': 16,
                                       'steady_state': False, 'formal_requests': 20, 'num_warmups': 1,
                                       'timeout_seconds': 120}}
@@ -86,9 +96,79 @@ def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
     original = resolved['deployment']['services'][1]['argv']
     assert json.loads(argv[argv.index('--kv-transfer-config') + 1]) == json.loads(original[-1])
     assert command['env']['PYTHONPATH'] == '/work/source tree'
+    # 每个节点按自己的 network 绑定 HCCL/VLLM，避免多网卡自动选择失败。
+    assert compiled['groups']['prefill/model']['commands'][0]['env']['HCCL_IF_IP'] == '192.0.2.10'
+    assert command['env']['HCCL_IF_IP'] == '192.0.2.11'
+    for key in ('VLLM_HOST_IP', 'GLOO_SOCKET_IFNAME', 'TP_SOCKET_IFNAME', 'HCCL_SOCKET_IFNAME'):
+        assert command['env'][key] == ('192.0.2.11' if key == 'VLLM_HOST_IP' else 'eth0')
     assert command['bootstrap'] == "cd '/work/source tree'"
     assert plan['policy']['idle_timeout_seconds'] == aisbench_pd.DEFAULT_IDLE_TIMEOUT_SEC
     assert plan['policy']['on_idle'] == 'keep_service'
+
+
+def test_dual_host_pd_without_container_id_uses_probe_hostname(pd_recipe):
+    """self 节点无容器 ID：用预检 hostname 识别本地节点，远端仍要求完整 ID。"""
+    resolved, site = pd_recipe
+    site = {**site, 'container_id': None, 'host': 'ai-node-prefill'}
+    resolved['deployment_probe_hosts'] = {'prefill': 'ai-node-prefill', 'decode': 'ai-node-decode'}
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    assert order['nodes']['prefill']['container']['self'] is True
+    assert 'id' not in order['nodes']['prefill']['container']
+    assert order['nodes']['decode']['container']['id'] == 'b' * 64
+    assert order['nodes']['decode']['container']['image'] == 'sha256:' + 'b' * 64
+    _add_perf(order)
+    assert aisbench_deploy.validate(order)['valid']
+    compiled = compile_bound_deployment(plan, bindings)
+    assert compiled['groups']['prefill/model']['self'] is True
+    assert 'self' not in compiled['groups']['decode/model']
+
+
+def test_single_node_pd_without_container_id_uses_the_only_target(pd_recipe):
+    """单机 PD 只有一个目标节点，无需容器 ID 即可认定 self。"""
+    resolved, site = pd_recipe
+    recipe = resolved['deployment']
+    prefill, decode = recipe['nodes']
+    prefill['cards'] = [4, 5]
+    prefill['runtime_device_ids'] = [4, 5]
+    prefill['ports'] = sorted(set(prefill['ports']) | set(decode['ports']))
+    recipe['nodes'] = [prefill]
+    for service in recipe['services']:
+        if service['role'] == 'prefill':
+            service['cards'] = [4]
+        elif service['role'] == 'decode':
+            service['cards'] = [5]
+        if service['node'] == 'decode':
+            service['node'] = 'prefill'
+    # 同容器后 prefill/decode 共用本机 IP，router 的 decoder 地址同步。
+    router = next(service for service in recipe['services'] if service['role'] == 'router')
+    router['argv'][router['argv'].index('--decoder-hosts') + 1] = '192.0.2.10'
+    site = {**site, 'container_id': None, 'host': 'ai-node'}
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    assert order['nodes']['prefill']['container'] == {'self': True}
+    compiled = compile_bound_deployment(plan, bindings)
+    assert compiled['groups']['prefill/model']['self'] is True
+
+
+def test_local_node_id_falls_back_to_hostname_then_rejects_ambiguity():
+    assert aisbench_pd.local_node_id({'only': {'container': {'name': 'c'}}}, {'host': 'any'}) == 'only'
+    two = {'a': {}, 'b': {}}
+    with pytest.raises(aisbench_pd.TranslateError):
+        aisbench_pd.local_node_id(two, {'host': 'same'}, {'a': 'same', 'b': 'same'})
+
+
+def test_local_node_id_rejects_explicit_id_not_in_targets():
+    with pytest.raises(aisbench_pd.TranslateError, match='不在 PD 目标'):
+        aisbench_pd.local_node_id({'only': {'container': {'id': 'a' * 64}}},
+                                  {'container_id': 'c' * 64})
+    two = {'a': {'container': {'id': 'a' * 64}}, 'b': {'container': {'id': 'b' * 64}}}
+    with pytest.raises(aisbench_pd.TranslateError, match='不在 PD 目标'):
+        aisbench_pd.local_node_id(two, {'container_id': 'c' * 64})
+
+
+def test_remote_target_still_requires_a_full_container_id():
+    node = {'id': 'decode', 'transport': 'ssh', 'host': 'compute-decode', 'container': {}}
+    with pytest.raises(aisbench_pd.TranslateError, match='容器 ID'):
+        aisbench_pd._remote_site(node, '/usr/local/bin/python3')
 
 
 def test_pd_preserves_physical_claims_when_container_renumbers_devices(pd_recipe):
@@ -103,6 +183,14 @@ def test_pd_preserves_physical_claims_when_container_renumbers_devices(pd_recipe
         group = compiled['groups'][f'{node}/model']
         assert group['npu_ids'] == [physical]
         assert group['commands'][0]['env']['ASCEND_RT_VISIBLE_DEVICES'] == '0'
+
+
+def test_rejects_conflicting_explicit_hccl_binding(pd_recipe):
+    """显式 HCCL 绑定与节点网络冲突时拒绝，不静默改写用户配置。"""
+    resolved, site = pd_recipe
+    resolved['deployment']['services'][0]['env']['HCCL_IF_IP'] = '192.0.2.99'
+    with pytest.raises(aisbench_pd.TranslateError, match='HCCL_IF_IP'):
+        aisbench_pd.prepare(resolved, site, 'bd')
 
 
 @pytest.mark.parametrize('mutation, message', [
@@ -235,6 +323,10 @@ def test_baseline_dispatches_pd_and_gpqa_uses_registered_endpoint(tmp_path, pd_r
     (tmp_path / 'ais_bench').touch()
     (tmp_path / 'gpqa_diamond.csv').touch()
     resolved['aisbench_args'].update(python=str(python), model_path='/models/model', gpqa_dataset_dir=str(tmp_path))
+    resolved['environment']['profiles']['aisbench_env'] = {
+        'python': str(python),
+        'aisbench': str(python.with_name('ais_bench.exe' if os.name == 'nt' else 'ais_bench')),
+    }
     old_exists, old_read = Path.exists, Path.read_text
     monkeypatch.setattr(Path, 'exists', lambda path: path == Path('/.dockerenv') or old_exists(path))
     monkeypatch.setattr(Path, 'read_text', lambda path, *a, **kw: 'a' * 32 if path == Path('/etc/machine-id') else old_read(path, *a, **kw))
@@ -299,8 +391,11 @@ def test_pd_owned_perf_passes_native_freeze_and_readiness(pd_recipe, tmp_path, m
               'inputs': compiler.review_inputs(plan, bindings, runtime_digest), 'unresolved': []}
     folder = tmp_path / 'frozen'
     digest = compiler.freeze_inputs(folder, plan, bindings, review, runtime_digest)['sha256']
+    envs, control = order['envs'], order['task']['control_node']
     targets = {key: {'host': node['host'], 'root': node['allowed_root'] + '/bd',
-                     'allowed_root': node['allowed_root'], 'python': node['python'], 'container': node['container']}
+                     'allowed_root': node['allowed_root'],
+                     'python': envs['cli_runtime']['python'] if key == control else envs['aisbench_env']['python'],
+                     'container': node['container']}
                for key, node in order['nodes'].items()}
     config = {'tasks': {'bd': {**targets['prefill'], 'self': True, 'task_root': str(tmp_path / 'delivery/bd'),
                                'nodes': {'decode': targets['decode']}}}}
@@ -311,6 +406,16 @@ def test_pd_owned_perf_passes_native_freeze_and_readiness(pd_recipe, tmp_path, m
                                     'runtime_sha256': runtime_digest, 'bundle_sha256': digest}, config)
     assert result['readiness']['blockers'] == []
     assert result['readiness']['publication_targets'] == 2
+    from domain_agents.kernel.aisbench import _verify_deployed_inputs
+    from domain_agents.kernel.contracts import ContractError
+    atomic_write_json(tmp_path / 'deploy-plan.json', plan)
+    atomic_write_json(tmp_path / 'deploy-bindings.json', bindings)
+    doc = {'summary': {'task': {'frozen': {'directory': 'frozen'}}}}
+    registration = {'bundle_sha256': digest, 'runtime_sha256': runtime_digest}
+    _verify_deployed_inputs(tmp_path, tmp_path, doc, registration)
+    atomic_write_json(tmp_path / 'deploy-plan.json', {**plan, 'task_id': 'other'})
+    with pytest.raises(ContractError, match='deployment differs'):
+        _verify_deployed_inputs(tmp_path, tmp_path, doc, registration)
 
 
 def _kernel_context(tmp_path, recipe, grant, site, monkeypatch):
@@ -338,6 +443,9 @@ def _kernel_context(tmp_path, recipe, grant, site, monkeypatch):
     if getattr(aisbench_deploy.validate, '__name__', '') != 'portable_validate':
         monkeypatch.setattr(aisbench_deploy, 'validate', portable_validate)
     monkeypatch.setattr(kernel_order, '_site', lambda *_: site.copy())
+    # Deployment translation uses virtual Linux nodes. Source probing executes
+    # real interpreters and has separate local-package coverage.
+    monkeypatch.setattr(kernel_order, '_source_binding', lambda *_: None)
     monkeypatch.setattr(kernel_order, '_deployment_location', lambda ctx, sequence: (ctx.workspace, sequence))
     context.writable = lambda path: '/srv/' + path.name if path.name == 'a-guard' else path
     return kernel_order, context, perf
@@ -390,6 +498,7 @@ def test_kernel_single_and_pd_share_one_aisbench_dispatch(tmp_path, pd_recipe, m
         if topology != 'colocated':
             assert binding['nodes']['decode']['container']['id'] == 'b' * 64
         command = compiled['groups'][group]['commands'][0]
+        assert '--profiler-config' in command['argv']
         assert command['env']['PYTHONPATH'] == cwd
         assert command['bootstrap'] == f'cd {cwd}'
         assert request['evaluation']['tester']['container'] == {'id': site['container_id']}

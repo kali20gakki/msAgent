@@ -216,6 +216,53 @@ def test_legacy_tuning_is_migrated_with_warning(monkeypatch, tmp_path):
     assert any("kernel" in warning and "tuning" in warning for warning in resolved["warnings"])
 
 
+def test_two_envs_are_the_only_declarations(monkeypatch, tmp_path):
+    """环境只允许 envs.cli_runtime / envs.aisbench_env；旧槽位与旧键直接拒绝。"""
+    resolved = _run_resolve(
+        monkeypatch,
+        tmp_path,
+        "envs:\n  cli_runtime:\n    python: /opt/msagent/bin/python\n"
+        "  aisbench_env:\n    python: /opt/aisbench/bin/python\n"
+        "    environment:\n      PATH: /opt/aisbench/bin:/usr/bin\n",
+    )
+    environment = resolved["environment"]
+    assert environment["schema_version"] == "environment/2"
+    assert environment["source"] == "yaml"
+    assert environment["unverified"] == []
+    assert environment["profiles"]["cli_runtime"]["python"] == "/opt/msagent/bin/python"
+    assert environment["profiles"]["aisbench_env"]["python"] == "/opt/aisbench/bin/python"
+    assert environment["profiles"]["aisbench_env"]["aisbench"] == "/opt/aisbench/bin/ais_bench"
+    assert environment["profiles"]["aisbench_env"]["environment"] == {"PATH": "/opt/aisbench/bin:/usr/bin"}
+
+    for legacy_yaml in (
+        "runtime:\n  python: /opt/runtime/bin/python\n",
+        "serving:\n  python: /usr/local/bin/python3\n",
+        "aisbench:\n  tester:\n    python: /usr/local/bin/python3\n",
+        "aisbench:\n  python: /usr/local/bin/python3\n",
+        "aisbench:\n  env_cmd: \"source /opt/aisbench/bin/activate\"\n",
+    ):
+        _run_resolve(monkeypatch, tmp_path, legacy_yaml, expected_code=1)
+
+    # torch_npu_python 不是环境入口：规范 envs 下它可以不同，只作 profiling 提示。
+    profiling = _run_resolve(
+        monkeypatch,
+        tmp_path,
+        "envs:\n  cli_runtime:\n    python: /opt/msagent/bin/python\n"
+        "  aisbench_env:\n    python: /opt/aisbench/bin/python\n"
+        "torch_npu_python: /opt/prof/bin/python\n",
+    )
+    assert profiling["environment"]["source"] == "yaml"
+    assert profiling["environment"]["profiles"]["aisbench_env"]["python"] == "/opt/aisbench/bin/python"
+    assert profiling["torch_npu_python"] == "/opt/prof/bin/python"
+
+    fallback = _run_resolve(monkeypatch, tmp_path, "torch_npu_python: /usr/local/bin/python3\n")
+    assert fallback["environment"]["source"] == "default"
+    assert fallback["environment"]["unverified"] == ["envs.aisbench_env.python"]
+
+    empty = _run_resolve(monkeypatch, tmp_path, "")
+    assert empty["environment"]["unverified"] == ["envs.aisbench_env.python"]
+
+
 def test_conflicting_sections_fail(monkeypatch, tmp_path):
     _run_resolve(monkeypatch, tmp_path, "kernel: {}\ntuning: {}\n", expected_code=1)
 

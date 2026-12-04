@@ -76,7 +76,7 @@ roles:
       输出 aisbench-report（四项状态、perf、accuracy、证据路径）。
       不部署/释放服务、不决定保留/回退/停止、不做 profiling、不改源码。
     system_prompt:
-      files: [../aisbench/AGENT.md]
+      files: [../aisbench/AGENTS.md]
     skills:
       - aisbench:ascend-llm-router
       - aisbench:ascend-llm-plan

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import copy
+import base64
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -20,6 +23,112 @@ from tuner.executors.aisbench_baseline import _site
 
 from .context import KernelContext, contained
 from .contracts import ContractError, atomic_json, read_json
+
+
+def _source_binding(context, service_plan):
+    """Probe the exact interpreter/environment used by each model service."""
+    from .runtime_install import capture_runtime
+    from .context import digest
+    from domain_agents.common.model_service.manager import host_command, run
+    worker = """import hashlib,importlib.util,json,os,sys
+from pathlib import Path
+q=json.load(sys.stdin)
+os.chdir(q['cwd']) if q['cwd'] else None
+os.environ.update(q['env'])
+sys.path[:0]=[p for p in q['env'].get('PYTHONPATH','').split(os.pathsep) if p]
+s=importlib.util.find_spec('vllm_ascend')
+if not s or not s.origin: raise RuntimeError('vllm_ascend import unavailable')
+root=Path(s.origin).resolve().parent
+files={}
+names=q['files'] or [p.relative_to(root.parent).as_posix() for p in root.rglob('*.py') if p.is_file()]
+for name in names:
+ p=(root.parent/name).resolve()
+ if not p.is_relative_to(root):raise RuntimeError('source outside imported package')
+ files[name]=hashlib.sha256(p.read_bytes()).hexdigest()
+print(json.dumps({'root':str(root),'files':files}))
+"""
+    command_code = 'import base64;exec(base64.b64decode(' + repr(base64.b64encode(worker.encode()).decode()) + '))'
+    targets = {}
+    for service in service_plan['services']:
+        if service['role'] == 'router':
+            continue
+        node = next(n for n in service_plan['nodes'] if n['id'] == service['node'])
+        env = {**node.get('env', {}), **service.get('env', {})}
+        serving_python = str(node.get('serving_python') or '').strip()
+        if not serving_python:
+            raise ContractError('model service node '+node['id']+' missing serving_python')
+        command = [serving_python, '-B', '-c', command_code]
+        if node.get('container'):
+            container = node['container']
+            command = ['docker', 'exec', '-i', container.get('id') or container['name'], *command]
+        output = run(host_command(node, command), payload=json.dumps({'env': env,
+                     'cwd': service.get('cwd'), 'files': []}), timeout=60)
+        targets[service['id']] = json.loads(output)
+    manifests = [row['files'] for row in targets.values()]
+    if not manifests or any(row != manifests[0] for row in manifests):
+        raise ContractError('model service targets use different source files')
+    capture_runtime(context, list(manifests[0]))
+    return {'brief_sha256': digest(context.brief), 'files': manifests[0], 'targets': targets,
+            'service_plan': service_plan, 'service_plan_sha256': digest(service_plan)}
+
+
+def verify_binding(context, output):
+    """Verify persisted before/after probes and native evidence after service cleanup."""
+    from .context import digest
+    from .artifacts import relative_path
+    binding = output.get('source_binding')
+    if not isinstance(binding, dict) or binding.get('brief_sha256') != digest(context.brief):
+        raise ContractError('model source binding missing or belongs to another brief')
+    if (binding.get('service_plan_sha256') != digest(binding['service_plan'])
+            or binding.get('before') != binding.get('after') or not binding.get('before')):
+        raise ContractError('model source changed during measurement')
+    for row in binding['before'].values():
+        if row['files'] != binding['files']:
+            raise ContractError('model target source differs from delivered binding')
+    for ref, sha in binding['native_artifacts'].items():
+        if hashlib.sha256(relative_path(context.run_root, ref).read_bytes()).hexdigest() != sha:
+            raise ContractError('native measurement artifact changed')
+    if not binding['native_artifacts']:
+        raise ContractError('native model measurement artifacts missing')
+    sequence = output.get('sequence')
+    folder = _folder(context, sequence)
+    before = read_json(folder / 'source-binding.json')
+    if (before['targets'] != binding['before'] or before['service_plan'] != binding['service_plan']
+            or read_json(folder / 'perf-results.json') != {k: v for k, v in output.items() if k != 'result'}):
+        raise ContractError('model binding differs from its dispatch')
+    doc = read_json(contained(context.run_root, output['task_summary']))
+    request = read_json(folder / 'top_input.json')
+    runtime = contained(context.run_root, output['service_json']).parent
+    _verify_deployed_inputs(folder, runtime, doc, read_json(runtime / 'service.json'))
+    operations = [op for op in doc['summary']['operations'] if op['kind'] == 'eval']
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.event_journal import Journal
+    events = {e['operation_id']: e for e in Journal(runtime, output['task_id']).events
+              if e['type'] == 'evaluation.completed'}
+    rows = []
+    service = read_json(runtime / 'service.json')
+    delivery = context.workspace / DELIVERY / output['task_id']
+    by_case = {op['summary']['case_id']: op for op in operations}
+    if set(by_case) != {'perf-1', 'perf-2', 'perf-3'} or len(operations) != 3:
+        raise ContractError('native model measurement cases differ from dispatch')
+    for case_id in ('perf-1', 'perf-2', 'perf-3'):
+        op = by_case[case_id]
+        metrics, _ = aisbench_baseline_result._case_result(op, events[op['operation_id']], delivery, runtime,
+                    'perf', output['task_id'], service, request['evaluation']['params'])
+        rows.append(metrics)
+    if len(rows) != len(output['measurements']) or any(
+            any(row.get(k) != v for k, v in metrics.items()) for row, metrics in zip(output['measurements'], rows)):
+        raise ContractError('model measurements differ from native results')
+
+
+def _verify_deployed_inputs(folder, runtime, doc, registration):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.compiler import verify_frozen
+    frozen_name = doc['summary']['task']['frozen']['directory']
+    if not isinstance(frozen_name, str) or Path(frozen_name).name != frozen_name:
+        raise ContractError('invalid native frozen input directory')
+    values = verify_frozen(runtime / frozen_name, registration['bundle_sha256'], registration['runtime_sha256'])
+    if (values['plan.json'] != read_json(folder / 'deploy-plan.json')
+            or values['bindings.json'] != read_json(folder / 'deploy-bindings.json')):
+        raise ContractError('native deployment differs from the source-probed plan')
 
 
 def _read_frozen(context, reference):
@@ -83,6 +192,9 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
     if overlay is not None:
         service_plan = _apply_overlay(base, read_json(context.writable(overlay)))
     service_plan = validate_plan(service_plan, grant)
+    source_binding = _source_binding(context, service_plan)
+    if source_binding is not None:
+        atomic_json(folder / 'source-binding.json', source_binding)
 
     root, task_id = _deployment_location(context, sequence)
     site = _site(root, resolved)
@@ -105,12 +217,23 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
         if service.get('cwd'):
             instance['launch']['bootstrap'] = 'cd ' + shlex.quote(service['cwd'])
 
+    # Freeze profiling support before dispatch. The child must not edit the
+    # plan after its source/environment identity has been recorded.
+    profiler = {'profiler': 'torch', 'torch_profiler_dir': './vllm_profile',
+                'torch_profiler_with_stack': False}
+    for instance in plan['deployment']['instances']:
+        if instance['role'] != 'proxy':
+            instance['launch']['args'].setdefault('profiler-config', copy.deepcopy(profiler))
+    for instance in request['deployment']['instances']:
+        if instance['role'] != 'proxy':
+            instance['args'].setdefault('profiler-config', copy.deepcopy(profiler))
     control = request['nodes'][request['task']['control_node']]
     perf = Path(baseline['artifacts_dir']) / 'aisbench/perf/top_input.json'
     evaluation = copy.deepcopy(_read_frozen(context, perf)['evaluation'])
     evaluation.pop('service', None)
     tester = evaluation['tester']
-    tester.pop('host_python', None)
+    for moved in ('host_python', 'python', 'aisbench', 'environment'):
+        tester.pop(moved, None)
     tester.update(host=control['host'], work_root=control['allowed_root'], machine_id=site['machine_id'])
     tester.update(container={'id': control['container']['id']},
                   container_work_root=control['container_work_root'])
@@ -122,7 +245,9 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
         {'case_id': f'perf-{i}', 'dataset_id': 'synthetic', 'reset_cache': False, **params}
         for i in range(1, 4)
     ]}
-    bindings['testers'] = {'kernel': tester}
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments
+
+    bindings['testers'] = {'kernel': environments.tester_binding(request['envs'], tester)}
     compiled = compile_bound_deployment(plan, bindings)
     owned_eval_inputs(plan, bindings, {'service_id': 'reviewed-service', 'endpoint': compiled['endpoint'],
                                        'model': plan['deployment']['model']['served_name'],
@@ -139,14 +264,17 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
     if runtime.is_symlink() or runtime.exists() or config.is_symlink() or config.exists():
         raise ContractError('AISBench task already exists; use the original dispatch')
 
-    def target(node):
-        return {'host': node['host'], 'root': str(Path(node['allowed_root']) / task_id),
-                'allowed_root': node['allowed_root'], 'python': node['python']}
+    control_id = request['task']['control_node']
 
-    entry = {**target(control), 'task_root': str(delivery), 'self': True}
+    def target(name, node):
+        return {'host': node['host'], 'root': str(Path(node['allowed_root']) / task_id),
+                'allowed_root': node['allowed_root'],
+                'python': environments.node_python(request['envs'], name, control_id)}
+
+    entry = {**target(control_id, control), 'task_root': str(delivery), 'self': True}
     if len(request['nodes']) > 1:
-        entry['nodes'] = {name: {**target(node), 'container': node['container']}
-                          for name, node in request['nodes'].items() if name != request['task']['control_node']}
+        entry['nodes'] = {name: {**target(name, node), 'container': node['container']}
+                          for name, node in request['nodes'].items() if name != control_id}
     plan_path, bindings_path = folder / 'deploy-plan.json', folder / 'deploy-bindings.json'
     atomic_json(plan_path, plan)
     atomic_json(bindings_path, bindings)
@@ -159,9 +287,7 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
             'prompt': f'AISBench package root: {package}. Follow AGENTS.md and the router. '
                       f'Use frozen top_input {top}, control config {config}, and freeze {plan_path} with '
                       f'{bindings_path} as written. Use the installed CLI; do not install during this run. '
-                      'Ensure the model service launch command includes '
-                      '--profiler-config \'{"profiler": "torch", "torch_profiler_dir": "./vllm_profile", "torch_profiler_with_stack": "false"}\' '
-                      'if not already present. '
+                      'Profiling support is already frozen in the model launch arguments. '
                       'Deploy once and evaluate the three frozen cases sequentially on the same service. '
                       'Resume by the original requests, status and nonce; do not repeat completed operations. '
                       'Keep the service and runtime. For each stage save its native status and identity, '
@@ -200,8 +326,24 @@ def collect(context: KernelContext, sequence: str):
     summary = folder / 'task-summary.json'
     result = folder / 'perf-results.json'
     atomic_json(summary, doc)
+    if (folder / 'source-binding.json').is_file():
+        _verify_deployed_inputs(folder, runtime, doc, registration)
     output = {'task_id': task_id, 'service_json': str(runtime / 'service.json'),
+              'sequence': sequence,
               'task_summary': str(summary), 'measurements': measurements,
               'evidence_refs': [str(path) for path in dict.fromkeys(refs)]}
+    binding_path = folder / 'source-binding.json'
+    if binding_path.is_file():
+        before = read_json(binding_path)
+        after = _source_binding(context, before['service_plan'])
+        if after is None or before['targets'] != after['targets']:
+            raise ContractError('model source changed during measurement')
+        # Cleanup appends to task.jsonl; validate its completed events natively,
+        # rather than requiring the entire lifecycle journal to stay unchanged.
+        artifacts = [summary, *(p for p in dict.fromkeys(refs) if p != runtime / 'task.jsonl'),
+                     folder / 'deploy-plan.json', folder / 'deploy-bindings.json']
+        output['source_binding'] = {**before, 'before': before['targets'], 'after': after['targets'],
+            'native_artifacts': {str(path.resolve().relative_to(context.run_root)): hashlib.sha256(path.read_bytes()).hexdigest()
+                                 for path in artifacts}}
     atomic_json(result, output)
     return {**output, 'result': str(result)}

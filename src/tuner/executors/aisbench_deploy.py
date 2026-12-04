@@ -15,7 +15,7 @@
   用户显式写了却没生效，比报错更糟。
 
 翻译后的派单与 :mod:`tuner.executors.aisbench_baseline` 现有的 ``eval_only`` 派单
-共用同一套 ``top-input/2`` 契约，只是 ``action`` 从 ``eval_only`` 翻成
+共用同一套 ``top-input/3`` 契约，只是 ``action`` 从 ``eval_only`` 翻成
 ``deploy_and_eval``。
 
 **与旧起服 argv 的已知差异（经 AISBench 真实编译器逐 flag 对照，见
@@ -201,18 +201,23 @@ def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -
     """出：AISBench ``deploy_and_eval`` 的 ``top_input``（未含 evaluation 段）。
 
     入：``resolved`` 已解析配置；``task_id`` 派单身份；``site`` 现场事实，须含
-    ``container_id``（64 位十六进制）、``ip``、``interface``、``python``（节点
-    解释器绝对路径）、``work_root``（容器内可写根）、``guard_root``、
-    ``machine_id``。
+    ``ip``、``interface``、``cli_runtime_python``（控制面解释器）、
+    ``aisbench_python``（部署+评测解释器）、``work_root``（容器内可写根）、
+    ``guard_root``、``machine_id``；``container_id`` 可选（self 节点允许不带，
+    能探到则作为现场身份写入）。
+
+    环境只声明 ``envs.cli_runtime`` 与 ``envs.aisbench_env`` 两个入口；节点
+    worker、serving 与 tester 解释器都从它们派生。
 
     ``evaluation`` 段由 :func:`tuner.executors.aisbench_baseline._request` 按
     评测模式补齐——同一份派单契约、同一个组装点。
     """
-    required = ("container_id", "ip", "interface", "python", "work_root", "guard_root",
-                "machine_id", "deliverables_dir")
+    required = ("ip", "interface", "cli_runtime_python", "aisbench_python",
+                "work_root", "guard_root", "machine_id", "deliverables_dir")
     for key in required:
         if not str(site.get(key) or "").strip():
             raise TranslateError(f"现场事实缺 {key}，无法组装 AISBench 部署派单")
+    container_id = str(site.get("container_id") or "").strip()
     if resolved.get("deployment") is not None:
         raise TranslateError("单机适配器不接收 deployment；PD 配方由 aisbench_pd.prepare 转换")
     serve_command = resolved.get("serve_command")
@@ -234,7 +239,7 @@ def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -
         raise TranslateError(
             f"tensor_parallel_size={tp} 与 npu_devices 数量 {len(devices)} 不一致——AISBench 按 devices 派生 TP"
         )
-    if not re.fullmatch(r"[a-f0-9]{64}", str(site["container_id"])):
+    if container_id and not re.fullmatch(r"[a-f0-9]{64}", container_id):
         raise TranslateError("container_id 必须是 64 位小写十六进制的完整容器 ID")
     if not re.fullmatch(r"[a-f0-9]{32}", str(site["machine_id"])):
         raise TranslateError("machine_id 必须是 32 位小写十六进制")
@@ -259,28 +264,38 @@ def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -
     if not model_path:
         raise TranslateError("resolved.model_path 缺失，无法组装 model_paths")
     work_root = str(site["work_root"])
+    cli_runtime = str(site["cli_runtime_python"]).strip()
+    aisbench_python = str(site["aisbench_python"]).strip()
+    for name, value in (("cli_runtime", cli_runtime), ("aisbench_env", aisbench_python)):
+        if not value.startswith("/"):
+            raise TranslateError(f"{name} python 必须是容器内的绝对路径")
+    envs = {"cli_runtime": {"python": cli_runtime},
+            "aisbench_env": {"python": aisbench_python}}
+    aisbench_environment = site.get("aisbench_environment")
+    if isinstance(aisbench_environment, dict) and aisbench_environment:
+        envs["aisbench_env"]["environment"] = dict(aisbench_environment)
+    control = {
+        "host": site.get("host", "local"),
+        "allowed_root": work_root,
+        "guard_root": str(site["guard_root"]),
+        "authorization": {"preempt_other_processes": False, "create_work_root": True},
+        "model_paths": {TRUSTED_MODEL_ID: model_path},
+        "network": {"ip": str(site["ip"]), "interface": str(site["interface"])},
+        # self 节点不会被 docker 再次进入，ID 可省略；探到则写，作为证据身份。
+        "container": {"self": True, **({"id": container_id} if container_id else {})},
+        "container_work_root": work_root,
+        "machine_id": str(site["machine_id"]),
+    }
     return {
-        "schema_version": "top-input/2",
+        "schema_version": "top-input/3",
         "task": {
             "id": task_id,
             "action": "deploy_and_eval",
             "control_node": "control",
             "on_idle": "keep_service",
         },
-        "nodes": {
-            "control": {
-                "host": site.get("host", "local"),
-                "allowed_root": work_root,
-                "guard_root": str(site["guard_root"]),
-                "python": str(site["python"]),
-                "authorization": {"preempt_other_processes": False, "create_work_root": True},
-                "model_paths": {TRUSTED_MODEL_ID: model_path},
-                "network": {"ip": str(site["ip"]), "interface": str(site["interface"])},
-                "container": {"id": str(site["container_id"]), "self": True},
-                "container_work_root": work_root,
-                "machine_id": str(site["machine_id"]),
-            }
-        },
+        "envs": envs,
+        "nodes": {"control": control},
         "deployment": {
             "id": task_id,
             "topology": "colocated",
@@ -310,7 +325,9 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
     - ``instances[].node/devices`` → ``placement.{node,devices}``；
     - ``instances[].args`` → ``launch.args``，``launch`` 其余字段按角色固定
       （``program=vllm serve``、``preserve_reference=true``——不隐式加性能默认值，
-      保住基线可比）；``checks`` 按 mixed 角色固定；
+      保住基线可比）；``launch.env`` 写入 HCCL 基端口与节点网络派生项
+      （``HCCL_IF_IP``/``VLLM_HOST_IP``/``*_SOCKET_IFNAME``）；``checks`` 按
+      mixed 角色固定；
     - ``ports``：top_input 写真实端口基址，plan 写跨度宽度 ``1``；``hccl`` 自动
       补键，基址缺省 64023；
     - ``runtime``：任一节点带 ``container`` ⇒ ``existing_container``；
@@ -320,13 +337,28 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
     - ``policy.on_idle`` ← ``task.on_idle``；``on_failure`` 固定 ``release_owned``。
 
     ``launch.env.HCCL_IF_BASE_PORT`` 必须等于 bindings 的 ``hccl`` 值，故两处
-    同源写入。
+    同源写入；HCCL/VLLM 绑定地址取节点 ``network``，与 AISBench 模板一致。
     """
     task = request["task"]
     node_id = task["control_node"]
     node = request["nodes"][node_id]
     deployment = request["deployment"]
     hccl_base = int(deployment.get("hccl_base_port") or DEFAULT_HCCL_BASE_PORT)
+    network = node.get("network") or {}
+    ip = str(network.get("ip") or "").strip()
+    interface = str(network.get("interface") or "").strip()
+    if not ip or not interface:
+        raise TranslateError("节点 network.ip/interface 缺失，无法派生 HCCL/VLLM 绑定地址")
+    # preserve_reference 下 AISBench 编译器不补网络环境，必须由派单方给全；
+    # 多网卡宿主上 HCCL 自动选网卡会失败（hcclGetRootInfo error 19）。
+    launch_env = {
+        "HCCL_IF_BASE_PORT": str(hccl_base),
+        "HCCL_IF_IP": ip,
+        "VLLM_HOST_IP": ip,
+        "GLOO_SOCKET_IFNAME": interface,
+        "TP_SOCKET_IFNAME": interface,
+        "HCCL_SOCKET_IFNAME": interface,
+    }
 
     instances = []
     for item in deployment["instances"]:
@@ -338,7 +370,7 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
         # 按 ``len(devices)`` 写入。
         launch = {"program": "vllm serve", "preserve_reference": True,
                   "args": {**copy.deepcopy(item.get("args") or {}), "tensor-parallel-size": len(devices)},
-                  "env": {"HCCL_IF_BASE_PORT": str(hccl_base)}}
+                  "env": dict(launch_env)}
         instances.append({
             "id": item["id"], "role": role,
             "placement": {"node": item["node"], "devices": devices},
@@ -373,6 +405,9 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
     }
     ports = {item["id"]: {"http": int(deployment["instances"][i]["ports"]["http"]), "hccl": hccl_base}
              for i, item in enumerate(instances)}
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments
+
+    envs = request.get("envs") or {}
     binding = {
         "host": node["host"], "work_dir": node["allowed_root"],
         "model_paths": copy.deepcopy(node["model_paths"]),
@@ -380,6 +415,9 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
         "guard_root": node["guard_root"],
         "container": copy.deepcopy(node["container"]),
         "container_work_root": node["container_work_root"],
+        # 两个入口是唯一来源：控制节点 worker 用 cli_runtime，serving 用 aisbench_env。
+        "python": environments.node_python(envs, node_id, task["control_node"]),
+        "serving_python": environments.serving_python(envs),
         "deployments": {deployment["id"]: {"network": copy.deepcopy(node["network"]), "ports": ports}},
     }
     bindings = {"schema_version": "1.0", "task_id": task["id"], "nodes": {node_id: binding}}

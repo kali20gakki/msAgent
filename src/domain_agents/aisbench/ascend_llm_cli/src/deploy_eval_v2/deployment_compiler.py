@@ -73,11 +73,21 @@ def compile_bound_deployment(plan, bindings):
             slot = instance['placement']['node']
             binding = bindings['nodes'][slot]
             node = binding['deployments'][deployment['id']]
+            # Serving unit is a required, explicit fact: a missing value must not
+            # fall back to PATH `python3`, which silently probes the wrong
+            # environment and then reports VERIFIED. Old plans must backfill it.
+            serving_python = str(binding.get('serving_python') or '').strip()
+            if not serving_python or not PurePosixPath(serving_python).is_absolute():
+                raise ProtocolError(
+                    'INVALID_INPUT: SERVING_PYTHON_REQUIRED: nodes.'+slot+'.serving_python '
+                    '缺失或不是容器内绝对路径；含部署的绑定必须显式声明 vllm/proxy 解释器，'
+                    '旧 plan 需回填该字段后重放')
             selected[slot] = node
             ports = node['ports'][instance['id']]
             if set(ports) != set(instance['ports']):
                 raise ProtocolError('INVALID_INPUT: port binding names differ')
-            for value in [binding['work_dir'], *binding['model_paths'].values(), *binding.get('paths', {}).values()]:
+            for value in [binding['work_dir'], serving_python,
+                          *binding['model_paths'].values(), *binding.get('paths', {}).values()]:
                 linux_path(value)
             root = str(PurePosixPath(binding['work_dir'])/plan['task_id'])
             if existing:
@@ -97,7 +107,8 @@ def compile_bound_deployment(plan, bindings):
             context = dict(model={'path': binding['model_paths'][deployment['model']['id']],
                                   'served_name': deployment['model']['served_name']},
                            paths=binding.get('paths', {}), network=node['network'], ports=ports,
-                           task_dir=container_root, run_dir=container_root+'/logs/'+instance['id'])
+                           task_dir=container_root, run_dir=container_root+'/logs/'+instance['id'],
+                           serving={'python': serving_python})
             contexts[instance['id']] = context
             launch = instance['launch']
             for field in ('args', 'env', 'kv_transfer_config'):
@@ -124,8 +135,13 @@ def compile_bound_deployment(plan, bindings):
             binding = bindings['nodes'][group['node']]
             group['host'] = binding['host']
             group['root'] = str(PurePosixPath(binding['work_dir'])/plan['task_id'])
-            if binding.get('python'):
-                group['python'] = binding['python']
+            # Worker interpreter is derived from envs; serving stays explicit.
+            node_python = binding.get('python')
+            if node_python:
+                group['python'] = node_python
+            # Serving interpreters are container-image facts: keep them visible
+            # per group so dependency scripts never fall back to PATH lookup.
+            group['serving_python'] = binding.get('serving_python')
             if existing:
                 # The borrowed container is not created or mounted. Scripts and
                 # logs use its own writable root; publishable host state stays

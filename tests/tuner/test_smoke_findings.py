@@ -45,6 +45,7 @@ PREFLIGHT_BASE = {
     "resolved_present": True,
     "resolved_has_serve_command": True,
     "preflight_checked": True,
+    "environment_contract_ok": True,
     "model_path_exists": True,
     "tools_available": True,
     "port_available": True,
@@ -732,6 +733,7 @@ def test_preflight_does_not_require_local_profile_parser():
     decision = decide_next_phase({
         "phase": pm.PREFLIGHT, "resolved_present": True, "resolved_has_serve_command": True,
         "preflight_checked": True, "aisbench_env_ok": True, "model_path_exists": True,
+        "environment_contract_ok": True,
         "tools_available": True, "resolved_npu_devices": "0", "port_available": True,
         "gpqa_dataset_present": True, "versions_snapshot_present": True,
         "torch_npu_available": False, "profiler_enabled": False})

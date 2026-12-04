@@ -162,6 +162,13 @@ def run_attempt(context, invoke, *, resume):
 
     path = context.writable(context.workspace / REPORT_NAME)
     with exclusive_lock(context.writable(context.workspace / ".kernel-attempt.lock")):
+        from .runtime_install import recover_install
+        previous = read_json(path) if path.is_file() else {}
+        recovered = recover_install(context, attempt_id=previous.get("attempt_id"))
+        if recovered is not None:
+            previous.update(state="succeeded", reason=None, message="", exit_code=0)
+            atomic_json(path, previous)
+            return 0
         report = _report(context.brief, os.getpid(), os.environ.get(ENV_REAP_MARK) or uuid.uuid4().hex)
         try:
             resume = _resume_mode(context, resume, path)
@@ -223,7 +230,7 @@ def _delivery_committed(context, attempt_id):
 
 def observe_exit(brief_path: Path, run_root: Path, *, pid: int, attempt_id: str | None = None,
                  returncode: int | None = None, oom_killed: bool = False) -> dict:
-    """After confirming exit, return this attempt's final record (read-only).
+    """After confirming exit, recover installation and return the final record.
 
     Supply Popen.returncode when available (negative on POSIX signals). Set
     oom_killed only with independent, process-specific OOM-killer evidence.
@@ -240,11 +247,25 @@ def observe_exit(brief_path: Path, run_root: Path, *, pid: int, attempt_id: str 
         saved = read_json(context.writable(context.workspace / REPORT_NAME))
     except ContractError:
         saved = {}
-    if (saved.get("version") == 1 and saved.get("pid") == pid
+    matched = (saved.get("version") == 1 and saved.get("pid") == pid
             and saved.get("brief_id") == report["brief_id"] and saved.get("run_id") == report["run_id"]
-            and (attempt_id is None or saved.get("attempt_id") == attempt_id)):
-        if saved.get("state") == "succeeded" and returncode in {None, 0} and not oom_killed:
-            return saved
+            and (attempt_id is None or saved.get("attempt_id") == attempt_id))
+    if matched and saved.get("state") == "succeeded" and returncode in {None, 0} and not oom_killed:
+        return saved
+    if (context.evidence / "workflow/runtime-install.json").is_file():
+        try:
+            with exclusive_lock(context.writable(context.workspace / ".kernel-attempt.lock")):
+                from .runtime_install import recover_install
+                recovered = recover_install(context, attempt_id=attempt_id)
+                if recovered is not None:
+                    report.update(state="succeeded", reason=None, message="", exit_code=0,
+                                  attempt_id=recovered["attempt_id"])
+                    atomic_json(context.workspace / REPORT_NAME, report)
+                    return report
+        except (ValueError, OSError, KeyError) as exc:
+            report.update(state="failed", reason="invalid_state", message=f"runtime installation recovery: {exc}", exit_code=1)
+            return report
+    if matched:
         report["attempt_id"] = saved.get("attempt_id")
         _round(context, report)
         if _delivery_committed(context, report["attempt_id"]):
