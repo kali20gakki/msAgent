@@ -21,13 +21,6 @@ env:
   REMOTE_URL: ${{ atomgit.repositoryurl }}
   PR_ID: ${{ atomgit.event.pull_request.number }}
 
-permissions:
-  project: read
-  repository: read
-  id-token: write
-  pr: write
-  note: write
-  action: read
 
 stages:
   stage_0:
@@ -36,6 +29,9 @@ stages:
     jobs:
       Detect_file_changes:
         name: Detect_file_changes
+        permissions:
+          repository: read
+          pr: read
         runs-on: [ self-hosted, default, x86, cpu=2 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/pytorch_images_x86/pytorchx86:v_03
@@ -102,6 +98,9 @@ stages:
 
       associate_pr_comment:
         name: associate_pr_comment
+        permissions:
+          action: read
+          repository: read
         select: selected_by_default
         runs-on: [ self-hosted, default, x86, cpu=2 ]
         steps:
@@ -124,6 +123,8 @@ stages:
     jobs:
       pre-commit:
         name: pre-commit
+        permissions:
+          repository: read
         if: ${{ jobs.Detect_file_changes.outputs.need_build == 'yes' }}
         runs-on: [ self-hosted, default, x86, cpu=2 ]
         container:
@@ -151,6 +152,9 @@ stages:
 
       SCA:
         name: SCA
+        permissions:
+          repository: read
+          id-token: write
         if: ${{ jobs.Detect_file_changes.outputs.need_build == 'yes' }}
         runs-on: [ self-hosted, default, x86, cpu=2 ]
         container:
@@ -166,6 +170,9 @@ stages:
 
       malicious-scan:
         name: antipoison
+        permissions:
+          repository: read
+          id-token: write
         if: ${{ jobs.Detect_file_changes.outputs.need_build == 'yes' }}
         runs-on: [ self-hosted, default, x86, cpu=2 ]
         container:
@@ -236,6 +243,9 @@ stages:
 post:
   jobs:
     query_pipeline:
+      permissions:
+        repository: read
+        action: read
       steps:
         - name: query_pipeline
           id: query_pipeline
