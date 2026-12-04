@@ -346,26 +346,17 @@ def _preflight(context: PlanContext) -> list[Task]:
     return []
 
 
-def _baseline(context: PlanContext) -> list[Task]:
-    """BASELINE：AISBench 起服并测性能 → 环境快照 → GPQA → 基线摘要。
-
-    原始服务由 ``baseline.aisbench_perf`` 一次派单「起服 + 评测」（AISBench
-    ``deploy_and_eval``，见 :mod:`tuner.executors.aisbench_baseline`）——起服代码
-    只此一份，本规划器不再派 ``service.start``。perf 未成功即重派：派单内含
-    部署，AISBench 见已登记且健康的同身份服务会复用、不重起。
-
-    ``env.snapshot`` 排在 perf 之后、GPQA 之前：快照采服务常驻内存与显存占用，
-    服务没起时读数无意义，不能再放在测量之前（旧序「起服 → 快照 → perf」里
-    起服是独立任务，现在并进了 perf）。此时服务在线且刚经历满载 perf，读数
-    与后续轮次的「复测前」快照同口径。
-    """
+def _run_baseline_eval(
+    context: PlanContext, *, scope: str, snapshot_phase: str
+) -> list[Task]:
+    """AISBench 起服并测性能 → 环境快照 → GPQA → 基线摘要（BASELINE / FINAL_BENCH 共用）。"""
     resolved = context.resolved
-    params = {"resolved": resolved, "scope": "baseline"}
+    params = {"resolved": resolved, "scope": scope}
     if not context.done("baseline.aisbench_perf"):
         return [context.task("baseline.aisbench_perf", params, resources=["service", "port"],
                              side_effects=["evaluation", "service_lifecycle"], timeout_sec=86400)]
     if not context.done("env.snapshot"):
-        return [context.task("env.snapshot", {"scope": "baseline", "phase": "before"})]
+        return [context.task("env.snapshot", {"scope": scope, "phase": snapshot_phase})]
     if not context.done("baseline.aisbench_gpqa"):
         return [context.task("baseline.aisbench_gpqa", params, resources=["service"],
                              side_effects=["evaluation"], timeout_sec=86400)]
@@ -373,6 +364,19 @@ def _baseline(context: PlanContext) -> list[Task]:
         return [context.task("report.baseline_summary", {**params,
                              "latency_slo": _declared_latency_slo(context.params)})]
     return []
+
+
+def _baseline(context: PlanContext) -> list[Task]:
+    """BASELINE：起服务 → 环境快照 → AISBench 性能和 GPQA → 基线摘要。
+
+    基线完成后由角色接管资源，profiling 采集和解析由角色自行组织。
+    """
+    return _run_baseline_eval(context, scope="baseline", snapshot_phase="before")
+
+
+def _final_bench(context: PlanContext) -> list[Task]:
+    """FINAL_BENCH：优化后复测（流程与 BASELINE 同构，产出落 final_bench/）。"""
+    return _run_baseline_eval(context, scope="final_bench", snapshot_phase="after")
 
 
 def _declared_latency_slo(params: dict[str, Any]) -> dict[str, Any]:
@@ -824,6 +828,7 @@ _HANDLERS = {
     pm.BASELINE: _baseline,
     pm.DOMAIN_QUANT: _domain_phase,
     pm.DOMAIN_KERNEL: _domain_phase,
+    pm.FINAL_BENCH: _final_bench,
     pm.CLOSE: _close,
     pm.DOMAIN_HYPERPARAM: _domain_phase,
 }

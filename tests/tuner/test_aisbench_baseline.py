@@ -361,6 +361,72 @@ def test_post_run_eval_uses_native_inputs_and_registered_candidate(dispatch_inpu
         assert case["dataset_id"] == "synthetic" and case["reset_cache"] is False
 
 
+def test_final_bench_isolates_task_id_delivery_and_service_record(dispatch_inputs, monkeypatch):
+    from tuner.executors import aisbench_baseline as baseline
+    from tuner.resources import service as svc_mod
+    from tuner.state.artifacts import atomic_write_json
+
+    root, resolved, _ = dispatch_inputs
+    root = root.resolve()
+
+    base_tid = svc_mod.baseline_task_id(root)
+    fb_tid = svc_mod.baseline_task_id(root, scope="final_bench")
+    assert fb_tid != base_tid and fb_tid.startswith("fb-")
+    assert svc_mod.pd_task_id(root, scope="final_bench") != svc_mod.pd_task_id(root)
+
+    # Simulate BASELINE service already released before FINAL_BENCH runs.
+    base_rt = root / "a" / base_tid
+    base_rt.mkdir(parents=True)
+    atomic_write_json(base_rt / "service.json", {"ownership": "owned", "service_id": "base-svc"})
+    atomic_write_json(base_rt / "tuner-release-confirmed.json", {"service_id": "base-svc", "task_state": "RELEASED"})
+    assert svc_mod.aisbench_service_record(root) is None
+
+    # Simulate FINAL_BENCH service deployed and owned.
+    fb_rt = root / "a" / fb_tid
+    fb_rt.mkdir(parents=True)
+    fb_service = {
+        "ownership": "owned",
+        "service_id": "fb-owned-svc",
+        "endpoint": "http://127.0.0.1:8000",
+        "model": "qwen",
+        "health_path": "/v1/models",
+    }
+    atomic_write_json(fb_rt / "service.json", fb_service)
+    found = svc_mod.aisbench_service_record(root)
+    assert found == (fb_rt, fb_service)
+
+    # _site deliverables_dir points to final_bench/aisbench/delivery when provided.
+    orig_read_text = Path.read_text
+    monkeypatch.setattr(baseline, "_machine_id", lambda: "0" * 32)
+    monkeypatch.setattr(baseline, "_container_address", lambda: ("127.0.0.1", "eth0"))
+    monkeypatch.setattr(Path, "exists", lambda self: True if str(self) == "/.dockerenv" else os.path.exists(self))
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda self, *a, **kw: ("0::/docker/" + "a" * 64 + "\n") if str(self) == "/proc/self/cgroup" else orig_read_text(self, *a, **kw),
+    )
+    site = baseline._site(root, resolved, deliverables_dir=str(root / "final_bench/aisbench/delivery"))
+    assert site["deliverables_dir"] == str(root / "final_bench/aisbench/delivery")
+
+    # _request for final-bench GPQA reuses the deployed FINAL_BENCH service_id.
+    atomic_write_json(root / "bench_spec.json", {"perf": {"concurrency": 4, "input_tokens": 128,
+        "output_tokens": 32, "formal_requests": 40}})
+    atomic_write_json(root / "final_bench/e2e/perf_summary.json", {
+        "throughput_median": 100.0, "service_session": {"id": "fb-owned-svc"},
+    })
+    req = baseline._request(
+        root,
+        "acc",
+        resolved,
+        {"id": "fb-owned-svc"},
+        task_id="fba",
+        delivery=root / "final_bench/aisbench/delivery",
+        service_prefix="final-bench",
+        perf_path="final_bench/e2e/perf_summary.json",
+    )
+    assert req["evaluation"]["service"]["service_id"] == "fb-owned-svc"
+
+
 def test_pd_deployment_capacity_ignores_unused_serve_args_default(dispatch_inputs, monkeypatch):
     root, resolved, session = dispatch_inputs
     resolved["serve_args"]["max_model_len"] = 5120

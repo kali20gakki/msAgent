@@ -55,6 +55,7 @@ HANDLER_OF_PHASE: dict[str, str] = {
     "_init": "initialization",
     "_preflight": "preflight",
     "_baseline": "baseline",
+    "_final_bench": "final_bench",
     "_close": "close",
 }
 
@@ -100,6 +101,11 @@ def parse_catalog(source: str) -> dict[str, list[StepSpec]]:
     """
     tree = ast.parse(source)
     constants = _module_constants(tree)
+    funcs = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
     out: dict[str, list[StepSpec]] = {}
     for node in tree.body:
         if not isinstance(node, ast.FunctionDef):
@@ -108,6 +114,17 @@ def parse_catalog(source: str) -> dict[str, list[StepSpec]]:
         if phase is None:
             continue
         specs = _specs_of(node, constants)
+        if not specs:
+            for stmt in node.body:
+                if (
+                    isinstance(stmt, ast.Return)
+                    and isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Name)
+                    and stmt.value.func.id in funcs
+                ):
+                    specs = _specs_of(funcs[stmt.value.func.id], constants)
+                    if specs:
+                        break
         if not specs:
             if phase != "initialization":
                 warnings.warn(

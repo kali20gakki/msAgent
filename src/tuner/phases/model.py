@@ -50,6 +50,7 @@ DOMAIN_QUANT = "DOMAIN_QUANT"
 # HYPERPARAM 链位开放（S4a-7）。11-19 收归域链后链序＝QUANT→KERNEL→HYPERPARAM
 # （kernel 进链首位——它的入口/出口点身份随收归退役）。
 DOMAIN_HYPERPARAM = "DOMAIN_HYPERPARAM"
+FINAL_BENCH = "FINAL_BENCH"
 CLOSE = "CLOSE"
 BLOCKED = "BLOCKED"
 
@@ -61,6 +62,7 @@ PHASES: tuple[str, ...] = (
     DOMAIN_QUANT,
     DOMAIN_KERNEL,
     DOMAIN_HYPERPARAM,
+    FINAL_BENCH,
     CLOSE,
     BLOCKED,
 )
@@ -117,6 +119,7 @@ OUTER_ONLY_PHASES: tuple[str, ...] = (
     DOMAIN_QUANT,
     DOMAIN_KERNEL,
     DOMAIN_HYPERPARAM,
+    FINAL_BENCH,
     CLOSE,
     BLOCKED,
 )
@@ -159,6 +162,7 @@ PHASE_LETTERS: dict[str, str] = {
     # DK：kernel 收归域链（原 E′；旧 run 历史里的 E′ 字样由读方按字面解读）
     DOMAIN_KERNEL: "DK",
     DOMAIN_HYPERPARAM: "DH",
+    FINAL_BENCH: "FB",
     CLOSE: "Z/Y",
     BLOCKED: "-",
 }
@@ -176,7 +180,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     # 自环：卡被抢占时换卡重拉。量化在链首：被 --skip-domains 跳过时基线
     # 直接交棒 kernel（11-26 真机跑法）。
     BASELINE: frozenset(
-        {DOMAIN_QUANT, DOMAIN_KERNEL, DOMAIN_HYPERPARAM, BASELINE, CLOSE, BLOCKED}
+        {DOMAIN_QUANT, DOMAIN_KERNEL, DOMAIN_HYPERPARAM, BASELINE, FINAL_BENCH, CLOSE, BLOCKED}
     ),
     # 仅保留旧 PROFILE checkpoint 的恢复入口；编排器不采集或解析画像。
     PROFILE: frozenset({DOMAIN_QUANT, DOMAIN_KERNEL, CLOSE, BLOCKED}),
@@ -187,6 +191,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
         {
             DOMAIN_KERNEL,
             DOMAIN_HYPERPARAM,
+            FINAL_BENCH,
             CLOSE,
             BLOCKED,
         }
@@ -194,12 +199,14 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     # 链首域（量化）：出边覆盖到链上任意后位域——不是"能乱跳"，而是
     # `--skip-domains` 允许跳掉中间槽位（跳 kernel 时下一域就是 hyperparam）；
     # 链序本身仍由 `_domain_next_phase` 单源决定，本表只管"边合法"。
-    DOMAIN_QUANT: frozenset({DOMAIN_KERNEL, DOMAIN_HYPERPARAM, CLOSE, BLOCKED}),
+    DOMAIN_QUANT: frozenset({DOMAIN_KERNEL, DOMAIN_HYPERPARAM, FINAL_BENCH, CLOSE, BLOCKED}),
     # 域相位：switch_domain→链内下一域（链序 quant→kernel→hyperparam，前向不回跳）；
     # reloop_self→DOMAIN_KERNEL＝宏周期回边（macro_cycle+1，域改动在场、
-    # 入口重画像）；CLOSE＝accept_exit 或域链尽三闸关门。
+    # 入口重画像）；FINAL_BENCH／CLOSE＝accept_exit 或域链尽三闸关门。
     # 链末域：reloop 回 kernel 重画像或收口
-    DOMAIN_HYPERPARAM: frozenset({DOMAIN_KERNEL, CLOSE, BLOCKED}),
+    DOMAIN_HYPERPARAM: frozenset({DOMAIN_KERNEL, FINAL_BENCH, CLOSE, BLOCKED}),
+    # 优化后基线对比：与 BASELINE 同构，测完进 CLOSE（卡被抢占时自环重试）
+    FINAL_BENCH: frozenset({FINAL_BENCH, CLOSE, BLOCKED}),
     CLOSE: frozenset(),  # 终态
     # 解除后回到被阻塞阶段——目标由 blocked_from 决定，故允许回到任意流程阶段
     BLOCKED: frozenset(set(PHASES) - {BLOCKED}),
@@ -236,8 +243,9 @@ class ExitReason:
     INTENT_READY = "intent_ready"
     ENV_READY = "env_ready"
     EXTERNAL_DELIVERABLE_OK = "external_deliverable_ok"
-    # BASELINE / PROFILE
+    # BASELINE / PROFILE / FINAL_BENCH
     BASELINE_READY = "baseline_ready"
+    FINAL_BENCH_READY = "final_bench_ready"
     PROFILE_RETIRED = "profile_retired"
     PREEMPTED_RETRY = "preempted_retry"
     PROFILE_READY = "profile_ready"
@@ -274,6 +282,7 @@ STOP_REASONS: frozenset[str] = frozenset(
         ExitReason.STOP_ROUND_SHORTFALL,
         ExitReason.STOP_BUDGET,
         ExitReason.STOP_CHAIN_COMPLETED,
+        ExitReason.FINAL_BENCH_READY,
         ExitReason.CLOSE_WITH_ERROR,
     }
 )
@@ -291,6 +300,7 @@ NORMAL_STOP_REASONS: frozenset[str] = frozenset(
         ExitReason.STOP_ROUND_SHORTFALL,
         ExitReason.STOP_BUDGET,
         ExitReason.STOP_CHAIN_COMPLETED,
+        ExitReason.FINAL_BENCH_READY,
     }
 )
 

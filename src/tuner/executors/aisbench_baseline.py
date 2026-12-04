@@ -162,7 +162,7 @@ def _require_control_runtime(cli_runtime):
             f"{cli_runtime!r} (prefix={prefix!r}) != {sys.executable!r} (prefix={sys.prefix!r})")
 
 
-def _site(root, resolved):
+def _site(root, resolved, *, deliverables_dir=None):
     """出：AISBench 部署派单需要的现场事实（同容器 self 节点）。
 
     起服改由 AISBench 承担后，派单要带容器身份、网络与守卫根——这些是**现场
@@ -218,7 +218,7 @@ def _site(root, resolved):
         "work_root": str(work),
         "guard_root": str(root / "a-guard"),
         "machine_id": machine_id,
-        "deliverables_dir": str(root / "baseline/aisbench/delivery"),
+        "deliverables_dir": deliverables_dir or str(root / "baseline/aisbench/delivery"),
     }
     return site
 
@@ -257,7 +257,7 @@ def _container_address():
 
 def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec=None,
              accuracy_load=None, timeout_seconds=None, service_prefix="baseline",
-             deploy_site=None, pd_order=None):
+             perf_path=PERF_PATH, deploy_site=None, pd_order=None):
     if not Path("/.dockerenv").exists():
         raise ValueError("Run AISBench evaluation inside the same Docker container as the model service")
     from domain_agents.common.model_service.inputs import benchmark_inputs
@@ -306,7 +306,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
               "model_path": ais["model_path"], "machine_id": machine_id}
     service = {"service_id": service_id, "endpoint": f"http://{service_host}:{ais['port']}",
                "model": ais["model_name"], "health_path": health_path}
-    if service_prefix == "baseline" and deploy_site is None:
+    if service_prefix in {"baseline", "final-bench"} and deploy_site is None:
         record = aisbench_service_record(root)
         if record and session["id"] == (deployed := record[1])["service_id"]:
             service = {key: deployed[key] for key in ("service_id", "endpoint", "model", "health_path")}
@@ -352,7 +352,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
             if type(max_out) is not int or not 16 <= max_out <= capacity:
                 raise ValueError(f"aisbench.accuracy_max_out_len must be an integer in 16..{capacity}")
         if accuracy_load is None:
-            perf = read(root / PERF_PATH)
+            perf = read(root / perf_path)
             if perf["service_session"] != session:
                 raise ValueError("Original service changed after baseline performance; start a fresh baseline")
             timeout = max(3600, math.ceil(198 * max_out / perf["throughput_median"] * 1.5))
@@ -498,23 +498,45 @@ def _deployment_inputs(request, deploy_site, pd_order):
 def execute(context, deps, mode):
     root = deps.run_dir.resolve()
     resolved = context.task.params["resolved"]
-    rel = PERF_PATH if mode == "perf" else ACCURACY_PATH
+    scope = str(context.task.params.get("scope") or "baseline")
+    is_final = scope == "final_bench"
+    perf_path = f"{scope}/e2e/perf_summary.json" if is_final else PERF_PATH
+    acc_path = f"{scope}/e2e/accuracy/gpqa.json" if is_final else ACCURACY_PATH
+    rel = perf_path if mode == "perf" else acc_path
     try:
         # 混部与 PD 都由 AISBench 部署并首测；后续 GPQA 复用同一服务。
         deploy_site, pd_order = None, None
         if mode == "perf" and not context.task.params.get("eval_only"):
-            deploy_site = _site(root, resolved)
+            deliverables = str(root / scope / "aisbench/delivery") if is_final else None
+            deploy_site = _site(root, resolved, deliverables_dir=deliverables)
             if resolved.get("deployment") is not None:
                 from tuner.executors.aisbench_pd import prepare
 
-                pd_order = prepare(resolved, deploy_site, pd_task_id(root))
-            session = {"id": pd_order[0]["task"]["id"] if pd_order else baseline_task_id(root), "deployment": None}
+                pd_order = prepare(resolved, deploy_site, pd_task_id(root, scope=scope))
+            session = {
+                "id": pd_order[0]["task"]["id"] if pd_order else baseline_task_id(root, scope=scope),
+                "deployment": None,
+            }
         else:
             session = _service_session(deps, resolved, root=root)
-        request = _request(root, mode, resolved, session, task_id=session["id"] if deploy_site else None,
-                           deploy_site=deploy_site, pd_order=pd_order)
+        if is_final:
+            request = _request(
+                root,
+                mode,
+                resolved,
+                session,
+                task_id=session["id"] if deploy_site else ("fbp" if mode == "perf" else "fba"),
+                delivery=root / scope / "aisbench/delivery",
+                service_prefix="final-bench",
+                perf_path=perf_path,
+                deploy_site=deploy_site,
+                pd_order=pd_order,
+            )
+        else:
+            request = _request(root, mode, resolved, session, task_id=session["id"] if deploy_site else None,
+                               deploy_site=deploy_site, pd_order=pd_order)
         task_id = request["task"]["id"]
-        folder = root / "baseline/aisbench" / mode
+        folder = root / scope / "aisbench" / mode
         folder.mkdir(parents=True, exist_ok=True)
         top = folder / "top_input.json"
         frozen = read(top)

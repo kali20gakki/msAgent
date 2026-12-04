@@ -70,7 +70,7 @@ def test_enter_marks_the_stage_running_and_names_the_current(tmp_path: Path) -> 
     # 八个阶段一次预建（kernel agent initialize() 预建 stages 的外层对位）
     assert [item["id"] for item in host["stages"]] == [
         "INIT", "PREFLIGHT", "BASELINE", "PROFILE", "DOMAIN_QUANT",
-        "DOMAIN_KERNEL", "DOMAIN_HYPERPARAM", "CLOSE",
+        "DOMAIN_KERNEL", "DOMAIN_HYPERPARAM", "FINAL_BENCH", "CLOSE",
     ]
     assert host["current_stage"] == "PREFLIGHT"
     assert host["status"] == "running"

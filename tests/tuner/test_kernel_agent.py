@@ -260,7 +260,7 @@ def test_decide_is_claim_agnostic_partial_never_reloops_without_measured_input()
     bare_decision = dm.control_decision(bare)
     for decision in (rich_decision, bare_decision):
         assert decision is not None
-        assert decision.target == pm.CLOSE
+        assert decision.target == pm.FINAL_BENCH
         assert decision.reason == pm.ExitReason.STOP_NO_GAIN
     assert rich_decision.reason == bare_decision.reason
     assert rich_decision.target == bare_decision.target
@@ -272,7 +272,7 @@ def test_decide_does_not_reloop_on_completed_even_with_a_proposal() -> None:
     completed 是**正常收口**（11-25 裁 D6），不是「没料可挖」。"""
     decision = dm.control_decision(_inputs("completed"))
     assert decision is not None
-    assert decision.target == pm.CLOSE
+    assert decision.target == pm.FINAL_BENCH
     assert decision.reason == pm.ExitReason.STOP_CHAIN_COMPLETED
 
 
@@ -303,7 +303,7 @@ def test_decide_closes_exhausted_when_no_domain_is_registered() -> None:
         _inputs("exhausted", round_outcome="exhausted")
     )
     assert decision is not None
-    assert decision.target == pm.CLOSE
+    assert decision.target == pm.FINAL_BENCH
     assert decision.reason == pm.ExitReason.STOP_EXHAUSTED
 
 
@@ -314,7 +314,7 @@ def test_decide_closes_max_rounds_when_the_slot_call_cap_is_hit() -> None:
         _inputs("partial", round_no=3, max_rounds=3)
     )
     assert decision is not None
-    assert decision.target == pm.CLOSE
+    assert decision.target == pm.FINAL_BENCH
     assert decision.reason == pm.ExitReason.STOP_NO_GAIN
     assert decision.gate_results["max_rounds"] is False
     assert decision.gate_results["search_space"] is True
@@ -376,6 +376,7 @@ def test_e_prime_reprofile_gained_handoff_and_close_edges() -> None:
         {
             pm.DOMAIN_KERNEL,
             pm.DOMAIN_HYPERPARAM,
+            pm.FINAL_BENCH,
             pm.CLOSE,
             pm.BLOCKED,
         }

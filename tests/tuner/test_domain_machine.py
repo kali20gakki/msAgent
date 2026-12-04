@@ -435,10 +435,10 @@ def test_control_reloop_all_open():
 
 
 def test_control_reloop_gate_closed_reasons():
-    """按关门闸给 CLOSE 理由：decay→STOP_NO_GAIN／max_rounds→STOP_MAX_ROUNDS
+    """按关门闸给出口理由：decay→STOP_NO_GAIN／max_rounds→STOP_MAX_ROUNDS
     ／search_space→STOP_EXHAUSTED／budget→STOP_BUDGET。"""
     decision = dm.control_decision(_control(cycle_gain_pct=0.2))
-    assert decision.target == pm.CLOSE
+    assert decision.target == pm.FINAL_BENCH
     assert decision.reason == pm.ExitReason.STOP_NO_GAIN
     decision = dm.control_decision(_control(max_rounds=5))
     assert decision.reason == pm.ExitReason.STOP_MAX_ROUNDS
@@ -447,6 +447,7 @@ def test_control_reloop_gate_closed_reasons():
     decision = dm.control_decision(
         _control(remaining_budget_s=4700.0)  # < 3600+1200
     )
+    assert decision.target == pm.CLOSE
     assert decision.reason == pm.ExitReason.STOP_BUDGET
 
 
@@ -468,17 +469,17 @@ def test_control_status_terminal_priority_beats_placeholder_gates():
     exhausted = dm.control_decision(
         _control(result_status="exhausted", cycle_gain_pct=None)
     )
-    assert exhausted.target == pm.CLOSE
+    assert exhausted.target == pm.FINAL_BENCH
     assert exhausted.reason == pm.ExitReason.STOP_EXHAUSTED
     completed = dm.control_decision(
         _control(result_status="completed", cycle_gain_pct=None)
     )
-    assert completed.target == pm.CLOSE
+    assert completed.target == pm.FINAL_BENCH
     assert completed.reason == pm.ExitReason.STOP_CHAIN_COMPLETED
     partial = dm.control_decision(
         _control(result_status="partial", cycle_gain_pct=None)
     )
-    assert partial.target == pm.CLOSE
+    assert partial.target == pm.FINAL_BENCH
     assert partial.reason == pm.ExitReason.STOP_NO_GAIN
 
 
@@ -487,7 +488,7 @@ def test_control_partial_at_chain_end_still_reports_the_closed_gate():
     decision = dm.control_decision(
         _control(result_status="partial", cycle_gain_pct=3.0, round_no=3, max_rounds=3)
     )
-    assert decision.target == pm.CLOSE
+    assert decision.target == pm.FINAL_BENCH
     assert decision.gate_results["max_rounds"] is False
     assert decision.reason == pm.ExitReason.STOP_MAX_ROUNDS
 

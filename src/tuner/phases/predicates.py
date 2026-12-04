@@ -32,6 +32,7 @@ from tuner.phases.model import (
     DOMAIN_HYPERPARAM,
     DOMAIN_KERNEL,
     DOMAIN_QUANT,
+    FINAL_BENCH,
     INIT,
     PREFLIGHT,
     PROFILE,
@@ -177,18 +178,14 @@ def freeze_predicate_inputs(
         inputs["service_pid_namespace"] = lease.get("pid_namespace")
     inputs["aisbench_deployed_service"] = bool(deployed)
 
-    # --- BASELINE ---
-    baseline = _json_or_none(baseline_dir / "baseline.json")
-    inputs["baseline_present"] = baseline is not None
-    inputs["verified_gpqa_baseline"] = False
-    if baseline is not None:
-        errors = schema.validate_baseline(baseline, path="baseline/baseline.json")
-        inputs["baseline_schema_ok"] = not errors
-        inputs["baseline_schema_errors"] = [str(e) for e in errors]
-        inputs["baseline_has_bench_lock"] = isinstance(baseline.get("bench_lock"), dict)
-        inputs["verified_gpqa_baseline"] = (
-            baseline.get("baseline_protocol") == "aisbench-subagent/v1" and isinstance(baseline.get("gpqa"), dict)
-        )
+    # --- BASELINE / FINAL_BENCH ---
+    _freeze_baseline_fields(baseline_dir, "baseline/baseline.json", "baseline", inputs)
+    _freeze_baseline_fields(
+        run_dir / "final_bench",
+        "final_bench/baseline.json",
+        "final_bench",
+        inputs,
+    )
     inputs["serve_pid_present"] = _nonempty(baseline_dir / "serve.pid") or bool(
         lease and lease.get("deployment") and lease.get("session_id")) or inputs["aisbench_deployed_service"]
 
@@ -441,25 +438,47 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
     )
 
 
-def _baseline(inputs: dict[str, Any]) -> Decision | None:
-    """BASELINE → KERNEL：BL-1~BL-5；卡被抢占时自环重试。"""
+def _freeze_baseline_fields(
+    target_dir: Path, rel_path: str, prefix: str, inputs: dict[str, Any]
+) -> None:
+    """冻结基线（或优化后复测）摘要的存在性、schema 校验与 GPQA 校验键。"""
+    doc = _json_or_none(target_dir / "baseline.json")
+    inputs[f"{prefix}_present"] = doc is not None
+    inputs[f"verified_gpqa_{prefix}"] = False
+    if doc is not None:
+        errors = schema.validate_baseline(doc, path=rel_path)
+        inputs[f"{prefix}_schema_ok"] = not errors
+        inputs[f"{prefix}_schema_errors"] = [str(e) for e in errors]
+        inputs[f"{prefix}_has_bench_lock"] = isinstance(doc.get("bench_lock"), dict)
+        inputs[f"verified_gpqa_{prefix}"] = (
+            doc.get("baseline_protocol") == "aisbench-subagent/v1"
+            and isinstance(doc.get("gpqa"), dict)
+        )
+
+
+def _eval_baseline_gates(inputs: dict[str, Any], *, is_final: bool) -> Decision | None:
+    """BASELINE / FINAL_BENCH 出口门禁（BL-1~BL-5；卡被抢占时自环重试）。"""
+    prefix = "final_bench" if is_final else "baseline"
+    phase = FINAL_BENCH if is_final else BASELINE
     completed = inputs.get("completed_kinds", ())
     gates = {
         "BL-1": bool(inputs.get("service_healthy"))
         and bool(inputs.get("serve_pid_present")),
-        "BL-2": bool(inputs.get("verified_gpqa_baseline")) and "baseline.aisbench_gpqa" in completed,
+        "BL-2": bool(inputs.get(f"verified_gpqa_{prefix}")) and "baseline.aisbench_gpqa" in completed,
         "BL-3": "baseline.aisbench_perf" in completed,
-        "BL-4": bool(inputs.get("baseline_schema_ok") and inputs.get("baseline_has_bench_lock")),
+        "BL-4": bool(inputs.get(f"{prefix}_schema_ok") and inputs.get(f"{prefix}_has_bench_lock")),
         "BL-5": bool(inputs.get("service_lease_registered")),
     }
     if all(gates.values()):
+        if is_final:
+            return _decision(CLOSE, ExitReason.FINAL_BENCH_READY, gates, inputs)
         target = inputs.get("domain_next_phase", DOMAIN_KERNEL)
         return _decision(target or CLOSE, ExitReason.BASELINE_READY, gates, inputs)
 
     # 卡被抢占：本阶段内换卡重试（≤2 次）
     if inputs.get("service_preempted"):
         if int(inputs.get("baseline_retry_count") or 0) < MAX_RETRY:
-            return _decision(BASELINE, ExitReason.PREEMPTED_RETRY, gates, inputs)
+            return _decision(phase, ExitReason.PREEMPTED_RETRY, gates, inputs)
         return _blocked(
             "BLOCKED_SERVICE_PREEMPTED", inputs, gates, "换卡重试次数已达上限"
         )
@@ -469,7 +488,7 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
     # 性能和 GPQA 分步执行，缺产物时等待基线摘要。
     # 以 baseline.json 是否已组装为"本阶段工作已结束"的标志——它是最后一步。
     # 确定性失败由协调器的失败计数与空转计数兜住，不会无声空转。
-    if not inputs.get("baseline_present"):
+    if not inputs.get(f"{prefix}_present"):
         return None
 
     failed = [k for k, v in gates.items() if not v]
@@ -479,7 +498,7 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
             inputs,
             gates,
             _with_field_errors(
-                "baseline.json 字段校验未通过", inputs, "baseline_schema_errors"
+                f"{prefix}/baseline.json 字段校验未通过", inputs, f"{prefix}_schema_errors"
             ),
         )
     return _blocked(
@@ -488,6 +507,16 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
         gates,
         f"基线未就绪：{', '.join(failed)}",
     )
+
+
+def _baseline(inputs: dict[str, Any]) -> Decision | None:
+    """BASELINE → KERNEL：BL-1~BL-5；卡被抢占时自环重试。"""
+    return _eval_baseline_gates(inputs, is_final=False)
+
+
+def _final_bench(inputs: dict[str, Any]) -> Decision | None:
+    """FINAL_BENCH → CLOSE：BL-1~BL-5；卡被抢占时自环重试。"""
+    return _eval_baseline_gates(inputs, is_final=True)
 
 
 def _profile(inputs: dict[str, Any]) -> Decision:
@@ -534,6 +563,7 @@ _HANDLERS = {
     DOMAIN_QUANT: _domain_phase,
     DOMAIN_KERNEL: _domain_phase,
     DOMAIN_HYPERPARAM: _domain_phase,
+    FINAL_BENCH: _final_bench,
 }
 
 

@@ -714,7 +714,7 @@ function troubleRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): RenderChil
 function spineSubOf(state: PaneState): string {
   const progress = state.progress
 
-  if (state.phase === 'BASELINE' && progress !== null) {
+  if ((state.phase === 'BASELINE' || state.phase === 'FINAL_BENCH') && progress !== null) {
     return progress.golden < progress.goldenTotal
       ? `golden ${progress.golden}/${progress.goldenTotal}`
       : `perf ${progress.perf}/${progress.perfTotal}`
@@ -1477,7 +1477,7 @@ function measureTailOf(state: PaneState, entry: Extract<FeedEntry, { what: 'task
       // line right above already carries the done/total ratio, and two
       // same-looking fractions meaning different things read as one.
       const round =
-        progress !== null && state.phase === 'BASELINE'
+        progress !== null && (state.phase === 'BASELINE' || state.phase === 'FINAL_BENCH')
           ? entry.taskKind === 'bench.perf'
             ? ` · perf 第 ${Math.min(progress.perf + 1, progress.perfTotal)} 轮`
             : ` · golden 第 ${Math.min(progress.golden + 1, progress.goldenTotal)} 轮`

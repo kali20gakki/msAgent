@@ -32,15 +32,17 @@ __all__ = ["ServiceHandle", "ServiceManager"]
 AISBENCH_DEPLOY_TASK = "bd"
 
 
-def baseline_task_id(run_dir: Path) -> str:
-    # AISBench kills by task marker inside the borrowed container. Distinguish runs.
-    return "bd-" + sha256(str(run_dir.resolve()).encode()).hexdigest()[:12]
+def baseline_task_id(run_dir: Path, *, scope: str = "baseline") -> str:
+    # AISBench kills by task marker inside the borrowed container. Distinguish runs and scopes.
+    prefix = "fb-" if scope == "final_bench" else "bd-"
+    return prefix + sha256(str(run_dir.resolve()).encode()).hexdigest()[:12]
 
 
-def pd_task_id(run_dir: Path) -> str:
+def pd_task_id(run_dir: Path, *, scope: str = "baseline") -> str:
     # AISBench borrowed containers release by task marker. A fixed ID risks
     # stopping another Tuner run on a shared PD node.
-    return "pd-" + sha256(str(run_dir.resolve()).encode()).hexdigest()[:12]
+    prefix = "fpd-" if scope == "final_bench" else "pd-"
+    return prefix + sha256(str(run_dir.resolve()).encode()).hexdigest()[:12]
 
 
 def owned_aisbench_service(runtime: Path) -> dict[str, Any] | None:
@@ -61,7 +63,14 @@ def owned_aisbench_service(runtime: Path) -> dict[str, Any] | None:
 
 
 def aisbench_service_record(run_dir: Path) -> tuple[Path, dict[str, Any]] | None:
-    for task in (pd_task_id(run_dir), baseline_task_id(run_dir), AISBENCH_DEPLOY_TASK):
+    candidates = (
+        pd_task_id(run_dir, scope="final_bench"),
+        baseline_task_id(run_dir, scope="final_bench"),
+        pd_task_id(run_dir),
+        baseline_task_id(run_dir),
+        AISBENCH_DEPLOY_TASK,
+    )
+    for task in candidates:
         runtime = run_dir / "a" / task
         if (service := owned_aisbench_service(runtime)) is not None:
             return runtime, service
@@ -302,7 +311,8 @@ class ServiceManager:
             runtime, deployed = record
             from tuner.resources.aisbench_release import stop
 
-            config = self.run_dir / "baseline/aisbench/delivery" / runtime.name / "control.json"
+            scope_dir = "final_bench" if runtime.name.startswith(("fb-", "fpd-")) else "baseline"
+            config = self.run_dir / scope_dir / "aisbench/delivery" / runtime.name / "control.json"
             try:
                 return stop(runtime, deployed, max(timeout_sec, 180.0), config=config)
             except (KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
