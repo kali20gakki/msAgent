@@ -34,6 +34,9 @@ class _CaptureConsole:
     def print(self, *args: object, **kwargs: object) -> None:
         self.console.print(*args, **kwargs)
 
+    def print_error(self, content: str) -> None:
+        self.console.print(content, style="error")
+
 
 def testextract_thinking_and_text_from_blocks_separates_provider_blocks_when_formats_are_mixed() -> None:
     blocks = [
@@ -137,6 +140,35 @@ def test_render_assistant_message_shows_error_style_content_when_message_is_erro
     Renderer.render_assistant_message(message, indent_level=1)
 
     assert capture.console.export_text().strip() == "request failed"
+
+
+@pytest.mark.parametrize(
+    ("response_metadata", "expected_text"),
+    [
+        (
+            {"finish_reason": "length"},
+            "Check the max_tokens setting",
+        ),
+        (
+            {},
+            "The model returned an empty response",
+        ),
+    ],
+)
+def test_render_assistant_message_reports_empty_responses(
+    monkeypatch: pytest.MonkeyPatch,
+    response_metadata: dict[str, str],
+    expected_text: str,
+) -> None:
+    capture = _CaptureConsole()
+    monkeypatch.setattr(renderer_module, "console", capture)
+    message = AIMessage(content="", response_metadata=response_metadata)
+
+    Renderer.render_assistant_message(message)
+
+    output = capture.console.export_text()
+    assert expected_text in output
+    assert "/compact" not in output
 
 
 def test_build_tool_message_display_returns_none_when_preview_and_content_are_blank() -> None:
