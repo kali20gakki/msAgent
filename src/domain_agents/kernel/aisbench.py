@@ -54,7 +54,10 @@ print(json.dumps({'root':str(root),'files':files}))
             continue
         node = next(n for n in service_plan['nodes'] if n['id'] == service['node'])
         env = {**node.get('env', {}), **service.get('env', {})}
-        command = [node['python'], '-B', '-c', command_code]
+        serving_python = str(node.get('serving_python') or '').strip()
+        if not serving_python:
+            raise ContractError('model service node '+node['id']+' missing serving_python')
+        command = [serving_python, '-B', '-c', command_code]
         if node.get('container'):
             container = node['container']
             command = ['docker', 'exec', '-i', container.get('id') or container['name'], *command]
@@ -229,7 +232,8 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
     evaluation = copy.deepcopy(_read_frozen(context, perf)['evaluation'])
     evaluation.pop('service', None)
     tester = evaluation['tester']
-    tester.pop('host_python', None)
+    for moved in ('host_python', 'python', 'aisbench', 'environment'):
+        tester.pop(moved, None)
     tester.update(host=control['host'], work_root=control['allowed_root'], machine_id=site['machine_id'])
     tester.update(container={'id': control['container']['id']},
                   container_work_root=control['container_work_root'])
@@ -241,7 +245,9 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
         {'case_id': f'perf-{i}', 'dataset_id': 'synthetic', 'reset_cache': False, **params}
         for i in range(1, 4)
     ]}
-    bindings['testers'] = {'kernel': tester}
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments
+
+    bindings['testers'] = {'kernel': environments.tester_binding(request['envs'], tester)}
     compiled = compile_bound_deployment(plan, bindings)
     owned_eval_inputs(plan, bindings, {'service_id': 'reviewed-service', 'endpoint': compiled['endpoint'],
                                        'model': plan['deployment']['model']['served_name'],
@@ -258,14 +264,17 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
     if runtime.is_symlink() or runtime.exists() or config.is_symlink() or config.exists():
         raise ContractError('AISBench task already exists; use the original dispatch')
 
-    def target(node):
-        return {'host': node['host'], 'root': str(Path(node['allowed_root']) / task_id),
-                'allowed_root': node['allowed_root'], 'python': node['python']}
+    control_id = request['task']['control_node']
 
-    entry = {**target(control), 'task_root': str(delivery), 'self': True}
+    def target(name, node):
+        return {'host': node['host'], 'root': str(Path(node['allowed_root']) / task_id),
+                'allowed_root': node['allowed_root'],
+                'python': environments.node_python(request['envs'], name, control_id)}
+
+    entry = {**target(control_id, control), 'task_root': str(delivery), 'self': True}
     if len(request['nodes']) > 1:
-        entry['nodes'] = {name: {**target(node), 'container': node['container']}
-                          for name, node in request['nodes'].items() if name != request['task']['control_node']}
+        entry['nodes'] = {name: {**target(name, node), 'container': node['container']}
+                          for name, node in request['nodes'].items() if name != control_id}
     plan_path, bindings_path = folder / 'deploy-plan.json', folder / 'deploy-bindings.json'
     atomic_json(plan_path, plan)
     atomic_json(bindings_path, bindings)

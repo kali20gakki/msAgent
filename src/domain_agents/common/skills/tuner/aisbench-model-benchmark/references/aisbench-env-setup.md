@@ -30,6 +30,6 @@
 ## 关键纪律
 
 1. **不要动 numpy**：numpy 1.26.x 被 triton-ascend 3.2.x 硬钉（`Requires-Dist: numpy==1.26.4`）；升级 numpy 会破坏 triton overlay（`triton._C.libtriton.ascend` 加载失败）。依赖冲突一律降"非钉死方"（如 pyarrow）。
-2. **AISBench 与推理栈可共存于同一 venv**：ais_bench 自己钉的是 `numpy<2,>=1.23.4`，与 triton-ascend 完全兼容——冲突源几乎总是其他包（pandas→pyarrow）的传递依赖。修复 #1 后无需独立 venv（`aisbench.env_cmd` 留空即可）。
+2. **AISBench 与推理栈可共存于同一 venv**：ais_bench 自己钉的是 `numpy<2,>=1.23.4`，与 triton-ascend 完全兼容——冲突源几乎总是其他包（pandas→pyarrow）的传递依赖。修复 #1 后无需独立 venv，解释器由 `envs.aisbench_env` 指定即可。
 3. **预检不过不装新环境**：先按矩阵排查已知冲突（尤其 #1/#2/#3），多数"不可用"是可修复的，不要急着建独立 venv（遇 #4 网络问题时更亏）。
 4. **回退纪律（最后手段）**：AISBench 确实不可得且调用方明确授权量具变更时，才可改用 `vllm bench serve`：①在角色私有工作账记录工具与原因，不写框架 baseline；②**全流程统一**该工具（基线与复测不得混用）；③报告声明工具链偏移，数字不与 AISBench 口径横向比较；④工具切换=口径变更，恢复 AISBench 后双侧重跑。未授权则报告阻塞，不自行换工具。

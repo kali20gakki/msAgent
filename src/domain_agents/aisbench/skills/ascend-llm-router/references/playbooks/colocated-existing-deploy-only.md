@@ -21,6 +21,7 @@
 | `nodes.<id>.container_work_root` | 容器内可写根 |
 | `nodes.<id>.network` | `{ip, interface}`，不得留空 |
 | `nodes.<id>.model_paths` | 模型 id → 容器内可见路径 |
+| `envs` | `cli_runtime.python`（控制节点 worker）与 `aisbench_env.python`（部署与 serving 共用的镜像 venv，能 import vllm/torch_npu）；均为容器内解释器，节点内不再写解释器字段 |
 | `deployment.instances` | 恰好 1 个 `mixed`，`ports` 只写 `http` |
 | `deployment.endpoint` | 指向该 `mixed` 实例 |
 | 不写 | `evaluation`、`deployment.image`、`kv_transfer` |

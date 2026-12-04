@@ -14,9 +14,16 @@ profiler_output_dir: /workspace/work/model_profiler/e2e_pf
 # 带 torch_npu 的解释器（离线解析 profiling 交付件，PF-9）
 torch_npu_python: /usr/local/python3.12.13/bin/python3
 
+# 两个环境入口（PREFLIGHT 的跨阶段事实，与 top_input/3 的 envs 同形）：
+# cli_runtime 属于控制面、复用 msagent；aisbench_env 是部署+评测共用的镜像环境。
+# 二者不是 aisbench 段的评测参数，故放在顶层。
+envs:
+  cli_runtime:
+    python: /workspace/envs/msagent/bin/python
+  aisbench_env:
+    python: /opt/aisbench-env/bin/python
+
 aisbench:
-  python: /workspace/envs/aisbench/bin/python
-  env_cmd: "source /workspace/envs/aisbench/bin/activate"
   work_dir: /workspace/work/aisbench_out
   # PF-8：按实际挂载路径修改；目录内须有全量 GPQA-Diamond 的 gpqa_diamond.csv。
   gpqa_dataset_dir: /workspace/datasets/gpqa

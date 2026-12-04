@@ -43,7 +43,7 @@ import re
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 DEFAULTS = {
     "model_path": None,          # 必填，唯一没有默认值的字段
@@ -61,10 +61,14 @@ DEFAULTS = {
     "with_profiler_config": False,
     "profiler_output_dir": "./model_profiler/e2e_pf",
     "extra_serve_args": None,   # 任意 vllm serve 附加参数（社区优化项透传）
-    # 带 torch_npu 的解释器（离线解析 profiling 交付件要用）。**此前控制面读这个键
-    # 而本脚本不放行它**（只有 DEFAULTS 里的键会透传），于是配置里写了也到不了
-    # 控制面，PF-9 只能靠探测兜。空 = 由控制面逐个候选探测。
+    # 带 torch_npu 的解释器（离线解析 profiling 交付件要用）；不是环境入口。
     "torch_npu_python": "",
+    # existing-container 的两个环境入口（全部为容器内绝对路径）：
+    # - cli_runtime：CLI 控制面，复用 msagent（缺省 sys.executable）
+    # - aisbench_env：部署与评测共用的镜像环境（python / environment）
+    # 旧 runtime / serving / aisbench.tester 与 aisbench.python / env_cmd 已删除。
+    # 缺失项记入 resolved.environment.unverified；生产入口会拒绝缺失。
+    "envs": {},
     # 芯片代际（a2/a3/a5），result_saver 的 --soc 必填项要用。**型号串推不出代际**
     # （如 910B4 属于哪一代不能从串里看出来），故必须显式配置或由提案给出依据，
     # 控制面不猜——猜错会把结果记在错的代际上，而那不报错。
@@ -74,11 +78,6 @@ DEFAULTS = {
 # AISBench 基准（golden 精度 / perf 性能 / pressure 负载）的默认口径。
 # D 与 Q 阶段前后两轮必须逐项一致（闭环口径锁定），改任何一项都要两侧重跑。
 DEFAULT_AISBENCH = {
-    "env_cmd": "",              # AISBench 环境激活命令（如 "conda activate ais_bench"）；空 = 当前环境
-    # AISBench 所在的 python 解释器。空 = 由控制面逐个候选探测 import ais_bench
-    # （优先 ais_bench 可执行文件的同目录解释器）。**不要依赖 PATH 顺序**：真机上
-    # 曾因给 PATH 前置了另一个虚拟环境的 bin，同一份环境 PF-7 从通过翻成不通过。
-    "python": "",
     "work_dir": "./aisbench_out",
     "golden_dataset": "",       # golden prompts 数据集（qa 类型 jsonl）；空 = 无 golden，退回 loss 级对比
     "perf": {
@@ -177,6 +176,89 @@ def _merge_section(raw: dict, key: str, defaults: dict) -> tuple[dict, str]:
     merged = dict(defaults)
     merged.update(user)
     return merged, ("file" if user else "default")
+
+
+ENVIRONMENT_SCHEMA = "environment/2"
+
+
+def _declared_aisbench_python(raw: dict) -> str:
+    """出：yaml 的 ``envs.aisbench_env.python``；未声明时为空串。
+
+    在 deployment 校验之前使用，让 model-service 配方的 serving_python 与两入口
+    契约保持一致；不存在旧 ``serving`` / ``aisbench.tester`` 回退。
+    """
+    envs = raw.get("envs") if isinstance(raw.get("envs"), dict) else {}
+    entry = envs.get("aisbench_env") if isinstance(envs.get("aisbench_env"), dict) else {}
+    return str(entry.get("python") or "").strip()
+
+
+def _absolute(value: str | None, name: str, errors: list[str]) -> str:
+    """出：合法的 POSIX 绝对路径；否则记错误并返回空串。"""
+    text = str(value or "").strip()
+    if not text or not PurePosixPath(text).is_absolute():
+        errors.append(name + " 必须是 POSIX 绝对路径")
+        return ""
+    return text
+
+
+def _resolve_environment(cfg: dict, aisbench: dict) -> dict | None:
+    """出：``environment/2`` 声明；结构错误时返回 None（主入口报错退出）。
+
+    环境只有两个入口：``envs.cli_runtime``（复用 msagent）与 ``envs.aisbench_env``
+    （部署与评测共用）。旧 ``runtime`` / ``serving`` / ``aisbench.tester`` 槽位
+    以及 ``aisbench.python`` / ``aisbench.env_cmd`` 均已删除，出现即报错。
+    缺失 ``envs.aisbench_env.python`` 写进 ``unverified``，生产入口会拒绝。
+    """
+    errors: list[str] = []
+    if "envs" in cfg and not isinstance(cfg["envs"], dict):
+        errors.append("envs 必须是对象")
+    for legacy in ("runtime", "serving"):
+        if legacy in cfg:
+            errors.append(legacy + " 已删除；环境入口只允许 envs.cli_runtime / envs.aisbench_env")
+    if isinstance(aisbench, dict):
+        for legacy in ("python", "env_cmd", "tester"):
+            if legacy in aisbench:
+                errors.append("aisbench." + legacy + " 已删除；解释器统一取 envs.aisbench_env")
+    envs_cfg = cfg.get("envs") if isinstance(cfg.get("envs"), dict) else {}
+    cli_cfg = envs_cfg.get("cli_runtime") if isinstance(envs_cfg.get("cli_runtime"), dict) else {}
+    ab_cfg = envs_cfg.get("aisbench_env") if isinstance(envs_cfg.get("aisbench_env"), dict) else {}
+    if envs_cfg:
+        unknown = sorted(set(envs_cfg) - {"cli_runtime", "aisbench_env"})
+        if unknown:
+            errors.append("envs 只允许 cli_runtime 与 aisbench_env：多余 " + ",".join(unknown))
+        for name, value in envs_cfg.items():
+            if not isinstance(value, dict):
+                errors.append("envs." + str(name) + " 必须是对象")
+
+    cli_value = str(cli_cfg.get("python") or "").strip()
+    ab_value = str(ab_cfg.get("python") or "").strip()
+    source = "yaml" if envs_cfg else "default"
+
+    # cli_runtime 缺省就是当前控制进程解释器。
+    cli = _absolute(cli_value, "envs.cli_runtime.python", errors) if cli_value else sys.executable
+    ab = _absolute(ab_value, "envs.aisbench_env.python", errors) if ab_value else ""
+
+    profiles: dict[str, dict] = {"cli_runtime": {"python": cli}}
+    unverified: list[str] = []
+    if ab:
+        executable = str(PurePosixPath(ab).with_name("ais_bench"))
+        entry = {"python": ab, "aisbench": executable}
+        environment = ab_cfg.get("environment")
+        if environment is not None:
+            if (not isinstance(environment, dict)
+                    or any(not isinstance(key, str) or not isinstance(value, str)
+                           for key, value in environment.items())):
+                errors.append("envs.aisbench_env.environment 必须是字符串映射")
+            else:
+                entry["environment"] = dict(environment)
+        profiles["aisbench_env"] = entry
+    else:
+        unverified.append("envs.aisbench_env.python")
+    if errors:
+        print("[ERROR] environment: " + "; ".join(errors), file=sys.stderr)
+        return None
+    return {"schema_version": ENVIRONMENT_SCHEMA, "source": source,
+            "profiles": profiles, "unverified": unverified}
 
 
 def _validate_kernel(tuning: dict) -> None:
@@ -377,6 +459,20 @@ def main() -> int:
     raw = load_yaml(Path(args.config))
     deployment = raw.get("deployment")
     if deployment is not None:
+        # 两入口是 serving 的唯一来源：先把它投影到 model-service 节点事实，
+        # 再校验配方；否则 preflight 会探测旧的 deployment.nodes[].serving_python。
+        declared = _declared_aisbench_python(raw)
+        if declared and isinstance(deployment, dict):
+            for node in deployment.get("nodes") or []:
+                if not isinstance(node, dict):
+                    continue
+                previous = str(node.get("serving_python") or "").strip()
+                if previous and previous != declared:
+                    _warn("deployment.nodes." + str(node.get("id")) +
+                          ".serving_python 与 envs.aisbench_env.python 不一致，已按两入口契约覆盖")
+                node["serving_python"] = declared
+                if node.get("container") and not node.get("python"):
+                    node["python"] = declared
         from domain_agents.common.model_service.plan import validate_plan
         try:
             deployment = validate_plan(deployment)
@@ -389,6 +485,10 @@ def main() -> int:
     source = {k: ("file" if k in raw else "default") for k in DEFAULTS}
 
     cfg = {k: raw.get(k, v) for k, v in DEFAULTS.items()}
+    # 旧槽位键已不在 DEFAULTS 里；显式给出时保留，由 _resolve_environment 报错拒绝。
+    for legacy in ("runtime", "serving"):
+        if legacy in raw:
+            cfg[legacy] = raw[legacy]
     if args.port is not None:
         cfg["port"] = args.port
         source["port"] = "cli"
@@ -529,11 +629,15 @@ def main() -> int:
     ):
         print("[ERROR] optix.forbidden_changes must be a list of names", file=sys.stderr)
         return 1
+    environment = _resolve_environment(cfg, aisbench)
+    if environment is None:
+        return 1
     resolved = {
         **({"round_budget": round_config} if round_config is not None else {}),
         **({"time_budget": time_config} if time_config is not None else {}),
         "config_path": str(Path(args.config).resolve()),
         **cfg,
+        "environment": environment,
         "serve_args": serve_args,
         "kernel": kernel_args,
         "knowledge": raw.get("knowledge", {}),
@@ -558,7 +662,8 @@ def main() -> int:
             # synthetic 数据集需 tokenizer 编码（SyntheticDataset 按 tokenizer_config.json 定位）；
             # tokenizer 可能被配成单个文件（如 tokenizer.json），归一到其所在目录
             "model_path": _as_model_dir(cfg["tokenizer"]) if deployment is None else cfg["tokenizer"],
-            **aisbench,
+            # 环境入口只在 environment.profiles 里；tester 段不再回灌成第三处声明。
+            **{key: value for key, value in aisbench.items() if key != "tester"},
         },
         "value_source": {**source,
                          "round_budget": "cli" if args.total_rounds is not None else "file" if "round_budget" in raw else "default",

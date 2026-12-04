@@ -112,7 +112,14 @@ class DeploymentManager:
                      "\ntry:\n r={'ok':True,'result':main(p['request'],p['worker'])}"
                      "\nexcept Exception as e:\n r={'ok':False,'error':str(e)}"
                      "\nprint('MODEL_SERVICE_RPC '+json.dumps(r,allow_nan=False))")
-        command = [node["python"], "-B", "-c", bootstrap]
+        # 环境隔离：node["python"] 是 runtime 槽位（只保证 jsonschema），
+        # 而 vllm/torch_npu/CANN 版本属于 serving 槽位。probe 需要探测这些
+        # 镜像能力，故显式声明 serving_python 时用它执行探针；start/stop 等
+        # 生命周期动作仍用 runtime python。
+        interpreter = node["python"]
+        if request.get("action") == "probe" and node.get("serving_python"):
+            interpreter = node["serving_python"]
+        command = [interpreter, "-B", "-c", bootstrap]
         if node.get("container"):
             container = node["container"]
             if not container.get("id"):

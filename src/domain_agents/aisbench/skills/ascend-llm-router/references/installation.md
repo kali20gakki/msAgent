@@ -15,6 +15,8 @@ python -c "import jsonschema; print(jsonschema.__version__)"
 ## 2. 安装 CLI
 
 优先使用随包提供的 wheel；没有 wheel 时从与 `skills/` 平级的 `ascend_llm_cli` 源码安装。
+若 CLI 控制面复用 msagent 环境，本步已由 msagent 的环境构建（`.devcontainer/post-create.sh`）完成，
+只需按第 1 节复验。
 
 ```bash
 # 源码安装（在 ascend_llm_cli 目录执行；Python 需 >=3.11）
@@ -42,7 +44,11 @@ deploy-eval-v2 install-skills --request skills-install.json
 
 ## 4. 远端执行端
 
-- 模型节点与测试机需要 Python >=3.11 且可导入 `jsonschema`；`package-runtime` 只发布本包代码，不自动安装第三方依赖。
+- 环境按两个入口隔离，互不替代：
+  - **cli_runtime**（CLI 控制面与控制节点 worker，复用 msagent 环境）：Python >=3.11 + `jsonschema` + `deploy-eval-v2`；不得装 vllm/torch_npu/ais_bench。验收：`<python> -c "import jsonschema, deploy_eval_v2"`。
+  - **aisbench_env**（部署与评测共用的镜像 venv）：以 `--system-site-packages` 继承镜像的 vllm/torch_npu/CANN，再装 `ais_bench`、`mmengine`、`transformers`、`jsonschema`；不得装 `deploy-eval-v2`。服务（vllm/proxy）、tester 与 preflight 都用它，PD proxy 另需 `fastapi`/`uvicorn` 或 `launch.imports`。验收：`/opt/aisbench-env/bin/python -c "import vllm, torch_npu, ais_bench, mmengine, transformers, jsonschema"`。
+- 两个入口在 top_input 顶层 `envs` 声明（`cli_runtime` / `aisbench_env`）；配置解析产物为 `environment/2` 的 `profiles.cli_runtime` 与 `profiles.aisbench_env`。旧 `runtime`/`serving`/`aisbench.tester` 槽位与 `aisbench.python`/`aisbench.env_cmd` 已删除，出现即报错。
+- `package-runtime` 只发布本包代码，不自动安装第三方依赖。
 - 不要把 Windows 依赖 wheel 上传到 Linux；按目标系统与架构准备依赖。
 - AISBench（**tag ≥ `v3.1-20260820-master`**；各 `v3.1-2026xxxx` tag 的版本号都是 `3.1.0`，旧 tag 的稳态统计口径与本 CLI 校验不一致，3.0.x 还缺 `PrefixLen`）、数据集、tokenizer 与模型权重由 plan 绑定的现场提供，本流程不安装。
 - 容器创建/复用按 top_input 的 owned/existing 模式执行；本节不创建容器，也不改变归属。

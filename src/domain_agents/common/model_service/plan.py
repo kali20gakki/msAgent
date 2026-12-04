@@ -98,7 +98,7 @@ def validate_plan(value, grant=None):
     for node in nodes:
         if not isinstance(node, dict):
             raise PlanError("nodes must contain objects")
-        if set(node) - {"id", "host", "transport", "ssh", "container", "python", "workspace", "cards", "runtime_device_ids", "ports", "env", "model_path", "tools", "role", "npu", "memory_gb_per_card"}:
+        if set(node) - {"id", "host", "transport", "ssh", "container", "python", "serving_python", "workspace", "cards", "runtime_device_ids", "ports", "env", "model_path", "tools", "role", "npu", "memory_gb_per_card"}:
             raise PlanError("unknown node fields")
         key = text(node.get("id"), "node.id")
         if not re.fullmatch(r"[A-Za-z0-9_-]+", key) or key in ids:
@@ -125,6 +125,9 @@ def validate_plan(value, grant=None):
             if "name" in container and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", container["name"]):
                 raise PlanError("invalid Docker container name")
         text(node.get("python"), "node.python")
+        if "serving_python" in node:
+            if not PurePosixPath(text(node.get("serving_python"), "node.serving_python")).is_absolute():
+                raise PlanError("node.serving_python must be an absolute target path")
         root = text(node.get("workspace"), "node.workspace")
         if not PurePosixPath(root).is_absolute() or len(PurePosixPath(root).parts) < 4 or ".." in PurePosixPath(root).parts:
             raise PlanError("node.workspace must be an absolute dedicated POSIX directory")

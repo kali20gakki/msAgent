@@ -245,9 +245,10 @@ def test_kernel_crash_uses_frozen_aisbench_release_and_requires_confirmation(tmp
     from tuner.resources import aisbench_release
 
     runtime, identity, service = _release_records(tmp_path)
+    bindings = {'nodes': {'node': {'container': {'id': '1' * 64, 'self': True}}}}
     monkeypatch.setattr(aisbench_release, '_identity', lambda _: identity)
     monkeypatch.setattr(aisbench_release, '_events', lambda _: [{'type': 'evaluation.completed'}])
-    monkeypatch.setattr(aisbench_release, '_require_self_container', lambda cid: calls.append(cid))
+    monkeypatch.setattr(aisbench_release, '_require_self_container', lambda value: calls.append(value))
 
     def offline(*_a, **_kw):
         raise ConnectionRefusedError('socket is down')
@@ -256,7 +257,8 @@ def test_kernel_crash_uses_frozen_aisbench_release_and_requires_confirmation(tmp
     calls = []
 
     class Executor:
-        self_container = '1' * 64
+        def inputs(self):
+            return {'bindings.json': bindings}
 
         def service(self):
             return service
@@ -279,7 +281,7 @@ def test_kernel_crash_uses_frozen_aisbench_release_and_requires_confirmation(tmp
         with pytest.raises(ValueError, match='did not confirm offline resource release'):
             aisbench_release.stop_owned(runtime, service)
         assert not receipt.exists()
-    assert calls == ['1' * 64, {'kind': 'release', 'task_id': runtime.name, 'service_id': service['service_id']}]
+    assert calls == [bindings, {'kind': 'release', 'task_id': runtime.name, 'service_id': service['service_id']}]
 
 
 def test_kernel_offline_cleanup_does_not_run_with_unfinished_operation(tmp_path, monkeypatch):

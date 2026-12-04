@@ -14,10 +14,11 @@ from tuner.state.artifacts import atomic_write_json
 @pytest.fixture
 def site(monkeypatch):
     local = {'work_root': '/work/run/a', 'container_id': 'a' * 64, 'machine_id': 'a' * 32,
-             'ip': '192.0.2.1', 'interface': 'eth0', 'guard_root': '/work/run/a-guard', 'python': '/bin/python3'}
+             'ip': '192.0.2.1', 'interface': 'eth0', 'guard_root': '/work/run/a-guard',
+             'cli_runtime_python': '/bin/python3', 'aisbench_python': '/opt/aisbench/bin/python'}
     monkeypatch.setattr(plans.aisbench_baseline, '_site', lambda *_: local)
     remote = {**local, 'container_id': 'b' * 64, 'machine_id': 'b' * 32, 'ip': '192.0.2.2', 'image': 'sha256:' + 'c' * 64}
-    monkeypatch.setattr(plans.aisbench_pd, '_remote_site', lambda node: remote)
+    monkeypatch.setattr(plans.aisbench_pd, '_remote_site', lambda node, python: remote)
     return local
 
 
@@ -99,6 +100,24 @@ def test_pd_candidate_compiles_the_archived_kv_env_ports_and_proxy_order(site):
     assert proxy['argv'][proxy['argv'].index('--prefiller-ports') + 1:][:2] == ['8103', '8100']
     assert assets[0][2:] == (proxy['argv'][1], '# archived proxy\n')
     assert config['tasks']['vd1']['nodes']['d']['host'] == 'd-host'
+
+
+def test_pd_local_node_without_container_id_uses_probe_hostname(monkeypatch):
+    local = {'work_root': '/work/run/a', 'machine_id': 'a' * 32, 'ip': '192.0.2.1',
+             'interface': 'eth0', 'guard_root': '/work/run/a-guard',
+             'cli_runtime_python': '/bin/python3', 'aisbench_python': '/opt/aisbench/bin/python',
+             'host': 'p-host'}
+    remote = {**local, 'container_id': 'b' * 64, 'machine_id': 'b' * 32,
+              'ip': '192.0.2.2', 'image': 'sha256:' + 'c' * 64}
+    monkeypatch.setattr(plans.aisbench_baseline, '_site', lambda *_: local)
+    monkeypatch.setattr(plans.aisbench_pd, '_remote_site', lambda node, python: remote)
+    resolved, files, connector = _pd_archive()
+    resolved['deployment_probe_hosts'] = {'p': 'p-host', 'd': 'd-host'}
+    plan, bindings, config, assets = plans.prepare(None, resolved, files, connector, 'vd1')
+    assert bindings['nodes']['p']['container'] == {'self': True}
+    assert bindings['nodes']['d']['container']['id'] == 'b' * 64
+    compiled = compile_bound_deployment(plan, bindings)
+    assert compiled['groups']['p/model']['self'] is True
 
 
 def test_unresolved_optix_shell_argument_is_not_guessed(site):
@@ -218,7 +237,7 @@ def test_candidate_passes_native_freeze_and_readiness(site, tmp_path, monkeypatc
         remote = binding['nodes']['d']
         assert remote['container']['id'] == 'b' * 64
         assert remote['container']['device_id_map'] == {'4': 0}
-        assert remote['python'] == '/bin/python3'
+        assert remote['python'] == '/opt/aisbench/bin/python'
         assert publication_cli.target_link(remote) == ('container', 'b' * 64)
         compiled = compile_bound_deployment(deploy.ais.read(Path(prepared['plan'])),
                                             deploy.ais.read(Path(prepared['bindings'])))

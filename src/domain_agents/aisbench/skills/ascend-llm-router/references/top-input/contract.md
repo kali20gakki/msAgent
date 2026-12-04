@@ -6,12 +6,26 @@
 
 | 字段 | 级别 | 必填条件 | 说明 |
 | --- | --- | --- | --- |
-| `schema_version` | 需求 | 恒填 | 固定 `top-input/2` |
+| `schema_version` | 需求 | 恒填 | 固定 `top-input/3`；旧 `top-input/2` 被拒绝（`SCHEMA_VERSION`） |
 | `task.id` | 需求 | 恒填（最终必须有具体值） | 任务身份；`root`（节点运行根）末段、`control.json` 的 tasks 键、交付根 `task_root` 末段都由它派生。派单方未给时由执行方生成唯一值（`<action>-<UTC时间戳>`）并写回，生成值进审阅摘要 |
 | `task.action` | 需求 | 恒填 | `deploy_and_eval` / `deploy_only` / `eval_only` / `release_only` |
 | `task.eval_mode` | 需求 | action 含评测 | `perf` / `acc` |
 | `task.on_idle` | 需求 | 含部署的动作 | 对齐 CLI 的 `policy.on_idle`：`release_owned` / `keep_service`；未给时按 `keep_service` 写回并在 `limitations` 声明；`deploy_only` 只能是 `keep_service`；`eval_only`、`release_only` 禁用 |
 | `task.control_node` | 授权 | 恒填 | 承载节点运行根与 runtime、并在 `control.json` 中登记为 tasks 条目的节点，必须是 `nodes` 的键；多节点时通过它向其余节点下发。existing 时该节点就是 `container.self=true` 的所在容器（单机即唯一节点，双机 PD 即当前容器），控制面在该容器内本地执行；其余 existing 节点的控制面也在各自容器内，仅传输经 SSH 到宿主后 `docker exec` 进入。owned 时 CLI 在工作站经 SSH 指向该节点宿主并在宿主上创建容器 |
+
+## envs
+
+顶层 `envs` 恰好两个键，承载全部解释器与环境声明；节点与 tester 内不再有解释器字段，出现即分别报 `NODE_ENV_MOVED` / `TESTER_ENV_MOVED`。
+
+| 字段 | 级别 | 必填条件 | 说明 |
+| --- | --- | --- | --- |
+| `envs.cli_runtime.python` | 事实 | 恒填 | CLI 控制面与控制节点 worker 的解释器**绝对路径**，复用 msagent 环境；只依赖 `deploy-eval-v2` + `jsonschema`，**不得**装 vllm/torch_npu/ais_bench。派单方未给时现场探测并核验后写回 |
+| `envs.aisbench_env.python` | 事实 | 恒填 | 部署与评测共用的镜像 venv 解释器**绝对路径**：`--system-site-packages` 继承镜像的 vllm/torch_npu/CANN，再装 ais_bench/mmengine/transformers/jsonschema；**不得**装 `deploy-eval-v2`。派单方未给时现场取证后写回 |
+| `envs.aisbench_env.environment` | 事实 | 可选 | 环境变量映射 `{名称: 字符串}`，作用于 preflight、AISBench 与 postflight 子进程 |
+
+两个入口必须是不同环境（`python` 相同报 `ENVS_DISTINCT`）。
+
+派生见 [derivation.md](derivation.md)：控制节点 worker 用 `cli_runtime`；对端节点 worker（双机对端没有 msagent）、serving/PD proxy/tester/preflight 一律用 `aisbench_env`；`tester.aisbench = dirname(envs.aisbench_env.python)/ais_bench`，`tester.environment = envs.aisbench_env.environment`。
 
 ## nodes
 
@@ -22,7 +36,6 @@
 | `nodes.<id>` | 授权 | 恒填 | 键名即 bindings 节点标识，`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`；`eval_only` 时该节点即测试机 |
 | `nodes.<id>.host` | 授权 | 恒填 | 非 self 节点填 SSH 目标（可含 `user@`）；`container.self=true` 的节点填本机 hostname 或 IP（不含 `user@` 与端口），地址另写 `network.ip`，只作节点登记，不参与本地执行、不做连通性校验；self 节点不得编造 SSH 目标。跨节点身份以 `machine_id` 对齐，`host` 按输入原样输出，不用于跨案一致性判定 |
 | `nodes.<id>.allowed_root` | 授权 | 恒填 | 可写根，只承载该节点的运行根 `node_root = allowed_root/task.id`；同时投影为 `control.json` 的 `allowed_root` 与 bindings 的 `work_dir`。它不是交付目录，交付根见 `deliverables.local_dir`。existing 模式按容器内路径填写，owned 按宿主路径填写 |
-| `nodes.<id>.python` | 授权 | 含部署的动作 | 该节点发布/启动用解释器：**existing 取容器内解释器，owned 取宿主解释器**；派单方未给时按顺序探测并核验 `command -v python3` → `/usr/bin/python3` → 现场已核验的 venv（existing 在容器内探测，owned 在宿主探测），取第一个同时满足 Python>=3.11 且能成功 `from jsonschema import Draft202012Validator`（jsonschema>=4）的解释器，核验后写回 top_input；全部候选都不满足才向派单方回报，不自行安装依赖。existing 的远端节点由控制端经 SSH + `docker exec` 使用该容器解释器执行，不使用宿主解释器；owned 的远端运维通道固定用 `/usr/bin/python3`，不可替换 |
 | `nodes.<id>.guard_root` | 事实 | 含部署的动作 | 每节点独立，existing 取容器内路径、owned 取宿主路径；投影为 bindings 的 `guard_root`；派单方未给时取 CLI 默认 `/var/lib/deploy-eval-v2/guard` 写回 top_input，不得落在交付根、节点运行根或 `allowed_root` 内；`eval_only`/`release_only` 不使用。阻断时证据只写 `<guard_root>/work/<task.id>-preflight/`，不创建任何交付根或运行根 |
 | `nodes.<id>.model_paths` | 事实 | 含部署的动作 | 模型 id → 该节点路径；**按节点**给，PD 两侧可以不同；existing 模式下填容器内可见路径 |
 | `nodes.<id>.network` | 事实 | `existing_container` 必填；owned 由派单方给出；PD 跨机两侧须互通 | `{ip, interface}`；existing 模式下 HCCL 与监听地址依赖它，派单方未给时由执行方现场探测并留证（多网卡按对端可达性选择，无法确定则停），不得留 `null` 或写推测值；owned 无容器可探测，必须由派单方给出 |
@@ -51,7 +64,7 @@
 
 | 字段 | 级别 | 必填条件 | 说明 |
 | --- | --- | --- | --- |
-| `evaluation.tester` | 需求 | action 含评测 | `{host, work_root, python, aisbench, model_path, machine_id, datasets}`，与 bindings 的 testers 同形；`machine_id` 虽是可选 schema 字段，但 `validate-top-input` 与 check-ready 都会硬性拒绝缺失值（32 位小写十六进制），必须在实际执行位置（existing 在容器内、owned 在宿主）运行 `deploy-eval-v2 identity` 取证（优先 `/etc/machine-id`，为空时用 hostname 派生）；`environment` 为可选的环境变量映射，作用于 preflight、AISBench 与 postflight 子进程。**tester 与部署节点同规则**：existing 场景 tester 必须在容器内闭环，写 `container={id,image?}` 与 `container_work_root`，`work_root/python/datasets/model_path/machine_id` 均按容器内取值；owned 场景 tester 在宿主，禁止 `container` 与 `container_work_root`。未声明 tester 时默认控制节点（existing 即控制容器，owned 即控制机）。`host` 与节点同语义（self 填本机 hostname 或 IP，非 self 填 SSH 目标）。同机测试的缺省值可先按派生表补齐，但补齐结果必须显式写回 top_input：`host`/`work_root`/`python`/`aisbench`/`model_path`/`datasets`/`machine_id` 任一缺失都会被 `validate-top-input` 拒绝；existing 的 tester 给出 `container` 而未给 `container_work_root` 即拒绝；tester 的 `host` 与某节点 `host` 相同时必须使用该节点的容器（一宿主一容器）。`eval_only` 禁止 `container` 与 `container_work_root`，直接在控制端本机执行（控制端在容器内也只是本地进程，不引入 docker）。worker 解释器一律取 `python` |
+| `evaluation.tester` | 需求 | action 含评测 | `{host, work_root, model_path, machine_id, datasets}`，与 bindings 的 testers 同形；解释器、aisbench 与环境不在 tester 内声明（出现即 `TESTER_ENV_MOVED`），统一取自 `envs.aisbench_env`：`python=envs.aisbench_env.python`、`aisbench=dirname(envs.aisbench_env.python)/ais_bench`、`environment=envs.aisbench_env.environment`；`ais_bench` 控制台必须与解释器同一 venv、能 `import jsonschema`/`mmengine`/`transformers`/`ais_bench`，不得用 `cli_runtime` 顶替。`machine_id` 虽是可选 schema 字段，但 `validate-top-input` 与 check-ready 都会硬性拒绝缺失值（32 位小写十六进制），必须在实际执行位置（existing 在容器内、owned 在宿主）运行 `deploy-eval-v2 identity` 取证（优先 `/etc/machine-id`，为空时用 hostname 派生）。**tester 与部署节点同规则**：existing 场景 tester 必须在容器内闭环，写 `container={id,image?}` 与 `container_work_root`，`work_root/datasets/model_path/machine_id` 均按容器内取值；owned 场景 tester 在宿主，禁止 `container` 与 `container_work_root`。未声明 tester 时默认控制节点（existing 即控制容器，owned 即控制机）。`host` 与节点同语义（self 填本机 hostname 或 IP，非 self 填 SSH 目标）。同机测试的缺省值可先按派生表补齐，但补齐结果必须显式写回 top_input：`host`/`work_root`/`model_path`/`datasets`/`machine_id` 任一缺失都会被 `validate-top-input` 拒绝；existing 的 tester 给出 `container` 而未给 `container_work_root` 即拒绝；tester 的 `host` 与某节点 `host` 相同时必须使用该节点的容器（一宿主一容器）。`eval_only` 禁止 `container` 与 `container_work_root`，直接在控制端本机执行（控制端在容器内也只是本地进程，不引入 docker）。worker 解释器按执行位置取 `envs`（控制节点 `cli_runtime`、对端节点 `aisbench_env`） |
 | `evaluation.dataset` | 需求 | `eval_mode=acc` | `{id, split, scope}`；acc 当前支持 `gpqa`（`gpqa_gen_0_shot_str`）与 `gsm8k`（`gsm8k_gen_0_shot_cot_str`）。精度证据按有效样本数校验：预检在 tester 侧统计实际条数，case `num_prompts=N` 时按 N 并标注 subset，上限按实际条数运行时校验（不写死 198）。派单未写数据集时按模板默认 `id=gpqa` 继续，**不得因此提问或列为缺口**；派单给出这两个之外的数据集时停止并说明不支持，不得以 gpqa 顶替继续；`split/scope` 可由数据集名与“全量”派生。数据集路径属现场事实，必须在 tester 所在节点/容器内取证（多节点时不在控制机取证）；`perf` 省略，不写 `null` |
 | `evaluation.service` | 需求 | `action=eval_only` | `{service_id?, endpoint, model, health_path?}`；key 名是 `service_id`，写 `id` 会被静默忽略。省略时由 CLI 按 endpoint+model 派生 `svc-<sha256 前 32 位>`；派单方未给值时一律省略，不得自造 `svc-<模型>-<用途>` 之类的可读串；其余 action 禁用 |
 | `evaluation.params` | 覆盖 | 可选 | **不是 CLI 字段**：`prepare-inputs` 不读取它，agent 必须把这些覆盖物化进 `cases[]`（键名须为该 case 已声明字段，例如精度的 `num_prompts`），并在审阅摘要中标为用户显式值 |
@@ -96,7 +109,7 @@ PD 的连接由 agent 派生，不在 top_input 表达：`kv_transfer` 覆盖所
 
 `existing_container` 必须恰好一个 `container.self=true`，且该节点是 `task.control_node`：单机时就是唯一节点，双机 PD 时就是当前所在的容器。`self` 只描述控制进程当前所在的容器与传输方式，**不再表示“该节点容器内、其它节点宿主”**：所有 existing 节点的运行根、解释器、门卫根、身份与产物都在各自容器内，两个节点都不使用宿主路径或宿主 Python；控制端对非 self 节点只需要宿主 SSH 与 docker CLI。
 
-借用容器由派单方给出（`nodes.<id>.container`），不得自行创建替代容器。existing 默认就在容器内；若派单方未给容器而现场存在多个候选，停止并向派单方回报，不按名称猜测。existing 模式下 `model_paths`、`paths`、`network` 等按容器内可见性填写；`allowed_root`、`guard_root`、`container_work_root`、节点运行根 `node_root`、tester 的 `work_root/container_work_root/datasets/model_path` 一律按容器内路径填写；`nodes.python` 是容器内解释器。工作根目录可能已存在，按 `task.id` 子目录隔离，不复用或读取其他任务内容。
+借用容器由派单方给出（`nodes.<id>.container`），不得自行创建替代容器。existing 默认就在容器内；若派单方未给容器而现场存在多个候选，停止并向派单方回报，不按名称猜测。existing 模式下 `model_paths`、`paths`、`network` 等按容器内可见性填写；`allowed_root`、`guard_root`、`container_work_root`、节点运行根 `node_root`、tester 的 `work_root/container_work_root/datasets/model_path` 一律按容器内路径填写；`envs.cli_runtime.python` 与 `envs.aisbench_env.python` 均为容器内解释器。工作根目录可能已存在，按 `task.id` 子目录隔离，不复用或读取其他任务内容。
 
 现有容器内没有 docker 可用，因此非 self existing 节点的 runtime、发布与 worker 全部由控制端经 `ssh <host> docker exec -i <container> <python>` 在容器内执行；runtime 用 `/.dockerenv` 自证在容器内，缺失即失败；镜像摘要由控制端经宿主 `docker inspect` 核验，无法核验时证据标 `UNVERIFIED`。
 

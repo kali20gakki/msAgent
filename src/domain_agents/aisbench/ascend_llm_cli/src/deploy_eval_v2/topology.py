@@ -228,7 +228,12 @@ def compile_deployment(dep, nodes, device_maps=None):
             # Listen on all interfaces while advertising node.network.ip: the
             # bound IP keeps remote peers/HCCL working, 0.0.0.0 additionally
             # serves same-container loopback probes.
-            argv = ['python3', '{{paths.'+launch.get('proxy_program_key','proxy_program')+'}}', '--host', '0.0.0.0', '--port', str(ports['http'])]
+            # The interpreter is a frozen serving-unit fact, not PATH lookup:
+            # prefer the plan's explicit launch.python, else expand the node
+            # binding's serving_python (missing values fail at compile time).
+            argv = [launch.get('python') or '{{serving.python}}',
+                    '{{paths.'+launch.get('proxy_program_key','proxy_program')+'}}',
+                    '--host', '0.0.0.0', '--port', str(ports['http'])]
             for prefix, peers in [('prefiller', routing['prefillers']), ('decoder', routing['decoders'])]:
                 argv += ['--'+prefix+'-hosts']+[addresses[p]['host'] for p in peers]
                 argv += ['--'+prefix+'-ports']+[str(addresses[p]['ports']['http']) for p in peers]
@@ -296,9 +301,13 @@ def compile_deployment(dep, nodes, device_maps=None):
                             raise ValueError('Confirmed KV configuration conflicts with topology: '+item['id']+'.'+key)
                     args['kv-transfer-config']=exact
             argv = ['vllm', 'serve', '{{model.path}}']+cli_args(args)
-        group['commands'].append({'name': item['id'], 'role':item['role'], 'argv': argv, 'env': env,
-                                  'bootstrap': launch.get('bootstrap', ''),
-                                  'startup_health_urls': [url(peer)+instances[peer]['checks']['health'] for peer in dict.fromkeys(routing['prefillers']+routing['decoders'])] if item['role']=='proxy' else []})
+        command = {'name': item['id'], 'role':item['role'], 'argv': argv, 'env': env,
+                   'bootstrap': launch.get('bootstrap', ''),
+                   'startup_health_urls': [url(peer)+instances[peer]['checks']['health'] for peer in dict.fromkeys(routing['prefillers']+routing['decoders'])] if item['role']=='proxy' else []}
+        if item['role'] == 'proxy' and launch.get('imports'):
+            # Declared proxy dependencies are checked with serving_python.
+            command['imports'] = list(launch['imports'])
+        group['commands'].append(command)
     prefill = next(i for i in instances.values() if i['role'] in ['prefill', 'mixed'])
     endpoint = dep['endpoint']
     return {'groups': groups, 'endpoint': url(endpoint['instance'], endpoint['port']),

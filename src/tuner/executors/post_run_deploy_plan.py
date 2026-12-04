@@ -81,21 +81,37 @@ def _proxy_routes(tokens, peers):
 
 
 def _binding(target, site, task, local, guard, devices):
-    facts = site if local else aisbench_pd._remote_site(target)
+    # 对端 worker 没有 msagent，统一用 aisbench_env 探测；与本机 serving 同一入口。
+    probe_python = site.get('aisbench_python') or site.get('serving_python') or target.get('python')
+    facts = site if local else aisbench_pd._remote_site(target, probe_python)
     work = site['work_root'] if local else target['workspace']
-    container = {'id': facts['container_id'], **({'self': True} if local else {'image': facts['image']})}
+    # self 节点允许不带容器 ID；远端节点必须带完整 ID 与镜像摘要。
+    if local:
+        container = {'self': True}
+        if facts.get('container_id'):
+            container['id'] = facts['container_id']
+    else:
+        container = {'id': facts['container_id'], 'image': facts['image']}
     frozen_map = dict(zip(target['cards'], target['runtime_device_ids'], strict=True))
     mapping = {str(card): frozen_map[card] for card in sorted(devices)}
     if any(int(card) != logical for card, logical in mapping.items()):
         validate_device_map(mapping, devices)
         container['device_id_map'] = mapping
+    serving = _serving_python(site, target, local)
     return {
         'host': site.get('host', 'local') if local else target.get('ssh', {}).get('destination', target['host']),
         'work_dir': work, 'container_work_root': work, 'machine_id': facts['machine_id'],
         'guard_root': guard, 'model_paths': {TRUSTED_MODEL_ID: target['model_path']},
         'container': container, **({} if local else {'python': target['python']}),
+        **({'serving_python': serving} if serving else {}),
         'deployments': {task: {'network': aisbench_pd._address(facts), 'ports': {}}},
     }
+
+
+def _serving_python(site, target, local):
+    # 两入口是唯一来源：所有节点的 serving 都是 envs.aisbench_env。
+    value = str(site.get('aisbench_python') or site.get('serving_python') or '').strip()
+    return value if PurePosixPath(value).is_absolute() else ''
 
 
 def _login_bootstrap(bootstrap, env):
@@ -176,12 +192,10 @@ def prepare(root, resolved, payloads, connector, task):
         raise ValueError('Verification PD requires Prefill, Decode and a frozen KV connector')
     endpoint = recipe['endpoint']
     public = next(s for s in recipe['services'] if s['id'] == endpoint['service'])
-    local_nodes = [key for key, node in targets.items() if
-                   (node.get('container') or {}).get('id') == site['container_id'] or
-                   (not pd and node['transport'] == 'local' and not node.get('container'))]
-    if len(local_nodes) != 1:
-        raise ValueError('Tuner must run in exactly one frozen candidate target container')
-    control = local_nodes[0]
+    try:
+        control = aisbench_pd.local_node_id(targets, site, resolved.get('deployment_probe_hosts'))
+    except aisbench_pd.TranslateError as error:
+        raise ValueError(str(error)) from error
     guard = resolved['aisbench_args'].get('pd_guard_root', '/var/lib/deploy-eval-v2/guard') if pd else site['guard_root']
     placed = {key: {card for service in models if service['node'] == key for card in service['cards']}
               for key in targets}
@@ -189,7 +203,9 @@ def prepare(root, resolved, payloads, connector, task):
                 for key, node in targets.items()}
     control_targets = {key: {'host': bound['host'], 'allowed_root': bound['work_dir'],
                              'root': str(PurePosixPath(bound['work_dir']) / task),
-                             'python': site['python'] if key == control else targets[key]['python'],
+                             'python': (site.get('cli_runtime_python') or site.get('python'))
+                                       if key == control
+                                       else (site.get('aisbench_python') or site.get('serving_python')),
                              **({} if key == control else {'container': bound['container']})}
                        for key, bound in bindings.items()}
     control_config = {'tasks': {task: {**control_targets.pop(control), 'self': True, 'nodes': control_targets}}}
@@ -246,8 +262,11 @@ def prepare(root, resolved, payloads, connector, task):
         env = aisbench_pd._launch_env(targets[node], public)
         if files:
             bootstrap, env = _login_bootstrap(bootstrap, env), {}
-        add(public, 'proxy', {'adapter': 'external_pd_proxy', 'args': args, 'bootstrap': bootstrap,
-                              'env': env}, [], {'http': endpoint['port']}, set())
+        launch = {'adapter': 'external_pd_proxy', 'args': args, 'bootstrap': bootstrap, 'env': env}
+        serving = _serving_python(site, targets[node], node == control)
+        if serving:
+            launch['python'] = serving
+        add(public, 'proxy', launch, [], {'http': endpoint['port']}, set())
         connections = {'routing': [{'proxy': public['id'], 'prefillers': prefill, 'decoders': decode}],
                        'kv_transfer': [{'producer': p, 'consumer': d, 'connector': connector}
                                        for p, d in product(prefill, decode)]}

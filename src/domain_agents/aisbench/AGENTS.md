@@ -12,7 +12,7 @@
 - **拓扑**：`colocated`（单实例混部）或 `pd`（prefill / decode / proxy，可单机可双机）。
 - **动作**：`deploy_and_eval`、`deploy_only`、`eval_only`、`release_only`。
 
-前置条件：目标节点为 Linux + 昇腾 NPU；`existing` 需要宿主 SSH 与 docker CLI，`owned` 需要宿主可执行 python；评测需要 tester 侧已安装 AISBench（**tag ≥ `v3.1-20260820-master`**）。控制面位置随模式而定：`owned` 在各节点宿主，`existing` 在各自容器内（self 节点本地执行，其余经 SSH + `docker exec`）。
+前置条件：目标节点为 Linux + 昇腾 NPU；`existing` 需要宿主 SSH 与 docker CLI，`owned` 需要宿主可执行 python。环境只有两个入口：`envs.cli_runtime`（控制面 + 控制节点 worker，Python≥3.11 + `jsonschema` + `deploy-eval-v2`）与 `envs.aisbench_env`（部署与评测共用，需能 import `vllm`/`torch_npu`/`ais_bench`/`mmengine`/`transformers`/`jsonschema`）；节点与 tester 内不再声明解释器（PD proxy 另需 `launch.imports`）。控制面位置随模式而定：`owned` 在各节点宿主，`existing` 在各自容器内（self 节点本地执行，其余经 SSH + `docker exec`）。
 
 ## 2. 你是哪类读者
 
@@ -35,7 +35,7 @@
 | 单机混部只部署 | `deploy_only` / `colocated` | `on_idle=keep_service` | 保留服务 + 健康/冒烟证据 + `task-summary`（无评测） |
 | 单机 PD 只部署 | `deploy_only` / `pd` | `on_idle=keep_service`、connector、proxy `paths` | 同上 + PD 证据 |
 | 双机 PD 只部署 | `deploy_only` / `pd` | 同上，外加两侧 `network` 与 `model_paths` | 同上 + 跨机 KV 证据 |
-| 外部已有服务测试 | `eval_only` / 无部署 | `evaluation.service`、tester 全部字段 | 评测结果与有效性；不创建服务 |
+| 外部已有服务测试 | `eval_only` / 无部署 | `evaluation.service`、tester 现场字段（解释器取 `envs.aisbench_env`） | 评测结果与有效性；不创建服务 |
 | 仅释放（同任务续接） | `release_only` / 无部署 | 复用原 `task.id`、交付根、runtime 与 nonce | 清理回执与 claims 释放；不是新任务 |
 
 场景与入口的完整对应见 [contract.md](skills/ascend-llm-router/references/top-input/contract.md#action-与拓扑约束)；可复制示例在 [references/examples/](skills/ascend-llm-router/references/examples/)。PD 场景另需 `network`：existing 可由执行方现场取证，owned 必须由派单方给出。
@@ -46,7 +46,7 @@
 | --- | --- | --- |
 | 需求 | 要什么（action、拓扑、模型、connector、`on_idle`） | **停**，向派单方澄清 |
 | 授权 | 允许动什么（节点、设备、`allowed_root`、`preempt_other_processes`、`create_work_root`） | **停**；只收紧不扩大。仅以下几项可保守缺省并记 `limitations`：容器只读借用、`on_idle=keep_service`、两项授权 `false` |
-| 事实 | 现场值（`machine_id`、`python`、`network`、`model_paths`、`container`、`device_id_map`） | 执行方**取证或核验**；探不到就停，不写推测值 |
+| 事实 | 现场值（`machine_id`、`envs.cli_runtime.python`、`envs.aisbench_env.python`、`network`、`model_paths`、`container`、`device_id_map`） | 执行方**取证或核验**；探不到就停，不写推测值 |
 | 覆盖 | 显式覆盖模板（`args`、评测参数） | 用模板默认值；给了就必须进审阅摘要 |
 
 优先级：**用户显式值 > 需求文档明确值 > 模板默认值**。派生项（`ports`、`hccl`、`served_name`、`container_root`、`node_root`、未给时的 `task.id`）由执行方计算并写回，不由派单方拍脑袋。

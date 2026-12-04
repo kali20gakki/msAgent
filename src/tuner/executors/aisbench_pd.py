@@ -73,7 +73,34 @@ def _router_args(service):
     return values[1], values[2:]
 
 
-def _remote_site(node):
+def local_node_id(targets, site, probe_hosts=None):
+    """Find the frozen target whose container hosts this process.
+
+    The self node is never re-entered through docker, so it needs no container
+    ID. Identify it by explicit ID when available, then a single-target recipe,
+    then the hostname probed inside each node container during preflight.
+    """
+    container_id = str((site or {}).get('container_id') or '').strip()
+    if container_id:
+        matched = [key for key, node in targets.items()
+                   if (node.get('container') or {}).get('id') == container_id]
+        if len(matched) == 1:
+            return matched[0]
+        # 目标声明了容器 ID 却都与现场不符，说明配方与当前容器不是同一套，
+        # 不能靠单目标/hostname 回退掩盖；目标完全未声明 ID 时才允许继续回退。
+        if any((node.get('container') or {}).get('id') for node in targets.values()):
+            raise TranslateError('当前容器 ID 不在 PD 目标中，无法确定控制节点')
+    if len(targets) == 1:
+        return next(iter(targets))
+    host = str((site or {}).get('host') or '').strip()
+    hosts = probe_hosts or {}
+    matched = [key for key in targets if host and hosts.get(key) == host]
+    if len(matched) == 1:
+        return matched[0]
+    raise TranslateError('无法确定 Tuner 所在的 PD 目标容器：容器 ID 缺失且 hostname 不唯一')
+
+
+def _remote_site(node, python):
     if node['transport'] != 'ssh' or node.get('ssh', {}).get('port', 22) != 22:
         raise TranslateError(f"{node['id']}: AISBench 远端要求 SSH；非默认端口请用 SSH 配置别名")
     container = node.get('container') or {}
@@ -84,7 +111,7 @@ def _remote_site(node):
     if info['Id'] != container['id'] or not info['State']['Running']:
         raise TranslateError(f"{node['id']}: 预检容器身份已变或未运行")
     facts = json.loads(run(host_command(node, [
-        'docker', 'exec', container['id'], node['python'], '-c', _NETWORK_PROBE,
+        'docker', 'exec', container['id'], python, '-c', _NETWORK_PROBE,
     ])))
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.identity import derive_hostname_id
 
@@ -150,6 +177,17 @@ def _model_instance(service, node, target, served):
         raise TranslateError(f"{service['id']}: 需要显式的 KV connector、角色、端口和 engine_id")
     ports = {'http': http, 'kv': _port(kv.get('kv_port'), service)}
     env = _launch_env(target, service)
+    # preserve_reference 下 AISBench 编译器不会补网络环境；多网卡宿主上 HCCL
+    # 自动选网卡会失败，必须按节点网络显式绑定。显式冲突值直接拒绝。
+    network = node['network']
+    binding = {'HCCL_IF_IP': network['ip'], 'VLLM_HOST_IP': network['ip'],
+               'GLOO_SOCKET_IFNAME': network['interface'],
+               'TP_SOCKET_IFNAME': network['interface'],
+               'HCCL_SOCKET_IFNAME': network['interface']}
+    for key, value in binding.items():
+        if key in env and str(env[key]) != value:
+            raise TranslateError(f"{service['id']}: {key} 与节点网络绑定不一致")
+        env[key] = value
     if 'HCCL_IF_BASE_PORT' in env:
         ports['hccl'] = _port(env['HCCL_IF_BASE_PORT'], service)
     if len(set(ports.values())) != len(ports) or set(ports.values()) != set(service['ports']):
@@ -204,30 +242,44 @@ def prepare(resolved, site, task_id):
 
     plan, models, router = validate_recipe(resolved)
     targets = {n['id']: n for n in plan['nodes']}
-    self_nodes = [n['id'] for n in targets.values() if (n.get('container') or {}).get('id') == site['container_id']]
-    if not self_nodes:
-        local_nodes = [
-            n['id'] for n in targets.values()
-            if n.get('transport') == 'local' and not n.get('container')
-        ]
-        if len(local_nodes) == 1:
-            self_nodes = local_nodes
-    if len(self_nodes) != 1:
-        raise TranslateError('Tuner 必须运行在冻结 PD 配方的一个目标容器内')
-    control = self_nodes[0]
+    control = local_node_id(targets, site, resolved.get('deployment_probe_hosts'))
     settings = resolved.get('aisbench_args', {})
     guard_root = settings.get('pd_guard_root', '/var/lib/deploy-eval-v2/guard')
     if (not isinstance(guard_root, str) or not PurePosixPath(guard_root).is_absolute()
             or guard_root == '/' or '..' in PurePosixPath(guard_root).parts):
         raise TranslateError('aisbench.pd_guard_root 必须是部署现场共享的绝对守卫目录')
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments
+
+    profiles = (resolved.get('environment') or {}).get('profiles') or {}
+    # top_input.envs 只承载解释器与 environment；profiles 里的 aisbench 由调用方派生。
+    envs = {}
+    for name in environments.PROFILE_NAMES:
+        entry = dict(profiles.get(name) or {})
+        allowed = {'python'} if name == environments.CLI_RUNTIME else {'python', 'environment'}
+        envs[name] = {key: value for key, value in entry.items() if key in allowed}
+    cli_python = environments.python(envs, environments.CLI_RUNTIME)
+    aisbench_python = environments.python(envs, environments.AISBENCH_ENV)
+    if not cli_python or not aisbench_python:
+        raise TranslateError('PD 派单缺少 envs.cli_runtime / envs.aisbench_env 解释器')
+    for name, value in (('cli_runtime', cli_python), ('aisbench_env', aisbench_python)):
+        if not PurePosixPath(value).is_absolute():
+            raise TranslateError(f'{name} python 必须是容器内绝对路径')
     nodes, bindings = {}, {}
     for key, target in targets.items():
         local = key == control
-        facts = site if local else _remote_site(target)
+        # 控制节点 worker 复用 msagent（cli_runtime）；对端没有 msagent，统一用 aisbench_env。
+        node_python = environments.node_python(envs, key, control)
+        facts = site if local else _remote_site(target, node_python)
         host = site.get('host', 'local') if local else target.get('ssh', {}).get('destination', target['host'])
         root = site['work_root'] if local else target['workspace']
         container_root = root
-        container = {'id': facts['container_id'], **({'self': True} if local else {'image': facts['image']})}
+        # self 节点允许不带容器 ID；远端节点必须带完整 ID 与镜像摘要。
+        if local:
+            container = {'self': True}
+            if facts.get('container_id'):
+                container['id'] = facts['container_id']
+        else:
+            container = {'id': facts['container_id'], 'image': facts['image']}
         if target['cards'] != target['runtime_device_ids']:
             device_map = dict(zip(map(str, target['cards']), target['runtime_device_ids'], strict=True))
             try:
@@ -240,13 +292,13 @@ def prepare(resolved, site, task_id):
         paths = {TRUSTED_MODEL_ID: target['model_path']}
         network = _address(facts)
         nodes[key] = {'host': host, 'allowed_root': root, 'guard_root': guard_root,
-                      'python': site['python'] if local else target['python'], 'model_paths': paths,
+                      'model_paths': paths,
                       'container': container, 'container_work_root': container_root, 'network': network,
                       'machine_id': facts['machine_id'],
                       'authorization': {'preempt_other_processes': False, 'create_work_root': True}}
         bindings[key] = {'host': host, 'work_dir': root, 'guard_root': guard_root,
                          'model_paths': paths, 'container': container, 'container_work_root': container_root,
-                         **({'python': target['python']} if target.get('python') else {}),
+                         'python': node_python, 'serving_python': aisbench_python,
                          'machine_id': facts['machine_id'],
                          'deployments': {task_id: {'network': network, 'ports': {}}}}
     if len({node['machine_id'] for node in bindings.values()}) != len(nodes):
@@ -262,6 +314,8 @@ def prepare(resolved, site, task_id):
         role = 'proxy' if service is router else service['role']
         if role == 'proxy':
             args, devices, ports, launch, checks = _proxy_instance(service, node, targets[node_id], peers, plan['endpoint'])
+            # Proxy runs in aisbench_env (the serving unit), not the node runtime venv.
+            launch['python'] = aisbench_python
             bindings[node_id]['paths'] = node['paths']
         else:
             args, devices, ports, launch, checks, connector = _model_instance(service, node, targets[node_id], served)
@@ -289,8 +343,9 @@ def prepare(resolved, site, task_id):
     decode = next(p['id'] for p in peers if p['role'] == 'decode')
     common = {'id': task_id, 'topology': 'pd', 'model': {'id': TRUSTED_MODEL_ID, 'served_name': served},
               'endpoint': {'instance': router['id'], 'port': 'http'}}
-    request = {'schema_version': 'top-input/2',
+    request = {'schema_version': 'top-input/3',
                'task': {'id': task_id, 'action': 'deploy_and_eval', 'control_node': control, 'on_idle': 'keep_service'},
+               'envs': envs,
                'nodes': nodes, 'deployment': {**common, 'instances': top_instances,
                                              'kv_transfer': {'connector': connector}},
                'deliverables': {'local_dir': site['deliverables_dir']}, 'constraints': []}

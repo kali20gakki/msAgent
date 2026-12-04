@@ -35,8 +35,8 @@
 | `deployment` 顶层：`schema_version`、`task_id`、`intent`、`id`、`topology`、`model`、`endpoint`、`connections`（必填，可为 `{}`），以及 `instances` 数组 | 字段语义见 references/plan-contract.md；结构由 `export-contracts` 导出；`instances[0]` 由启动档模板填充 |
 | `policy`、`execution`（超时、重试、空闲动作） | 按授权与需求确定，不是模板默认值 |
 | `unresolved` | 必填数组：只放授权与目标类中无法推断的项；现场事实与模板/派生默认值不得进入，冻结前必须为空。采用的缺省值写进审阅摘要 |
-| `bindings` 全部（host、work_dir、machine_id、model_paths、mounts、network、ports） | 现场发现并取证，禁止跨机复制；`machine_id` 用 `deploy-eval-v2 identity` 在目标节点取证；借用容器时改为 `container` 与 `container_work_root`，不写 `mounts` |
-| `tester`（host、python、aisbench、datasets、machine_id） | 现场发现；`machine_id` 用 `deploy-eval-v2 identity` 取证，是 check-ready 的硬门槛；数据集绑定模板只提供 `datasets` 里的一个条目 |
+| `bindings` 全部（host、work_dir、machine_id、model_paths、mounts、network、ports）与派生的 `python`/`serving_python` | 现场发现并取证，禁止跨机复制；`machine_id` 用 `deploy-eval-v2 identity` 在目标节点取证；`python`/`serving_python` 由 `envs` 派生：控制节点用 `cli_runtime`，对端节点与 serving 用 `aisbench_env`（服务容器内镜像 venv，import vllm/torch_npu）；借用容器时改为 `container` 与 `container_work_root`，不写 `mounts` |
+| `tester`（host、datasets、machine_id） | 现场发现；`machine_id` 用 `deploy-eval-v2 identity` 取证，是 check-ready 的硬门槛；解释器、`aisbench` 与环境由 `envs.aisbench_env` 派生（`aisbench=dirname(envs.aisbench_env.python)/ais_bench`），能 import `jsonschema`/`mmengine`/`transformers`/`ais_bench`，不得复用 `cli_runtime`；数据集绑定模板只提供 `datasets` 里的一个条目 |
 
 组装完成后：独立部署（`deploy_only`）或独立测试（`eval_only`）先用 `prepare-inputs` 校验，再进入 draft-review；`deploy_and_eval` 不经过 `prepare-inputs`，直接进入 draft-review（schema 与摘要校验等价）。schema 缺项会拒绝，但不要依赖报错来发现缺块。
 
@@ -136,7 +136,7 @@ GSM8K：
 
 拆成两个文件，避免整段贴错层级：`deploy-runtime-qwen3-8b.json` 整体贴到 `deployment.runtime`；`deploy-instance-qwen3-8b-tp2.json` 整体贴到 `deployment.instances[0]`。
 
-借用已有容器时，`deployment.runtime` 改用 `deploy-runtime-existing-container.json`（只有 `{"mode":"existing_container"}`），`deployment.image` **省略**（不要写 `null`），也不需要 `{{image.digest}}`；容器身份写入 bindings 的 `container`，并补 `container_work_root`。tester 与节点同规则：existing 的 tester 在容器内闭环，写 `container` 与 `container_work_root`，`python/aisbench/model_path/environment/datasets/machine_id` 均为容器内值；owned 的 tester 在宿主，不写 `container`。启动档仍可描述实例与参数，但 `shm_size`、`privileged`、`devices` 等容器创建参数不会生效（容器已存在），不要据此假定可以调整容器规格，也不要假定工作根目录不存在。
+借用已有容器时，`deployment.runtime` 改用 `deploy-runtime-existing-container.json`（只有 `{"mode":"existing_container"}`），`deployment.image` **省略**（不要写 `null`），也不需要 `{{image.digest}}`；容器身份写入 bindings 的 `container`，并补 `container_work_root`。tester 与节点同规则：existing 的 tester 在容器内闭环，写 `container` 与 `container_work_root`，`model_path/datasets/machine_id` 均为容器内值，解释器/`aisbench`/`environment` 由 `envs.aisbench_env` 派生；owned 的 tester 在宿主，不写 `container`。启动档仍可描述实例与参数，但 `shm_size`、`privileged`、`devices` 等容器创建参数不会生效（容器已存在），不要据此假定可以调整容器规格，也不要假定工作根目录不存在。
 
 ### 替换清单（提交前必须全部消除）
 

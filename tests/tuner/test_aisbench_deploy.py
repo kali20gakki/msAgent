@@ -22,7 +22,8 @@ from tuner.executors import aisbench_deploy as deploy
 
 SITE = {
     "container_id": "a" * 64, "ip": "192.168.1.10", "interface": "eth0",
-    "python": "/usr/bin/python3", "work_root": "/tmp/de-eval", "guard_root": "/tmp/de-eval-guard",
+    "cli_runtime_python": "/usr/bin/python3", "aisbench_python": "/usr/local/bin/python3",
+    "work_root": "/tmp/de-eval", "guard_root": "/tmp/de-eval-guard",
     "machine_id": "0" * 32, "deliverables_dir": "/tmp/de-eval-delivery",
 }
 RESOLVED = {
@@ -33,8 +34,7 @@ RESOLVED = {
                    "max_num_batched_tokens": 8192, "max_num_seqs": 8, "block_size": 16},
 }
 EVALUATION = {
-    "tester": {"host": "local", "work_root": "/tmp/de-eval", "python": "/usr/bin/python3",
-               "aisbench": "/venv/bin/ais_bench", "model_path": RESOLVED["model_path"],
+    "tester": {"host": "local", "work_root": "/tmp/de-eval", "model_path": RESOLVED["model_path"],
                "machine_id": SITE["machine_id"], "container": {"id": SITE["container_id"]},
                "container_work_root": SITE["work_root"],
                "datasets": {"synthetic": {"type": "aisbench_synthetic"}}},
@@ -216,13 +216,52 @@ def test_compiled_argv_is_flag_equivalent_to_legacy_serve_command():
     assert "VLLM_SERVER_DEV_MODE" not in command["env"]
 
 
+def test_self_node_may_omit_container_id():
+    """self 节点允许不带容器 ID：派单只保留 self=true，bindings 同样兼容。"""
+    request = _request(container_id=None)
+    control = request["nodes"]["control"]
+    assert control["container"] == {"self": True}
+    assert deploy.validate(request)["valid"]
+    plan, bindings = deploy.to_plan(request, SITE)
+    assert bindings["nodes"]["control"]["container"] == {"self": True}
+    command = _compile(request)
+    assert command["env"]["ASCEND_RT_VISIBLE_DEVICES"] == RESOLVED["npu_devices"]
+
+
 def test_to_plan_derives_tp_from_devices_and_hccl_port_consistently():
     request = _request()
     plan, bindings = deploy.to_plan(request, SITE)
     instance = plan["deployment"]["instances"][0]
     assert instance["launch"]["args"]["tensor-parallel-size"] == 2
-    assert instance["launch"]["env"]["HCCL_IF_BASE_PORT"] == str(deploy.DEFAULT_HCCL_BASE_PORT)
+    env = instance["launch"]["env"]
+    assert env["HCCL_IF_BASE_PORT"] == str(deploy.DEFAULT_HCCL_BASE_PORT)
+    # preserve_reference 下编译器不补网络环境；派单方必须按节点 network 写全。
+    assert env["HCCL_IF_IP"] == SITE["ip"] and env["VLLM_HOST_IP"] == SITE["ip"]
+    for key in ("GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME"):
+        assert env[key] == SITE["interface"]
     assert bindings["nodes"]["control"]["deployments"]["bd"]["ports"]["main"]["hccl"] == deploy.DEFAULT_HCCL_BASE_PORT
+
+
+def test_two_envs_flow_into_top_input_bindings_and_scripts():
+    """两个入口是唯一来源：top_input.envs → bindings → 生成脚本。"""
+    request = deploy.translate(RESOLVED, task_id="bd", site=SITE)
+    assert request["schema_version"] == "top-input/3"
+    assert request["envs"]["cli_runtime"]["python"] == "/usr/bin/python3"
+    assert request["envs"]["aisbench_env"]["python"] == "/usr/local/bin/python3"
+    node = request["nodes"]["control"]
+    assert "python" not in node and "serving_python" not in node
+    plan, bindings = deploy.to_plan(request, SITE)
+    assert bindings["nodes"]["control"]["python"] == "/usr/bin/python3"
+    assert bindings["nodes"]["control"]["serving_python"] == "/usr/local/bin/python3"
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.deploy_scripts import compile_service_scripts
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.deployment_compiler import compile_bound_deployment
+
+    compiled = compile_bound_deployment(plan, bindings)
+    dependency = next(s for s in compile_service_scripts(compiled)["control/model"]
+                      if s["purpose"] == "dependency")
+    assert "/usr/local/bin/python3 -c" in dependency["content"]
+    assert "import torch_npu" in dependency["content"] and "import vllm" in dependency["content"]
+    assert "exec python3 " not in dependency["content"]
 
 
 def test_single_baseline_passes_native_freeze_and_readiness(tmp_path, monkeypatch):
@@ -244,7 +283,7 @@ def test_single_baseline_passes_native_freeze_and_readiness(tmp_path, monkeypatc
     node = order["nodes"]["control"]
     config = {"tasks": {"bd": {"host": node["host"], "self": True, "root": node["allowed_root"] + "/bd",
                                "allowed_root": node["allowed_root"], "task_root": str(tmp_path / "delivery/bd"),
-                               "python": node["python"]}}}
+                               "python": order["envs"]["cli_runtime"]["python"]}}}
     monkeypatch.setattr(readiness, "control_is_posix", lambda: True)
     monkeypatch.setattr(readiness, "local_machine_id", lambda: SITE["machine_id"])
     monkeypatch.setattr(readiness, "read_local_chip_logic_map", lambda: None)

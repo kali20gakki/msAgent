@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import sys
+from . import environments
 from .contracts import validate_command, validate_query, exit_code
 from .protocol import ProtocolError, encode, envelope
 from .ssh_transport import exchange, host_argv
@@ -24,7 +25,7 @@ def main(argv=None):
     request = {}
     try:
         parser = Parser()
-        parser.add_argument('--version', action='version', version='deploy-eval-v2 0.1.0a16+local.devicemap1; protocol 1.0; production_executor=guarded; acceptance=local-only')
+        parser.add_argument('--version', action='version', version='deploy-eval-v2 0.1.0a17+local.devicemap1; protocol 1.0; production_executor=guarded; acceptance=local-only')
         parser.add_argument('--config', default=os.environ.get('DEPLOY_EVAL_V2_CONFIG'))
         commands = parser.add_subparsers(dest='kind', required=True)
         for name in ('deploy', 'eval', 'release', 'cancel', 'freeze-inputs', 'verify-inputs','draft-review','package-runtime','publish-task','start-task','check-ready','install-skills','socket-start','stop-runtime','prepare-inputs','export-contracts','validate-top-input'):
@@ -117,7 +118,7 @@ def main(argv=None):
                     root = PurePosixPath(binding['root'])
                     bootstrap = ('import sys; sys.path.insert(0, ' + repr(str(root) + '/runtime') +
                                  '); from deploy_eval_v2.remote_client import main; raise SystemExit(main())')
-                    remote = [binding.get('python', 'python3'), '-B', '-c', bootstrap, '--root', str(root)]
+                    remote = [environments.binding_python(binding, 'control'), '-B', '-c', bootstrap, '--root', str(root)]
                     link = 'local' if binding.get('self') is True else 'ssh'
                     status = exchange(host_argv(binding['host'], remote, link),
                                       {'kind': 'get-status', 'task_id': task, 'protocol_version': '1.0'},
@@ -145,7 +146,7 @@ def main(argv=None):
         binding = task_binding(config,task,delivery=True)
         root = PurePosixPath(binding['root'])
         bootstrap='import sys; sys.path.insert(0, '+repr(str(root)+'/runtime')+'); from deploy_eval_v2.remote_client import main; raise SystemExit(main())'
-        remote = [binding.get('python', 'python3'), '-B', '-c', bootstrap, '--root', str(root)]
+        remote = [environments.binding_python(binding, 'control'), '-B', '-c', bootstrap, '--root', str(root)]
         link = 'local' if binding.get('self') is True else 'ssh'
         response = exchange(host_argv(binding['host'], remote, link), request,
                             timeout=request.get('wait_ms', 30000)/1000+15,

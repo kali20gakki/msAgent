@@ -77,7 +77,8 @@ def check_ready(request,config):
     remote=[target for _,target in targets if target.get('self') is not True]
     require(shutil.which('ssh') is not None or not remote,'CONTROL_SSH_MISSING')
     for _,target in targets:
-        python=target.get('python','/usr/bin/python3')
+        # No PATH fallback: control.json must declare every target's interpreter.
+        python=target.get('python')
         require(isinstance(python,str) and python.startswith('/'),'ABSOLUTE_REMOTE_PYTHON_REQUIRED')
     def machine(item):
         value=item.get('machine_id','')

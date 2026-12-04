@@ -130,14 +130,47 @@ def _normalize(report, mode, task_id, delivery, service, params, *, retain=False
             "max_out_len": params["max_out_len"], **accuracy_truncation_fields(native)}
 
 
+def _python_prefix(python):
+    """出：目标解释器的 ``sys.prefix``（即它所属的 venv 根）。
+
+    控制进程与 ``cli_runtime`` 是否同一环境不能用 ``Path.resolve()`` 判断：
+    Linux 下 venv 的 ``bin/python`` 只是指向基础解释器的软链，不同 venv 会
+    解析到同一个真实二进制。``sys.prefix`` 才承载环境身份。
+    """
+    try:
+        result = subprocess.run(
+            [python, "-c", "import sys; print(sys.prefix)"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"无法执行 envs.cli_runtime.python: {python!r}: {exc}") from exc
+    if result.returncode != 0:
+        raise ValueError(
+            f"envs.cli_runtime.python 无法运行: {python!r}: {result.stderr.strip()}")
+    prefix = result.stdout.strip()
+    if not prefix:
+        raise ValueError(f"envs.cli_runtime.python 未返回 sys.prefix: {python!r}")
+    return prefix
+
+
+def _require_control_runtime(cli_runtime):
+    """校验 ``cli_runtime`` 与当前控制进程属于同一个 venv（同一环境身份）。"""
+    prefix = _python_prefix(cli_runtime)
+    if Path(prefix) != Path(sys.prefix):
+        raise ValueError(
+            "envs.cli_runtime.python 必须与当前控制进程处于同一 venv: "
+            f"{cli_runtime!r} (prefix={prefix!r}) != {sys.executable!r} (prefix={sys.prefix!r})")
+
+
 def _site(root, resolved):
     """出：AISBench 部署派单需要的现场事实（同容器 self 节点）。
 
     起服改由 AISBench 承担后，派单要带容器身份、网络与守卫根——这些是**现场
     事实**，不来自 e2e_config.yaml，就地探测：
 
-    - ``container_id``：``/proc/self/cgroup`` 里的 64 位 docker 容器 ID；读不到
-      即拒——AISBench 对 borrowed container 要求完整不可变 ID，不按名字猜；
+    - ``container_id``：能取到则作为现场身份（``/proc/self/cgroup`` 里的 64 位
+      docker 容器 ID）；取不到（cgroup v2 私有命名空间只有 ``0::/``）时留空——
+      self 节点不会被 docker 再次进入，AISBench 允许不带容器 ID；
     - ``ip``/``interface``：容器 IP 与网卡，用于服务地址与通信绑定；
     - ``machine_id``：使用 AISBench 原生容器身份探测；
     - ``work_root``/``guard_root``/``deliverables_dir``：拆分运行、守卫和交付目录。
@@ -152,24 +185,42 @@ def _site(root, resolved):
     for match in re.finditer(r"[0-9a-f]{64}", cgroup):
         container_id = match.group(0)
         break
-    if container_id is None:
-        raise ValueError("Cannot determine the full 64-hex Docker container ID from /proc/self/cgroup")
+    # 取不到不是错误：AISBench 明确允许 self 节点不携带容器 ID（它只做本地
+    # 操作，不会被 docker 再次进入）。能取到时仍写入，便于证据与清理。
     machine_id = _machine_id()
     ip, interface = _container_address()
     work = root / "a"
     if any(path.is_symlink() for path in (work, *work.parents)):
         raise ValueError("AISBench work directory must not contain symlinks")
-    return {
+    environment = resolved.get("environment") if isinstance(resolved.get("environment"), dict) else {}
+    profiles = environment.get("profiles") or {}
+    cli_runtime = str((profiles.get("cli_runtime") or {}).get("python") or sys.executable).strip()
+    # aisbench_env 同时承担部署与评测，是显式声明，绝不回落到控制进程或 PATH。
+    aisbench_env = profiles.get("aisbench_env") or {}
+    aisbench_python = str(aisbench_env.get("python") or "").strip()
+    for name, value in (("cli_runtime", cli_runtime), ("aisbench_env", aisbench_python)):
+        if not value.startswith("/"):
+            raise ValueError(f"{name} python 必须是 POSIX 绝对路径: {value!r}")
+    if not aisbench_python:
+        raise ValueError("aisbench_env 解释器未声明：请在 yaml 的 envs.aisbench_env.python 中给出")
+    # cli_runtime 就是当前控制进程：yaml 只能确认，不能悄悄换掉 self 节点解释器。
+    _require_control_runtime(cli_runtime)
+    site = {
         "container_id": container_id,
         "host": socket.gethostname(),
         "ip": ip,
         "interface": interface,
-        "python": sys.executable,
+        "cli_runtime_python": cli_runtime,
+        "aisbench_python": aisbench_python,
+        # Kept for the archived OptiX deployment path: serving == aisbench_env.
+        "serving_python": aisbench_python,
+        "aisbench_environment": dict(aisbench_env.get("environment") or {}),
         "work_root": str(work),
         "guard_root": str(root / "a-guard"),
         "machine_id": machine_id,
         "deliverables_dir": str(root / "baseline/aisbench/delivery"),
     }
+    return site
 
 
 def _machine_id():
@@ -221,14 +272,23 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
     work.mkdir(exist_ok=True)
     delivery = delivery or root / "baseline/aisbench/delivery"
     delivery.mkdir(parents=True, exist_ok=True)
-    python = ais.get("python") or preflight.get("aisbench_python")
+    environment = resolved.get("environment") if isinstance(resolved.get("environment"), dict) else {}
+    profiles = environment.get("profiles") or {}
+    aisbench_env = profiles.get("aisbench_env") or {}
+    python = aisbench_env.get("python")
     if not python:
-        raise ValueError("Configure aisbench.python for the local evaluation tester")
+        raise ValueError("Configure envs.aisbench_env.python for the local evaluation tester")
     python = Path(shutil.which(python) or python).absolute()
-    executable = python.with_name("ais_bench.exe" if os.name == "nt" else "ais_bench")
+    executable = (Path(aisbench_env["aisbench"]) if aisbench_env.get("aisbench")
+                  else python.with_name("ais_bench.exe" if os.name == "nt" else "ais_bench"))
     machine_id = _machine_id()
     if not python.is_file() or not executable.is_file():
         raise ValueError("The tester's Python and ais_bench executable must exist")
+    cli_python = str((profiles.get("cli_runtime") or {}).get("python") or sys.executable)
+    envs = {"cli_runtime": {"python": cli_python}, "aisbench_env": {"python": str(python)}}
+    if aisbench_env.get("environment"):
+        # Explicit tester-process environment from the manifest; never inferred.
+        envs["aisbench_env"]["environment"] = dict(aisbench_env["environment"])
     service_id = f"{service_prefix}-" + sha256(str(session["id"]).encode()).hexdigest()[:16]
     health_path = "/v1/models"
     deployment = resolved.get("deployment") or {}
@@ -241,7 +301,8 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
         health_path = endpoint.get("health_path") or urlsplit(readiness.get("url", "")).path or health_path
     service_host = ais["host"]
     host = socket.gethostname()
-    tester = {"host": host, "work_root": str(work), "python": str(python), "aisbench": str(executable),
+    # top_input 的 tester 只保留现场事实；解释器、ais_bench 与环境变量由 envs 派生。
+    tester = {"host": host, "work_root": str(work),
               "model_path": ais["model_path"], "machine_id": machine_id}
     service = {"service_id": service_id, "endpoint": f"http://{service_host}:{ais['port']}",
                "model": ais["model_name"], "health_path": health_path}
@@ -312,16 +373,21 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
             resolved, task_id=task_id, site={**deploy_site, "deliverables_dir": str(delivery)})
         request["task"]["eval_mode"] = mode
         control = request["nodes"][request["task"]["control_node"]]
+        # self 节点可以没有容器 ID：tester 与它在同一容器内，给空 container 即可
+        # （AISBench 对同宿主 self tester 允许只凭 host 认定）。
+        tester_container = {}
+        if control["container"].get("id"):
+            tester_container["id"] = control["container"]["id"]
         tester.update(host=control["host"], work_root=control["allowed_root"],
-                      machine_id=deploy_site["machine_id"], container={"id": control["container"]["id"]},
+                      machine_id=deploy_site["machine_id"], container=tester_container,
                       container_work_root=control["container_work_root"])
         evaluation.pop("service", None)
         request["evaluation"] = evaluation
         return request
-    return {"schema_version": "top-input/2", "task": {"id": task_id, "action": "eval_only", "eval_mode": mode,
+    return {"schema_version": "top-input/3", "task": {"id": task_id, "action": "eval_only", "eval_mode": mode,
                                                       "control_node": "control"},
-            "nodes": {"control": {"host": host, "allowed_root": str(work),
-                                  "python": sys.executable}},
+            "envs": envs,
+            "nodes": {"control": {"host": host, "allowed_root": str(work)}},
             "evaluation": evaluation, "deliverables": {"local_dir": str(delivery)}, "constraints": []}
 
 
@@ -422,7 +488,10 @@ def _deployment_inputs(request, deploy_site, pd_order):
         "case_id": "perf", "dataset_id": "synthetic", "reset_cache": False,
         **evaluation["params"],
     }]}
-    bindings["testers"] = {"baseline": evaluation["tester"]}
+    # bindings 的 tester 仍是“完整”形态：解释器与 ais_bench 由 envs 派生。
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments
+
+    bindings["testers"] = {"baseline": environments.tester_binding(request.get("envs"), evaluation["tester"])}
     return plan, bindings
 
 
@@ -478,15 +547,20 @@ def execute(context, deps, mode):
                     atomic_write_json(input_path, document)
                 inputs.append(input_path)
 
-        def target(node):
-            return {"host": node["host"], "root": str(Path(node["allowed_root"]) / task_id),
-                    "allowed_root": node["allowed_root"], "python": node["python"]}
+        from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments
 
+        envs = request.get("envs") or {}
         node_id = request["task"].get("control_node", "control")
         nodes = request["nodes"]
-        control = {**target(nodes[node_id]), "self": True, "task_root": str(delivery)}
+
+        def target(key, node):
+            return {"host": node["host"], "root": str(Path(node["allowed_root"]) / task_id),
+                    "allowed_root": node["allowed_root"],
+                    "python": environments.node_python(envs, key, node_id)}
+
+        control = {**target(node_id, nodes[node_id]), "self": True, "task_root": str(delivery)}
         if len(nodes) > 1:
-            control["nodes"] = {key: {**target(node), "container": node["container"]}
+            control["nodes"] = {key: {**target(key, node), "container": node["container"]}
                                 for key, node in nodes.items() if key != node_id}
         registered_control = read(control_path)
         can_replay = recover and registered_control is not None
@@ -505,7 +579,7 @@ def execute(context, deps, mode):
             expected = (_deployed_identity(root, task_id) if deploy_site is not None
                         else request["evaluation"]["service"])
             summary, measures, evidence = aisbench_baseline_result.collect(
-                control_path, deadline, delivery, runtime, request["nodes"][node_id],
+                control_path, deadline, delivery, runtime, control,
                 mode, task_id, expected, params, retain=deploy_site is not None,
             )
             return expected, summary, measures, evidence
@@ -526,7 +600,9 @@ def execute(context, deps, mode):
                      "one frozen perf case. Keep the service and its runtime; do not release or stop-runtime."
                      if inputs else
                      "Use prepare-inputs for the one eval_only case. Materialize evaluation.params without changing "
-                     "the workload. For accuracy use full GPQA; do not set num_prompts. End only the external "
+                     "the workload. Derive the prepare-inputs tester interpreter/aisbench/environment from "
+                     "top_input.envs.aisbench_env; do not copy evaluation.tester verbatim. "
+                     "For accuracy use full GPQA; do not set num_prompts. End only the external "
                      "evaluation session (cancel scope=task, then stop-runtime with its original nonce), leaving "
                      "the measured service running.")
             run_coroutine(_run_role(config, root, folder, f"AISBench package root: {pkg}\n"

@@ -11,7 +11,7 @@
 
 - 适用版本：插件 `msagent-tuner` 0.1.0，冻结副本 commit `679fe80`（`tuner-orchestration`，2026-11-21 同步）。
 - 已实测环境：Ascend 910B4 × 8、vllm-ascend 容器（vllm-ascend v0.23.0 + CANN 9.1.0）、
-  Claude Code 2.1.322/2.1.328、Python 3.11/3.12 控制面 venv、AISBench 独立 venv。
+  Claude Code 2.1.322/2.1.328、Python 3.11/3.12 控制面 venv（cli_runtime）、aisbench_env。
 - 常见总耗时的大头是 `uv sync` 与 AISBench 安装（下载量），其余都是分钟级配置。
 
 ```
@@ -19,7 +19,7 @@
 └─ 容器(vllm-ascend: CANN / torch_npu / vllm / triton-ascend)
    ├─ Claude Code + 本插件            ← §3 §4
    ├─ 控制面 venv  /workspace/envs/msagent     ← §5.1
-   ├─ AISBench venv /workspace/envs/aisbench   ← §5.2
+   ├─ aisbench_env /opt/aisbench-env           ← §5.2
    ├─ settings.json (env + pluginConfigs)     ← §6
    ├─ e2e_config.yaml                          ← §7
    └─ gpqa_diamond.csv                        ← §8
@@ -47,9 +47,9 @@
 | 3 | 模型权重目录（容器内可读） | §1.2 | PF-2 拦下 |
 | 4 | 容器内 `node` + `claude` CLI（run 运行时也要用） | §3 | agent 起不来（`TUNER_CLAUDE_EXE` 可救） |
 | 5 | 插件目录 | §4 | 没有命令可用 |
-| 6 | 控制面 venv（`tuner`/`domain_agents`/`claude_agent_sdk`） | §5.1 | agent 进程 `ImportError` |
-| 7 | AISBench venv（`ais_bench`） | §5.2 | PF-7 拦下 |
-| 8 | run 的 PATH 里同时有 `<控制面venv>/bin`（提供 `msprof-mcp`）、`<aisbench>/bin`（`ais_bench`）、`vllm`/`npu-smi`、`claude`/`node` | §5.3 | 压测跑不了 / kernel agent 的 MCP 服务起不来 |
+| 6 | cli_runtime / 控制面 venv（`tuner`/`domain_agents`/`claude_agent_sdk`/`deploy-eval-v2`） | §5.1 | agent 进程 `ImportError` / CLI 不可用 |
+| 7 | aisbench_env（`ais_bench` + `vllm` + `torch_npu`） | §5.2 | PF-7 拦下 |
+| 8 | run 的 PATH 里同时有 `<cli_runtime>/bin`（`msprof-mcp`/`deploy-eval-v2`）、`<aisbench_env>/bin`（`ais_bench`）、`vllm`/`npu-smi`、`claude`/`node` | §5.3 | 压测跑不了 / kernel agent 的 MCP 服务起不来 |
 | 8b | **启动 claude 的那个 shell 已经 source 过环境脚本**（PATH + `CLAUDE_MODEL`） | §5.4 | kernel agent 报 `FileNotFoundError: 'msprof-mcp'`；agent 悄悄退到 `sonnet` |
 | 8c | **要跑 hyperparam 域**：OptiX 工具链（msmodeling **26.3.0**）+ `MSMODELING_ROOT`/`OPTIX_PYTHON`/`OPTIX_DEPLOY_PATH` | §5.5 | hyperparam 域两次 spawn 秒崩（`Missing environment variable: MSMODELING_ROOT`），该域交白卷，其它域不受影响 |
 | 9 | `settings.json`（`env` + `pluginConfigs`） | §6 | pane 不加载 / 起 run 缺参数 |
@@ -289,26 +289,25 @@ claude plugin test     /workspace/msagent/plugins/claude/msagent-tuner    # 可�
 
 ---
 
-## 5. Python 环境（一共四个解释器，各有各的位置）
+## 5. Python 环境（两个入口，各有各的位置）
 
-**先看清全景**——这个插件相关的 python 有四个，**每一个都要落到正确的位置**，混了就会在
-某个阶段炸（最常见的是"我明明装好了"其实装给了另一个解释器）：
+AISBench 只保留**两个环境入口**，e2e config 里的 `envs` 就写这两个：
 
-| # | 解释器 | 干什么 | 装/指在哪 |
+| # | 入口 | 干什么 | 装/指在哪 |
 |---|---|---|---|
-| 1 | **控制面 venv** | 跑 run 编排器 + 每个 agent（`claude-agent-sdk`、`mcp`、`msprof-mcp`…） | 建在 `/workspace/envs/msagent`（§5.1）→ 填进插件设置 **`python`**（§6） |
-| 2 | **AISBench venv** | AISBench 性能与 GPQA 精度评测客户端 | 建在 `/workspace/envs/aisbench`（§5.2）→ 填进 e2e config 的 **`aisbench.python`**（§7） |
-| 3 | **镜像系统 python**（带 `torch_npu`） | 起 vllm 服务、解析 profiling 交付件 | **不要动它**；把它的路径填进 e2e config 的 **`torch_npu_python`**（§7） |
-| 4 | 你启动 claude 那个 shell 里的 `python3`（bridge 兜底用） | 只跑纯标准库的 bridge | 一般无感；缺依赖时以设置里的 `python` 为准 |
+| 1 | **cli_runtime** | 跑 run 编排器 + 每个 agent（`claude-agent-sdk`、`mcp`、`msprof-mcp`…）与 `deploy-eval-v2` | 建在 `/workspace/envs/msagent`（§5.1）→ 填进插件设置 **`python`**，并写入 e2e config 的 `envs.cli_runtime.python` |
+| 2 | **aisbench_env** | **部署与评测共用**：vllm / PD proxy / AISBench 性能与 GPQA 客户端 | 业务镜像预置在 `/opt/aisbench-env`（§5.2）→ 写入 `envs.aisbench_env.python` |
 
 另外两条与"environment"直接相关的硬要求：
 
-- **PATH**：`<控制面venv>/bin`（提供 `msprof-mcp`）与 `<aisbench>/bin`（提供 `ais_bench`）都要在
-  run 的 PATH 上（§5.3）；
+- **PATH**：`<cli_runtime>/bin`（提供 `msprof-mcp`、`deploy-eval-v2`）与
+  `<aisbench_env>/bin`（提供 `ais_bench`）都要在 run 的 PATH 上（§5.3）；
 - **启动 shell 必须 source 环境脚本**（PATH + `CLAUDE_MODEL`），否则 kernel agent 找不到
   `msprof-mcp`、模型退到 `sonnet`（§5.4）。
 
-两条 venv 都**不碰镜像系统 Python**（尤其别升级它的 `numpy`，`triton-ascend` 对此敏感）。
+`aisbench_env` 以 `--system-site-packages` 继承镜像的 vllm / torch_npu / CANN；
+**部署和评测都走它，不再单独使用镜像系统 Python**。两个环境都**不升级**镜像的
+`numpy`（`triton-ascend` 对此敏感）。
 
 ### 5.1 控制面 venv
 
@@ -336,36 +335,55 @@ $CPY/bin/pip install -U pip
 $CPY/bin/pip install -e $REPO -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
+控制面同时是 AISBench 的 `cli_runtime`，`deploy-eval-v2` 随 msagent 安装：
+
+```sh
+$CPY/bin/python -m pip install -e $REPO/src/domain_agents/aisbench/ascend_llm_cli
+```
+
+> 用 `.devcontainer/post-create.sh` 建环境时这一步已自动完成（`install_aisbench_cli`）。
+
 ✅ **验证**
 
 ```sh
-$CPY/bin/python -c "import tuner, domain_agents, claude_agent_sdk; print('deps ok')"
+$CPY/bin/python -c "import tuner, domain_agents, claude_agent_sdk, jsonschema, deploy_eval_v2; print('deps ok')"
+head -1 "$(command -v deploy-eval-v2)"              # 必须指向 $CPY/bin/python
 $CPY/bin/python $REPO/src/run.py tuner code-id      # 打印代码身份与覆盖面（零副作用）
 ```
 
 `code-id` 能跑起来说明 CLI 入口活；它打印的 id 用来核对「跑的是哪份代码」（和 `version.info` 对照）。
 
-### 5.2 AISBench 独立 venv
+### 5.2 aisbench_env（部署 + 评测）
 
-`ais-bench-benchmark` **不在** repo 的 `pyproject`/`uv.lock` 里（bench/perf/pressure 才需要它），
-所以要单独装、版本钉死：
+`ais-bench-benchmark` **不在** repo 的 `pyproject`/`uv.lock` 里；新模型要求它与
+vllm/torch_npu 在同一环境里，因此：
+
+- **用业务镜像（推荐）**：镜像构建时已建好 `/opt/aisbench-env`
+  （`--system-site-packages` 继承镜像推理栈），容器拉起即就绪，无需手工安装。
+- **不用业务镜像时**，按同样方法手工建：
 
 ```sh
 export ABY=/workspace/envs/aisbench
-$CPY/bin/python -m venv $ABY
+python3 -m venv --system-site-packages $ABY
 $ABY/bin/pip install -U pip
-$ABY/bin/pip install \
-  ais-bench-benchmark==3.1.20260630 pyarrow==20.0.0 "numpy<2" \
-  -i https://pypi.tuna.tsinghua.edu.cn/simple
+export PIP_CONSTRAINT=/etc/pip/ascend-constraints.txt   # 锁住 torch/torch_npu/vllm
+$ABY/bin/pip install -e /opt/benchmark                  # AISBench 源码
+$ABY/bin/pip install -r /opt/benchmark/requirements/api.txt
+$ABY/bin/pip install -r /opt/benchmark/requirements/extra.txt
+$ABY/bin/pip install "pyarrow<21"
 ```
 
 ✅ **验证**
 
 ```sh
-ls $ABY/bin/ais_bench && $ABY/bin/ais_bench --help | head -5
+$ABY/bin/python -c "import vllm, torch_npu, ais_bench, mmengine, transformers, jsonschema; print('aisbench_env ok')"
+head -1 $ABY/bin/ais_bench       # 必须指向 $ABY/bin/python
+$ABY/bin/python -c "import deploy_eval_v2" 2>/dev/null && echo BAD || echo "aisbench_env 不应有 deploy-eval-v2"
 ```
 
-> **为什么钉 `numpy<2` 和 `pyarrow==20`**：这是实测通过的组合；`numpy 2.x` 会碰 `triton-ascend`。
+> **为什么不钉 `numpy<2` 而钉 `pyarrow<21`**：AISBench 自己钉 `numpy<2`（1.26.4），
+> 但它的 requirements 允许 pyarrow 25.x（要求 numpy≥2）；装完补 `pyarrow<21` 即回到
+> 实测可用组合（numpy 1.26.4 + pyarrow 20.0.0）。
 
 ### 5.3 把 PATH 接上（不做这一步压测与 kernel agent 都会挂）
 
@@ -374,17 +392,17 @@ run 进程继承的 PATH 上必须有**四样**，缺一样就在对应阶段炸
 | 必备 | 谁要它 | 不在 PATH 时的症状 |
 |---|---|---|
 | `vllm`、`npu-smi` | 预检 PF-3 | PREFLIGHT 直接拦下 |
-| `ais_bench` | pressure 负载调的是**裸命令**（不走 e2e config 的 `aisbench.env_cmd`） | PROFILE/pressure 阶段找不到命令 |
+| `ais_bench` | pressure 负载调的是**裸命令**（不走 e2e config 的 `envs.aisbench_env`） | PROFILE/pressure 阶段找不到命令 |
 | **`msprof-mcp`** | kernel agent 的 MCP 服务（角色配置里就写 `command: msprof-mcp`，**按 PATH 查找**） | kernel agent 绑定/启动即失败（MCP 连接抛异常），pane 里看到 agent 起不来或立刻中断 |
 | `node`（及 `claude`） | Agent SDK 在 run 里再拉起 claude CLI | agent 进程起不来（可用 `TUNER_CLAUDE_EXE` 兜底） |
 
-`vllm`/`npu-smi` 容器里本来就在；`msprof-mcp` 由 §5.1 的 `uv sync` 装进**控制面 venv 的 bin**
-（`msprof-mcp==0.1.8` 的 console script）；`ais_bench` 在 §5.2 的 venv 里。所以做法是
-**把两个 venv 的 bin 都前置到 PATH**——在**启动 claude 的那个 shell 里**（插件不替你改 PATH，
+`vllm`/`npu-smi` 容器里本来就在；`msprof-mcp` 与 `deploy-eval-v2` 由 §5.1 装进
+**cli_runtime 的 bin**；`ais_bench` 在 §5.2 的 aisbench_env 里。所以做法是
+**把两个入口的 bin 都前置到 PATH**——在**启动 claude 的那个 shell 里**（插件不替你改 PATH，
 与手敲 `python src/run.py tuner run` 完全一致）：
 
 ```sh
-export PATH=/workspace/envs/msagent/bin:/workspace/envs/aisbench/bin:$PATH
+export PATH=/workspace/envs/msagent/bin:/opt/aisbench-env/bin:$PATH
 ```
 
 （用 nvm 装的 node 也一并加：`$NVM_DIR/versions/node/vX/bin`。）
@@ -392,7 +410,7 @@ export PATH=/workspace/envs/msagent/bin:/workspace/envs/aisbench/bin:$PATH
 ✅ **验证**（模拟 run 将继承的 PATH——先把两段接上再查）
 
 ```sh
-export PATH=/workspace/envs/msagent/bin:/workspace/envs/aisbench/bin:$PATH
+export PATH=/workspace/envs/msagent/bin:/opt/aisbench-env/bin:$PATH
 for t in vllm npu-smi ais_bench msprof-mcp claude node; do
   command -v $t >/dev/null && echo "$t ok" || echo "$t MISSING"; done
 ```
@@ -413,7 +431,7 @@ run 继承的是**你启动 `claude` 那个 shell** 的环境。少 source 一�
 
 ```sh
 # /workspace/env.sh —— tuner 会话的环境（每次开 claude 之前生效）
-export PATH=/workspace/envs/msagent/bin:/workspace/envs/aisbench/bin:$PATH
+export PATH=/workspace/envs/msagent/bin:/opt/aisbench-env/bin:$PATH
 
 # agent 用哪个模型（必填！不填会退到字面量 "sonnet"）
 export CLAUDE_MODEL=<你的网关/平台上的模型名>          # 例：DeepSeek-V4.1-Flash-1017
@@ -432,7 +450,7 @@ exec bash          # 让当前 shell 立刻带上（或退出重进容器）
 
 > **机器上已经有现成脚本的，直接用，不要重造**：机器上可能已经有一份 `/workspace/tuner_env.sh`
 > （有的机器叫 `tuner-env.sh`），内容就是上面这两类变量
-> （`PATH=…/msagent/bin:…/aisbench/bin` + `CLAUDE_MODEL`/`ANTHROPIC_*`）。
+> （`PATH=…/msagent/bin:…/aisbench_env/bin` + `CLAUDE_MODEL`/`ANTHROPIC_*`）。
 > 先看一眼再决定是新写一份还是复用：
 >
 > ```sh
@@ -499,7 +517,7 @@ OptiX 用系统里的 vLLM + 一个 `ais_bench` 命令（直接用 §5.2 装的�
 
 ```sh
 mkdir -p /workspace/optix-deploy/bin
-ln -sfn /workspace/envs/aisbench/bin/ais_bench /workspace/optix-deploy/bin/ais_bench
+ln -sfn /opt/aisbench-env/bin/ais_bench /workspace/optix-deploy/bin/ais_bench
 ```
 
 vLLM 不用链接，走系统 PATH——`which vllm` 应落在 `/usr/local/python3.12.13/bin/vllm` 这类系统路径，
@@ -537,7 +555,7 @@ ERROR: 请求数不匹配：synthetic_config RequestCount=10，benchmark_spec.nu
 （请求数取自 spec 的 `formal_requests`，上例这轮是 240）：
 
 ```sh
-P=$(/workspace/envs/aisbench/bin/python -c 'import ais_bench,os;print(os.path.dirname(ais_bench.__file__))')
+P=$(/opt/aisbench-env/bin/python -c 'import ais_bench,os;print(os.path.dirname(ais_bench.__file__))')
 cp -a "$P/datasets/synthetic/synthetic_config.py" "$P/datasets/synthetic/synthetic_config.py.bak"
 $EDITOR "$P/datasets/synthetic/synthetic_config.py"
 #   "RequestCount": 240
@@ -637,7 +655,7 @@ print('role OK', role.get('skills'))"
 ## 7. 准备 e2e config
 
 这是 run 的「服务怎么起、拿什么压」的描述。**唯一必填的键是 `model_path`**，其余都有缺省值；
-但缺省值是按通用场景定的，真机上通常要显式给 `npu_devices`／`port`／`aisbench.python`／`soc`。
+但缺省值是按通用场景定的，真机上通常要显式给 `npu_devices`／`port`／`envs`／`soc`。
 范本（插件自带 `conf/e2e_config.yaml`，仓库里另有
 `msagent/src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.example.yaml`）：
 
@@ -653,11 +671,17 @@ soc: a2                                 # 芯片代际 a2/a3/a5；结果落账�
 
 with_profiler_config: false             # true = 起 serve 时带 --profiler-config（要采 serve 侧画像时开）
 profiler_output_dir: /workspace/work/model_profiler/e2e_pf
-torch_npu_python: /usr/local/python3.12.13/bin/python3   # 能 import torch_npu 的解释器；空=控制面自动探测
+
+# 两个环境入口：cli_runtime 复用 msagent；aisbench_env 部署与评测共用。
+envs:
+  cli_runtime:
+    python: /workspace/envs/msagent/bin/python     # §5.1
+  aisbench_env:
+    python: /opt/aisbench-env/bin/python           # §5.2（手工建时可用 /workspace/envs/aisbench/bin/python）
+    # environment:                                 # 可选；作用于 preflight/eval/postflight
+    #   PATH: /opt/aisbench-env/bin:/usr/local/bin:/usr/bin:/bin
 
 aisbench:
-  python: /workspace/envs/aisbench/bin/python          # §5.2 的解释器
-  env_cmd: "source /workspace/envs/aisbench/bin/activate"
   work_dir: /workspace/work/aisbench_out               # 需可写、会被反复覆写
   gpqa_dataset_dir: /workspace/datasets/gpqa   # PF-8：目录内须有 gpqa_diamond.csv
   perf:
@@ -701,7 +725,8 @@ profiling:
 | 顶层 `model_path`/`port`/`npu_devices`/`tensor_parallel_size` | 起 serve、预检 PF-2/PF-4/PF-5 | `extra_serve_args` 可透传任意 vllm serve 参数 |
 | `tuning` | 意图登记与轮次判定（E2E 循环） | 目标、轮数上限、无进展收口阈值 |
 | `bench` | D/E/Q 阶段压测 | 精度与性能口径，前后两轮必须一致 |
-| `aisbench` | AISBench 性能和 GPQA 评测 | `python` 与 `env_cmd` 指向 §5.2 的 venv；`gpqa_dataset_dir` 见 §8 |
+| `envs` | 全部阶段的环境解析 | `cli_runtime` 复用 msagent；`aisbench_env` 同时承担部署与评测（§5.2） |
+| `aisbench` | AISBench 性能和 GPQA 评测 | `gpqa_dataset_dir` 见 §8；解释器不再在此声明 |
 | `profiling` | kernel 内的 profile-agent | 采集窗口与负载形状 |
 
 几个**真机上踩过**的要点：
@@ -709,13 +734,16 @@ profiling:
 - `tensor_parallel_size` 必须等于 `npu_devices` 的卡数，否则 vllm 起不来或启动即报错。
 - `npu_devices: "auto"` 按「HBM 占用 < 8 GB」判空闲；机器上所有卡都忙时它会选不到卡，
   这时**显式写卡号**。卡号是 runtime 设备号（多 chip 机上和 `npu-smi` 的板卡号不同，拿不准就问同事）。
-- `torch_npu_python` 要指向**镜像系统**那个带 `torch_npu` 的解释器，**不要**填控制面 venv
-  （venv 里没有 torch_npu）。留空则由控制面探测候选。自己探测：
+- `torch_npu_python` 仍可用，但它**不是环境入口**：只是可选的 profiling/torch_npu
+  解释器提示，缺省优先取 `envs.aisbench_env.python`；只有需要用另一个解释器解析
+  profiling 交付件时才显式给。
+- `envs.aisbench_env.python` 要指向**有 vllm/torch_npu 与 ais_bench 的那个环境**
+  （业务镜像的 `/opt/aisbench-env`），**不要**填控制面 venv。自己探测：
 
   ```sh
-  for p in /usr/local/python*/bin/python3 /usr/bin/python3 $(command -v python3); do
-    [ -x "$p" ] && $p -c "import torch_npu" 2>/dev/null && echo "OK: $p"
-  done | sort -u
+  for p in /opt/aisbench-env/bin/python /workspace/envs/aisbench/bin/python; do
+    [ -x "$p" ] && $p -c "import vllm, torch_npu, ais_bench" 2>/dev/null && echo "OK: $p"
+  done
   ```
 
 - `soc` 与机器代次不匹配时，算子编译/画像解析会报错；不确定就问同事要一份同机型能跑的 config 再改。
@@ -782,7 +810,7 @@ PATH=$CPY/bin:$ABY/bin:$PATH
 for t in vllm npu-smi ais_bench msprof-mcp claude node; do
   command -v $t >/dev/null && echo "$t ok" || echo "$t MISSING"; done
 # ⑤ torch_npu 解释器（PF-3 的一部分）
-<e2e config 里的 torch_npu_python> -c "import torch_npu; print('torch_npu ok')"
+<e2e config 里的 envs.aisbench_env.python> -c "import vllm, torch_npu, ais_bench; print('aisbench_env ok')"
 # ⑥ GPQA-Diamond 数据集（PF-8）；使用 YAML 中配置的目录
 test -r /workspace/datasets/gpqa/gpqa_diamond.csv && echo "GPQA CSV 可读"
 # ⑦ 端口空闲（PF-5）
@@ -828,7 +856,7 @@ pane 会依次亮 `INIT ✓  PREFLIGHT ✓` 然后停。**PREFLIGHT 挂在哪个
 | PF-3 | 工具可用（`vllm`、`npu-smi`、`torch_npu`） | 不在 NPU 机/容器里，或 PATH 没接（§5.3）；`torch_npu` 探测失败见 §7 |
 | PF-4 | 解析出可用卡 | `npu_devices` 写错，或 `auto` 挑不到空闲卡（§7） |
 | PF-5 | 端口可用 | 端口被占（旧 run 的 serve 还活着），或 `port` 配错 |
-| PF-7 | AISBench 环境可用 | §5.2 的 venv 没装好，或 `aisbench.python`/`env_cmd` 指错 |
+| PF-7 | AISBench 环境可用 | §5.2 的 aisbench_env 没装好，或 `envs.aisbench_env.python` 指错 |
 | PF-8 | GPQA 数据集文件存在 | 未配置 `aisbench.gpqa_dataset_dir`，或该目录下没有 `gpqa_diamond.csv` |
 | PF-10 | 软件版本快照在场 | 这是**瞬态**门（版本快照任务跑完就好），不是要你处置的环境问题 |
 
@@ -1019,7 +1047,7 @@ cd /workspace/msagent && CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 \
 
 ```sh
 # 排障常用
-PATH=/workspace/envs/msagent/bin:/workspace/envs/aisbench/bin:$PATH
+PATH=/workspace/envs/msagent/bin:/opt/aisbench-env/bin:$PATH
 for t in vllm npu-smi ais_bench msprof-mcp claude node; do
   command -v $t >/dev/null && echo "$t ok" || echo "$t MISSING"; done
 /workspace/envs/msagent/bin/python -c "import tuner, domain_agents, claude_agent_sdk; print('deps ok')"

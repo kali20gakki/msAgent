@@ -183,11 +183,13 @@ mkdir -p acceptance/pd-two-hosts
 ```yaml
 model_path: /REPLACE/prefill/Qwen3.5-0.8B
 served_model_name: qwen35-08b-pd
+envs:
+  cli_runtime:
+    python: /REPLACE/controller/msagent-env/bin/python
+  aisbench_env:
+    python: /REPLACE/controller/aisbench-env/bin/python
 aisbench:
   model_path: /REPLACE/controller/tokenizer/Qwen3.5-0.8B
-  python: /REPLACE/controller/aisbench-env/bin/python
-  # 使实际 ais_bench 命令与上述解释器属于同一环境；改成真实绝对路径。
-  env_cmd: "export PATH=/REPLACE/controller/aisbench-env/bin:$PATH"
   perf:
     num_prompts: 200
     batch_size: 4

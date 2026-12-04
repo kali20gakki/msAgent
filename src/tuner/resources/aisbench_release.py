@@ -158,9 +158,25 @@ def stop_owned(runtime, service, *, config=None):
         stop(runtime, service, 180.0, config=config)
 
 
-def _require_self_container(container_id):
+def _require_self_container(bindings):
+    """离线释放前确认仍在原控制容器：有 ID 时核对 cgroup，无 ID 时只认 /.dockerenv。"""
+    nodes = (bindings or {}).get('nodes') or {}
+    self_container = next(
+        (node.get('container') for node in nodes.values()
+         if isinstance(node, dict) and isinstance(node.get('container'), dict)
+         and node['container'].get('self') is True),
+        None,
+    )
+    if self_container is None:
+        # owned_container 模式没有 self 节点，释放就在控制宿主本地执行。
+        return
+    container_id = self_container.get('id')
+    if not container_id:
+        if not Path('/.dockerenv').exists():
+            raise ValueError('AISBench offline release requires the original control container')
+        return
     cgroup = Path('/proc/self/cgroup').read_text(encoding='ascii')
-    if not container_id or container_id not in re.findall(r'[0-9a-f]{64}', cgroup):
+    if container_id not in re.findall(r'[0-9a-f]{64}', cgroup):
         raise ValueError('AISBench offline release requires the original control container')
 
 
@@ -183,7 +199,7 @@ def _release_offline(runtime, identity, service, receipt):
         # No socket is needed to release: the original runtime bundle supplies
         # the container IDs, task marker, resource inventory and guard nonce.
         executor = build_executor(runtime, identity)
-        _require_self_container(executor.self_container)
+        _require_self_container(executor.inputs()['bindings.json'])
         if executor.service() != service:
             raise ValueError(f'AISBench frozen service identity differs: {runtime}')
         command = {'kind': 'release', 'task_id': identity['task_id'], 'service_id': service['service_id']}
