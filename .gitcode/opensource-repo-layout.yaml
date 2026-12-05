@@ -99,5 +99,23 @@ files:
     type: upstream
   - path: "./src/msagent/cli/theme/tokyo_night.py"
     type: upstream
+  - path: "./src/msagent/configs/base.py"
+    type: upstream
+  - path: "./src/msagent/configs/mcp.py"
+    type: upstream
+  - path: "./src/msagent/middlewares/model_retry.py"
+    type: upstream
+  - path: "./src/msagent/utils/cost.py"
+    type: upstream
+  - path: "./src/msagent/utils/matching.py"
+    type: upstream
+  - path: "./src/msagent/utils/path.py"
+    type: upstream
+  - path: "./src/msagent/utils/patterns.py"
+    type: upstream
+  - path: "./src/msagent/utils/time.py"
+    type: upstream
+  - path: "./src/msagent/utils/validators.py"
+    type: upstream
   - path: "./skills/profiler/ascend-npu-snapshot-analyzer/scripts/echarts.min.js"
     type: upstream
