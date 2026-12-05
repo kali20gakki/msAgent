@@ -84,7 +84,7 @@ from tuner.executors.base import (
     succeeded,
 )
 from tuner.phases import model as pm
-from tuner.state.agent_runtime import record_slot
+from tuner.state.agent_runtime import refresh, record_slot
 from tuner.state.health import parse_npu_smi
 from tuner.state.reconcile import _pid_alive
 from tuner.tasks.model import RunnerContext, TaskResult
@@ -1671,7 +1671,10 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
         )
 
     # 仍在跑：有界等待尽，交还机器层（下 tick 再派——幂等复用对此任务
-    # 不成立，见模块 docstring 的派发纪律）
+    # 不成立，见模块 docstring 的派发纪律）。账面顺一次刷新——agent 内部
+    # 进度（工作区 state.json）此时可能已推进，重渲染让 running 条带着
+    # 最新进度面。
+    refresh(deps.run_dir, slot)
     return succeeded(
         metrics={
             "still_running": True,

@@ -38,6 +38,7 @@ __all__ = [
     "AGENT_RUNTIME_FILE",
     "RECORD_FILE",
     "record_slot",
+    "refresh",
     "render",
 ]
 
@@ -118,6 +119,21 @@ def record_slot(run_dir: Path | str, slot: str, *, phase: str, **fields: Any) ->
         return
 
 
+def refresh(run_dir: Path | str, slot: str) -> None:
+    """running 态的账面刷新：重读 JSON 账并重渲染 Markdown（不翻状态、
+    不改字段）。collect 有界等待尽而进程仍活时调用——账面随 agent 内部
+    进度（工作区 ``state.json``，agent 边干边写）实时更新「agent 内部
+    进度」面。fail-soft 同 record_slot。"""
+    try:
+        path = Path(run_dir) / RECORD_FILE
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        atomic_write_text(Path(run_dir) / AGENT_RUNTIME_FILE, render(data, run_dir))
+    except Exception:  # noqa: BLE001 — fail-soft：账不拦主流程
+        return
+
+
 # ---------------------------------------------------------------- 渲染
 
 
@@ -189,6 +205,7 @@ def _section(
         result_name = str(entry.get("result_name") or "")
         tail = f"（交卷件：{result_name}）" if result_name else ""
         lines.append(f"- 工作区：`{workspace}`{tail}")
+    lines += _agent_progress_lines(run_dir, workspace)
     if phase == "delivered":
         lines += _delivery_lines(entry, run_dir)
     elif phase == "failed":
@@ -197,6 +214,61 @@ def _section(
         detail = str(entry.get("detail") or "").strip()
         if detail:
             lines.append(f"- 说明：{detail}")
+    return lines
+
+
+def _agent_progress_lines(run_dir: Path | str, workspace: str) -> list[str]:
+    """「agent 内部进度」面：直读 agent 按观察协议自写的 ``state.json``
+    （工作区根，边干边写、atomic 落盘）——做到第几段、自述到哪一步。
+
+    只搬运结构化事实，不做任何 LLM 总结（总结 agent 边干边已写进 message/
+    stages/metrics）。文件缺席＝非观察协议域或旧 run——如实不渲染。
+    running 时是实时进度；异常退出时是崩溃前最后一次 mutate 的死时现场
+    （退出时 agent 做到了哪一步）。"""
+    if not run_dir or not workspace:
+        return []
+    path = Path(run_dir) / workspace / "state.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(state, dict):
+        return []
+    lines: list[str] = []
+    stages = state.get("stages")
+    if isinstance(stages, list) and stages:
+        names = [str(item.get("id") or "?") if isinstance(item, dict) else "?" for item in stages]
+        done = sum(
+            1 for item in stages
+            if isinstance(item, dict) and item.get("status") == "completed"
+        )
+        running = next(
+            (str(item.get("id")) for item in stages
+             if isinstance(item, dict) and item.get("status") == "running"),
+            None,
+        )
+        current = str(state.get("current_stage") or "") or running
+        bits = [f"进度 {done}/{len(stages)} 段"]
+        if current:
+            bits.append(f"当前段 {current}")
+        lines.append("- agent 内部进度：" + " · ".join(bits)
+                     + f"（{'/'.join(names)}）")
+    message = str(state.get("message") or "").strip()
+    if message:
+        lines.append(f"- agent 自述：{message[:200]}")
+    metrics = state.get("metrics")
+    if isinstance(metrics, dict) and metrics:
+        rendered = []
+        for key, value in list(metrics.items())[:8]:
+            if isinstance(value, float):
+                rendered.append(f"{key}={value:.4g}")
+            elif isinstance(value, (int, str)) and not isinstance(value, bool):
+                rendered.append(f"{key}={value}")
+        if rendered:
+            lines.append("- agent 内部读数：" + " · ".join(rendered))
+    status = str(state.get("execution_status") or "").strip()
+    if status:
+        lines.append(f"- agent 执行态：{status}")
     return lines
 
 

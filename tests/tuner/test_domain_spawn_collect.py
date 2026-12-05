@@ -1190,6 +1190,91 @@ def test_runtime_log_survives_a_spine_restart(tmp_path, monkeypatch):
     assert entry["phase"] == "delivered"
 
 
+def test_runtime_log_failed_entry_carries_agent_progress_scene(tmp_path, monkeypatch):
+    """异常退出带 agent 内部死时现场：无卷退出时账面从工作区 ``state.json``
+    （观察协议，agent 边干边写）读出死时做到第几段——「退出时 agent 做到了
+    哪一步」。文件缺席（非观察协议域）如实不渲染该面。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    (workspace / "state.json").write_text(
+        json.dumps({
+            "schema_version": "1.0",
+            "execution_status": "running",
+            "current_stage": "quantize",
+            "stages": [
+                {"id": "goal", "status": "completed", "visit": 1},
+                {"id": "fp_eval", "status": "completed", "visit": 1},
+                {"id": "quantize", "status": "running", "visit": 1},
+                {"id": "evaluate", "status": "pending", "visit": 0},
+            ],
+            "message": "第 2 段量化进行到第 6 层",
+            "metrics": {"baseline": 24.75, "layers_total": 24},
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (workspace / "spawn.stderr.log").write_text(
+        "RuntimeError: NPU OOM\n", encoding="utf-8"
+    )
+
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False, reaped=[555])
+    assert result.status == "failed"
+
+    entry = _runtime_entry(run_dir, "hyperparam")
+    assert entry["phase"] == "failed"
+    text = (run_dir / "agent_runtime.md").read_text(encoding="utf-8")
+    # 死时现场三面齐：段进度＋自述＋读数
+    assert "进度 2/4 段" in text and "当前段 quantize" in text
+    assert "第 2 段量化进行到第 6 层" in text
+    assert "baseline=24.75" in text
+
+
+def test_runtime_log_still_running_refreshes_progress(tmp_path, monkeypatch):
+    """running 态账面刷新：collect 有界等待尽而进程仍活时，账面从工作区
+    ``state.json`` 重渲染——长流程期间用户实时看到 agent 干到第几段。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+
+    class _DeadlineExhausted:
+        """让 collect 的有界等待立即到期（进程仍活）。"""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda pid: True)
+    params_extra = {"max_wait_s": 0.0}
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True,
+                      **params_extra)
+    assert result.ok, result.error
+    assert result.metrics.get("still_running") is True
+    before = (run_dir / "agent_runtime.md").read_text(encoding="utf-8")
+    assert "已发车" in before  # running 条原样
+
+    # agent 推进了一段进度 → 再一次 still_running collect 刷新账面
+    (workspace / "state.json").write_text(
+        json.dumps({
+            "schema_version": "1.0",
+            "execution_status": "running",
+            "current_stage": "quantize",
+            "stages": [
+                {"id": "goal", "status": "completed", "visit": 1},
+                {"id": "quantize", "status": "running", "visit": 1},
+                {"id": "evaluate", "status": "pending", "visit": 0},
+            ],
+            "message": "量化进行中",
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True,
+                      **params_extra)
+    assert result.ok, result.error
+    after = (run_dir / "agent_runtime.md").read_text(encoding="utf-8")
+    assert "进度 1/3 段" in after and "当前段 quantize" in after
+    assert "量化进行中" in after
+
+
 # ---------------------------------------------------------------- 配额崩溃重试
 
 
