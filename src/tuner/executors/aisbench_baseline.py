@@ -414,11 +414,14 @@ def _relaunch_service(deps, resolved):
     服务释放（blocked 停车 ``service_released``）后 resume，基线 gpqa 无法
     复用已死的会话——此前的唯一出路是重发新车。会话锚防的是「服务状态漂移
     污染读数」，而**同配置重起在物理上等价**：vllm 起服 argv 完整冻结在
-    ``resolved["deployment"]``，``start_resolved`` 按 ``fingerprint`` 判同配
-    方复用、异配方拒收（DeploymentManager 既有语义）。重起只救「服务面」，
-    workload 面的冻结等式门（``frozen != request``）照走——评测口径变了仍拒。
+    ``resolved``（deployment 配方或单机 ``serve_command``），``start_resolved``
+    按 ``fingerprint`` 判同配方复用、异配方拒收（DeploymentManager 既有语义）。
+    重起只救「服务面」，workload 面的冻结等式门（``frozen != request``）照走
+    ——评测口径变了仍拒。真机实锤（1.95 验证 run 4 resume）：单机混部 run 的
+    resolved 无 deployment 段（起服走 AISBench 派单），重起面必须接受
+    ``serve_command`` 形态。
     """
-    if resolved.get("deployment") is None:
+    if resolved.get("deployment") is None and not resolved.get("serve_command"):
         return None
     manager = deps.service_manager()
     from domain_agents.common.model_service import PlanError
