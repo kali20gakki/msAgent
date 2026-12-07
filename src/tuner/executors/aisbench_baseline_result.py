@@ -193,14 +193,15 @@ def _plan_service(delivery, task_id):
 
 
 def _same_physical_service(left, right):
-    """出：两个服务登记是否指同一物理服务（同容器双址形态按端口+模型调和）。
+    """出：两个服务登记是否指同一物理服务（单机同端口多址形态按端口+模型调和）。
 
-    真机实锤（verify-gpqa-resume FINAL_BENCH）：同一 vllm 服务同时监听
-    127.0.0.1（回环别名）与 192.168.0.29（容器网卡 IP）——派单面按
-    aisbench_args.host 写回环地址，评测任务的冻结 plan 按 CLI 现场探测写
-    容器 IP。地址字面不同、端口与模型相同＝同一监听套接字。endpoint 的
-    (端口, 模型) 全等且两侧 host 同为回环或同为主机地址才放行；端口或
-    模型任一不等＝物理漂移照拒。
+    真机实锤（verify-gpqa-resume FINAL_BENCH）：单机 run 的 vllm 绑定
+    127.0.0.1 时，本容器内同一套接字同时可经回环与容器网卡 IP（192.168.0.29）
+    访问——派单面按 aisbench_args.host 写 127.0.0.1，评测任务的冻结 plan 按
+    CLI 现场探测写容器 IP。地址字面不同、端口与模型相同＝同一监听套接字。
+    仅在**端口与模型全等**时按同机多址放行；端口或模型任一不等＝物理漂移
+    照拒。端口等是单机形态的强约束（PD 多实例同模型不同端口不在此列，PD
+    的 deployment 面走 _deployed_identity 柄全等路径）。
     """
     if not isinstance(left, dict) or not isinstance(right, dict):
         return False
@@ -210,12 +211,9 @@ def _same_physical_service(left, right):
     from urllib.parse import urlsplit
 
     left_parts, right_parts = urlsplit(left_url), urlsplit(right_url)
-    if left_parts.port != right_parts.port or left.get("model") != right.get("model"):
-        return False
-    loop = {"127.0.0.1", "localhost", "::1"}
-    if left_parts.hostname in loop and right_parts.hostname in loop:
-        return True
-    return left_parts.hostname == right_parts.hostname
+    return (left_parts.port == right_parts.port
+            and left.get("model") == right.get("model")
+            and bool(left_parts.port))
 
 
 def _case_result(boundary, native_path, delivery, runtime, mode, task_id, service, params):
