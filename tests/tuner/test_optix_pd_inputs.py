@@ -30,6 +30,38 @@ def test_prepared_inputs_preserve_frozen_workload_and_constraints(tmp_path, monk
     assert result["nodes"] == [{"role": "prefill"}]
 
 
+def test_slo_feasibility_ignores_undeclared_axes_and_missing_baseline():
+    """未声明＝无事可查；基线延迟缺席＝不拦（降级纪律）。"""
+    undeclared = {"objective": {"constraints": {"latency_slo": {}}}, "baseline_reference": {"metrics": {}}}
+    pd_inputs.check_slo_feasibility(undeclared)
+    no_baseline = {"objective": {"constraints": {"latency_slo": {"tpot": 50}}}, "baseline_reference": {}}
+    pd_inputs.check_slo_feasibility(no_baseline)
+
+
+def test_slo_feasibility_rejects_limit_below_frozen_baseline():
+    """12040946 形态：声明 50ms 而冻结基线实测 81ms → 发车前秒级失败。"""
+    brief = {
+        "objective": {"constraints": {"latency_slo": {"tpot": 50}}},
+        "baseline_reference": {"metrics": {"tpot_ms": 81.3, "ttft_ms": 676.4}},
+    }
+    with pytest.raises(ValueError, match="below the frozen baseline"):
+        pd_inputs.check_slo_feasibility(brief)
+
+
+def test_slo_feasibility_allows_limit_at_or_above_baseline():
+    brief = {
+        "objective": {"constraints": {"latency_slo": {"tpot": 90, "ttft": 500}}},
+        "baseline_reference": {"metrics": {"tpot_ms": 81.3, "ttft_ms": 676.4}},
+    }
+    with pytest.raises(ValueError, match="ttft SLO"):
+        pd_inputs.check_slo_feasibility(brief)
+    feasible = {
+        "objective": {"constraints": {"latency_slo": {"tpot": 90, "ttft": 700}}},
+        "baseline_reference": {"metrics": {"tpot_ms": 81.3, "ttft_ms": 676.4}},
+    }
+    pd_inputs.check_slo_feasibility(feasible)
+
+
 def test_prepare_dispatches_to_native_pd_by_default(tmp_path, monkeypatch):
     from domain_agents.optix import prepare
 

@@ -56,8 +56,31 @@ def check_optix_environment():
         raise ValueError("OPTIX_PYTHON requires the installed vllm_pd_simulator plugin and fabric dependency")
 
 
+def check_slo_feasibility(brief):
+    """Fail fast when a declared latency SLO contradicts the frozen baseline.
+
+    发车前唯一一处 SLO 可行性核对（12040946 的教训：矛盾拖到 verification
+    前夜才炸）。声明轴的上限低于冻结基线同轴实测＝契约自相矛盾——基线是
+    参照物，天生的延迟特征不可改（禁改项不含延迟），此时继续搜索必然产出
+    永不过门的基线侧复测。基线延迟缺席（探不出）＝不拦，与其他探测面同款
+    降级纪律。SLO 未声明＝无事可查，直接返回。
+    """
+    constraints = ((brief.get("objective") or {}).get("constraints") or {}).get("latency_slo") or {}
+    for axis, limit in constraints.items():
+        measured = (brief["baseline_reference"].get("metrics") or {}).get(f"{axis}_ms")
+        if not isinstance(measured, (int, float)) or isinstance(measured, bool):
+            continue
+        if measured > limit:
+            raise ValueError(
+                f"declared {axis} SLO {limit:g}ms is below the frozen baseline measurement "
+                f"{measured:g}ms; the baseline can never satisfy it — confirm the limit with "
+                "the user or relax it before starting the search"
+            )
+
+
 def prepare_inputs(brief):
     """Provide explicit inputs without treating them as a runnable PD config."""
+    check_slo_feasibility(brief)
     check_optix_environment()
     deployment = load_pd_baseline(brief)
     nodes = assign_pd_rpc_ports(pd_nodes_from_plan(deployment, brief["resource_grant"]), brief["resource_grant"])

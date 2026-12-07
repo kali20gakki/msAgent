@@ -51,19 +51,21 @@ def validate_benchmark_document(config, expected, *, allow_concurrency=False):
 
 
 def validate_slo_document(config, brief):
-    """Check explicit Tuner latency limits (milliseconds) against OptiX seconds."""
+    """Enforce only user-declared latency limits against the OptiX config.
+
+    声明面（``objective.constraints.latency_slo``）是唯一约束源：声明了某轴
+    才要求 config 携带一致的 ``<axis>_slo`` 与正 penalty；未声明＝全链沉默
+    ——不回退环境变量，也不要求 config 填值（罚项/合规门自然失活）。
+    此前 env 缺省值在此被抬到与用户声明同权（12040946 死锁根源）。
+    """
     constraints = brief["objective"]["constraints"]
     limits = constraints.get("latency_slo") or {}
     if set(limits) - {"ttft", "tpot"}:
         raise ValueError("unsupported Tuner latency SLO axis")
     for axis in ("ttft", "tpot"):
-        if axis in limits:
-            limit = limits[axis] / 1000
-        else:
-            supplied = os.environ.get(f"TUNER_OPTIX_{axis.upper()}_SLO")
-            if not supplied:
-                raise ValueError(f"missing explicit {axis} SLO")
-            limit = float(supplied)
+        if axis not in limits:
+            continue
+        limit = limits[axis] / 1000
         value = config.get(axis + "_slo")
         penalty = config.get(axis + "_penalty")
         invalid_slo = (
