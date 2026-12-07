@@ -192,6 +192,32 @@ def _plan_service(delivery, task_id):
     return service if isinstance(service, dict) else None
 
 
+def _same_physical_service(left, right):
+    """出：两个服务登记是否指同一物理服务（同容器双址形态按端口+模型调和）。
+
+    真机实锤（verify-gpqa-resume FINAL_BENCH）：同一 vllm 服务同时监听
+    127.0.0.1（回环别名）与 192.168.0.29（容器网卡 IP）——派单面按
+    aisbench_args.host 写回环地址，评测任务的冻结 plan 按 CLI 现场探测写
+    容器 IP。地址字面不同、端口与模型相同＝同一监听套接字。endpoint 的
+    (端口, 模型) 全等且两侧 host 同为回环或同为主机地址才放行；端口或
+    模型任一不等＝物理漂移照拒。
+    """
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    left_url, right_url = left.get("endpoint"), right.get("endpoint")
+    if not isinstance(left_url, str) or not isinstance(right_url, str):
+        return False
+    from urllib.parse import urlsplit
+
+    left_parts, right_parts = urlsplit(left_url), urlsplit(right_url)
+    if left_parts.port != right_parts.port or left.get("model") != right.get("model"):
+        return False
+    loop = {"127.0.0.1", "localhost", "::1"}
+    if left_parts.hostname in loop and right_parts.hostname in loop:
+        return True
+    return left_parts.hostname == right_parts.hostname
+
+
 def _case_result(boundary, native_path, delivery, runtime, mode, task_id, service, params):
     """从 journal boundary + runtime 原生件验账（交付根外壳不参与）。
 
@@ -210,14 +236,12 @@ def _case_result(boundary, native_path, delivery, runtime, mode, task_id, servic
         raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
     if data.get("service_id") != service["service_id"]:
         # 柄不一致只在一種形態下可調和：評測任務的凍結 plan 把同一物理服務
-        # （endpoint+model 全等）登記成了另一個柄（真機實錘：派單柄
-        # svc-<digest(task_id,bundle)> 是部署方 service.json 的，CLI 的
-        # prepare-inputs 對外部服務派生自己的 svc-<digest(endpoint,model)>——
-        # 同一服務、兩個命名空間）。物理身份全等才放行，任何一項缺席或
-        # 不等照舊拒——柄漂移救不了物理漂移。
+        # 登記成了另一個柄（真機實錘：派單柄 svc-<digest(task_id,bundle)> 是
+        # 部署方 service.json 的，CLI 的 prepare-inputs 對外部服務派生自己的
+        # svc-<digest(endpoint,model)>——同一服務、兩個命名空間）。物理身份
+        # 等價才放行，任何一項缺席或實質不等照舊拒——柄漂移救不了物理漂移。
         plan = _plan_service(delivery, task_id)
-        if (plan is None or plan.get("endpoint") != service.get("endpoint")
-                or plan.get("model") != service.get("model")):
+        if not _same_physical_service(plan, service):
             raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
     native = _read(native_path)
     if native.get("operation_id") != boundary["operation_id"] or native.get("task_id") != task_id:

@@ -19,6 +19,7 @@ from tuner.tasks.model import RunnerContext, Task
     ('perf', 'nested_native_status_service_id'), ('perf', 'contradicting_native_status_service_id'),
     ('acc', None), ('acc', 'subset'), ('acc', 'cleanup'), ('acc', 'unverified'),
     ('acc', 'renamed_handle'), ('acc', 'renamed_handle_wrong_endpoint'),
+    ('acc', 'renamed_handle_loopback_alias'),
 ])
 def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, mode, problem):
     task = 'base'
@@ -105,13 +106,17 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         })
     if problem == 'tampered':
         atomic_json(native_path, {**result, 'other': 'modified'})
-    if problem in ('renamed_handle', 'renamed_handle_wrong_endpoint'):
+    if problem in ('renamed_handle', 'renamed_handle_wrong_endpoint', 'renamed_handle_loopback_alias'):
         # 柄重命名调和面：派单柄与评测任务登记柄不同（部署方 service.json 柄 vs
         # CLI 外部柄），冻结 plan 登记的物理身份决定能否放行——endpoint+model
-        # 全等＝同一物理服务放行；endpoint 不同＝物理漂移照拒。
+        # 全等＝同一物理服务放行；endpoint 不同＝物理漂移照拒。loopback alias
+        # 形态（真机实锤）：派单面 127.0.0.1 与 plan 面容器 IP 是同一 vllm 的
+        # 两个监听地址，端口+模型全等即同一服务放行。
         atomic_json(delivery / 'prepare-inputs/plan.json', {'service': {
-            'service_id': 'svc-external', 'endpoint': original['endpoint']
-            if problem == 'renamed_handle' else 'http://192.0.2.99:9999', 'model': original['model']}})
+            'service_id': 'svc-external', 'model': original['model'],
+            'endpoint': {'renamed_handle': original['endpoint'],
+                         'renamed_handle_wrong_endpoint': 'http://192.0.2.99:9999',
+                         'renamed_handle_loopback_alias': 'http://192.0.2.10:8000'}[problem]}})
     status = {'task_state': 'EVALUATED' if owned else 'CANCELLED', 'offline': not owned or problem == 'offline'}
 
     def cli(bound, _deadline, action, *args):
@@ -121,7 +126,7 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
     monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
     args = (config, time.monotonic() + 10, delivery, runtime, node, mode, task, original, params)
     if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id',
-                                   'renamed_handle'):
+                                   'renamed_handle', 'renamed_handle_loopback_alias'):
         with pytest.raises(ValueError):
             aisbench_baseline_result.collect(*args, retain=owned)
     else:
