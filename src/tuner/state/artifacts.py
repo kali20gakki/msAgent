@@ -201,6 +201,12 @@ class ArtifactStore:
         入：``rel_path`` 相对路径。出：``(是否一致, 说明)``——文件缺失或 hash
         不符返回 ``(False, 原因)``；未登记过的产物视为一致（无基准可比，
         不能因此拦住流程）。
+
+        AISBench 的 runtime ``task.jsonl`` 是 append-only journal：登记后由
+        runtime 继续追加生命周期回执（release.completed 等，真机实锤：perf
+        收账登记后 stop/release 各追一行）。追加是日志的本职，不是改动——
+        只要**登记时那份内容仍是现在的前缀**，判定依据（已有的 boundary 事件）
+        一字未动，前缀校验通过即放行。
         """
         target = self._abs(rel_path)
         if not target.is_file():
@@ -212,11 +218,40 @@ class ArtifactStore:
             return True, "未登记过，无基准可比"
         actual = sha256_of(target)
         if actual != record["sha256"]:
+            if (rel_path.endswith("/task.jsonl") or rel_path.endswith("\\task.jsonl")) \
+                    and self._append_only_ok(target, str(record.get("size_bytes") or 0)):
+                return True, "journal 追加（登记内容仍是前缀，判定依据未动）"
             return False, (
                 f"产物已被改动：{rel_path}（登记 {record['sha256'][:12]}…，"
                 f"实际 {actual[:12]}…）"
             )
         return True, "一致"
+
+    def _append_only_ok(self, target: Path, registered_size: str) -> bool:
+        """出：文件是否只比登记时**追加**了内容（登记字节仍是原样前缀）。
+
+        依据登记时留的备份副本做前缀比对——改写/删行/中间插入都不算追加。
+        备份不在（超限或旧记录）退化为「现文件不小于登记尺寸」的弱判据：
+        只放行变长，不放行变短。
+        """
+        try:
+            registered = int(registered_size)
+        except (TypeError, ValueError):
+            return False
+        if target.stat().st_size < registered:
+            return False
+        backup = self._backup_abs(rel_path)
+        if backup is not None and backup.is_file():
+            registered_bytes = backup.read_bytes()
+            with target.open("rb") as handle:
+                head = handle.read(len(registered_bytes))
+            return head == registered_bytes
+        return True
+
+    def _backup_abs(self, rel_path: str) -> Path | None:
+        """出：登记时留的备份副本路径；不在场时 None。"""
+        path = self.run_dir / self.backup_rel(rel_path)
+        return path if path.is_file() else None
 
     # ------------------------------------------------------------ 留底与恢复
 
