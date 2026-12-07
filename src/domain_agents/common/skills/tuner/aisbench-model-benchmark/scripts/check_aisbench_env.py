@@ -37,6 +37,7 @@ import re
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 SUPPORTED_PYTHON = ("3.10", "3.11", "3.12")
 PACKAGE_NAME = "ais-bench-benchmark"
@@ -96,7 +97,34 @@ def run(cmd: list[str], env_cmd: str | None = None) -> tuple[int, str]:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.TimeoutExpired) as e:
         return 127, f"[exec-error] {type(e).__name__}: {e}"
-    return proc.returncode, (proc.stdout + proc.stderr).strip()
+    return proc.returncode, _clean_output(proc.stdout, proc.stderr)
+
+
+def _clean_output(stdout: str, stderr: str) -> str:
+    """合并输出并剥离环境污染行（PF-7 误拦 131101 定谳的修复）。
+
+    vllm_ascend 在 KP 补丁栈改码后的环境里，**任何 import 都会向 stderr 打
+    ``WARNING:gdn_patch_rewire: ... wired: ...``**（patch hook 的运行时
+    warning）——本脚本此前把 stdout+stderr 合流后按「最后一行」解析
+    （prefix/bin_dir/package_version 三个探针都这么读），warning 恰好最后
+    打，把 prefix 顶掉 → same_env 判 false → PF-7 拦停。所以这里按行过滤：
+    vLLM 启动横幅（INFO 前缀）、transformers 的弃用提示（反引号包裹）、
+    gdn patch warning——全是「不携带本脚本所消费信息」的行。标记行
+    （PKG_OK/RUNTIME_OK/绝对路径/sys.prefix 输出）永不被误伤：过滤只删
+    「已知形态的噪声」，不猜内容。
+    """
+    merged = (stdout + stderr).strip()
+    if not merged:
+        return ""
+    kept: list[str] = []
+    for line in merged.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith(("INFO ", "WARNING:gdn_patch_rewire", "`")):
+            continue
+        kept.append(s)
+    return "\n".join(kept)
 
 
 def same_environment(ais_bench: str, prefix: str) -> bool:
@@ -241,6 +269,11 @@ def main() -> int:
                              "再退回 PATH 里的 python3/python）。不要依赖 PATH 顺序")
     parser.add_argument("--ais-bench", default=None,
                         help="ais_bench 可执行文件绝对路径；给出时优先使用，不再依赖 PATH/env_cmd")
+    parser.add_argument("--output", default=None,
+                        help="检查报告 JSON 落盘路径（缺省只打 stdout）。152906 定谳：环境里"
+                        " usercustomize 在 site 阶段 import vllm，stdout 会被横幅污染——"
+                        "报告写文件后调用方从文件读，stdout 面的噪声不再能破坏报告。"
+                        "落盘侧 fail-closed：路径不可写即失败（报告必须可信）")
     args = parser.parse_args()
 
     probed: list[str] = []
@@ -342,7 +375,16 @@ def main() -> int:
             problems.append(f"ais_bench -h 加载失败（exit {code}）：{out[:300]}")
 
     result["ok"] = not problems
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    report_json = json.dumps(result, indent=2, ensure_ascii=False)
+    if args.output:
+        # fail-closed：报告必须可信地落盘——写失败宁可检查失败（调用方按
+        # 报告缺失处置），也不静默退回 stdout（那正是被污染的面）
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_name(out_path.name + ".tmp")
+        tmp.write_text(report_json + "\n", encoding="utf-8")
+        tmp.replace(out_path)
+    print(report_json)
     if not result["ok"]:
         print("[HINT] 修复方式（按 problems 逐项处理）：", file=sys.stderr)
         for line in INSTALL_HINT:

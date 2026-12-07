@@ -534,10 +534,13 @@ def test_a_subagent_transcript_is_matched_by_the_role_its_prompt_opens_with(tmp_
 
     children = {"agent-a1.jsonl": "test-reviewer", "agent-a2.jsonl": "test-reviewer"}
 
-    for name, role in children.items():
-        (project / "s1" / "subagents" / name).write_text(
+    # Anonymous reviewers are claimed in transcript mtime order.
+    for mtime, (name, role) in enumerate(children.items(), start=1_700_000_000):
+        transcript = project / "s1" / "subagents" / name
+        transcript.write_text(
             json.dumps({"type": "user", "message": {"role": "user", "content": f"You are `{role}` here."}}) + "\n"
         )
+        os.utime(transcript, (mtime, mtime))
 
     (project / "s1" / "subagents" / "agent-b1.jsonl").write_text(
         json.dumps({"type": "user", "message": {"role": "user", "content": "You are `test-analyst` here."}}) + "\n"
@@ -1273,6 +1276,23 @@ def test_a_run_with_only_the_retired_progress_files_says_nothing(tmp_path: Path)
     assert _of(_watch_progress(tmp_path)[0], "run_progress") == []
 
 
+def test_domain_stage_names_are_available_without_role_state_files(tmp_path: Path) -> None:
+    doc = _stages_doc()
+    for phase in ("DOMAIN_QUANT", "DOMAIN_KERNEL", "DOMAIN_HYPERPARAM"):
+        doc["stages"].append({
+            "id": phase, "visit": 1, "status": "done",
+            "outputs": [{"kind": "domain.collect", "data": {"status": "partial"}}],
+        })
+    _write_progress(tmp_path, doc)
+
+    events, _ = _watch_progress(tmp_path)
+    steps = _of(events, "run_progress")[0]["steps"]
+    assert steps["kernel"]["roleStages"] == ["接单", "定位热点", "基线量测", "归因分析", "候选优化", "整网复验", "交卷"]
+    assert steps["quant"]["roleStages"] == ["定目标", "备量化环境", "FP 基线", "定量化策略", "适配登记", "执行量化", "评测", "收口"]
+    assert steps["hyperparam"]["roleStages"] == ["准备", "OptiX 基线", "候选寻优", "独立复测", "交付"]
+    assert not any(event["kind"] in {"kernel_progress", "quant_progress", "optix_progress"} for event in events)
+
+
 def test_an_unchanged_progress_file_is_not_said_again(tmp_path: Path) -> None:
     """The file moves its ``updated_at`` with every save the coordinator makes.
 
@@ -1403,6 +1423,9 @@ def test_the_kernel_account_is_said_whole_when_it_changes(tmp_path: Path) -> Non
     assert row["invocation"] == "c0-r1"
     assert row["executionStatus"] == "running"
     assert row["stage"] == "optimization"
+    assert row["stages"][1]["key"] == row["stage"]
+    assert row["startedAt"] == "2026-11-23T09:00:00+00:00"
+    assert row["deliveryCheck"] == "pending"
     assert row["step"] == "plan"
     assert row["candidateId"] == "gmm"
     assert row["heartbeatAt"] == "2026-11-23T10:00:00+00:00"
@@ -1728,6 +1751,8 @@ def test_the_quant_account_is_said_with_its_own_stages_and_numbers(tmp_path: Pat
     assert row["invocation"] == "c0-r0"
     assert row["executionStatus"] == "running"
     assert row["stage"] == "fp_eval"
+    assert row["stages"][1]["key"] == row["stage"]
+    assert row["domainStatus"] == "round_1 未过门槛，继续 k=12"
     assert row["step"] == "fp_baseline"
     assert row["heartbeatAt"] == "2026-11-28T10:00:00+00:00"
     assert [stage["id"] for stage in row["stages"]] == ["定目标", "FP 基线", "执行量化"]

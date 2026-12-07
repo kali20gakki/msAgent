@@ -558,6 +558,16 @@ def main() -> int:
     aisbench = dict(DEFAULT_AISBENCH)
     aisbench.update({k: v for k, v in raw_aisbench.items() if k != "perf"})
     aisbench["perf"] = {**DEFAULT_AISBENCH["perf"], **(raw_aisbench.get("perf") or {})}
+    # num_warmups 双段镜像（174249 雷定谳）：bench.num_warmups 与
+    # aisbench_args.perf.num_warmups 是同一味药的两个落点——resolver 此前只
+    # 往 bench 段写（DEFAULT_BENCH_ARGS 有缺省、user yaml 可覆盖），aisbench
+    # 段没写 → §5b 渲染对账断言对任何 fresh run 100% 触发（spec 有值、
+    # resolved 没值）。镜像规则：aisbench.perf 显式值优先；缺席时从 bench 段
+    # 镜像（两段同义同值是既有惯例——bench_spec 的 spec 产物就是从 bench 段
+    # 读的）。DEFAULT_AISBENCH["perf"] 不放死缺省：镜像保证「要么用户显式、
+    # 要么与 bench 同源」，永不出现两段各说各话。
+    if aisbench["perf"].get("num_warmups") is None:
+        aisbench["perf"]["num_warmups"] = bench_args.get("num_warmups")
     if aisbench["golden_dataset"]:
         gd = Path(aisbench["golden_dataset"]).expanduser()
         if not gd.exists():

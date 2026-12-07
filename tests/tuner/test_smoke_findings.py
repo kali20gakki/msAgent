@@ -57,6 +57,13 @@ PREFLIGHT_BASE = {
     # PF-10 的输入：env.versions 链尾任务产物在场（各用例若要验「任务还没
     # 跑完」的瞬态停留，可覆盖为 False）
     "versions_snapshot_present": True,
+    # PF-13/PF-14 的输入：agent 后端链全通（各用例若要验 agent 链门，可覆盖）
+    "agent_sdk_importable": True,
+    "claude_cli_path": "/usr/local/bin/claude",
+    "claude_version": "1.0.0",
+    "gateway_reachable": True,
+    "anthropic_key_set": True,
+    "agent_runtime_missing": [],
 }
 
 BASELINE_DONE = {
@@ -736,7 +743,11 @@ def test_preflight_does_not_require_local_profile_parser():
         "environment_contract_ok": True,
         "tools_available": True, "resolved_npu_devices": "0", "port_available": True,
         "gpqa_dataset_present": True, "versions_snapshot_present": True,
-        "torch_npu_available": False, "profiler_enabled": False})
+        "torch_npu_available": False, "profiler_enabled": False,
+        # PF-13/PF-14 满绿：本用例钉的是 PF-6/PF-9 不存在，agent 链按通供给
+        "agent_sdk_importable": True, "claude_cli_path": "/bin/claude",
+        "claude_version": "1.0.0", "gateway_reachable": True,
+        "anthropic_key_set": True, "agent_runtime_missing": []})
     assert decision.target == pm.BASELINE
     assert "PF-6" not in decision.gate_results and "PF-9" not in decision.gate_results
 

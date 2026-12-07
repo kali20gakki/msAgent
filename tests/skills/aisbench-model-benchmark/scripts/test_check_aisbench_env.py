@@ -125,3 +125,75 @@ def test_same_environment_is_the_tester_scripts_directory(tmp_path):
     other.parent.mkdir()
     other.write_text("")
     assert not check.same_environment(str(other), str(prefix))
+
+
+# ------------------------------------------------- PF-7 污染剥离（131101 定谳）
+
+
+def test_clean_output_strips_gdn_patch_warning_and_vllm_banner():
+    """131101 定谳的污染形态：vllm_ascend import 向 stderr 打 gdn patch
+    warning＋vLLM 启动横幅（INFO 前缀）＋transformers 弃用提示（反引号），
+    合流后「最后一行」解析全被顶掉。剥离后 prefix/bin_dir/package_version
+    三个探针恢复可解析。"""
+    raw_stdout = "/usr/local/python3.12.13\nPKG_OK 0.23.0rc2.dev137+gc10e1c01d\n"
+    raw_stderr = (
+        "INFO 11-28 13:13:05 [__init__.py:44] Available plugins for group vllm.platform_plugins:\n"
+        "INFO 11-28 13:13:05 [__init__.py:49] All plugins in this group will be loaded.\n"
+        "`Qwen2VLImageProcessorFast` is deprecated. The `Fast` suffix for image processors has been removed; use `Qwen2VLImageProcessor` instead.\n"
+        "WARNING:gdn_patch_rewire:[gdn_patch_rewire] wired: _dt_bias_for_gating,_rearrange_mixed_qkv_fused\n"
+    )
+    cleaned = check._clean_output(raw_stdout, raw_stderr)
+    lines = cleaned.splitlines()
+    assert lines[-1].startswith("PKG_OK "), "标记行必须保留在末位（按行解析的探针依赖它）"
+    assert not any("gdn_patch_rewire" in line for line in lines)
+    assert not any(line.startswith("INFO ") for line in lines)
+    assert not any(line.startswith("`") for line in lines)
+
+
+def test_clean_output_preserves_plain_content_and_empty():
+    """无污染形态零损耗：普通输出原样；空输入返回空。"""
+    plain = "/some/prefix\nPKG_OK 1.2.3"
+    assert check._clean_output(plain + "\n", "") == plain
+    assert check._clean_output("", "") == ""
+    # 中间夹噪声行:标记行与路径行保留,噪声行删除,顺序不变
+    mixed = check._clean_output(
+        "INFO banner\n/real/path\nPKG_OK 1.0\n", "WARNING:gdn_patch_rewire: x\n"
+    )
+    assert mixed.splitlines() == ["/real/path", "PKG_OK 1.0"]
+
+
+def test_clean_output_full_probe_replay_of_131101():
+    """131101 现场重放（真机抓的原样输出形态）：sys.prefix 探针在污染
+    环境下能解析出真实 prefix——此前它在 same_env 判定里被 warning 顶掉，
+    under_prefix 误判 False → PF-7 拦停。"""
+    raw_stderr = (
+        "INFO 11-28 13:13:05 [__init__.py:44] Available plugins for group vllm.platform_plugins:\n"
+        "INFO 11-28 13:13:05 [platform.py:62] Breakable cudagraph is force disabled on Ascend.\n"
+        "`Qwen2VLImageProcessorFast` is deprecated. The `Fast` suffix for image processors has been removed.\n"
+        "WARNING:gdn_patch_rewire:[gdn_patch_rewire] wired: _dt_bias_for_gating,_rearrange_mixed_qkv_fused\n"
+    )
+    cleaned = check._clean_output("/usr/local/python3.12.13\n", raw_stderr)
+    assert cleaned == "/usr/local/python3.12.13"
+    # 同款输入喂给同款「最后一行」解析:修前得到 warning 行,修后得到 prefix
+    assert cleaned.splitlines()[-1] == "/usr/local/python3.12.13"
+
+
+# ------------------------------------------------- --output 文件面(152906)
+
+
+def test_output_flag_writes_report_to_file(tmp_path, capsys):
+    """152906 定谳的修复面:--output 让报告落文件(stdout 面可能被
+    usercustomize 横幅污染,文件面是唯一可信读取点);stdout 照打(日志面
+    兼容);tmp+replace 原子写,不留半截文件。"""
+    import json as _json
+
+    # 检查退出码非 0(环境不全)但文件必须已落盘且是合法 JSON
+    import subprocess
+    import sys as _sys
+    out_file = tmp_path / "nested2" / "report.json"
+    subprocess.run(
+        [_sys.executable, str(SCRIPT), "--output", str(out_file)],
+        capture_output=True, text=True, timeout=300)
+    assert out_file.is_file(), "--output 必须无条件落盘(检查失败也要有报告可查)"
+    body = _json.loads(out_file.read_text(encoding="utf-8"))
+    assert "ok" in body and "problems" in body

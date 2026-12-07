@@ -163,6 +163,7 @@ export type StepView = {
   reason: string
   /** The phase's predefined plan, when it has one; agent phases keep `outputs`. */
   checklist: ChecklistItem[]
+  roleStages?: string[]
   outputs: OutputEntry[]
   /** The step's own one-line conclusion, written at exit. */
   summary: string
@@ -176,6 +177,7 @@ export type StepView = {
  * `optimization`, `e2e_self_test`, `delivery`.
  */
 export type KernelStageView = {
+  key?: string
   id: string
   status: string
   /** How many times the invocation entered the stage: a re-entered stage keeps count. */
@@ -195,6 +197,10 @@ export type KernelStageView = {
 export type KernelAccount = {
   invocation: string
   executionStatus: string
+  domainStatus?: string
+  executionId?: string
+  deliveryCheck?: string
+  startedAt?: string
   stage: string
   step: string
   candidateId: string
@@ -218,6 +224,10 @@ export type KernelAccount = {
 export type OptixAccount = {
   invocation: string
   executionStatus: string
+  domainStatus?: string
+  executionId?: string
+  deliveryCheck?: string
+  startedAt?: string
   stage: string
   step: string
   candidateId: string
@@ -421,10 +431,11 @@ const readSteps = (row: Row): StepView[] => {
       intro: text(entry.intro),
       status: text(entry.status),
       runs: count(entry.runs),
-      startedAt: text(entry.startedAt),
-      endedAt: text(entry.endedAt),
+      startedAt: text(entry.startedAt ?? entry.started_at),
+      endedAt: text(entry.endedAt ?? entry.ended_at),
       reason: text(entry.reason),
       checklist: readChecklist(entry.checklist),
+      roleStages: Array.isArray(entry.roleStages) ? entry.roleStages.filter((name): name is string => typeof name === 'string') : undefined,
       outputs: Array.isArray(entry.outputs)
         ? entry.outputs.map(item => {
             const out = (item ?? {}) as Row
@@ -520,6 +531,7 @@ const readKernelAccount = (row: Row): KernelAccount | null => {
     const entry = (item ?? {}) as Row
 
     stages.push({
+      key: text(entry.key),
       id: text(entry.id),
       status: text(entry.status) || 'pending',
       visit: count(entry.visit),
@@ -542,6 +554,10 @@ const readKernelAccount = (row: Row): KernelAccount | null => {
   return {
     invocation: text(row.invocation),
     executionStatus: text(row.executionStatus),
+    domainStatus: text(row.domainStatus),
+    executionId: text(row.executionId),
+    deliveryCheck: text(row.deliveryCheck),
+    startedAt: text(row.startedAt),
     stage: text(row.stage),
     step: text(row.step),
     candidateId: text(row.candidateId),
@@ -574,6 +590,7 @@ const readOptixAccount = (row: Row): OptixAccount | null => {
     const entry = (item ?? {}) as Row
 
     stages.push({
+      key: text(entry.key),
       id: text(entry.id),
       status: text(entry.status) || 'pending',
       visit: count(entry.visit),
@@ -606,6 +623,10 @@ const readOptixAccount = (row: Row): OptixAccount | null => {
   return {
     invocation: text(row.invocation),
     executionStatus: text(row.executionStatus),
+    domainStatus: text(row.domainStatus),
+    executionId: text(row.executionId),
+    deliveryCheck: text(row.deliveryCheck),
+    startedAt: text(row.startedAt),
     stage: text(row.stage),
     step: text(row.step),
     candidateId: text(row.candidateId),
@@ -1799,6 +1820,7 @@ export type AgentStageView = {
   at: number
   /** Which stages are behind it: a finished agent has them all. */
   done: boolean[]
+  statuses?: readonly RoleStageStatus[]
   /** Whether the agent's work is still going (its own status says). */
   running: boolean
   /** The agent's own failure, when its status says one. */
@@ -1820,60 +1842,89 @@ function liveTailOf(agent: AgentView): string {
   return ''
 }
 
-/**
- * The kernel agent's reading, taken from its own account: the stages its role
- * state wrote, the step it says it stands on, its own words for the live tail.
- * When the account has not arrived yet the row keeps only its name and its
- * live tail -- the pane does not guess where an account it can read exists.
- */
-function kernelStageOf(agent: AgentView, kernel: KernelAccount | null): AgentStageView {
-  const tail = clip(liveTailOf(agent), 60)
+type RoleStageStatus = 'done' | 'running' | 'failed' | 'pending'
 
-  if (kernel === null) {
-    return { words: [], at: 0, done: [], running: agent.status === '', failed: agent.status === 'failed', live: tail }
+/** Only a returned domain result can stand in for the final role heartbeat. */
+function domainReceipt(step?: StepView, account?: KernelAccount | OptixAccount): string {
+  if (!step) return ''
+  const start = Math.max(Date.parse(account?.startedAt || '') || 0, Date.parse(step.startedAt) || 0)
+  const collected = step.outputs.findLast(output => output.kind === 'domain.collect' && !!output.data)
+  let collectedStatus = ''
+  if (collected && !(Date.parse(collected.at) < start)) {
+    const data = collected.data as Row
+    const exit = data.kernel_exit as Row | undefined
+    if (exit?.attempt_id && account?.executionId && exit.attempt_id !== account.executionId) return ''
+    if (exit?.state === 'failed' && (account?.executionStatus !== 'completed' ||
+      (account?.executionId && exit.attempt_id === account.executionId))) return 'failed'
+    collectedStatus = text(data.status)
   }
+  // A later attempt can append a result to the same workflow step.
+  if (account?.executionStatus === 'completed') return ''
+  if (collectedStatus) return collectedStatus
+  if (step.status !== 'done' && step.status !== 'blocked' && step.status !== 'failed') return ''
+  if (Date.parse(step.endedAt) < start) return ''
+  return text(step.metrics?.status) || (step.status === 'failed' ? 'failed' : '')
+}
 
-  const words = kernel.stages.map(stage => stage.id)
-  const done = kernel.stages.map(stage =>
-    agent.status === 'completed' || stage.status === 'done' || stage.status === 'skipped')
-  const fell = kernel.stages.findIndex(stage => stage.status === 'running' || stage.status === 'failed')
-  const at = fell >= 0 ? fell : Math.max(0, done.lastIndexOf(true))
-  const failed = agent.status === 'failed' || kernel.stages.some(stage => stage.status === 'failed')
-  const beating = kernel.executionStatus === 'running' || kernel.executionStatus === 'starting'
-  const said = [kernel.step, kernel.message].filter(part => part !== '').join(' · ')
-  const live = beating && said !== '' ? clip(said, 60) : tail
+const returnedNormally = (status: string): boolean => ['completed', 'partial', 'needs_input', 'exhausted'].includes(status)
 
-  return { words, at, done, running: agent.status === '', failed, live }
+export function completedRoleStages(step?: StepView): readonly string[] {
+  return step?.roleStages && returnedNormally(domainReceipt(step)) ? step.roleStages : []
+}
+
+/** Project a role's reports onto its ordered stages without changing the run's state. */
+export function roleStageStatuses(account: KernelAccount | OptixAccount, workflowStep?: StepView): RoleStageStatus[] {
+  const { stages } = account
+  const reached = stages.findLastIndex(stage => stage.visit > 0 || stage.status !== 'pending')
+  let current = stages.findIndex(stage => (stage.key || stage.id) === account.stage)
+  if (current < 0) {
+    // Older bridge rows may have translated labels without the runtime stage keys.
+    current = stages.findLastIndex(stage => ['running', 'failed', 'interrupted'].includes(stage.status))
+    if (current < 0 && account.stage) current = reached
+  }
+  const furthest = Math.max(reached, current)
+  const receipt = domainReceipt(workflowStep, account)
+  const abnormal = ['failed', 'interrupted', 'cancelled', 'timed_out', 'crashed']
+  const failed = stages[current]?.status === 'failed' || account.error !== '' || abnormal.includes(account.executionStatus) ||
+    account.domainStatus === 'failed' || account.deliveryCheck === 'failed' || abnormal.includes(receipt)
+  const delivered = !failed && (account.executionStatus === 'completed' ||
+    returnedNormally(receipt))
+
+  return stages.map((stage, index) => {
+    if (stage.status === 'failed' || (failed && index === current)) return 'failed'
+    if (delivered) return 'done'
+    if (index === current && (stage.status === 'running' || stage.status === 'pending')) return 'running'
+    if (index < furthest || ['done', 'completed', 'skipped'].includes(stage.status)) return 'done'
+    return 'pending'
+  })
 }
 
 /**
  * An agent's reading taken from its own account, the same deal for every slot
  * that keeps one: the stages its protocol state wrote, the step and message it
  * says, and the live tail the account's words replace while it is still at it.
- * An account that has not arrived keeps the row's name and its live tail -- the
- * pane does not guess past an account it can read.
+ * A normal domain result closes the stages even when the agent wrote no state.
  */
-function accountStageOf(agent: AgentView, account: OptixAccount | null): AgentStageView {
+function accountStageOf(agent: AgentView, account: KernelAccount | OptixAccount | null, step?: StepView): AgentStageView {
   const tail = clip(liveTailOf(agent), 60)
-
   if (account === null) {
+    const words = completedRoleStages(step)
+    if (words.length > 0) {
+      return { words, at: words.length - 1, statuses: words.map(() => 'done'), done: words.map(() => true), running: false, failed: false, live: '' }
+    }
     return { words: [], at: 0, done: [], running: agent.status === '', failed: agent.status === 'failed', live: tail }
   }
 
-  const words = account.stages.map(stage => stage.id)
-  const done = account.stages.map(stage =>
-    agent.status === 'completed' || stage.status === 'done' || stage.status === 'skipped')
-  const fell = account.stages.findIndex(stage => stage.status === 'running' || stage.status === 'failed')
-  const at = fell >= 0 ? fell : Math.max(0, done.lastIndexOf(true))
-  const failed = agent.status === 'failed' || account.stages.some(stage => stage.status === 'failed')
-  // Live is what the account is not: starting and running say it plainly,
-  // finalizing says it while the runtime files its work -- any of the three
-  // beats. An empty word is an account that never said -- not live.
-  const beating = ['starting', 'running', 'finalizing'].includes(account.executionStatus)
+  const statuses = roleStageStatuses(account, step)
+  const active = statuses.indexOf('running')
+  const failure = statuses.lastIndexOf('failed')
+  const at = active >= 0 ? active : failure >= 0 ? failure : Math.max(0, statuses.lastIndexOf('done'))
   const said = [account.step, account.message].filter(part => part !== '').join(' · ')
-  const live = beating && said !== '' ? clip(said, 60) : tail
-
-  return { words, at, done, running: agent.status === '', failed, live }
+  const live = active >= 0 && said !== '' ? clip(said, 60) : tail
+  return {
+    words: account.stages.map(stage => stage.id), at, statuses,
+    done: statuses.map(status => status === 'done'), running: active >= 0, failed: failure >= 0, live,
+  }
 }
 
 /**
@@ -1896,17 +1947,18 @@ export function agentStageOf(
   kernel: KernelAccount | null = null,
   optix: OptixAccount | null = null,
   quant: QuantAccount | null = null,
+  step?: StepView,
 ): AgentStageView {
   if (agent.role === 'kernel') {
-    return kernelStageOf(agent, kernel)
+    return accountStageOf(agent, kernel, step)
   }
 
   if (agent.role === 'optix') {
-    return accountStageOf(agent, optix)
+    return accountStageOf(agent, optix, step)
   }
 
   if (agent.role === 'quant') {
-    return accountStageOf(agent, quant)
+    return accountStageOf(agent, quant, step)
   }
 
   const book = DOMAIN_BOOK

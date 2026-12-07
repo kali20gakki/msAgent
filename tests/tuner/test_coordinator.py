@@ -1053,6 +1053,23 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path, monkeypatch):
     monkeypatch.setenv("OPTIX_PYTHON", str(optix_py))
     monkeypatch.setattr(env_exec.shutil, "which", lambda name: f"/bin/{name}" if name in {"python", "msprof-mcp"} else None)
     monkeypatch.setattr(env_exec.importlib.util, "find_spec", lambda name: object() if name == "msprof_analyze" else None)
+    # agent 后端链（PF-13/PF-14）与 msprof 同属"由 env.preflight_check 查明的
+    # 事实"：本用例证明的是循环靠真实探测走到基线。单测环境没有 claude/网关，
+    # 两个新门的判据也以运行期事实注入——与环境契约键同款待遇。
+    monkeypatch.setattr(env_exec, "agent_runtime_facts", lambda: {
+        "agent_runtime_missing": [],
+        "agent_sdk_importable": True,
+        "claude_cli_path": "/bin/claude",
+        "claude_pinned_exe": None,
+        "claude_version": "1.0.0 (test)",
+        "node_cli_path": "/bin/node",
+        "anthropic_base_url": "http://127.0.0.1:9",
+        "anthropic_key_set": True,
+        "anthropic_model": "test-model",
+        "gateway_reachable": True,
+        "model_defaulted_sonnet": False,
+        "vllm_disable_usage_stats": False,
+    })
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()

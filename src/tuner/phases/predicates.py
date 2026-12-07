@@ -156,6 +156,16 @@ def freeze_predicate_inputs(
         inputs["msprof_analyze_available"] = preflight.get("msprof_analyze_available")
         inputs["hyperparam_env_ok"] = preflight.get("hyperparam_env_ok")
         inputs["hyperparam_missing"] = preflight.get("hyperparam_missing") or []
+        # agent 后端链事实（PF-13/PF-14 读源）：env.preflight_check 探明落盘，
+        # 此处只读——判据换语义靠重放面，不靠现场重探
+        inputs["agent_runtime_missing"] = preflight.get("agent_runtime_missing") or []
+        inputs["agent_sdk_importable"] = preflight.get("agent_sdk_importable")
+        inputs["claude_cli_path"] = preflight.get("claude_cli_path")
+        inputs["claude_version"] = preflight.get("claude_version")
+        inputs["gateway_reachable"] = preflight.get("gateway_reachable")
+        inputs["anthropic_key_set"] = preflight.get("anthropic_key_set")
+        inputs["model_defaulted_sonnet"] = preflight.get("model_defaulted_sonnet")
+        inputs["vllm_disable_usage_stats"] = preflight.get("vllm_disable_usage_stats")
     # 软件版本快照（env.versions 的产物）在场与否——PF-10 的读源。快照是
     # brief 装配的必经单源（版本快照刀 d31e589），缺席时 KERNEL 入口装配
     # 会具名停车，在 PREFLIGHT 门拦住比事后停便宜
@@ -385,6 +395,22 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         "PF-11": msprof_ok,
         # PF-12：hyperparam（OptiX）域所需环境变量与工具链就绪（跳过该域时放行）。
         "PF-12": hyperparam_ok,
+        # PF-13：agent 后端链可达（SDK 可 import、claude CLI 在场且 --version
+        # 冒烟通过、node 在 npm 形态下在场）。agent 子进程经 SDK 拉起 claude
+        # CLI——这些依赖此前只在 KERNEL spawn 才被撞上，BASELINE（起服+压测
+        # ~50min）烧完才知道。探不到也放行的形态不存在：裸 resume 丢 PYTHONPATH
+        # 的实锤（usage unknown 关预算）说明这条链上任何一环缺失都是烧钱故障。
+        "PF-13": bool(inputs.get("agent_sdk_importable"))
+        and bool(inputs.get("claude_cli_path"))
+        and bool(inputs.get("claude_version"))
+        and not any(
+            item in {"claude", "node", "claude_agent_sdk(PYTHONPATH)", "TUNER_CLAUDE_EXE", "claude(version)"}
+            for item in (inputs.get("agent_runtime_missing") or [])
+        ),
+        # PF-14：网关三键在场且 TCP 可达。三键缺＝agent 无凭据/无地址；三键齐
+        # 而网关连不通＝发车后首次模型调用必死。两者都要在预检拦下。
+        "PF-14": bool(inputs.get("anthropic_key_set"))
+        and bool(inputs.get("gateway_reachable")),
     }
     if all(gates.values()):
         return _decision(BASELINE, ExitReason.ENV_READY, gates, inputs)
@@ -433,6 +459,23 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             f"PF-12：hyperparam（OptiX）域依赖未就绪（缺少 {missing_hp}）；"
             "请配置环境变量或使用 --skip-domains hyperparam 跳过",
         )
+    if blocking and set(blocking) <= {"PF-13", "PF-14"}:
+        missing = list(inputs.get("agent_runtime_missing") or [])
+        detail = (
+            "PF-13/PF-14：agent 后端链不可用——agent 子进程经 SDK 拉起 claude CLI，"
+            "任一环缺失都会在烧完 BASELINE 后才暴露。缺失项："
+            + ("、".join(missing) if missing else "见 preflight_report.json 的 agent 段")
+            + "。处置：进 NPU 容器并 source 环境脚本（claude/node/三键/网关），"
+            "或用 TUNER_CLAUDE_EXE 钉 claude 绝对路径后重跑预检"
+        )
+        if not inputs.get("anthropic_key_set"):
+            detail += "；ANTHROPIC_API_KEY/AUTH_TOKEN 未设置"
+        if inputs.get("gateway_reachable") is False:
+            detail += (
+                f"；网关 {inputs.get('anthropic_base_url') or '(未配置)'} TCP 不可达"
+                "（隧道/网关服务未起？）"
+            )
+        return _blocked("BLOCKED_ENV", inputs, gates, detail)
     return _blocked(
         "BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(blocking)}"
     )

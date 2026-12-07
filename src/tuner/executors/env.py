@@ -17,7 +17,10 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
+import subprocess
 import sys
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -59,6 +62,7 @@ RESOLVE_CANN_SCRIPT = "resolve_cann_version.py"
 RESOLVED_REL_PATH = "baseline/resolved.json"
 PREFLIGHT_REPORT_REL_PATH = "baseline/preflight_report.json"
 PREFLIGHT_LOG_REL_PATH = "state/preflight.log"
+AISBENCH_ENV_REPORT_REL_PATH = "state/aisbench_env_report.json"
 VERSIONS_REL_PATH = "baseline/env_versions.json"
 # 仅记录用户起服配方是否启用画像，编排层不据此要求采集或解析。
 PROFILER_FLAG = "--profiler-config"
@@ -188,6 +192,155 @@ def _probe_hyperparam_env() -> dict[str, Any]:
     }
 
 
+# agent 后端链预检必查的工具。逐项独立探测、缺失**全枚举**（PF-3 的
+# missing_tools 同款），任何一项探不到都不提前返回——「修一个烧一轮 BASELINE
+# 才撞下一个」的串行排雷形态就是提前返回养出来的。
+AGENT_RUNTIME_TOOLS = ("claude", "node")
+# 网关探活超时。真机（单核容器）TCP 连接毫秒级完成；连不通的环境 2s 足够
+# 分清「拒绝/不可达」与「探活本身挂了」。
+GATEWAY_PROBE_TIMEOUT_SEC = 2.0
+# claude CLI 冒烟超时。CLI 自身冷启动在慢机（usercustomize 启动税同款环境）
+# 可达数十秒，太短会把「慢」误判成「缺」；300s 与既有探针超时纪律一致。
+CLAUDE_SMOKE_TIMEOUT_SEC = 300.0
+# SDK 配置无 model 且环境无 CLAUDE_MODEL 时的静默回退值
+# （agent_sdk.config.resolve_role 的 `or "sonnet"`）——回退发生在 agent
+# 子进程内，预检只记录「会回退」这一事实，不拦车。
+SONNET_FALLBACK_MODEL = "sonnet"
+
+
+def agent_runtime_facts() -> dict[str, Any]:
+    """探测 agent 后端链的事实：SDK 可 import、claude/node 可达、网关三键、连通。
+
+    出：扁平事实字典，并入 ``baseline/preflight_report.json``——判断归谓词
+    （PF-13/PF-14），此处只把事实查清。逐项**独立**探测：
+
+    - ``agent_sdk_importable``：控制进程解释器能否 import claude_agent_sdk。
+      裸 resume 丢 PYTHONPATH 时，父进程探不出＝子进程必然也 import 不了
+      （spawn env 全量继承父进程环境）——fail-closed「usage unknown」在
+      BASELINE 烧完之前就拦在 PREFLIGHT。
+    - ``claude_cli_path``／``node_cli_path``：``shutil.which``，另记
+      ``TUNER_CLAUDE_EXE`` 钉的路径（spawn_env_table 透传给 CC 运行时的发现面）。
+    - ``claude_version``：``claude --version`` 冒烟（带超时）。装了但起不来
+      （node 缺、包半装）在版本冒烟暴露，不在 KERNEL spawn 暴露。
+    - ``anthropic_base_url``／``anthropic_key_set``／``anthropic_model``：三键
+      在场性（**只记在没在，值不落盘**——URL 落盘无妨，key 落盘是泄密）。
+    - ``gateway_reachable``：对 BASE_URL 的 TCP 探活。三键不在场时不探
+      （探的地址没有意义），记 None；在场才探，False＝连不通。
+    - ``model_defaulted_sonnet``：config 无 model 且 CLAUDE_MODEL 空＝agent
+      会静默回退 ``sonnet``——只记事实加警告，不拦（部署形态不同）。
+    - ``vllm_disable_usage_stats``：cpuinfo 雷的一行修是否已设（事实记录，
+      不拦车——装机形态不同）。
+    """
+    missing: list[str] = []
+    sdk_importable = importlib.util.find_spec("claude_agent_sdk") is not None
+    if not sdk_importable:
+        missing.append("claude_agent_sdk(PYTHONPATH)")
+
+    claude_pinned = (os.environ.get("TUNER_CLAUDE_EXE") or "").strip()
+    claude_path = shutil.which(claude_pinned) if claude_pinned else shutil.which("claude")
+    if claude_pinned:
+        # 钉值无效比「没钉」更糟：spawn 时 CC 运行时按钉值找，找不到即起不来
+        if claude_path is None:
+            missing.append("TUNER_CLAUDE_EXE")
+    else:
+        if shutil.which("claude") is None:
+            missing.append("claude")
+    claude_version = _claude_cli_version(claude_path)
+    if claude_path is not None and claude_version is None:
+        missing.append("claude(version)")
+
+    node_path = shutil.which("node")
+    if node_path is None:
+        # node 只在 npm 装的 claude 下必需（py_shim 自包含拷贝自带 CLI）；
+        # claude 探不到时 node 缺失大概率是连带，报 claude 就够——两行都报
+        # 会把 py_shim 形态的机器误判成双缺
+        if claude_path is not None:
+            missing.append("node")
+
+    base_url = (os.environ.get("ANTHROPIC_BASE_URL") or "").strip()
+    key_set = bool(
+        (os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+        or (os.environ.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
+    )
+    model = (os.environ.get("ANTHROPIC_MODEL") or "").strip()
+    env_model_defaulted = os.environ.get("CLAUDE_MODEL") or ""
+    if not key_set:
+        missing.append("ANTHROPIC_API_KEY/AUTH_TOKEN")
+    if not base_url:
+        missing.append("ANTHROPIC_BASE_URL")
+
+    gateway_reachable: bool | None = None
+    if base_url and key_set:
+        gateway_reachable = _gateway_reachable(base_url)
+        if not gateway_reachable:
+            missing.append("gateway(TCP)")
+
+    resolved_model = model or env_model_defaulted
+    return {
+        "agent_runtime_missing": missing,
+        "agent_sdk_importable": sdk_importable,
+        "claude_cli_path": claude_path,
+        "claude_pinned_exe": claude_pinned or None,
+        "claude_version": claude_version,
+        "node_cli_path": node_path,
+        "anthropic_base_url": base_url or None,
+        "anthropic_key_set": key_set,
+        "anthropic_model": model or None,
+        "gateway_reachable": gateway_reachable,
+        "model_defaulted_sonnet": not resolved_model,
+        "vllm_disable_usage_stats": bool(
+            (os.environ.get("VLLM_DISABLE_USAGE_STATS") or "").strip()
+        ),
+    }
+
+
+def _claude_cli_version(claude_path: str | None) -> str | None:
+    """入：claude 可执行路径。出：``claude --version`` 首行；探不到为 None。
+
+    只取首行做版本面（版本行恒在首），避免 stdout 尾部噪声干扰；探测命令
+    起不来（OSError）按「CLI 不可用」处理，返回 None 而非抛——事实探不到
+    不是任务失败，与本模块其余探针同款。
+    """
+    if not claude_path:
+        return None
+    try:
+        completed = subprocess.run(
+            [claude_path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=CLAUDE_SMOKE_TIMEOUT_SEC,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    first = (completed.stdout or "").strip().splitlines()
+    return first[0].strip() if first else None
+
+
+def _gateway_reachable(base_url: str) -> bool:
+    """入：网关 base URL。出：TCP 层能否连上。
+
+    只验 TCP 可达（网关活不活着是运维面），不发 HTTP 也不带凭据——预检的
+    职责是把「连不上会在 KERNEL spawn 才炸」这件事提前拦下，不是代理网关
+    的健康检查。URL 无端口时按 scheme 补缺省（http=80/https=443）。
+    """
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=GATEWAY_PROBE_TIMEOUT_SEC):
+            return True
+    except OSError:
+        return False
+
+
 def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """核对环境事实并落盘预检报告。
 
@@ -226,7 +379,8 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                   "dataset": params.get("dataset"), "dataset_present": bool(params.get("dataset")) and Path(params["dataset"]).is_file(),
                   "profiler_enabled": profiler_enabled(resolved),
                   **_probe_msprof_env(),
-                  **_probe_hyperparam_env()}
+                  **_probe_hyperparam_env(),
+                  **agent_runtime_facts()}
         output_path = deps.run_dir / PREFLIGHT_REPORT_REL_PATH
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -278,6 +432,7 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "torch_npu_probed": npu_probed,
         **_probe_msprof_env(),
         **_probe_hyperparam_env(),
+        **agent_runtime_facts(),
     }
 
     output_path = deps.run_dir / PREFLIGHT_REPORT_REL_PATH
@@ -452,6 +607,11 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     chosen = interpreter or configured
     if chosen:
         args += ["--python", chosen]
+    # 报告走文件面（152906 定谳）：usercustomize 在 site 阶段 import vllm
+    # 会向 stdout 打横幅——stdout 整体 json.loads 的口径冻结面被污染。
+    # 报告落文件后从文件读（ScriptRunner.run 的 output_path 面），stdout
+    # 只留日志面。
+    args += ["--output", str(deps.run_dir / AISBENCH_ENV_REPORT_REL_PATH)]
 
     result = deps.scripts.run(
         BENCHMARK_SKILL,
@@ -459,6 +619,7 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         args,
         timeout_sec=params.get("timeout_sec", 300),
         log_path=deps.run_dir / PREFLIGHT_LOG_REL_PATH,
+        output_path=deps.run_dir / AISBENCH_ENV_REPORT_REL_PATH,
     )
     ok = result.ok
     gpqa_dir = (resolved.get("aisbench_args") or {}).get("gpqa_dataset_dir")
@@ -498,20 +659,27 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # run 根落 bench_spec.json。brief 的 bench_protocol 引用它，各域同引
     # 同 hash。版本取自检查报告的 package_version（脚本探测的装机包版本），
     # 报告不给版本＝任务失败（fail-closed：spec 钉不住版本就不冻）。
+    # 取数面（152906 定谳）：报告走文件面（--output），stdout 被环境横幅
+    # 污染过——文件读不到/解析不了时退回 stdout 清洗面（_clean_output 同
+    # 款噪声清单），两面都拿不到才 fail-closed。
     tool_version: str | None = None
-    if result.stdout:
+    report: dict[str, Any] | None = None
+    if result.output is not None:
+        report = result.output if isinstance(result.output, dict) else None
+    if report is None and result.stdout:
         try:
             report = json.loads(result.stdout)
         except json.JSONDecodeError:
             report = None
-        if isinstance(report, dict):
-            probed_version = report.get("package_version")
-            if isinstance(probed_version, str) and probed_version.strip():
-                tool_version = probed_version.strip()
+    if report is not None:
+        probed_version = report.get("package_version")
+        if isinstance(probed_version, str) and probed_version.strip():
+            tool_version = probed_version.strip()
     if tool_version is None:
         return failed(
             "基准口径 spec 冻结失败：检查报告未给出 ais-bench-benchmark 的"
-            " package_version——spec 的 tool_version 无从钉住，量具口径不能冻结",
+            " package_version——spec 的 tool_version 无从钉住，量具口径不能冻结"
+            "（报告面：文件缺/解析失败+stdout 污染）",
             ERROR_ENVIRONMENT,
         )
     if resolved.get("deployment") is not None:
@@ -776,13 +944,25 @@ def _probe_module_version(
 ) -> str | None:
     """入：``interpreter`` 解释器路径、``module`` 模块名。出：该模块的
     ``__version__``；模块不存在、无该属性或探测失败时为 None。
+
+    190900 雷 4 定谳的两处加固：①timeout 60→300——usercustomize（GDN 补线
+    刀 v2）使每次解释器启动都完整 import vllm 全链（115 单核实测 27.6s 启动
+    税），import vllm_ascend 这类重模块在税后余量极薄，60s 赌运气；②解析改
+    为**取含版本语义的末行**而非盲取末行——vllm_ascend 的 INFO 启动横幅
+    （plugin 激活等）会进 stdout，盲取末行拿到的是横幅文本，"unknown" 就是
+    这么一路写进 identity 版本面的。
     """
     code = f"import {module} as _m; print(getattr(_m, '__version__', '') or 'unknown')"
-    result = deps.scripts.run_command([interpreter, "-c", code], timeout_sec=60.0)
+    result = deps.scripts.run_command([interpreter, "-c", code], timeout_sec=300.0)
     if not result.ok:
         return None
-    lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
-    return lines[-1].strip() if lines else None
+    lines = [
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip() and not line.strip().startswith(("INFO ", "`"))
+        and not line.strip().startswith("WARNING:gdn_patch_rewire")
+    ]
+    return lines[-1] if lines else None
 
 
 def _repo_head(deps: ExecutorDeps, repo: str) -> str | None:
@@ -801,18 +981,35 @@ def _repo_head(deps: ExecutorDeps, repo: str) -> str | None:
 def _probe_cann_version(deps: ExecutorDeps) -> dict[str, Any] | None:
     """出：本机 CANN 版本信息（``cann_version``/``cann_path``/``soc_family``）；
     探测失败（未装 CANN、脚本不存在）时为 None。
+
+    timeout 30→120（190900 雷 4 定谳）：脚本自身逻辑只占 ~1.7s，但
+    usercustomize（GDN 补线刀 v2）的**解释器启动税**（每次 python 启动完整
+    import vllm 全链，115 单核实测 27.6s）把整次调用顶到 29.3s——30s 线赌
+    运气，超时返回 None → unknown 三键 → brief 版本门 fail-closed → run
+    crashed。120s = 税的 4 倍余量。
     """
     result = deps.scripts.run(
         REBUILD_SKILL,
         RESOLVE_CANN_SCRIPT,
         ["--json"],
-        timeout_sec=30.0,
+        timeout_sec=120.0,
         log_path=deps.run_dir / PREFLIGHT_LOG_REL_PATH,
     )
     if not result.ok:
         return None
+    # 解析面剥离(204150 复检定谳):3.12.13 侧启动税横幅(usercustomize 经
+    # site 阶段 import vllm 打的 INFO 5 行)随 stdout 一起被 capture——整体
+    # json.loads 必炸(JSONDecodeError)→ None → unknown 三键,与雷 1 报告级
+    # 同族。噪声形态清单与 _probe_module_version(6e8272a1)同款。
+    lines = [
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip()
+        and not line.strip().startswith(("INFO ", "`"))
+        and not line.strip().startswith("WARNING:gdn_patch_rewire")
+    ]
     try:
-        data = json.loads(result.stdout or "")
+        data = json.loads(chr(10).join(lines))
     except (json.JSONDecodeError, TypeError):
         return None
     return data if isinstance(data, dict) else None
