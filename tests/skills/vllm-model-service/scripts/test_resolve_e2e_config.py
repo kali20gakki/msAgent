@@ -280,3 +280,36 @@ def test_conflicting_sections_fail(monkeypatch, tmp_path):
 def test_invalid_kernel_options_fail(monkeypatch, tmp_path, options):
     with pytest.raises(SystemExit):
         _run_resolve(monkeypatch, tmp_path, f"kernel:\n  {options}\n")
+
+
+# ------------------------------------------------- num_warmups 双段镜像(174249 雷)
+
+
+def test_num_warmups_mirrors_from_bench_into_aisbench_perf(monkeypatch, tmp_path):
+    """174249 雷定谳的断链修复:bench.num_warmups 与 aisbench_args.perf.num_warmups
+    是同一味药的两个落点——resolver 只往 bench 段写,§5b 渲染对账断言对任何
+    fresh run 100% 触发。镜像后 resolved 恒有值,断言回到「对账」本义。"""
+    resolved = _run_resolve(monkeypatch, tmp_path, "bench:\n  perf_rounds: 3\n")
+    bench_w = resolved["bench"]["num_warmups"]
+    perf_w = resolved["aisbench_args"]["perf"].get("num_warmups")
+    assert perf_w == bench_w, "镜像:perf 段缺席时从 bench 段同源取值"
+    assert perf_w is not None, "两段必须都有值(渲染对账断言的前提)"
+
+
+def test_num_warmups_explicit_aisbench_value_wins_over_mirror(monkeypatch, tmp_path):
+    """双向对照之一:aisbench.perf 显式值优先于 bench 镜像——两段各说各话是
+    明确写法,镜像只在缺席时补位。"""
+    resolved = _run_resolve(
+        monkeypatch, tmp_path,
+        "bench:\n  num_warmups: 3\naisbench:\n  perf:\n    num_warmups: 5\n")
+    assert resolved["aisbench_args"]["perf"]["num_warmups"] == 5
+    assert resolved["bench"]["num_warmups"] == 3
+
+
+def test_num_warmups_explicit_zero_respected(monkeypatch, tmp_path):
+    """双向对照之二:显式 0 仍尊重(disable warmups 是 AISBench 合法语义,
+    §5b 三件的既有语义)——0 不是缺席,不触发镜像。"""
+    resolved = _run_resolve(
+        monkeypatch, tmp_path,
+        "aisbench:\n  perf:\n    num_warmups: 0\n")
+    assert resolved["aisbench_args"]["perf"]["num_warmups"] == 0

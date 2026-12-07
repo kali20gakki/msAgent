@@ -59,6 +59,7 @@ RESOLVE_CANN_SCRIPT = "resolve_cann_version.py"
 RESOLVED_REL_PATH = "baseline/resolved.json"
 PREFLIGHT_REPORT_REL_PATH = "baseline/preflight_report.json"
 PREFLIGHT_LOG_REL_PATH = "state/preflight.log"
+AISBENCH_ENV_REPORT_REL_PATH = "state/aisbench_env_report.json"
 VERSIONS_REL_PATH = "baseline/env_versions.json"
 # 仅记录用户起服配方是否启用画像，编排层不据此要求采集或解析。
 PROFILER_FLAG = "--profiler-config"
@@ -452,6 +453,11 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     chosen = interpreter or configured
     if chosen:
         args += ["--python", chosen]
+    # 报告走文件面（152906 定谳）：usercustomize 在 site 阶段 import vllm
+    # 会向 stdout 打横幅——stdout 整体 json.loads 的口径冻结面被污染。
+    # 报告落文件后从文件读（ScriptRunner.run 的 output_path 面），stdout
+    # 只留日志面。
+    args += ["--output", str(deps.run_dir / AISBENCH_ENV_REPORT_REL_PATH)]
 
     result = deps.scripts.run(
         BENCHMARK_SKILL,
@@ -459,6 +465,7 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         args,
         timeout_sec=params.get("timeout_sec", 300),
         log_path=deps.run_dir / PREFLIGHT_LOG_REL_PATH,
+        output_path=deps.run_dir / AISBENCH_ENV_REPORT_REL_PATH,
     )
     ok = result.ok
     gpqa_dir = (resolved.get("aisbench_args") or {}).get("gpqa_dataset_dir")
@@ -498,20 +505,27 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # run 根落 bench_spec.json。brief 的 bench_protocol 引用它，各域同引
     # 同 hash。版本取自检查报告的 package_version（脚本探测的装机包版本），
     # 报告不给版本＝任务失败（fail-closed：spec 钉不住版本就不冻）。
+    # 取数面（152906 定谳）：报告走文件面（--output），stdout 被环境横幅
+    # 污染过——文件读不到/解析不了时退回 stdout 清洗面（_clean_output 同
+    # 款噪声清单），两面都拿不到才 fail-closed。
     tool_version: str | None = None
-    if result.stdout:
+    report: dict[str, Any] | None = None
+    if result.output is not None:
+        report = result.output if isinstance(result.output, dict) else None
+    if report is None and result.stdout:
         try:
             report = json.loads(result.stdout)
         except json.JSONDecodeError:
             report = None
-        if isinstance(report, dict):
-            probed_version = report.get("package_version")
-            if isinstance(probed_version, str) and probed_version.strip():
-                tool_version = probed_version.strip()
+    if report is not None:
+        probed_version = report.get("package_version")
+        if isinstance(probed_version, str) and probed_version.strip():
+            tool_version = probed_version.strip()
     if tool_version is None:
         return failed(
             "基准口径 spec 冻结失败：检查报告未给出 ais-bench-benchmark 的"
-            " package_version——spec 的 tool_version 无从钉住，量具口径不能冻结",
+            " package_version——spec 的 tool_version 无从钉住，量具口径不能冻结"
+            "（报告面：文件缺/解析失败+stdout 污染）",
             ERROR_ENVIRONMENT,
         )
     if resolved.get("deployment") is not None:
@@ -776,13 +790,25 @@ def _probe_module_version(
 ) -> str | None:
     """入：``interpreter`` 解释器路径、``module`` 模块名。出：该模块的
     ``__version__``；模块不存在、无该属性或探测失败时为 None。
+
+    190900 雷 4 定谳的两处加固：①timeout 60→300——usercustomize（GDN 补线
+    刀 v2）使每次解释器启动都完整 import vllm 全链（115 单核实测 27.6s 启动
+    税），import vllm_ascend 这类重模块在税后余量极薄，60s 赌运气；②解析改
+    为**取含版本语义的末行**而非盲取末行——vllm_ascend 的 INFO 启动横幅
+    （plugin 激活等）会进 stdout，盲取末行拿到的是横幅文本，"unknown" 就是
+    这么一路写进 identity 版本面的。
     """
     code = f"import {module} as _m; print(getattr(_m, '__version__', '') or 'unknown')"
-    result = deps.scripts.run_command([interpreter, "-c", code], timeout_sec=60.0)
+    result = deps.scripts.run_command([interpreter, "-c", code], timeout_sec=300.0)
     if not result.ok:
         return None
-    lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
-    return lines[-1].strip() if lines else None
+    lines = [
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip() and not line.strip().startswith(("INFO ", "`"))
+        and not line.strip().startswith("WARNING:gdn_patch_rewire")
+    ]
+    return lines[-1] if lines else None
 
 
 def _repo_head(deps: ExecutorDeps, repo: str) -> str | None:
@@ -801,18 +827,35 @@ def _repo_head(deps: ExecutorDeps, repo: str) -> str | None:
 def _probe_cann_version(deps: ExecutorDeps) -> dict[str, Any] | None:
     """出：本机 CANN 版本信息（``cann_version``/``cann_path``/``soc_family``）；
     探测失败（未装 CANN、脚本不存在）时为 None。
+
+    timeout 30→120（190900 雷 4 定谳）：脚本自身逻辑只占 ~1.7s，但
+    usercustomize（GDN 补线刀 v2）的**解释器启动税**（每次 python 启动完整
+    import vllm 全链，115 单核实测 27.6s）把整次调用顶到 29.3s——30s 线赌
+    运气，超时返回 None → unknown 三键 → brief 版本门 fail-closed → run
+    crashed。120s = 税的 4 倍余量。
     """
     result = deps.scripts.run(
         REBUILD_SKILL,
         RESOLVE_CANN_SCRIPT,
         ["--json"],
-        timeout_sec=30.0,
+        timeout_sec=120.0,
         log_path=deps.run_dir / PREFLIGHT_LOG_REL_PATH,
     )
     if not result.ok:
         return None
+    # 解析面剥离(204150 复检定谳):3.12.13 侧启动税横幅(usercustomize 经
+    # site 阶段 import vllm 打的 INFO 5 行)随 stdout 一起被 capture——整体
+    # json.loads 必炸(JSONDecodeError)→ None → unknown 三键,与雷 1 报告级
+    # 同族。噪声形态清单与 _probe_module_version(6e8272a1)同款。
+    lines = [
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip()
+        and not line.strip().startswith(("INFO ", "`"))
+        and not line.strip().startswith("WARNING:gdn_patch_rewire")
+    ]
     try:
-        data = json.loads(result.stdout or "")
+        data = json.loads(chr(10).join(lines))
     except (json.JSONDecodeError, TypeError):
         return None
     return data if isinstance(data, dict) else None
