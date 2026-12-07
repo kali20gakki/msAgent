@@ -6,6 +6,7 @@ import type { Elements, RenderChildren, RenderElement } from 'claude-code'
 import {
   agentOfPhase,
   agentStageOf,
+  completedRoleStages,
   countsOf,
   detailOf,
   isCallOpen,
@@ -14,6 +15,7 @@ import {
   isThinkOpen,
   measuresOf,
   SPINE,
+  roleStageStatuses,
   treeOf,
   type ActivityLine,
   type AgentStageView,
@@ -350,8 +352,25 @@ function continuationOf(pieces: Piece[]): string {
   return spaces === null ? '  ' : spaces[0]
 }
 
-/** A row's text as the runs a line may break between: words and the space after them. */
-const tokensOf = (text: string): string[] => text.match(/\s+|\S+/g) ?? []
+/** Western words stay whole; CJK text has break opportunities without spaces. */
+function tokensOf(text: string): string[] {
+  const parts = text.split(/(\s+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}（【《「『“‘，。、：；！？）】》」』”’]\p{M}*)/u)
+  const tokens: string[] = []
+  let token = ''
+
+  for (const part of parts) {
+    if (part === '') continue
+    // Keep opening punctuation with the following text and closing punctuation with the preceding text.
+    if (token !== '' && !/[（【《「『“‘]$/u.test(token) && !/^[，。、：；！？）】》」』”’]/u.test(part)) {
+      tokens.push(token)
+      token = ''
+    }
+    token += part
+  }
+
+  if (token !== '') tokens.push(token)
+  return tokens
+}
 
 /**
  * One row of pieces, as the lines it takes up.
@@ -365,8 +384,7 @@ const tokensOf = (text: string): string[] => text.match(/\s+|\S+/g) ?? []
  * wrap a Chinese sentence half a line early, and the rows it counted would not
  * be the rows the terminal drew.
  */
-export function wrapPieces(pieces: Piece[], width: number): Piece[][] {
-  const prefix = continuationOf(pieces)
+export function wrapPieces(pieces: Piece[], width: number, prefix = continuationOf(pieces)): Piece[][] {
   const prefixWidth = widthOf(prefix)
   const kept = pieces.filter(piece => piece.keep === true)
   const keptWidth = kept.reduce((total, piece) => total + widthOf(piece.text), 0)
@@ -682,23 +700,13 @@ function activityRowsOf(
 function troubleRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildren[] {
   const { Box, Text } = kit
   const skin = frame.skin
-  const lines: { text: string; isError: boolean }[] = []
-  for (const message of state.errors) {
-    for (const part of wrappedStepLines(`! ${message}`, frame.columns, { color: skin.bad })) {
-      lines.push({ text: part.text, isError: true })
-    }
-  }
-  for (const message of state.warnings) {
-    for (const part of wrappedStepLines(`· ${message}`, frame.columns, { color: skin.warn })) {
-      lines.push({ text: part.text, isError: false })
-    }
-  }
-
-  return lines.slice(-6).map((line, index) => (
+  const messages = [
+    ...state.errors.map(text => ({ text: `! ${text}`, color: skin.bad })),
+    ...state.warnings.map(text => ({ text: `· ${text}`, color: skin.warn })),
+  ]
+  return messages.slice(-6).flatMap(line => wrapLine(line, frame.columns)).map((line, index) => (
     <Box key={`trouble-${index}`} {...fill(skin)}>
-      <Text {...paint(skin, line.isError ? skin.bad : skin.warn)} wrap="truncate-end">
-        {line.text}
-      </Text>
+      <Text {...paint(skin, line.color)}>{line.text}</Text>
     </Box>
   ))
 }
@@ -847,18 +855,20 @@ function agentStageRow(kit: Kit, agent: AgentView, stage: AgentStageView, frame:
   const gap = '  '
   // A finished agent's walk is behind it: the row reads from its start, the
   // way a finished thing is read.
-  const anchor = agent.status === 'completed' ? 0 : stage.at
+  const anchor = stage.failed || stage.running ? Math.max(0, stage.at) : 0
 
   const segments = stage.words.map((name, index) => {
     const done = stage.done[index]
-    const isHere = index === stage.at && agent.status !== 'completed'
-    const mark = done ? '✓' : isHere ? (stage.failed ? '✗' : '●') : '·'
+    const isHere = index === stage.at && (stage.running || stage.failed)
+    const failed = stage.statuses ? stage.statuses[index] === 'failed' : isHere && stage.failed
+    const active = stage.statuses ? stage.statuses[index] === 'running' : isHere && stage.running
+    const mark = failed ? '✗' : done ? '✓' : active ? '●' : '·'
 
     return {
       text: `${name} ${mark}`,
-      color: isHere ? skin.head : skin.text,
-      dim: !done && !isHere,
-      bold: isHere,
+      color: failed ? skin.bad : active ? skin.head : skin.text,
+      dim: !done && !active && !failed,
+      bold: active || failed,
     }
   })
 
@@ -987,7 +997,6 @@ type StepHead = {
   markColor: string
   title: string
   summary: string
-  text: string
   color?: string
   bold?: boolean
 }
@@ -1044,35 +1053,23 @@ function runningLineOf(state: PaneState, task: PaneState['running'][number], now
  * not by not having run. A failed step keeps its detail open too: which round
  * failed, and how, is what the ⚠ is for.
  */
-function wrappedStepLines(
-  text: string,
-  width: number,
-  style: Omit<StepLine, 'text'>,
-  indent = '  ',
-): StepLine[] {
-  const safeWidth = Math.max(8, width)
-  const wrapWidth = indent === '' ? safeWidth : Math.max(4, safeWidth - widthOf(indent))
-  const wrapped = wrapPieces([{ text: text.replace(/\s+/g, ' ').trim() }], wrapWidth)
-  return wrapped
-    .map((pieces, index) => {
-      const joined = pieces.map(p => p.text).join('')
-      const lineText = index === 0 ? joined : `${indent}${joined}`
-      return { text: clip(lineText, safeWidth), ...style }
-    })
-    .filter(line => line.text !== '')
+function wrapLine({ text, ...style }: StepLine, width: number): StepLine[] {
+  const pieces = [{ text: clipPiece(text, Number.POSITIVE_INFINITY) }]
+  return wrapPieces(pieces, width)
+    .map(row => ({ text: row.map(piece => piece.text).join(''), ...style }))
+    .filter(line => line.text.trim() !== '')
 }
 
 function checklistBodyOf(
   state: PaneState,
   step: StepView,
-  room: number,
   skin: Skin,
   nowMs: number,
 ): StepLine[] {
   const lines: StepLine[] = []
 
   if (step.intro !== '') {
-    lines.push({ text: clip(step.intro, room), dim: true })
+    lines.push({ text: step.intro, dim: true })
   }
 
   for (const item of step.checklist) {
@@ -1099,29 +1096,19 @@ function checklistBodyOf(
       tail = ` · ${item.result}`
     }
 
-    if (isFailed || isInterrupted) {
-      lines.push(
-        ...wrappedStepLines(`${mark} ${item.title}${tail}`, room, {
-          dim: false,
-          bold: false,
-          color: skin.bad,
-        }),
-      )
-    } else {
-      lines.push({
-        text: clip(`${mark} ${item.title}${tail}`, room),
-        dim: isPending || isSkipped,
-        bold: isRunning,
-        color: undefined,
-      })
-    }
+    lines.push({
+      text: `${mark} ${item.title}${tail}`,
+      dim: isPending || isSkipped,
+      bold: isRunning,
+      color: isFailed || isInterrupted ? skin.bad : undefined,
+    })
 
     if (!isRunning && !isFailed && !isInterrupted) {
       continue
     }
 
     if (item.intro !== '') {
-      lines.push({ text: clip(`  ⎿ ${item.intro}`, room), dim: true })
+      lines.push({ text: `  ⎿ ${item.intro}`, dim: true })
     }
 
     // The rounds this step has finished, each the round's own one line; the
@@ -1139,12 +1126,12 @@ function checklistBodyOf(
             ? round.label
             : `round ${round.no}`
 
-      lines.push({ text: clip(`  ⎿ ${said}`, room), dim: true, color: round.status === 'failed' ? skin.bad : undefined })
+      lines.push({ text: `  ⎿ ${said}`, dim: true, color: round.status === 'failed' ? skin.bad : undefined })
     }
 
     for (const task of state.running) {
       if (task.taskKind === item.key) {
-        lines.push({ text: clip(`  ⎿ ${runningLineOf(state, task, nowMs)}`, room) })
+        lines.push({ text: `  ⎿ ${runningLineOf(state, task, nowMs)}` })
       }
     }
   }
@@ -1176,37 +1163,21 @@ const waitSpinnerOf = (nowMs: number): string =>
  * carries one. Where the invocation fell is the last line, in the error's own
  * words.
  */
-function accountBodyOf(account: KernelAccount | OptixAccount, room: number, skin: Skin, nowMs: number): StepLine[] {
+function accountBodyOf(account: KernelAccount | OptixAccount, step: StepView, skin: Skin, nowMs: number): StepLine[] {
   const lines: StepLine[] = []
-  // Live is what the account is not: the kernel says running or starting; the
-  // hyperparam runtime also says finalizing while it files its work -- an
-  // account that has not ended is beating, whatever word its runtime uses for
-  // "still at it". An empty word never said, and does not beat.
-  const isBeating =
-    account.executionStatus === 'running' || account.executionStatus === 'starting' || account.executionStatus === 'finalizing'
-
-  for (const stage of account.stages) {
-    const isPending = stage.status === 'pending'
-    const isSkipped = stage.status === 'skipped'
-    const isRunning = stage.status === 'running'
-    const isFailed = stage.status === 'failed'
-    const isInterrupted = stage.status === 'interrupted'
-    // An interrupted stage entered and fell without an ending of its own: a
-    // plain ○ would say it never ran, and a pane that read a walk of pending
-    // steps to a delivered report would say the opposite of what happened.
-    const mark = isFailed ? '⚠' : isInterrupted ? '✗' : isRunning ? '▶' : stage.status === 'done' ? '✓' : isSkipped ? '–' : '○'
-    const tail = stage.visit > 1 ? ` · ${stage.visit} 次` : ''
-
+  const statuses = roleStageStatuses(account, step)
+  for (const [index, stage] of account.stages.entries()) {
+    const status = statuses[index]
+    const mark = status === 'failed' ? '✗' : status === 'done' ? '✓' : status === 'running' ? '▶' : '○'
+    const visits = stage.visit > 1 ? ` · ${stage.visit} 次` : ''
     lines.push({
-      text: clip(`${mark} ${stage.id}${tail}`, room),
-      dim: isPending || isSkipped,
-      bold: isRunning,
-      color: isFailed || isInterrupted ? skin.bad : undefined,
+      text: `${mark} ${stage.id}${visits}`,
+      dim: status === 'pending',
+      bold: status === 'running',
+      color: status === 'failed' ? skin.bad : undefined,
     })
 
-    if (!isRunning || !isBeating) {
-      continue
-    }
+    if (status !== 'running') continue
 
     const progress = 'stepProgress' in account ? account.stepProgress : null
     const parts = [
@@ -1220,12 +1191,12 @@ function accountBodyOf(account: KernelAccount | OptixAccount, room: number, skin
       Number.isFinite(beatMs) && nowMs > beatMs ? ` · ${agoOf(nowMs - beatMs)}前` : ''
 
     if (parts.length > 0 || age !== '') {
-      lines.push({ text: clip(`  ⎿ ${parts.join(' · ')}${age}`, room) })
+      lines.push({ text: `  ⎿ ${parts.join(' · ')}${age}` })
     }
   }
 
   if (account.error !== '') {
-    lines.push(...wrappedStepLines(`⚠ ${account.error}`, room, { color: skin.bad }))
+    lines.push({ text: `⚠ ${account.error}`, color: skin.bad })
   }
 
   return lines
@@ -1276,26 +1247,25 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
     const body: StepLine[] = []
     const bodyRoomWidth = Math.max(4, room - 4)
 
+    const account = done.key === 'kernel' ? kernel : done.key === 'hyperparam' ? optix : done.key === 'quant' ? quant : null
+    const returnedStages = account === null ? completedRoleStages(done) : []
     if (done.checklist.length > 0) {
       // The phase's predefined plan: one line a step, pending ones included --
       // what the run will do next is the plan's own word, not a guess. The
       // running step carries its own detail: its intro, the rounds it has
       // finished, and the live task line under it.
-      body.push(...checklistBodyOf(state, done, bodyRoomWidth, skin, nowMs))
-    } else if (
-      (done.key === 'hyperparam' && optix === null) ||
-      (done.key === 'quant' && quant === null)
-    ) {
+      body.push(...checklistBodyOf(state, done, skin, nowMs))
+    } else if (account === null && returnedStages.length === 0 && (done.key === 'hyperparam' || done.key === 'quant')) {
       // A domain agent writes its own state at its first move; until then the
       // only rows the block could say are the machine's (service.stop,
       // domain.spawn, domain.collect), which read as progress the agent has
       // not made. One line says what the wait is, its spinner turning on the
       // heartbeat a running collect already speaks: a block that is waiting
       // must look like it, not like work that finished.
-      body.push({ text: clip(`⎿ ${waitSpinnerOf(nowMs)} 等待 agent 完成初始化…`, bodyRoomWidth), dim: true })
+      body.push({ text: `⎿ ${waitSpinnerOf(nowMs)} 等待 agent 完成初始化…`, dim: true })
     } else {
       if (done.intro !== '') {
-        body.push({ text: clip(done.intro, bodyRoomWidth), dim: true })
+        body.push({ text: done.intro, dim: true })
       }
 
       // An agent with an account of its own (the kernel's role runtime, the
@@ -1304,38 +1274,21 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
       // it is on. The control plane's task kinds (domain.spawn,
       // domain.collect) are machine bookkeeping -- kept out of the way when
       // there is a real account to read.
-      const account =
-        done.key === 'kernel'
-          ? kernel
-          : done.key === 'hyperparam'
-            ? optix
-            : done.key === 'quant'
-              ? quant
-              : null
       if (account !== null) {
-        body.push(...accountBodyOf(account, bodyRoomWidth, skin, nowMs))
+        body.push(...accountBodyOf(account, done, skin, nowMs))
       } else {
+        for (const name of returnedStages) body.push({ text: `✓ ${name}` })
         // A step with more rounds than the pane shows keeps its head in the file,
         // not on screen -- but the cut must say so: rows that simply vanish read
         // as lost rounds, not as a page turned.
         const hidden = Math.max(0, done.outputs.length - STEP_OPEN_OUTPUTS)
         if (hidden > 0) {
-          body.push({ text: clip(`⎿ … 前 ${hidden} 条更早`, bodyRoomWidth), dim: true })
+          body.push({ text: `⎿ … 前 ${hidden} 条更早`, dim: true })
         }
 
         for (const output of done.outputs.slice(-STEP_OPEN_OUTPUTS)) {
           if (output.text !== '') {
-            if (/失败/.test(output.text)) {
-              body.push(
-                ...wrappedStepLines(`⎿ ${output.text}`, bodyRoomWidth, { dim: true, color: skin.bad }, ''),
-              )
-            } else {
-              body.push({
-                text: clip(`⎿ ${output.text}`, bodyRoomWidth),
-                dim: true,
-                color: undefined,
-              })
-            }
+            body.push({ text: `⎿ ${output.text}`, dim: true, color: /失败/.test(output.text) ? skin.bad : undefined })
           }
         }
 
@@ -1343,7 +1296,7 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
         // one line each, plain against the dim rounds above them.
         if (isRunning) {
           for (const task of state.running) {
-            body.push({ text: clip(`⎿ ${runningLineOf(state, task, nowMs)}`, bodyRoomWidth) })
+            body.push({ text: `⎿ ${runningLineOf(state, task, nowMs)}` })
           }
         }
       }
@@ -1352,13 +1305,6 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
     // The fold mark sits before the status, the way an agent's row carries its
     // own ▾ first: what opens the row reads as the row's own control.
     const fold = body.length > 0 ? (isOpen ? '▾ ' : '▸ ') : ''
-    const lead = `${fold}${mark} `
-    const bodyRoom = Math.max(4, room - widthOf(lead))
-    const titleMax = Math.max(4, bodyRoom - (tail === '' ? 0 : 1))
-    const title = clip(done.title, titleMax)
-    const summaryRoom = bodyRoom - widthOf(title)
-    const summary = tail !== '' && summaryRoom > 2 ? clipPiece(tail, summaryRoom) : ''
-    const plainText = `${lead}${title}${summary}`
 
     return {
       key: done.key,
@@ -1366,13 +1312,12 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
         fold,
         mark,
         markColor,
-        title,
-        summary,
-        text: plainText,
+        title: clip(done.title, Number.POSITIVE_INFINITY),
+        summary: clipPiece(tail, Number.POSITIVE_INFINITY),
         color,
         bold: isRunning,
       },
-      body,
+      body: isOpen ? body.flatMap(line => wrapLine(line, bodyRoomWidth)) : [],
       hasBody: body.length > 0,
     }
   }
@@ -1400,40 +1345,39 @@ function stepRowsOf(
 
   groups.forEach((group, index) => {
     const isOpen = group.hasBody && isStepOpen(state, group.key)
-    const headRow = [
-      group.head.fold === '' ? null : (
-        <Text key="fold" {...paint(skin)} dimColor>
-          {group.head.fold}
-        </Text>
-      ),
-      <Text key="mark" {...paint(skin, group.head.markColor)} bold={group.head.bold}>
-        {`${group.head.mark} `}
-      </Text>,
-      <Text key="title" {...paint(skin, group.head.color)} bold={group.head.bold}>
-        {group.head.title}
-      </Text>,
-      group.head.summary === '' ? null : (
-        <Text key="summary" {...paint(skin)} dimColor>
-          {group.head.summary}
-        </Text>
-      ),
-    ].filter(Boolean)
+    const { fold, mark, markColor, title, summary, color, bold } = group.head
+    const lead = `${fold}${mark} `
+    const label: Piece[] = [{ text: title, color, bold }]
+    if (summary !== '') label.push({ text: summary, dim: true })
 
     if (index > 0) {
       rows.push(gapRow(kit, skin, `step-gap-${group.key}`))
     }
 
-    rows.push(
-      group.hasBody ? (
-        <Box key={`step-${group.key}`} {...fill(skin)}>
-          <Button key={group.key} plain onPress={() => actions.toggleStep(group.key)}>
-            {headRow}
-          </Button>
-        </Box>
-      ) : (
-        <Box key={`step-${group.key}`} {...fill(skin)}>{headRow}</Box>
-      ),
-    )
+    const labelWidth = Math.max(4, frame.columns - widthOf(lead))
+    wrapPieces(label, labelWidth, '').forEach((pieces, rowIndex) => {
+      const first = rowIndex === 0
+      const content = [
+        first && fold !== '' ? <Text key="fold" {...paint(skin)} dimColor>{fold}</Text> : null,
+        first ? (
+          <Text key="mark" {...paint(skin, markColor)} bold={bold}>{`${mark} `}</Text>
+        ) : (
+          <Text key="indent" {...paint(skin)}>{' '.repeat(widthOf(lead))}</Text>
+        ),
+        ...pieces.map((piece, position) => (
+          <Text key={`label-${position}`} {...paint(skin, piece.color)} bold={piece.bold} dimColor={piece.dim}>
+            {piece.text}
+          </Text>
+        )),
+      ].filter(Boolean)
+      rows.push(
+        <Box key={`step-${group.key}-${rowIndex}`} {...fill(skin)}>
+          {first && group.hasBody ? (
+            <Button key={group.key} plain onPress={() => actions.toggleStep(group.key)}>{content}</Button>
+          ) : content}
+        </Box>,
+      )
+    })
 
     if (isOpen) {
       group.body.forEach((line, lineIndex) => {
@@ -1443,7 +1387,7 @@ function stepRowsOf(
             <Text
               {...paint(skin, line.color)}
               dimColor={line.dim}
-              wrap="truncate-end"
+              bold={line.bold}
             >
               {line.text}
             </Text>
@@ -1555,7 +1499,7 @@ function feedRowsOf(kit: Kit, state: PaneState, frame: PaneFrame, feed: readonly
 
   return feed
     .map(entry => feedLine(state, entry, frame.nowMs ?? 0, skin))
-    .map((line, index) => ({ ...line, text: clip(line.text, Math.max(8, frame.columns)) }))
+    .flatMap(line => wrapLine(line, frame.columns))
     .map((line, index) => (
       <Box key={`feed-${index}`} {...fill(skin)}>
         <Text {...paint(skin, line.color)} wrap="truncate-end">
@@ -1571,16 +1515,18 @@ function measuresRowsOf(kit: Kit, measures: Measures, frame: PaneFrame): RenderC
   const skin = frame.skin
   const width = Math.max(16, frame.columns)
 
-  return measures.rows.map(row => {
-    const label = clipPiece(row.label, Math.max(4, Math.floor(width * 0.4)))
-    const text = clipPiece(` · ${row.text}`, Math.max(4, width - widthOf(label)))
-
-    return (
-      <Box key={`measure-${row.key}`} {...fill(skin)}>
-        <Text {...paint(skin, skin.head)} bold wrap="truncate-end">{label}</Text>
-        <Text {...paint(skin)} wrap="truncate-end">{text}</Text>
+  return measures.rows.flatMap(row => {
+    const pieces: Piece[] = [
+      { text: clipPiece(row.label, Number.POSITIVE_INFINITY), color: skin.head, bold: true },
+      { text: clipPiece(` · ${row.text}`, Number.POSITIVE_INFINITY) },
+    ]
+    return wrapPieces(pieces, width).map((line, index) => (
+      <Box key={`measure-${row.key}-${index}`} {...fill(skin)}>
+        {line.map((piece, position) => (
+          <Text key={position} {...paint(skin, piece.color)} bold={piece.bold}>{piece.text}</Text>
+        ))}
       </Box>
-    )
+    ))
   })
 }
 
@@ -1778,6 +1724,7 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
   // the pane's guess out of its calls, and a row of guesses beside the run's
   // account said less than the agent's own row below says.
   const phaseAgent = agentOfPhase(state)
+  const phaseStep = state.steps.find(step => step.phase === state.phase)
   const measures = measuresOf(state)
 
   const head: RenderChildren[] = [
@@ -1786,17 +1733,19 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
     state.spine >= 0 ? spineBlock(kit, state, frame) : null,
     phaseAgent === null
       ? null
-      : agentStageRow(kit, phaseAgent, agentStageOf(phaseAgent, state.kernel, state.optix, state.quant), frame),
+      : agentStageRow(kit, phaseAgent, agentStageOf(phaseAgent, state.kernel, state.optix, state.quant, phaseStep), frame),
   ].filter((row): row is RenderChildren => row !== null)
 
-  // The readings themselves are part of the head: the block gathers what the
-  // run measured -- one row for each step that produced numbers -- and a
-  // person scrolling down through the steps keeps the numbers in sight,
-  // frozen above the window with the rest of the head. They fall off the head
-  // only the way every head row does, when the rows run out.
+  // Keep small readings in sight. If their wrapped rows take over the window,
+  // the complete block scrolls with the steps, with room for the scroll rail.
+  let scrollingReadings: RenderChildren[] = []
   if (measures.rows.length > 0) {
-    head.push(rule(kit, frame, '读数', width))
-    head.push(...measuresRowsOf(kit, measures, frame))
+    const readings = [rule(kit, frame, '读数', width), ...measuresRowsOf(kit, measures, frame)]
+    if (readings.length <= Math.floor((rows - head.length - 1) / 2)) {
+      head.push(...readings)
+    } else {
+      scrollingReadings = [rule(kit, bodyFrame, '读数', bodyWidth), ...measuresRowsOf(kit, measures, bodyFrame)]
+    }
   }
 
   // A body too short for the whole head keeps the three rows that say which
@@ -1829,8 +1778,8 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
   // phase it opens said itself after the work it had already started.
   const current = steps.length > 0 ? steps[steps.length - 1] : null
   const done = current === null ? [] : steps.slice(0, -1)
-  const body: RenderChildren[] = []
-  let drawn = false
+  const body: RenderChildren[] = scrollingReadings
+  let drawn = body.length > 0
 
   if (done.length > 0) {
     if (drawn) {
