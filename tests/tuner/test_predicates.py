@@ -11,6 +11,7 @@ Decision。这同时验证了可重放契约：把历史事件中的 `predicate_
 from __future__ import annotations
 
 import builtins
+import json
 from pathlib import Path
 
 import pytest
@@ -365,6 +366,13 @@ def _preflight_ready(**overrides):
         msprof_mcp_available=True,
         msprof_analyze_available=True,
         hyperparam_env_ok=True,
+        # PF-13/PF-14 的满绿基线：agent 后端链全通。逐用例按需打掉一项。
+        agent_sdk_importable=True,
+        claude_cli_path="/usr/local/bin/claude",
+        claude_version="1.0.0 (Claude Code)",
+        gateway_reachable=True,
+        anthropic_key_set=True,
+        agent_runtime_missing=[],
     )
     base.update(overrides)
     return _inputs(pm.PREFLIGHT, **base)
@@ -401,6 +409,216 @@ def test_preflight_blocks_hyperparam_unless_skipped():
     assert skipped is not None
     assert skipped.target == pm.BASELINE
     assert skipped.gate_results["PF-12"] is True
+
+
+def test_preflight_ready_with_agent_backend_green():
+    """满绿基线（含 PF-13/PF-14）放行 BASELINE——新增门不许误伤既有绿面。"""
+    decision = decide_next_phase(_preflight_ready())
+    assert decision is not None
+    assert decision.target == pm.BASELINE
+    assert decision.gate_results["PF-13"] is True
+    assert decision.gate_results["PF-14"] is True
+
+
+def test_preflight_blocks_when_claude_and_node_missing():
+    """claude+node 双缺失一轮全暴露（PF-13）：blocked detail 同时点名两项，
+    不许「修一个烧一轮再撞下一个」。"""
+    decision = decide_next_phase(
+        _preflight_ready(
+            agent_sdk_importable=True,
+            claude_cli_path=None,
+            claude_version=None,
+            agent_runtime_missing=["claude", "node"],
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_ENV"
+    assert "PF-13" in decision.detail
+    assert "claude" in decision.detail
+    assert "node" in decision.detail
+
+
+def test_preflight_blocks_when_sdk_unimportable():
+    """SDK 不可 import（裸 resume 丢 PYTHONPATH 的实锤形态）在预检拦下。"""
+    decision = decide_next_phase(
+        _preflight_ready(
+            agent_sdk_importable=False,
+            agent_runtime_missing=["claude_agent_sdk(PYTHONPATH)"],
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert "PF-13" in decision.detail
+    assert "PYTHONPATH" in decision.detail
+
+
+def test_preflight_blocks_when_claude_installed_but_smoke_fails():
+    """装了但起不来（claude_version 空＝--version 冒烟失败）也是 PF-13 拦。"""
+    decision = decide_next_phase(
+        _preflight_ready(
+            claude_cli_path="/usr/local/bin/claude",
+            claude_version=None,
+            agent_runtime_missing=["claude(version)"],
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert "PF-13" in decision.detail
+
+
+def test_preflight_blocks_when_gateway_key_missing_or_unreachable():
+    """PF-14 两形态：三键缺失与三键齐但网关 TCP 不可达，各拦一次并点名。"""
+    decision = decide_next_phase(
+        _preflight_ready(anthropic_key_set=False, gateway_reachable=None,
+                         agent_runtime_missing=["ANTHROPIC_API_KEY/AUTH_TOKEN"])
+    )
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert "PF-14" in decision.detail
+    assert "ANTHROPIC_API_KEY" in decision.detail
+
+    decision2 = decide_next_phase(
+        _preflight_ready(gateway_reachable=False,
+                         agent_runtime_missing=["gateway(TCP)"])
+    )
+    assert decision2 is not None
+    assert decision2.target == pm.BLOCKED
+    assert "PF-14" in decision2.detail
+    assert "不可达" in decision2.detail
+
+
+def test_agent_runtime_facts_are_recorded_not_gated():
+    """事实记录面（sonnet 回退/usage stats 开关）只进报告，不进任何门——
+    两个门判读 agent_sdk_importable/claude/gateway，不读这两个键。"""
+    decision = decide_next_phase(
+        _preflight_ready(model_defaulted_sonnet=True, vllm_disable_usage_stats=False)
+    )
+    assert decision is not None
+    assert decision.target == pm.BASELINE
+
+
+def test_preflight_check_probes_agent_runtime(tmp_path, monkeypatch):
+    """探针级验证：双缺失（claude+node+三键）一轮全枚举，不提前返回；
+    sonnet 回退与 VLLM_DISABLE_USAGE_STATS 作为事实落盘。"""
+    from types import SimpleNamespace
+    from tuner.executors import env as env_exec
+    from tuner.executors.base import ExecutorDeps
+    from tuner.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+
+    for name in ("TUNER_CLAUDE_EXE", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY",
+                 "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "CLAUDE_MODEL",
+                 "VLLM_DISABLE_USAGE_STATS"):
+        monkeypatch.delenv(name, raising=False)
+    # 全缺形态：which 恒 None——claude/node 都探不到，三键全空
+    monkeypatch.setattr(env_exec.shutil, "which", lambda name: None)
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=SimpleNamespace())
+    ctx = RunnerContext(
+        task=Task(
+            task_id="t-agent",
+            kind="env.preflight_check",
+            params={
+                "resolved": {"model_path": str(model_dir), "port": 0, "serve_command": ["vllm"]},
+                "tools": [],
+                "probe_torch_npu": False,
+            },
+        ),
+        run_dir=run_dir,
+        extra={},
+    )
+    res = env_exec.preflight_check(ctx, deps)
+    assert res.ok  # 事实探明即成功，判断归谓词
+    metrics = res.metrics
+    # 双缺失一轮全出，不许短路
+    assert "claude" in metrics["agent_runtime_missing"]
+    assert "ANTHROPIC_API_KEY/AUTH_TOKEN" in metrics["agent_runtime_missing"]
+    assert "ANTHROPIC_BASE_URL" in metrics["agent_runtime_missing"]
+    # node 缺失在 claude 也缺失时被归并（npm 形态才必需），不双报
+    assert metrics["claude_cli_path"] is None
+    assert metrics["anthropic_key_set"] is False
+    assert metrics["gateway_reachable"] is None  # 三键不在场不探连通
+    assert metrics["model_defaulted_sonnet"] is True
+    assert metrics["vllm_disable_usage_stats"] is False
+    # 报告落盘面同样携带（PF-13/14 读产物，不读返回值）
+    report = json.loads((run_dir / "baseline" / "preflight_report.json").read_text(encoding="utf-8"))
+    assert report["agent_sdk_importable"] is not None
+    assert "agent_runtime_missing" in report
+
+
+def test_preflight_check_agent_runtime_all_green(tmp_path, monkeypatch):
+    """满绿形态：claude 探到且 --version 成功、三键齐、网关 TCP 可达——
+    missing 清单为空，sonnet 回退为 False。"""
+    from types import SimpleNamespace
+    from tuner.executors import env as env_exec
+    from tuner.executors.base import ExecutorDeps
+    from tuner.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8787")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_MODEL", "GLM-5.3-Flash")
+    monkeypatch.setenv("VLLM_DISABLE_USAGE_STATS", "1")
+
+    def fake_which(name):
+        if name == "claude":
+            return "/usr/local/bin/claude"
+        if name == "node":
+            return "/usr/local/bin/node"
+        return None
+
+    monkeypatch.setattr(env_exec.shutil, "which", fake_which)
+    # claude --version 冒烟成功
+    class _Completed:
+        returncode = 0
+        stdout = "1.0.0 (Claude Code)\n"
+        stderr = ""
+    monkeypatch.setattr(env_exec.subprocess, "run", lambda *a, **k: _Completed())
+    # 网关探活：本进程真开一个监听口让 TCP connect 成功
+    import socket as _socket
+    listener = _socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{port}")
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=SimpleNamespace())
+    ctx = RunnerContext(
+        task=Task(
+            task_id="t-agent-ok",
+            kind="env.preflight_check",
+            params={
+                "resolved": {"model_path": str(model_dir), "port": 0, "serve_command": ["vllm"]},
+                "tools": [],
+                "probe_torch_npu": False,
+            },
+        ),
+        run_dir=run_dir,
+        extra={},
+    )
+    try:
+        res = env_exec.preflight_check(ctx, deps)
+        assert res.ok
+        metrics = res.metrics
+        assert metrics["agent_runtime_missing"] == []
+        assert metrics["claude_cli_path"] == "/usr/local/bin/claude"
+        assert metrics["claude_version"] == "1.0.0 (Claude Code)"
+        assert metrics["node_cli_path"] == "/usr/local/bin/node"
+        assert metrics["anthropic_key_set"] is True
+        assert metrics["gateway_reachable"] is True
+        assert metrics["model_defaulted_sonnet"] is False
+        assert metrics["vllm_disable_usage_stats"] is True
+    finally:
+        listener.close()
 
 
 def test_preflight_check_probes_msprof_and_hyperparam_env(tmp_path, monkeypatch):

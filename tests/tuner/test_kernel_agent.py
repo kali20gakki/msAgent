@@ -675,6 +675,13 @@ def test_preflight_gate_requires_the_versions_snapshot() -> None:
         "artifact_tamper": False,
         "artifacts_unverified": [],
         "env_blocking": None,
+        # PF-13/PF-14 满绿：本用例钉的是 PF-10 的语义，agent 后端链按通供给
+        "agent_sdk_importable": True,
+        "claude_cli_path": "/usr/local/bin/claude",
+        "claude_version": "1.0.0",
+        "gateway_reachable": True,
+        "anthropic_key_set": True,
+        "agent_runtime_missing": [],
     }
     without = dict(base, versions_snapshot_present=False)
     decision = predicates.decide_next_phase(without)
