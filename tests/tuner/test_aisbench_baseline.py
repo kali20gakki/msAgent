@@ -304,6 +304,44 @@ def test_restart_reconciles_only_service_identity(dispatch_inputs):
     )
 
 
+def test_relaunch_accepts_single_machine_serve_command(dispatch_inputs):
+    """重起守卫双向对照：冻结配方的受理面。
+
+    真机实锤（1.95 验证 run 4 resume）：单机混部 run 的 resolved 无 deployment
+    段（起服走 AISBench 派单），配方只冻结在 serve_command——守卫只认
+    deployment 时 resume 死于 'Original service is not healthy'。修后
+    serve_command 形态照常受理；两配方都缺时仍退回 None（无配方可重起）。
+    """
+
+    class _Manager:
+        def __init__(self):
+            self.calls = []
+
+        def start_resolved(self, resolved, *, health_timeout_sec):
+            self.calls.append((bool(resolved.get("deployment")),
+                               bool(resolved.get("serve_command")), health_timeout_sec))
+            return {"session_id": "relaunched-s1"}
+
+    root, resolved, _ = dispatch_inputs
+    manager = _Manager()
+    deps = SimpleNamespace(service_manager=lambda: manager, service_ok=lambda _port: True)
+    resolved["serve_command"] = ["vllm", "serve", "model", "--port", "8000"]
+    session = baseline._relaunch_service(deps, resolved)
+    assert session == {"id": "relaunched-s1", "deployment": None, "relaunched": True}
+    # 健康等窗沿配方自身的 health_timeout_seconds（None＝不吃缺省 900 掐冷加载）
+    assert manager.calls == [(False, True, None)]
+    # 双配方皆缺＝无冻结配方可重起，退回 None 且不触起服
+    manager.calls.clear()
+    assert baseline._relaunch_service(deps, {}) is None
+    assert manager.calls == []
+    # 服务没起健康＝重起失败，同样 None
+    manager.calls.clear()
+    assert baseline._relaunch_service(
+        SimpleNamespace(service_manager=lambda: manager, service_ok=lambda _port: False),
+        resolved) is None
+    assert manager.calls == [(False, True, None)]
+
+
 @pytest.mark.parametrize("prior", [None, "draft", "envelope", "runtime", "delivery", "workload"])
 def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, monkeypatch, prior):
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import top_input
@@ -471,7 +509,7 @@ def test_final_bench_isolates_task_id_delivery_and_service_record(dispatch_input
     orig_read_text = Path.read_text
     monkeypatch.setattr(baseline, "_machine_id", lambda: "0" * 32)
     monkeypatch.setattr(baseline, "_container_address", lambda: ("127.0.0.1", "eth0"))
-    monkeypatch.setattr(Path, "exists", lambda self: True if str(self) == "/.dockerenv" else os.path.exists(self))
+    monkeypatch.setattr(Path, "exists", lambda self: self == Path("/.dockerenv") or os.path.exists(self))
     monkeypatch.setattr(
         Path,
         "read_text",
