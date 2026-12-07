@@ -177,6 +177,21 @@ def aisbench_service_released(runtime):
     return isinstance(data, dict) and data.get("task_state") == "RELEASED"
 
 
+def _plan_service(delivery, task_id):
+    """出：评测任务冻结 plan 登记的 service 块；不在场或读不了时 None。
+
+    prepare-inputs/plan.json 由 CLI 在冻结链落笔，是「这次评测以为自己在
+    测谁」的任务侧登记；柄与派单不一致时以它的 endpoint+model 判物理等价。
+    """
+    plan_path = delivery / "prepare-inputs" / "plan.json"
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    service = plan.get("service")
+    return service if isinstance(service, dict) else None
+
+
 def _case_result(boundary, native_path, delivery, runtime, mode, task_id, service, params):
     """从 journal boundary + runtime 原生件验账（交付根外壳不参与）。
 
@@ -190,9 +205,20 @@ def _case_result(boundary, native_path, delivery, runtime, mode, task_id, servic
     data = boundary["data"]
     if (data.get("execution_status") != "SUCCEEDED"
             or (data.get("evidence_status") is not None and data.get("evidence_status") != "COMPLETE")
-            or data.get(validity) != "VERIFIED" or data.get("service_id") != service["service_id"]
+            or data.get(validity) != "VERIFIED"
             or (data.get("evaluation_type") or mode) != mode):
         raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
+    if data.get("service_id") != service["service_id"]:
+        # 柄不一致只在一種形態下可調和：評測任務的凍結 plan 把同一物理服務
+        # （endpoint+model 全等）登記成了另一個柄（真機實錘：派單柄
+        # svc-<digest(task_id,bundle)> 是部署方 service.json 的，CLI 的
+        # prepare-inputs 對外部服務派生自己的 svc-<digest(endpoint,model)>——
+        # 同一服務、兩個命名空間）。物理身份全等才放行，任何一項缺席或
+        # 不等照舊拒——柄漂移救不了物理漂移。
+        plan = _plan_service(delivery, task_id)
+        if (plan is None or plan.get("endpoint") != service.get("endpoint")
+                or plan.get("model") != service.get("model")):
+            raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
     native = _read(native_path)
     if native.get("operation_id") != boundary["operation_id"] or native.get("task_id") != task_id:
         raise ValueError("AISBench evaluation summary does not match the native operation")

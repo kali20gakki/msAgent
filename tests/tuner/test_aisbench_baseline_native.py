@@ -18,6 +18,7 @@ from tuner.tasks.model import RunnerContext, Task
     ('perf', 'different_workload'), ('perf', 'tampered'), ('perf', 'summary_without_service_id'),
     ('perf', 'nested_native_status_service_id'), ('perf', 'contradicting_native_status_service_id'),
     ('acc', None), ('acc', 'subset'), ('acc', 'cleanup'), ('acc', 'unverified'),
+    ('acc', 'renamed_handle'), ('acc', 'renamed_handle_wrong_endpoint'),
 ])
 def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, mode, problem):
     task = 'base'
@@ -39,6 +40,11 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
                     evaluation_type=mode)
     if problem == 'wrong_service':
         identity['service_id'] = 'unrelated'
+    elif problem in ('renamed_handle', 'renamed_handle_wrong_endpoint'):
+        # 柄重命名形态：评测任务按 CLI 外部命名空间登记（svc-external），
+        # 派单柄仍是部署方 service.json 的 svc-original——物理等价与否由
+        # 冻结 plan 的 endpoint+model 决定。
+        identity['service_id'] = 'svc-external'
     result = {**identity, 'execution_status': 'SUCCEEDED', 'evidence_status': 'COMPLETE',
               validity: 'UNVERIFIED' if problem == 'unverified' else 'VERIFIED'}
     # 交付根目录按 agent 的 <kind>-<operation_id> 约定命名（真机 1.95 实证）：
@@ -99,6 +105,13 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         })
     if problem == 'tampered':
         atomic_json(native_path, {**result, 'other': 'modified'})
+    if problem in ('renamed_handle', 'renamed_handle_wrong_endpoint'):
+        # 柄重命名调和面：派单柄与评测任务登记柄不同（部署方 service.json 柄 vs
+        # CLI 外部柄），冻结 plan 登记的物理身份决定能否放行——endpoint+model
+        # 全等＝同一物理服务放行；endpoint 不同＝物理漂移照拒。
+        atomic_json(delivery / 'prepare-inputs/plan.json', {'service': {
+            'service_id': 'svc-external', 'endpoint': original['endpoint']
+            if problem == 'renamed_handle' else 'http://192.0.2.99:9999', 'model': original['model']}})
     status = {'task_state': 'EVALUATED' if owned else 'CANCELLED', 'offline': not owned or problem == 'offline'}
 
     def cli(bound, _deadline, action, *args):
@@ -107,7 +120,8 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
 
     monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
     args = (config, time.monotonic() + 10, delivery, runtime, node, mode, task, original, params)
-    if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id'):
+    if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id',
+                                   'renamed_handle'):
         with pytest.raises(ValueError):
             aisbench_baseline_result.collect(*args, retain=owned)
     else:
