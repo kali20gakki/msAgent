@@ -706,7 +706,10 @@ def execute(context, deps, mode):
             order = (f"Freeze these plan and bindings as written: {inputs[0]} and {inputs[1]}. Deploy and run the "
                      "one frozen perf case. Keep the service and its runtime; do not release or stop-runtime."
                      if inputs else
-                     "Use prepare-inputs for the one eval_only case. Materialize evaluation.params without changing "
+                     "Use prepare-inputs for the one eval_only case. Pass evaluation.service verbatim as the "
+                     "prepare-inputs service object (service_id included) so the frozen service identity is "
+                     "kept, not re-derived from endpoint+model; a re-derived handle makes the collected "
+                     "evidence unverifiable against the dispatch. Materialize evaluation.params without changing "
                      "the workload. Derive the prepare-inputs tester interpreter/aisbench/environment from "
                      "top_input.envs.aisbench_env; do not copy evaluation.tester verbatim. "
                      "For accuracy use full GPQA; do not set num_prompts. End only the external "
