@@ -41,8 +41,8 @@ jobs:
           set -e
           export LC_ALL=C.UTF-8 && export LANG=C.UTF-8 && export LANGUAGE=C.UTF-8
           set +x
-          curl -fLO --retry 3 https://inst.obs.cn-north-4.myhuaweicloud.com/env/build/source/master/mindstudio_ci.tar.gz
-          tar xf mindstudio_ci.tar.gz && rm -f mindstudio_ci.tar.gz
+          cd "${ATOMGIT_WORKSPACE}"
+          git clone --depth 1 --branch master https://gitcode.com/Ascend/MindStudio-CI.git
           set -x
           # 让 MindStudio-CI 工具包执行真实 PR 构建（PR 构建不要求 OBS 凭据，制品留在本地）
           export CI_DRY_RUN=0
@@ -53,22 +53,7 @@ jobs:
           export TARGET_BRANCH=${{ inputs.TARGET_BRANCH }}
           export COMMIT_ID=${{ atomgit.event.pull_request.head.sha }}
           cd MindStudio-CI && bash build.sh msagent
-          if [ -d ${ATOMGIT_WORKSPACE}/code ]; then
-            cd ${ATOMGIT_WORKSPACE}/code
-            git clone https://gitcode.com/A1streomeria/ci_test.git || true
-            if [ -f /tmp/modify_files.txt ]; then
-              cp /tmp/modify_files.txt ci_test/codecheck/change.txt
-            else
-              git diff-tree -r --name-only --no-commit-id origin/${{ inputs.TARGET_BRANCH }} HEAD > ci_test/codecheck/change.txt
-            fi
-            cp build/compile_commands.json compile_commands.json || true
-            cd ci_test/codecheck/
-            sed -i 's/\r$//' ctidy.sh
-            chmod +x ctidy.sh
-            ./ctidy.sh ${ATOMGIT_WORKSPACE}/code/
-          else
-            echo "WARN: MindStudio-CI did not produce code/ under workspace; skipping ctidy"
-          fi
+          bash "${ATOMGIT_WORKSPACE}/MindStudio-CI/src/jobs/check/codecheck/ctidy.sh" "${ATOMGIT_WORKSPACE}/code"
       - name: Upload artifacts
         uses: upload-artifact
         with:
