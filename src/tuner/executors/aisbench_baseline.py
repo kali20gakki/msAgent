@@ -729,7 +729,13 @@ def execute(context, deps, mode):
         if deploy_site is not None:
             session = {"id": expected_service["service_id"], "deployment": None}
         if _current_session(deps, resolved, root, task_id, deploy_site) != session:
-            raise ValueError("Original service changed during baseline evaluation")
+            # 重起形态的读法差：任务开窗走 relaunch 分支（deployment:None+
+            # relaunched 标），评测后登记面已被 start_resolved 写回（deployment
+            # 身份块）——同一 session_id、两种字典形状。判等以 id 为准（部署面
+            # 是否在场不是「服务变没变」的判定面），id 变了才拒。
+            current = _current_session(deps, resolved, root, task_id, deploy_site)
+            if current.get("id") != session.get("id"):
+                raise ValueError("Original service changed during baseline evaluation")
         atomic_write_json(summary_path, summary)
         refs = [p.relative_to(root).as_posix() for p in
                 (top, control_path, summary_path, *inputs, *evidence)]
