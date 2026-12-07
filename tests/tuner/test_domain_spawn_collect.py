@@ -845,10 +845,23 @@ def test_spawn_rejects_brief_that_fails_the_vocabulary(tmp_path):
 def _spawn_for_collect(
     tmp_path: Path, *, launch: _FakeLaunch | None = None, smi_text: str | None = SMI_TEXT_FREE
 ) -> tuple[Path, Path, _FakeLaunch]:
-    """走真 spawn（mock 起进程面）铺盘上事实，出 ``(deps, run_dir, launch)``。"""
+    """走真 spawn（mock 起进程面）铺盘上事实，出 ``(deps, run_dir, launch)``。
+
+    spawn 里的后置验证开关读注册角色的 agent-sdk.yaml（`snapshot`）——
+    hyperparam 槽的配置按 env 指到一份最小合法件（与 test_post_run_verifier
+    同一手法），skill 段缺席即不加载 skill 面，世界面确定性。"""
     launch = launch or _FakeLaunch()
+    entry = builtin_registry().entry_for("hyperparam")
+    assert entry is not None and entry.sdk_config_env
+    config = tmp_path / "agent-sdk-minimal.yaml"
+    config.write_text(
+        "version: 1\nbackends: {claude: {}}\nroles:\n  "
+        f"{entry.sdk_role}:\n    system_prompt: {{inline: Test}}\n",
+        encoding="utf-8",
+    )
     monkey = pytest.MonkeyPatch()
     monkey.setattr(domain_exec, "_launch", launch)
+    monkey.setenv(entry.sdk_config_env, str(config))
     try:
         deps, run_dir = _deps(tmp_path, scripts=_fake_scripts(smi_text))
         brief = build_domain_brief(_sources(run_dir))
@@ -1099,6 +1112,167 @@ def test_collect_survives_a_spine_restart_from_disk_facts(tmp_path, monkeypatch)
     assert result.ok, result.error
     assert result.metrics["status"] == "partial"
     assert result.metrics["proposals"] == 1
+
+
+# ---------------------------------------------------------------- 运行态账
+
+
+def _runtime_entry(run_dir: Path, slot: str) -> dict:
+    """出：``state/agent-runtime.json`` 里某 slot 的最新条目（缺席断言用）。"""
+    data = json.loads(
+        (run_dir / "state/agent-runtime.json").read_text(encoding="utf-8")
+    )
+    return data["slots"][slot]
+
+
+def test_runtime_log_delivered_entry_carries_claimed_gain(tmp_path, monkeypatch):
+    """交卷路径写运行态账：phase=delivered、agent 申报态＋提案数＋**申报**
+    收益随条目落盘（claimed_summary 是 agent 自报——字段语义在渲染面钉死）；
+    spawn 发车时该 slot 先置 running。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    running = _runtime_entry(run_dir, "hyperparam")
+    assert running["phase"] == "running"
+
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    (workspace / "result.json").write_text(
+        json.dumps(_result_from_brief(brief), ensure_ascii=False), encoding="utf-8"
+    )
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False, reaped=[999])
+    assert result.ok, result.error
+
+    entry = _runtime_entry(run_dir, "hyperparam")
+    assert entry["phase"] == "delivered"
+    assert entry["agent_status"] == "partial"
+    assert entry["proposals"] == 1
+    assert entry["claimed_e2e_delta_pct"] == 3.0
+    assert entry["workspace"] == "domains/hyperparam/c0-r3"
+    assert (run_dir / "agent_runtime.md").is_file()
+    text = (run_dir / "agent_runtime.md").read_text(encoding="utf-8")
+    assert "声明" in text and "未经脊柱判定" in text
+    assert "hyperparam" in text
+
+
+def test_runtime_log_exit_without_result_fails_entry_with_tail(tmp_path, monkeypatch):
+    """无卷退出写运行态账：phase=failed＋错误类＋日志尾（截断）随条目落盘
+    ——异常退出也有一条可实时查看的记录，不用翻事件流。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    (workspace / "spawn.stderr.log").write_text(
+        "Traceback (most recent call last):\nRuntimeError: boom\n", encoding="utf-8"
+    )
+
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False, reaped=[777])
+    assert result.status == "failed"
+
+    entry = _runtime_entry(run_dir, "hyperparam")
+    assert entry["phase"] == "failed"
+    assert entry["error_class"] == "script_failed"
+    assert "RuntimeError: boom" in entry["stderr_tail"]
+    text = (run_dir / "agent_runtime.md").read_text(encoding="utf-8")
+    assert "异常退出" in text and "RuntimeError: boom" in text
+
+
+def test_runtime_log_survives_a_spine_restart(tmp_path, monkeypatch):
+    """崩恢复形态：新进程视角（零内存态）collect 交卷后账面照写——账的
+    事实全在盘上，upsert 不依赖内存态。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    (workspace / "result.json").write_text(
+        json.dumps(_result_from_brief(brief), ensure_ascii=False), encoding="utf-8"
+    )
+
+    fresh_deps, _ = _deps(tmp_path)
+    result = _collect(fresh_deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert result.ok, result.error
+    entry = _runtime_entry(run_dir, "hyperparam")
+    assert entry["phase"] == "delivered"
+
+
+def test_runtime_log_failed_entry_carries_agent_progress_scene(tmp_path, monkeypatch):
+    """异常退出带 agent 内部死时现场：无卷退出时账面从工作区 ``state.json``
+    （观察协议，agent 边干边写）读出死时做到第几段——「退出时 agent 做到了
+    哪一步」。文件缺席（非观察协议域）如实不渲染该面。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    (workspace / "state.json").write_text(
+        json.dumps({
+            "schema_version": "1.0",
+            "execution_status": "running",
+            "current_stage": "quantize",
+            "stages": [
+                {"id": "goal", "status": "completed", "visit": 1},
+                {"id": "fp_eval", "status": "completed", "visit": 1},
+                {"id": "quantize", "status": "running", "visit": 1},
+                {"id": "evaluate", "status": "pending", "visit": 0},
+            ],
+            "message": "第 2 段量化进行到第 6 层",
+            "metrics": {"baseline": 24.75, "layers_total": 24},
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (workspace / "spawn.stderr.log").write_text(
+        "RuntimeError: NPU OOM\n", encoding="utf-8"
+    )
+
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False, reaped=[555])
+    assert result.status == "failed"
+
+    entry = _runtime_entry(run_dir, "hyperparam")
+    assert entry["phase"] == "failed"
+    text = (run_dir / "agent_runtime.md").read_text(encoding="utf-8")
+    # 死时现场三面齐：段进度＋自述＋读数
+    assert "进度 2/4 段" in text and "当前段 quantize" in text
+    assert "第 2 段量化进行到第 6 层" in text
+    assert "baseline=24.75" in text
+
+
+def test_runtime_log_still_running_refreshes_progress(tmp_path, monkeypatch):
+    """running 态账面刷新：collect 有界等待尽而进程仍活时，账面从工作区
+    ``state.json`` 重渲染——长流程期间用户实时看到 agent 干到第几段。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+
+    class _DeadlineExhausted:
+        """让 collect 的有界等待立即到期（进程仍活）。"""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda pid: True)
+    params_extra = {"max_wait_s": 0.0}
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True,
+                      **params_extra)
+    assert result.ok, result.error
+    assert result.metrics.get("still_running") is True
+    before = (run_dir / "agent_runtime.md").read_text(encoding="utf-8")
+    assert "已发车" in before  # running 条原样
+
+    # agent 推进了一段进度 → 再一次 still_running collect 刷新账面
+    (workspace / "state.json").write_text(
+        json.dumps({
+            "schema_version": "1.0",
+            "execution_status": "running",
+            "current_stage": "quantize",
+            "stages": [
+                {"id": "goal", "status": "completed", "visit": 1},
+                {"id": "quantize", "status": "running", "visit": 1},
+                {"id": "evaluate", "status": "pending", "visit": 0},
+            ],
+            "message": "量化进行中",
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True,
+                      **params_extra)
+    assert result.ok, result.error
+    after = (run_dir / "agent_runtime.md").read_text(encoding="utf-8")
+    assert "进度 1/3 段" in after and "当前段 quantize" in after
+    assert "量化进行中" in after
 
 
 # ---------------------------------------------------------------- 配额崩溃重试

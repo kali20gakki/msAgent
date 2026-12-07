@@ -195,6 +195,14 @@ def _operation(path, root, data):
     if 'execution_status' in data:
         status = {'SUCCEEDED': 'succeeded', 'FAILED': 'failed',
                   'CANCELLED': 'cancelled'}.get(data['execution_status'], 'unknown')
+    elif data.get('status') == 'SUCCEEDED':
+        # The delivery-side copy of a deploy receipt carries `status` (the CLI
+        # response envelope field), not `execution_status`. The service was
+        # verified healthy at deploy time (health 200 + smoke); classify it as
+        # succeeded instead of falling into the cleanup-status branch, where
+        # NOT_REQUESTED (truthy) misreads as unverified and the spine's retain
+        # gate rejects the whole baseline.
+        status = 'succeeded'
     elif data.get('cleanup_status') == 'VERIFIED':
         status = 'succeeded'
     elif data.get('cleanup_status'):
