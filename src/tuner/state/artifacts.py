@@ -219,7 +219,7 @@ class ArtifactStore:
         actual = sha256_of(target)
         if actual != record["sha256"]:
             if (rel_path.endswith("/task.jsonl") or rel_path.endswith("\\task.jsonl")) \
-                    and self._append_only_ok(target, str(record.get("size_bytes") or 0)):
+                    and self._append_only_ok(rel_path, target, str(record.get("size_bytes") or 0)):
                 return True, "journal 追加（登记内容仍是前缀，判定依据未动）"
             return False, (
                 f"产物已被改动：{rel_path}（登记 {record['sha256'][:12]}…，"
@@ -227,7 +227,7 @@ class ArtifactStore:
             )
         return True, "一致"
 
-    def _append_only_ok(self, target: Path, registered_size: str) -> bool:
+    def _append_only_ok(self, rel_path: str, target: Path, registered_size: str) -> bool:
         """出：文件是否只比登记时**追加**了内容（登记字节仍是原样前缀）。
 
         依据登记时留的备份副本做前缀比对——改写/删行/中间插入都不算追加。
@@ -241,7 +241,7 @@ class ArtifactStore:
         if target.stat().st_size < registered:
             return False
         backup = self._backup_abs(rel_path)
-        if backup is not None and backup.is_file():
+        if backup is not None:
             registered_bytes = backup.read_bytes()
             with target.open("rb") as handle:
                 head = handle.read(len(registered_bytes))
