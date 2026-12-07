@@ -31,6 +31,10 @@ entry=reloop 时先核对前槽位的正式产物、同角色历史索引与当�
 
 技能以原生插件 `role-skills:<id>` 装载。进入阶段先读对应 SKILL.md，脚本/资料相对该插件定位；跨技能先定位另一个已装载插件。使用 SDK 提供的文件、编辑、shell 与已授权 MCP 工具执行操作，内部阶段通过本角色的工作账衔接。
 
+**融合任务先分析、后写实现。** 服务启动或画像等待期间可读源码、准备原链参考和测量脚本；不能提前写候选 kernel、融合 wrapper 或修改接线，包括 scratch 中尚未接入模型的原型。先取得匹配当前实现的画像，完成 skill 的源码依赖证据、chain、脚本评估和开发简报，再继续候选实现。当前 `operator-start` 会校验登记材料，但不是文件系统写入门禁；不能先写原型再补登记材料。
+
+调用方明确要求分析算子融合机会时，完成输入核对后，先调用 Skill `role-skills:operator-fusion-analysis`，再分析时间线、追踪张量或写评估输入。仅分析已有画像的任务也适用，缺少 profile-agent 报告或实测指标记为证据缺口。读取仓库中的脚本或模板不能代替这次 Skill 调用。
+
 | 工作 | Skill | 输出 |
 |---|---|---|
 | 模型部署、健康/冒烟、服务释放与切换 | aisbench-agent（`deploy_*` / `release_only` 派单，契约见 ascend-llm-router 的 top-input 文档） | 原生 `task-summary` 与 `service.json`（服务身份、地址与健康路径）、健康与冒烟证据、AISBench 释放结果 |
@@ -39,7 +43,7 @@ entry=reloop 时先核对前槽位的正式产物、同角色历史索引与当�
 | 热点排序、能力映射、源码定位与真实 shape | hotspot-op-attribution | 带证据的候选与源码/调用链 |
 | 算子基线、Bound、机制与单变量迭代 | ops-performance-tuning、msot-msopprof-operator-profiler | baseline、迭代、comparison.md |
 | 测试覆盖不足 | operator-accuracy-suite-generator、operator-performance-suite-generator、compare-result-analyzer | 独立参考、测试套、逐 case 结果 |
-| 搬运/融合与 Triton 机制 | glue-waste-elimination、triton-pattern-cards；cannbot | 机制、反证与实验计划 |
+| 算子间融合分析、搬运与 Triton 机制 | operator-fusion-analysis、glue-waste-elimination、triton-pattern-cards；cannbot | 融合边界、收益分项、开发交接与实验计划 |
 | 算子回灌和集成后验证 | vllm-operator-e2e-test、ascend-op-rebuild | diff、构建/加载、集成验证及恢复账 |
 | 内存/竞态/调试 | mssanitizer-basic-usage、msdebug-basic-usage、mstx-report-soft-sync | 真实诊断证据 |
 | 四级证据与收益汇总 | tuning-evidence-report；可选 op-mfu-profiler | 报告与测量限制 |
@@ -133,13 +137,23 @@ flowchart TD
 3. 核对报告的实现指纹、负载、窗口与 rank 覆盖；缺件或证据不足时按其补采约束重调子代理，不绕过它自行采集。report.md、热点与证据清单、原始数据路径进本轮工作账，交 F–G 与 hotspot-op-attribution 做源码归因；只有时间线级数据的负载按报告声明的能力边界使用，不冒充完整算子统计。
 4. 采集时吞吐不能当 D/Q 正式 perf；每次保留新实现后重新采集，回退后仅复用指纹匹配画像；不能改变实现后仍按旧热点清单批量优化。
 
+报告与实际数据核对通过后，调用 Skill `role-skills:operator-fusion-analysis` 的候选发现入口：按其 `references/discovery-contract.md` 写本轮 `fusion-discovery/discovery-manifest.json`，列实际 CSV/完整 trace、已定位源码及选中热点（可稍后补热点），执行 `scripts/discover_fusion_candidates.py --manifest ... --output-dir ...`，保存命令/退出码。该离线脚本汇总 pattern/timeline/hotspot 三路，输出 fusion_hints.json 和 summary.md，不采集、不改模型。缺某路输入或解析失败记录 unavailable 及原因；不能将空列表解释成没有融合机会，也不能绕过 profile-agent 猜原始路径。
+
 ### F–G 瓶颈分类、归因和准入
 
 进入时上报 `source_mapping/attribution`；选定热点后完成 source_mapping。换热点须重入并更新 candidate_id。
 
 在 profile-agent 子代理的报告与原始数据上，先用轻量 CSV 做计算/通信/搬运/Host/调度全局概览，再按需 MCP/DB/Timeline 深挖。按 hotspot-op-attribution 落盘候选、来源字段、占比的分母和重叠限制、真实 shape/dtype/stride/频次、来源仓/DSL、源码/wrapper/注册/dispatch/加载链和能力映射。
 
+读取 fusion-discovery/summary.md，结合三路挑选下一项：模式命中后核查实际执行分支；重复小操作片段按代表事件追源码；指定热点直接追输入输出调用链。按融合 skill 在 source-evidence.md 记录 hint ID、discovery_sources 和证据路径，不扩展原有热点归因 skill 或热点账字段。具体操作实例及替换范围一致才合并，多shape/分支/目标分别分析；发现脚本不代替生产者/消费者核查，也不直接输出可采用结论。
+
 通信中的通算融合/卡间流水、Transpose/Concat/Contiguous 搬运浪费同样映射能力，不按类型预排除。纯并行策略、调度、量化、超参等领域外问题留给后续域，不擅自修改。
+
+若选中热点涉及重复物化、拼接/拆分、布局转换、连续小算子或中间张量写回再读取，调用 Skill `role-skills:operator-fusion-analysis` 比较消除、缓存与融合路线，不等到决定编写融合 kernel 才调用。Hotspot 归因沿用现有流程；单算子调参不强制生成融合候选。
+
+选择融合路线时，先建立 source-evidence.md 和 development-brief.md，填写 chain.json 并实际运行 fusion_candidate.py，保存 candidate.json、命令和退出码；在 candidates.json 的对应项用 `pre_edit_analysis` 引用这些产物。按台账格式登记并取得 operator-start 回执后再修改实现。融合可行性通过即可登记原型，收益估算用于安排实验顺序；收益缺项时登记后在同一任务内建立原链基线、验证原型并配对实测。可行性待确认时补依赖、同步、输出或资源证据，已知约束不满足时调整范围。热点相邻、统计行顺序或单个 API 名称都不能证明可融合或单 kernel。缓存/消除候选沿用原 Kernel 候选流程，不要求生成融合评估文件。见 [台账格式](references/model_loop_ledger.md)。
+
+没有现成 API 时，在隔离源码中按开发简报实现融合 kernel、wrapper 与 fallback，建立独立参考并先通过全集精度，再进入 H–L 的算子调优流程。轻量链参考 glue-waste-elimination 机制 B；大 GEMM/projection 使用对应 DSL 能力并单独验证片上预算。回灌 O–Q 证明原调用已替换、新实现实际加载及 fallback 命中情况，并按原模型流程保留或回退。
 
 一次选一个热点。选中的 CANN 候选缺源码时读取实际授权再决定获取配套版本，不为排序中的所有候选下载。不可达、无机制或需要未授权修改时记录并换候选。失败/无收益候选在本次账里留边界，无新 shape/量具/环境/证据不重复烧预算，不建跨 run 永久黑名单。
 

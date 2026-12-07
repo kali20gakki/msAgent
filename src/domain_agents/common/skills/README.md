@@ -114,6 +114,7 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 | `ascend-op-rebuild` | 改动后的 AscendC 算子重编译、安装与生效验证（vllm-ascend csrc / CANN ops-* 双链路），含源码获取、单算子增量编译、隔离安装、三层验证与回退 | `算子改完了，怎么重编译让它在 vLLM 里生效` |
 | `hotspot-op-attribution` | 热点算子归因与调优准入：算子调优、机制技能与 cannbot MCP 三来源能力映射、七类源码定位、实际调用 shape/dtype 交接、不可调候选识别告知 | `帮我归因这批热点算子：哪些可进入调优、源码在哪、用什么 shape 建基线` |
 | `operator-performance-suite-generator` | 为大算子生成覆盖 compute/memory/latency 三区域的性能测试套，含 Roofline bound 分类 | `给这个大算子生成覆盖三区域的性能测试网格` |
+| `operator-fusion-analysis` | 分析连续算子链的 launch、GM 流量、cache/layout 和量化融合机会，输出与具体算子库解耦的设计简报 | `分析这条算子链是否适合做 Triton/AscendC 融合` |
 | `operator-accuracy-suite-generator` | 为大算子生成多 shape/dtype 组合的精度测试套，落盘粒度拉齐 compare-result-analyzer | `给这个大算子生成多 shape/dtype 的组合精度测试` |
 | `glue-waste-elimination` | 消除搬运浪费/胶水开销类算子热点：静态输入物化提升（缓存化）+ 小算子链融合双机制，含机制路由表与统一验证门禁 | `帮我消除这个高频 Transpose/胶水算子链的冗余搬运` |
 | `triton-pattern-cards` | Triton 算子优化 pattern 卡片库（41 pattern + 15 扩展 + 4 症状卡）：症状索引 → pattern 索引 → 卡片的机制选择细化路由，不替代 Bound 判定，用于算子调优的机制选择 | `帮我按症状证据细化这个 Triton 算子的优化方向` |

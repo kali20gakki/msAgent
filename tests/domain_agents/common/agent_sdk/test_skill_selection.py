@@ -228,3 +228,31 @@ def test_schema_rejects_malformed_skill_configuration(tmp_path, change):
     assert not Draft202012Validator(CONFIG_SCHEMA).is_valid(document)
     with pytest.raises(ValueError):
         AgentConfig(path, document)
+
+
+def test_kernel_role_materializes_fusion_skill(tmp_path):
+    from domain_agents.common.agent_sdk.config import AgentConfig
+    from domain_agents.common.agent_sdk.skills import materialize_skills
+
+    root = Path(__file__).parents[4]
+    config = root / 'src/domain_agents/kernel/agent-sdk.yaml'
+    role = AgentConfig.load(config).resolve_role('kernel')
+    selected = tuple(skill for skill in role.skills if skill.id == 'operator-fusion-analysis')
+    assert len(selected) == 1
+    plugins, names = materialize_skills(selected, tmp_path)
+    assert names == ['role-skills:operator-fusion-analysis']
+    skill_root = Path(plugins[0]['path']) / 'skills/operator-fusion-analysis'
+    for relative in [
+        'scripts/fusion_candidate.py',
+        'assets/chain.schema.json',
+        'assets/development-brief.template.md',
+        'references/input-contract.md',
+        'references/fusion-methodology.md',
+        'references/fusion-patterns.md',
+        'references/fusion-practices.md',
+        'references/fusion-validation.md',
+        'references/AMD-AGI-MIT.txt',
+    ]:
+        assert (skill_root / relative).is_file()
+        assert (skill_root / relative).read_bytes() == (selected[0].path.parent / relative).read_bytes()
+    assert 'operator-fusion-analysis' in role.system_prompt

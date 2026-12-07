@@ -20,6 +20,7 @@ CLOSED_STATUSES = {"tested", "out_of_scope", "unavailable_source"}
 OUTCOMES = {"gain", "no_gain", "precision_failed", "execution_failed"}
 EVALUATOR = (Path(__file__).resolve().parents[1] / "common/skills/tuner/"
              "tuner-workflow-controller/scripts/tuner_workflow_eval.py")
+FUSION_EVALUATOR = (EVALUATOR.parents[2] / "operator-fusion-analysis/scripts/fusion_candidate.py")
 
 
 class SearchIncomplete(ContractError):
@@ -184,6 +185,7 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
         if trial.get("candidate_id") != attempt["candidate_id"] or trial.get("outcome") not in OUTCOMES:
             raise ContractError("operator attempt trial does not match candidate/outcome")
         _evidence(context, trial.get("artifacts"), fingerprints)
+        _check_fusion_trial(context, attempt, trial, fingerprints)
         numbers = attempt.get("model_rounds")
         if not isinstance(numbers, list) or any(type(n) is not int or n < 1 or n > len(history) for n in numbers):
             raise ContractError("invalid operator attempt model_rounds")
@@ -287,6 +289,33 @@ def request_handoff(context, reason, evidence):
     return evaluate_model_loop(context)
 
 
+def _check_pre_edit_analysis(context, candidate, implementation):
+    analysis = candidate.get("pre_edit_analysis")
+    if not isinstance(analysis, dict) or analysis.get("route") != "fusion":
+        return None
+    if analysis.get("implementation") != implementation:
+        raise ContractError("pre-edit analysis must match the current implementation")
+    refs = [analysis.get("source_evidence"), analysis.get("development_brief")]
+    fingerprints = {}
+    _, _, chain_path, result_path = _evidence(
+        context, refs + [analysis.get("chain"), analysis.get("assessment")], fingerprints
+    )
+    evaluator = runpy.run_path(str(FUSION_EVALUATOR))
+    spec = read_json(chain_path)
+    try:
+        result = evaluator["analyze"](spec)
+        result["evidence_files"] = evaluator["check_evidence_files"](spec, context.evidence)
+    except (ValueError, OSError) as exc:
+        raise ContractError(f"invalid fusion assessment: {exc}") from exc
+    if result != read_json(result_path):
+        raise ContractError("fusion assessment does not match the current chain and evidence")
+    decision = result["decision"]
+    if result["feasibility"] != "verified":
+        raise ContractError(f"fusion assessment is {decision}; resolve it before operator-start")
+    return {"route": "fusion", "decision": decision, "analysis_sha256": digest(analysis),
+            "evidence_sha256": fingerprints}
+
+
 def start_operator(context, candidate_id, *, next_estimate=None):
     quota = context.brief["process"].get("round_budget")
     path = _directory(context) / "operator-attempts.json"
@@ -305,15 +334,19 @@ def start_operator(context, candidate_id, *, next_estimate=None):
     if verdict["action"] != "continue":
         raise ContractError(f"cannot start another operator: {verdict['action']} / {verdict.get('stop_reason')}")
     ledger = read_json(_directory(context) / "candidates.json")
-    if not any(c["id"] == candidate_id and c["status"] in OPEN_STATUSES for c in ledger["candidates"]):
+    candidate = next((c for c in ledger["candidates"]
+                      if c["id"] == candidate_id and c["status"] in OPEN_STATUSES), None)
+    if candidate is None:
         raise ContractError("operator must be a pending/blocked candidate in the current ledger")
+    analysis_receipt = _check_pre_edit_analysis(context, candidate, ledger["implementation"])
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path) if path.exists() else {"attempts": []}
     entry = {"attempt": len(account["attempts"]) + 1, "candidate_id": candidate_id, "state": "running", "started_epoch": time.time(),
              "starting_implementation": ledger["implementation"]}
+    if analysis_receipt is not None:
+        entry["pre_edit_analysis"] = analysis_receipt
     if quota:
         from .round_budget import operator_identity, start_attempt
-        candidate = next(c for c in ledger["candidates"] if c["id"] == candidate_id)
         identity = operator_identity(candidate)
         if any(a.get("business_round_no") is not None and a.get("operator_identity") == identity for a in account["attempts"]):
             raise ContractError("hotspot already consumed a business round")
@@ -353,6 +386,7 @@ def finish_operator(context, trial_ref, model_rounds, *, aborted=False):
     if trial.get("candidate_id") != entry["candidate_id"] or trial.get("outcome") not in OUTCOMES:
         raise ContractError("trial candidate/outcome does not match the running attempt")
     _evidence(context, trial.get("artifacts"), fingerprints)
+    _check_fusion_trial(context, entry, trial, fingerprints)
     history = json.loads((_directory(context) / "model-history.json").read_text(encoding="utf-8"))
     assigned = [n for a in account["attempts"][:-1] for n in a["model_rounds"]]
     if (not isinstance(model_rounds, list) or any(type(n) is not int for n in model_rounds)
@@ -382,6 +416,24 @@ def finish_operator(context, trial_ref, model_rounds, *, aborted=False):
     from .knowledge import observe_trial
     observe_trial(context, trial)
     return entry
+
+
+def _check_fusion_trial(context, entry, trial, fingerprints):
+    if entry.get("pre_edit_analysis", {}).get("route") != "fusion":
+        return
+    if trial["outcome"] not in {"gain", "no_gain"}:
+        return
+    path = _evidence(context, [trial.get("paired_performance")], fingerprints)[0]
+    spec = read_json(path)
+    if not isinstance(spec, dict) or spec.get("candidate_id") != entry["candidate_id"]:
+        raise ContractError("paired performance candidate differs from the running attempt")
+    checker = FUSION_EVALUATOR.with_name("check_paired_performance.py")
+    try:
+        checked = runpy.run_path(str(checker))["check"](spec, context.evidence)
+    except (ValueError, OSError) as exc:
+        raise ContractError(f"invalid fusion paired performance: {exc}") from exc
+    for files in checked["evidence_files"].values():
+        fingerprints.update(files)
 
 
 def evaluate_model_loop(context, *, next_estimate=None):
