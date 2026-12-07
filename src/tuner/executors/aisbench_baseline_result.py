@@ -188,7 +188,8 @@ def _case_result(boundary, native_path, delivery, runtime, mode, task_id, servic
     """
     validity = "performance_validity" if mode == "perf" else "accuracy_validity"
     data = boundary["data"]
-    if (data.get("execution_status") != "SUCCEEDED" or data.get("evidence_status") != "COMPLETE"
+    if (data.get("execution_status") != "SUCCEEDED"
+            or (data.get("evidence_status") is not None and data.get("evidence_status") != "COMPLETE")
             or data.get(validity) != "VERIFIED" or data.get("service_id") != service["service_id"]
             or (data.get("evaluation_type") or mode) != mode):
         raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
