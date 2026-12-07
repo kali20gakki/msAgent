@@ -59,11 +59,9 @@ def check_optix_environment():
 def check_slo_feasibility(brief):
     """Fail fast when a declared latency SLO contradicts the frozen baseline.
 
-    发车前唯一一处 SLO 可行性核对（12040946 的教训：矛盾拖到 verification
-    前夜才炸）。声明轴的上限低于冻结基线同轴实测＝契约自相矛盾——基线是
-    参照物，天生的延迟特征不可改（禁改项不含延迟），此时继续搜索必然产出
-    永不过门的基线侧复测。基线延迟缺席（探不出）＝不拦，与其他探测面同款
-    降级纪律。SLO 未声明＝无事可查，直接返回。
+    声明轴的上限低于冻结基线同轴实测即自相矛盾：基线是参照物，其延迟
+    是实测事实不是候选，继续搜索必然产出无法通过基线侧验证的结果。基线
+    延迟缺席时不拦。SLO 未声明时无事可查，直接返回。
     """
     constraints = ((brief.get("objective") or {}).get("constraints") or {}).get("latency_slo") or {}
     for axis, limit in constraints.items():

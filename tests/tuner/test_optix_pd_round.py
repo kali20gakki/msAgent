@@ -155,7 +155,7 @@ def test_slo_converts_tuner_milliseconds_and_rejects_disabled_penalty():
 
 
 def test_undeclared_slo_stays_silent_regardless_of_env_and_config():
-    """12040946 根因刀：未声明轴不再回退 env——env 缺省值与 config 残留值都不产生约束。"""
+    """未声明轴不回退 env：环境变量缺省值与 config 残留值都不产生约束。"""
     brief = {"objective": {"constraints": {"latency_slo": {}}}}
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setenv("TUNER_OPTIX_TPOT_SLO", "0.05")
@@ -168,7 +168,7 @@ def test_undeclared_slo_stays_silent_regardless_of_env_and_config():
 
 
 def test_declared_slo_is_enforced_without_env_fallback():
-    """声明轴必须与 config 一致；config 缺值＝拒（缺省值冒充声明是死锁根源）。"""
+    """声明轴必须与 config 一致；config 缺值时拒绝。"""
     brief = {"objective": {"constraints": {"latency_slo": {"tpot": 50}}}}
     pd_round.validate_slo_document({"tpot_slo": 0.05, "tpot_penalty": 1}, brief)
     with pytest.raises(ValueError, match="tpot SLO or penalty"):

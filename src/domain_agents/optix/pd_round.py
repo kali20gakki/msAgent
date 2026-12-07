@@ -54,9 +54,8 @@ def validate_slo_document(config, brief):
     """Enforce only user-declared latency limits against the OptiX config.
 
     声明面（``objective.constraints.latency_slo``）是唯一约束源：声明了某轴
-    才要求 config 携带一致的 ``<axis>_slo`` 与正 penalty；未声明＝全链沉默
-    ——不回退环境变量，也不要求 config 填值（罚项/合规门自然失活）。
-    此前 env 缺省值在此被抬到与用户声明同权（12040946 死锁根源）。
+    才要求 config 携带一致的 ``<axis>_slo`` 与正 penalty；未声明时不读
+    环境变量，也不要求 config 填值。
     """
     constraints = brief["objective"]["constraints"]
     limits = constraints.get("latency_slo") or {}
