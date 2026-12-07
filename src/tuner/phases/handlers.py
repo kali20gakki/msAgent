@@ -300,7 +300,7 @@ def _init(context: PlanContext) -> list[Task]:
 
 
 def _preflight(context: PlanContext) -> list[Task]:
-    """PREFLIGHT：解析配置 → 核对环境事实 → 检查 AISBench 环境 → 落版本快照。
+    """PREFLIGHT：解析配置 → 核对环境事实（含 agent 后端链） → 检查 AISBench 环境 → 落版本快照。
 
     解析须先完成——后续两个阶段的全部参数都来自它，环境核对也要用其中的模型路径
     与端口。版本快照排最后：复用前两步已探到的 torch_npu 解释器，不重新探测。

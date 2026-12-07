@@ -169,6 +169,24 @@ describe('a row wider than the pane', () => {
     expect(wrapped.map(row => row.map(piece => piece.text).join('')).join('')).toContain('arithmetic agrees')
   })
 
+  test('fills the rest of a metric row with its value and the following Chinese text', () => {
+    const text = '基线：吞吐 109.236 tok/s · 精度 30%（提醒：5%以上case输出被截断无效，建议提高 aisbench.accuracy_max_out_len）'
+    const first = '基线：吞吐 109.236 tok/s · 精度 30%（提醒：'
+    const rows = wrapPieces(line(text), widthOf(first), '').map(row => row.map(piece => piece.text).join(''))
+    expect(rows[0]).toBe(first)
+    expect(rows.join('').replace(/ /g, '')).toBe(text.replace(/ /g, ''))
+    expect(rows.some(row => row.includes('aisbench.accuracy_max_out_len'))).toBe(true)
+  })
+
+  test('keeps Chinese brackets and punctuation with their text at a line boundary', () => {
+    const text = '30%（提醒：数据已截断）。请复核'
+    for (const width of [8, 9, 10, 11, 12, 13, 14]) {
+      const rows = wrapPieces(line(text), width, '').map(row => row.map(piece => piece.text).join(''))
+      expect(rows.join('')).toBe(text)
+      expect(rows.every(row => widthOf(row) <= width && !row.endsWith('（') && !/^[：）。]/.test(row))).toBe(true)
+    }
+  })
+
   test('a body continues under the `⎿` text, not under the glyph', () => {
     const wrapped = wrapPieces(line('  ⎿  Error: File does not exist. Note: your current working directory is /work'), 40)
 
@@ -216,6 +234,20 @@ describe('a pane shorter than the activity', () => {
 
 describe('the control plane’s own account', () => {
   const lines = (rows: readonly object[]): string[] => [rows.map(row => JSON.stringify(row)).join('\n')]
+
+  test('legacy phase reasons and bridge messages retain all wrapped rows', () => {
+    const reason = 'baseline task/' + 'same-window/'.repeat(5) + 'measurement'
+    const message = 'bridge detail/' + 'longpath/'.repeat(12) + 'logs.json'
+    const state = stateOf(lines([
+      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+      { kind: 'run_phase', phase: 'BASELINE', round: 1, reason },
+      { kind: 'bridge_error', message },
+    ]))
+    const draw = paneView(KIT, state, { ...frameOf(autoSkin, 50), columns: 20 }, ACTIONS) as any
+    const compact = textOf(draw).replace(/\s+/g, '')
+    expect(compact).toContain(reason.replace(/\s+/g, ''))
+    expect(compact).toContain(message.replace(/\s+/g, ''))
+  })
 
   test('what is running is drawn, and its elapsed moves with the clock it is given', () => {
     const state = stateOf(lines([
@@ -313,7 +345,7 @@ describe('the run’s spine', () => {
     const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
 
     expect(text, 'the whole spine is one row, in order, PROFILE retired out of it').toContain(
-      'INIT ✓  PREFLIGHT ✓  BASELINE ● golden 1/3  QUANT ·  KERNEL ·  HYPERPARAM ·  CLOSE ·',
+      'INIT ✓  PREFLIGHT ✓  BASELINE ● golden 1/3  QUANT ·  KERNEL ·  HYPERPARAM ·  FINAL_BENCH ·  CLOSE ·',
     )
     expect(text, 'the domain the run has not reached is still on the road, dark').toContain('HYPERPARAM ·')
 
@@ -324,7 +356,7 @@ describe('the run’s spine', () => {
     ]))
     const walkedText = textOf(paneView(KIT, walked, frameOf(), ACTIONS) as any)
 
-    expect(walkedText).toContain('BASELINE ✓  QUANT ✓  KERNEL ● agent 1  HYPERPARAM ·  CLOSE ·')
+    expect(walkedText).toContain('BASELINE ✓  QUANT ✓  KERNEL ● agent 1  HYPERPARAM ·  FINAL_BENCH ·  CLOSE ·')
   })
 
   test('BASELINE counts golden first, then perf', () => {
@@ -623,6 +655,35 @@ describe('the run’s own account of its steps', () => {
       },
       ...rows,
     ])
+
+  test('long baseline headings and summaries wrap even when folded, and opening keeps every detail', () => {
+    const title = 'BASELINE ' + '中文基线测量'.repeat(6) + '/bench/final-title'
+    const summary = 'throughput at five loads using the complete golden dataset'
+    const result = 'result/' + '精度回归校验'.repeat(5) + '/verified'
+    const intro = 'intro/' + '同窗验证'.repeat(9) + '/complete'
+    const checklistTitle = 'bench.golden/' + 'reference/'.repeat(7) + 'check'
+    const state = stateOf(withSteps([{
+      kind: 'run_progress', currentPhase: 'close', status: 'running', steps: {
+        baseline: step({ title, summary, intro, status: 'done', checklist: [{
+          key: 'bench.golden', title: checklistTitle, status: 'running', intro,
+          rounds_detail: [{ no: 1, status: 'done', result }],
+        }] }),
+        close: step({ phase: 'CLOSE', title: 'CLOSE', intro: '', summary: '' }),
+      },
+    }]))
+    const draw = () => paneView(KIT, state, { ...frameOf(autoSkin, 90), columns: 31 }, ACTIONS) as any
+    const compact = (text: string) => text.replace(/\s+/g, '')
+    state.openSteps.delete('baseline')
+    const folded = draw()
+    expect(compact(textOf(folded))).toContain(compact(`${title} · ${summary}`))
+    expect(textOf(folded)).not.toContain('bench.golden/')
+    expect(elementsOf(folded, 'Button').filter(button => textOf(button).includes('BASELINE'))).toHaveLength(1)
+    state.openSteps.add('baseline')
+    const expanded = compact(textOf(draw()))
+    for (const expected of [title, summary, checklistTitle, intro, result]) {
+      expect(expanded).toContain(compact(expected))
+    }
+  })
 
   test('a finished step says what it ended with, and the current one says what it is for', () => {
     const drawn = paneView(KIT, stateOf(withSteps([])), frameOf(), ACTIONS) as any
@@ -986,7 +1047,7 @@ describe('the kernel agent’s own account in the pane', () => {
     const drawn = paneView(KIT, stateOf(rows), frameOf(), ACTIONS) as any
     const text = textOf(drawn)
 
-    expect(text).toContain('⚠ optimization')
+    expect(text).toContain('✗ optimization')
     expect(text).toContain('⚠ ContractError: frozen brief was changed during invocation')
     expect(text, 'a fallen invocation carries no live line').not.toContain('候选 gmm · ')
   })
@@ -1920,6 +1981,20 @@ describe('the run’s own numbers', () => {
     expect(scrolled, 'the rows the window moved are gone from under the head').not.toContain('意图登记')
   })
 
+  test('long readings stay readable in a narrow short pane and scroll clear of the steps', () => {
+    const state = stateOf(measured)
+    const kit = { ...KIT, Client: 'Client' } as unknown as Kit
+    const draw = (offset: number) => paneView(kit, state, {
+      ...frameOf(autoSkin, 10), columns: 23, offset, followEnd: false,
+    }, ACTIONS) as any
+    const pages = Array.from({ length: 40 }, (_, offset) => draw(offset))
+    expect(textOf(pages[0])).toContain('读数')
+    expect(pages.some(page => textOf(page).replace(/\s+/g, '').includes('10.6ms')), 'the last latency and unit are readable').toBe(true)
+    expect(textOf(pages[pages.length - 1])).not.toContain('读数')
+    expect(textOf(pages[pages.length - 1])).toContain('收口')
+    expect(Math.max(...pages.map(page => rowsOf(page))), 'ten terminal rows including the footer').toBeLessThanOrEqual(10)
+  })
+
   test('a run that has only declared its goal keeps no reading row until something is measured', () => {
     const declaredOnly = lines([
       { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
@@ -2075,4 +2150,172 @@ describe('the quant slot’s own block', () => {
     expect(text, 'the reading says what the two numbers are').toContain('基线精度 25.8%')
     expect(text, 'the best a round has reached is not there yet').not.toContain('优化后精度')
   })
+})
+
+describe('domain stage progress in the phase header and expanded step', () => {
+  for (const [role, step, phase] of [
+    ['kernel', 'kernel', 'DOMAIN_KERNEL'],
+    ['quant', 'quant', 'DOMAIN_QUANT'],
+    ['optix', 'hyperparam', 'DOMAIN_HYPERPARAM'],
+  ] as const) {
+    const names = ['接单', '定位', '基线', '分析', '交卷']
+    const keys = ['intake', 'mapping', 'baseline', 'analysis', 'delivery']
+
+    function draw(stages: string[], current: string, executionStatus: string, options: {
+      legacy?: boolean
+      receipt?: 'partial' | 'needs_input'
+      exitAttempt?: string
+      deliveryCheck?: string
+    } = {}) {
+      const state = initialState()
+      const stepStatus = options.receipt === 'needs_input' ? 'blocked' : options.receipt ? 'done' : 'running'
+      const outputs = options.exitAttempt ? [{
+        at: '2026-12-04T14:58:54Z', kind: 'domain.collect',
+        data: { status: 'failed', kernel_exit: { state: 'failed', attempt_id: options.exitAttempt } },
+      }] : []
+      const events: { kind: string; [key: string]: unknown }[] = [
+        { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+        { kind: 'run_phase', phase, round: 1, reason: 'domain_entered' },
+        { kind: 'run_progress', currentPhase: step, status: 'running', steps: {
+          [step]: { phase, title: phase, status: stepStatus, outputs, metrics: options.receipt ? { status: options.receipt } : null },
+        } },
+        { kind: 'agent_discovered', invocationId: ROOT, role },
+        { kind: role + '_progress', invocation: 'c0-r1', executionId: 'attempt-A', executionStatus,
+          deliveryCheck: options.deliveryCheck, stage: current,
+          stages: stages.map((status, i) => ({
+            id: names[i], ...(options.legacy ? {} : { key: keys[i] }), status, visit: status === 'pending' ? 0 : 1,
+          })) },
+      ]
+      for (const row of events) applyRow(state, row, 1000)
+      state.openSteps.add(step)
+      const view = paneView(KIT, state, { ...frameOf(autoSkin, 80), columns: 240 }, ACTIONS)
+      const boxes = elementsOf(view as any, 'Box').map(box => stringsOf(box).join(''))
+      const compact = boxes.find(row => row.startsWith('[Agent] ' + (role === 'optix' ? 'hyperparam' : role) + ' · '))
+      expect(compact).toBeDefined()
+      return { compact: compact ?? '', screen: textOf(view as any) }
+    }
+
+    test(role + ' checks earlier unreported stages when a later stage is entered', () => {
+      const { compact, screen } = draw(['done', 'running', 'pending', 'running', 'pending'], 'analysis', 'running')
+      for (const name of names.slice(0, 3)) {
+        expect(compact).toContain(name + ' ✓')
+        expect(screen).toContain('✓ ' + name)
+      }
+      expect(compact).toContain('分析 ●')
+      expect(screen).toContain('▶ 分析')
+      expect(screen).toContain('○ 交卷')
+    })
+
+    test(role + ' marks the active stage on an abnormal exit and leaves future stages pending', () => {
+      for (const status of ['failed', 'interrupted', 'cancelled', 'timed_out']) {
+        const { compact, screen } = draw(['done', 'interrupted', 'pending', 'interrupted', 'pending'], 'analysis', status)
+        expect(compact).toContain('定位 ✓')
+        expect(screen).toContain('✓ 基线')
+        expect(compact).toContain('分析 ✗')
+        expect(screen).toContain('✗ 分析')
+        expect(screen).toContain('○ 交卷')
+      }
+    })
+
+    test(role + ' checks all stages on a normal return even in an older account with missing reports', () => {
+      const { compact, screen } = draw(['done', 'interrupted', 'pending', 'pending', 'pending'], '', 'completed', { legacy: true })
+      for (const name of names) {
+        expect(compact).toContain(name + ' ✓')
+        expect(screen).toContain('✓ ' + name)
+      }
+    })
+
+    test(role + ' checks earlier stages once delivery is complete, while the process is still finalizing', () => {
+      const { compact, screen } = draw(['done', 'interrupted', 'pending', 'pending', 'done'], 'delivery', 'finalizing')
+      for (const name of names) {
+        expect(compact).toContain(name + ' ✓')
+        expect(screen).toContain('✓ ' + name)
+      }
+    })
+
+    test(role + ' can display a workflow delivery without a role state file', () => {
+      for (const discovered of [true, false]) {
+        const state = initialState()
+        for (const row of [
+          { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'watched' },
+          { kind: 'run_phase', phase, round: 1 },
+          { kind: 'run_progress', currentPhase: step, status: 'running', steps: {
+            [step]: { phase, title: phase, status: 'done', roleStages: names,
+              outputs: [{ kind: 'domain.collect', data: { status: 'partial' } }] },
+          } },
+        ]) applyRow(state, row, 1000)
+        if (discovered) applyRow(state, { kind: 'agent_discovered', invocationId: ROOT, role }, 1000)
+        state.openSteps.add(step)
+        const screen = textOf(paneView(KIT, state, { ...frameOf(autoSkin, 80), columns: 240 }, ACTIONS) as any)
+        for (const name of names) {
+          if (discovered) expect(screen).toContain(name + ' ✓')
+          expect(screen).toContain('✓ ' + name)
+        }
+        expect(screen).not.toContain('等待 agent 完成初始化')
+      }
+    })
+
+    test(role + ' does not infer delivery from a phase transition and an SDK return alone', () => {
+      const state = initialState()
+      for (const row of [
+        { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'watched' },
+        { kind: 'run_phase', phase },
+        { kind: 'run_progress', currentPhase: step, status: 'running', steps: {
+          [step]: { phase, title: phase, status: 'done', reason: 'switch_domain', roleStages: names },
+        } },
+        { kind: 'agent_discovered', invocationId: ROOT, role },
+        { kind: 'agent_completed', invocationId: ROOT, status: 'completed' },
+      ]) applyRow(state, row, 1000)
+      state.openSteps.add(step)
+      const screen = textOf(paneView(KIT, state, { ...frameOf(autoSkin, 80), columns: 240 }, ACTIONS) as any)
+      expect(screen).toContain(phase)
+      for (const name of names) {
+        expect(screen).not.toContain(name + ' ✓')
+        expect(screen).not.toContain('✓ ' + name)
+      }
+    })
+
+    test(role + ' checks all stages when workflow receives the result before the last role snapshot', () => {
+      for (const receipt of ['partial', 'needs_input'] as const) {
+        const { compact, screen } = draw(['done', 'interrupted', 'pending', 'running', 'pending'], 'analysis', 'running', { receipt })
+        for (const name of names) {
+          expect(compact).toContain(name + ' ✓')
+          expect(screen).toContain('✓ ' + name)
+        }
+      }
+    })
+
+    if (role === 'kernel') {
+      test('the supervisor can report a dead process before the role records its exit', () => {
+        const stages = ['done', 'running', 'pending', 'running', 'pending']
+        const failed = draw(stages, 'analysis', 'running', { exitAttempt: 'attempt-A' })
+        expect(failed.compact).toContain('分析 ✗')
+        expect(failed.screen).toContain('✓ 基线')
+        expect(failed.screen).toContain('✗ 分析')
+        expect(failed.screen).toContain('○ 交卷')
+
+        const retry = draw(stages, 'analysis', 'running', { exitAttempt: 'previous-attempt' })
+        expect(retry.compact).toContain('分析 ●')
+        expect(retry.screen).toContain('▶ 分析')
+        expect(retry.screen).not.toContain('✗ 分析')
+      })
+
+      test('failed delivery validation takes precedence over a normal process return', () => {
+        const { compact, screen } = draw(['done', 'running', 'pending', 'pending', 'done'], 'delivery', 'completed',
+          { deliveryCheck: 'failed' })
+        expect(compact).toContain('交卷 ✗')
+        expect(screen).toContain('✓ 分析')
+        expect(screen).toContain('✗ 交卷')
+      })
+
+      test('re-entering an earlier stage keeps the progress already made', () => {
+        const { compact, screen } = draw(['done', 'running', 'pending', 'done', 'pending'], 'mapping', 'running')
+        expect(compact).toContain('定位 ●')
+        expect(screen).toContain('▶ 定位')
+        expect(screen).toContain('✓ 基线')
+        expect(screen).toContain('✓ 分析')
+        expect(screen).toContain('○ 交卷')
+      })
+    }
+  }
 })
