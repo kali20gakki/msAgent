@@ -756,6 +756,12 @@ class Watcher:
         "summary": "收口",
     }
 
+    _ROLE_STAGES = {
+        "kernel": _KERNEL_STAGE_LABELS,
+        "hyperparam": _OPTIX_STAGE_LABELS,
+        "quant": _QUANT_STAGE_LABELS,
+    }
+
     def _stages_to_account(self, host: dict[str, Any]) -> dict[str, Any] | None:
         """Translate the kernel-shaped account (``stages`` array) into the
         phase-per-key account the pane consumes (``steps`` mapping).
@@ -822,6 +828,8 @@ class Watcher:
                 "summary": stage.get("summary"),
                 "metrics": stage.get("metrics"),
             }
+            if key in self._ROLE_STAGES:
+                steps[key]["roleStages"] = list(self._ROLE_STAGES[key].values())
         return {
             "current_phase": current_phase,
             "status": str(host.get("status") or ""),
@@ -897,6 +905,7 @@ class Watcher:
 
         stages = [
             {
+                "key": str(stage.get("id") or ""),
                 "id": self._KERNEL_STAGE_LABELS.get(
                     str(stage.get("id") or ""), str(stage.get("id") or "")
                 ),
@@ -911,10 +920,16 @@ class Watcher:
         ]
         error = doc.get("error") if isinstance(doc.get("error"), dict) else None
 
+        finalization = doc.get("finalization")
+        finalization = finalization if isinstance(finalization, dict) else {}
         self.emitter.emit(
             "kernel_progress",
             invocation=invocation,
             executionStatus=str(doc.get("execution_status") or ""),
+            executionId=doc.get("execution_id"),
+            domainStatus=str(doc.get("domain_status") or ""),
+            deliveryCheck=finalization.get("delivery_check"),
+            startedAt=doc.get("started_at"),
             stage=str(doc.get("current_stage") or "") or None,
             step=str(doc.get("current_step") or "") or None,
             candidateId=str(doc.get("candidate_id") or "") or None,
@@ -987,6 +1002,7 @@ class Watcher:
 
         stages = [
             {
+                "key": str(stage.get("id") or ""),
                 "id": self._OPTIX_STAGE_LABELS.get(
                     str(stage.get("id") or ""), str(stage.get("id") or "")
                 ),
@@ -1003,10 +1019,16 @@ class Watcher:
         progress = doc.get("step_progress")
         progress = progress if isinstance(progress, dict) else None
 
+        finalization = doc.get("finalization")
+        finalization = finalization if isinstance(finalization, dict) else {}
         self.emitter.emit(
             "optix_progress",
             invocation=invocation,
             executionStatus=str(doc.get("execution_status") or ""),
+            executionId=doc.get("execution_id"),
+            domainStatus=str(doc.get("domain_status") or ""),
+            deliveryCheck=finalization.get("delivery_check"),
+            startedAt=doc.get("started_at"),
             stage=str(doc.get("current_stage") or "") or None,
             step=str(doc.get("current_step") or "") or None,
             candidateId=str(doc.get("candidate_id") or "") or None,
@@ -1075,6 +1097,7 @@ class Watcher:
 
         stages = [
             {
+                "key": str(stage.get("id") or ""),
                 "id": self._QUANT_STAGE_LABELS.get(
                     str(stage.get("id") or ""), str(stage.get("id") or "")
                 ),
@@ -1106,10 +1129,16 @@ class Watcher:
                 else None
             )
 
+        finalization = doc.get("finalization")
+        finalization = finalization if isinstance(finalization, dict) else {}
         self.emitter.emit(
             "quant_progress",
             invocation=invocation,
             executionStatus=str(doc.get("execution_status") or ""),
+            executionId=doc.get("execution_id"),
+            domainStatus=str(doc.get("domain_status") or ""),
+            deliveryCheck=finalization.get("delivery_check"),
+            startedAt=doc.get("started_at"),
             stage=str(doc.get("current_stage") or "") or None,
             step=str(doc.get("current_step") or "") or None,
             candidateId=str(doc.get("candidate_id") or "") or None,
