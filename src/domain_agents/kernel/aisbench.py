@@ -115,8 +115,8 @@ def verify_binding(context, output):
         boundary = events[op['operation_id']]
         native_path = aisbench_baseline_result._path(
             runtime, boundary['data'].get('result_ref') or '')
-        metrics, _ = aisbench_baseline_result._case_result(boundary, native_path, runtime,
-                    'perf', output['task_id'], service, request['evaluation']['params'])
+        metrics, _ = aisbench_baseline_result._case_result(boundary, native_path, delivery,
+                    runtime, 'perf', output['task_id'], service, request['evaluation']['params'])
         rows.append(metrics)
     if len(rows) != len(output['measurements']) or any(
             any(row.get(k) != v for k, v in metrics.items()) for row, metrics in zip(output['measurements'], rows)):

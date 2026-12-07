@@ -88,7 +88,8 @@ def _accuracy(stage, stage_path, params):
     validated = _path(evidence.parent, "validated.json")
     predictions = _path(evidence.parent, _read(validated)["predictions_ref"])
     return {"dataset": "gpqa_diamond", "accuracy_pct": value, "num_samples": 198,
-            "max_out_len": params["max_out_len"]}, [evidence, validated, predictions]
+            "max_out_len": params["max_out_len"],
+            **accuracy_truncation_fields(acc)}, [evidence, validated, predictions]
 
 
 def collect(config, deadline, delivery, runtime, node, mode, task_id, service, params, *, retain):
@@ -158,7 +159,7 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
     for case_id in case_ids:
         boundary = by_case[case_id]
         metrics, artifacts = _case_result(boundary, boundary_ref(boundary),
-                                          runtime, mode, task_id, service, params)
+                                          delivery, runtime, mode, task_id, service, params)
         if len(case_ids) > 1:
             metrics.update(case_id=case_id, evidence_refs=[str(path) for path in artifacts])
         measurements.append(metrics)
@@ -176,7 +177,7 @@ def aisbench_service_released(runtime):
     return isinstance(data, dict) and data.get("task_state") == "RELEASED"
 
 
-def _case_result(boundary, native_path, runtime, mode, task_id, service, params):
+def _case_result(boundary, native_path, delivery, runtime, mode, task_id, service, params):
     """从 journal boundary + runtime 原生件验账（交付根外壳不参与）。
 
     boundary 的 data 块由 runtime 在 ``evaluation.completed`` 落笔——它就是
@@ -194,8 +195,28 @@ def _case_result(boundary, native_path, runtime, mode, task_id, service, params)
     native = _read(native_path)
     if native.get("operation_id") != boundary["operation_id"] or native.get("task_id") != task_id:
         raise ValueError("AISBench evaluation summary does not match the native operation")
+    # 主线 !77 语义并入（58df6d79 native_status 一致性）：交付摘要自带 native_status
+    # 块时，其 service_id 必须与原生件一致——外壳可以缺席（形态逐 run 漂移，真机
+    # 三连实证，身份一律以 boundary+原生件为真源），但**在场就不能自相矛盾**。
+    # 外壳定位面也漂移（kind- 前缀目录/裸目录/agent-output 合写），所以扫交付根
+    # 全部 stage-result 副本，命中 native_status 块才参与判定。
+    native_status = None
+    for copy in delivery.rglob("stage-result.json"):
+        try:
+            block = _read(copy).get("native_status")
+        except (OSError, ValueError):
+            continue
+        if isinstance(block, dict) and "service_id" in block:
+            native_status = block
+            break
+    recorded = native_status.get("service_id") if isinstance(native_status, dict) else None
+    if recorded not in (None, native.get("service_id")):
+        raise ValueError("AISBench delivery summary contradicts its native evidence")
     # Accept both publishers of the same native JSON (owned and external).
     checksum = sha256(native_path.read_bytes()).hexdigest()
+    # 主线 !77 兼容层语义并入（f00f763e 收账收据章）：boundary 的 result_sha256
+    # 由 runtime 落笔时已锁原生文件内容哈希，此处再对原生件现场重算——完整
+    # 性核对不降级，身份与漂移判定一律以 boundary data 块为真源。
     mismatches = [k for k in ("service_id", "case_id", "evaluation_type")
                   if data.get(k) is not None and native.get(k) != data.get(k)]
     if (checksum != data.get("result_sha256") or mismatches
