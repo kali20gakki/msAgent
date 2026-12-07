@@ -57,11 +57,13 @@ def check_optix_environment():
 
 
 def check_slo_feasibility(brief):
-    """Fail fast when a declared latency SLO contradicts the frozen baseline.
+    """Warn when a declared latency SLO is below the frozen baseline measurement.
 
-    声明轴的上限低于冻结基线同轴实测即自相矛盾：基线是参照物，其延迟
-    是实测事实不是候选，继续搜索必然产出无法通过基线侧验证的结果。基线
-    延迟缺席时不拦。SLO 未声明时无事可查，直接返回。
+    声明轴的上限低于冻结基线同轴实测是合法目标（用户可以要求优化到比基线
+    更严的水准），不拦截发车；但基线是参照物，其复测在当前复测合规门下
+    无法满足该上限，任务会在搜索烧完后在交付前的验证阶段失败。这里把该
+    后果在发车时说清，裁决权在用户：确认目标就带着风险继续，或放宽上限。
+    基线延迟缺席时不提示。SLO 未声明时无事可查。
     """
     constraints = ((brief.get("objective") or {}).get("constraints") or {}).get("latency_slo") or {}
     for axis, limit in constraints.items():
@@ -69,10 +71,13 @@ def check_slo_feasibility(brief):
         if not isinstance(measured, (int, float)) or isinstance(measured, bool):
             continue
         if measured > limit:
-            raise ValueError(
-                f"declared {axis} SLO {limit:g}ms is below the frozen baseline measurement "
-                f"{measured:g}ms; the baseline can never satisfy it — confirm the limit with "
-                "the user or relax it before starting the search"
+            print(
+                f"WARNING: declared {axis} SLO {limit:g}ms is below the frozen baseline "
+                f"measurement {measured:g}ms. This is a valid optimization target, but the "
+                f"baseline-side verification cannot satisfy it, so the run will likely fail "
+                f"at delivery verification after the search completes. Confirm this is the "
+                f"intended target or relax the limit before relying on the result.",
+                flush=True,
             )
 
 

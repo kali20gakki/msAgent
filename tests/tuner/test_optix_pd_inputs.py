@@ -1,4 +1,5 @@
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -31,35 +32,54 @@ def test_prepared_inputs_preserve_frozen_workload_and_constraints(tmp_path, monk
 
 
 def test_slo_feasibility_ignores_undeclared_axes_and_missing_baseline():
-    """未声明时不检查；基线延迟缺席时不拦。"""
+    """未声明时不检查；基线延迟缺席时不提示。"""
     undeclared = {"objective": {"constraints": {"latency_slo": {}}}, "baseline_reference": {"metrics": {}}}
-    pd_inputs.check_slo_feasibility(undeclared)
+    assert _run_feasibility(undeclared) == ""
     no_baseline = {"objective": {"constraints": {"latency_slo": {"tpot": 50}}}, "baseline_reference": {}}
-    pd_inputs.check_slo_feasibility(no_baseline)
+    assert _run_feasibility(no_baseline) == ""
 
 
-def test_slo_feasibility_rejects_limit_below_frozen_baseline():
-    """声明 50ms 而冻结基线实测 81ms → 发车前失败。"""
+def _run_feasibility(brief):
+    import io
+
+    captured = io.StringIO()
+    stdout = sys.stdout
+    sys.stdout = captured
+    try:
+        pd_inputs.check_slo_feasibility(brief)
+    finally:
+        sys.stdout = stdout
+    return captured.getvalue()
+
+
+def test_slo_feasibility_warns_without_blocking_when_limit_below_baseline(capsys):
+    """声明 50ms 而冻结基线实测 81ms → 发车前警告但不拦截（合法目标）。"""
     brief = {
         "objective": {"constraints": {"latency_slo": {"tpot": 50}}},
         "baseline_reference": {"metrics": {"tpot_ms": 81.3, "ttft_ms": 676.4}},
     }
-    with pytest.raises(ValueError, match="below the frozen baseline"):
-        pd_inputs.check_slo_feasibility(brief)
+    pd_inputs.check_slo_feasibility(brief)
+    out = capsys.readouterr().out
+    assert "WARNING: declared tpot SLO 50ms is below the frozen baseline measurement 81.3ms" in out
+    assert "valid optimization target" in out
+    assert "Confirm this is the intended target" in out
 
 
-def test_slo_feasibility_allows_limit_at_or_above_baseline():
+def test_slo_feasibility_warns_per_axis_and_stays_silent_when_feasible(capsys):
     brief = {
         "objective": {"constraints": {"latency_slo": {"tpot": 90, "ttft": 500}}},
         "baseline_reference": {"metrics": {"tpot_ms": 81.3, "ttft_ms": 676.4}},
     }
-    with pytest.raises(ValueError, match="ttft SLO"):
-        pd_inputs.check_slo_feasibility(brief)
+    pd_inputs.check_slo_feasibility(brief)
+    out = capsys.readouterr().out
+    assert "ttft SLO 500ms" in out
+    assert "tpot SLO 90ms" not in out
     feasible = {
         "objective": {"constraints": {"latency_slo": {"tpot": 90, "ttft": 700}}},
         "baseline_reference": {"metrics": {"tpot_ms": 81.3, "ttft_ms": 676.4}},
     }
     pd_inputs.check_slo_feasibility(feasible)
+    assert capsys.readouterr().out == ""
 
 
 def test_prepare_dispatches_to_native_pd_by_default(tmp_path, monkeypatch):
