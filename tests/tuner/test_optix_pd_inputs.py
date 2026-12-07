@@ -29,7 +29,7 @@ def test_prepared_inputs_preserve_frozen_workload_and_constraints(tmp_path, monk
     assert result["benchmark_perf"]["formal_requests"] == 48
     assert result["constraints"]["no_regression_axes"] == ["ttft"]
     assert result["nodes"] == [{"role": "prefill"}]
-    assert result["prior_delivered_latency"] is None
+    assert result["prior_delivered_latency"] == {}
 
 
 def test_prior_slot_latency_reads_previous_delivered_measurement(tmp_path):
@@ -51,7 +51,7 @@ def test_prior_slot_latency_reads_previous_delivered_measurement(tmp_path):
         encoding="utf-8",
     )
     brief = {"process": {"prior_state": str(prior), "read_only_paths": [str(prior)]}}
-    axes = pd_inputs.prior_slot_latency(brief)
+    axes = pd_inputs._prior_slot_latency(brief)
     assert axes == {"ttft": 653.1, "tpot": 78.8}
 
 
@@ -60,27 +60,58 @@ def test_prior_slot_latency_refuses_paths_outside_whitelist(tmp_path):
     prior = tmp_path / "kernel_result.json"
     prior.write_text(json.dumps({"claimed_summary": {"claimed_latency": {"tpot_ms": 78.8}}}), encoding="utf-8")
     brief = {"process": {"prior_state": str(prior), "read_only_paths": []}}
-    assert pd_inputs.prior_slot_latency(brief) is None
+    assert pd_inputs._prior_slot_latency(brief) is None
 
 
 def test_prior_slot_latency_tolerates_missing_or_malformed_evidence(tmp_path):
-    """指针缺席／文件缺失／键不在／读数非法 → 一律 None（探不出不填）。"""
-    assert pd_inputs.prior_slot_latency({"process": {"prior_state": None}}) is None
+    """指针缺席／文件缺失／键不在／读数非法 → 一律 None（探出不填）。"""
+    assert pd_inputs._prior_slot_latency({"process": {"prior_state": None}}) is None
     missing = tmp_path / "gone.json"
     brief_missing = {"process": {"prior_state": str(missing), "read_only_paths": [str(missing)]}}
-    assert pd_inputs.prior_slot_latency(brief_missing) is None
+    assert pd_inputs._prior_slot_latency(brief_missing) is None
     no_latency = tmp_path / "nolat.json"
     no_latency.write_text(json.dumps({"claimed_summary": {}}), encoding="utf-8")
     brief_nolat = {"process": {"prior_state": str(no_latency), "read_only_paths": [str(no_latency)]}}
-    assert pd_inputs.prior_slot_latency(brief_nolat) is None
+    assert pd_inputs._prior_slot_latency(brief_nolat) is None
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"claimed_summary": {"claimed_latency": {"tpot_ms": "high"}}}), encoding="utf-8")
     brief_bad = {"process": {"prior_state": str(bad), "read_only_paths": [str(bad)]}}
-    assert pd_inputs.prior_slot_latency(brief_bad) is None
+    assert pd_inputs._prior_slot_latency(brief_bad) is None
     not_json = tmp_path / "broken.json"
     not_json.write_text("{broken", encoding="utf-8")
     brief_broken = {"process": {"prior_state": str(not_json), "read_only_paths": [str(not_json)]}}
-    assert pd_inputs.prior_slot_latency(brief_broken) is None
+    assert pd_inputs._prior_slot_latency(brief_broken) is None
+
+
+def test_latency_slo_source_prefers_declared_over_prior_and_baseline(tmp_path):
+    """声明轴最高优先级：声明值在场即覆盖后两级来源；未声明轴照常从后级补齐。"""
+    prior = tmp_path / "kernel_result.json"
+    prior.write_text(
+        json.dumps({"claimed_summary": {"claimed_latency": {"tpot_ms": 78.8}}}), encoding="utf-8"
+    )
+    brief = {
+        "objective": {"constraints": {"latency_slo": {"tpot": 50}}},
+        "process": {"prior_state": str(prior), "read_only_paths": [str(prior)]},
+        "baseline_reference": {"metrics": {"tpot_ms": 81.3, "ttft_ms": 676.4}},
+    }
+    assert pd_inputs.latency_slo_source(brief) == {"tpot": 50.0, "ttft": 676.4}
+
+
+def test_latency_slo_source_falls_back_to_prior_then_baseline(tmp_path):
+    """未声明轴：先上一槽位交付实测；上一槽位没测的轴落冻结基线实测——每轴都有值，不允许空。"""
+    prior = tmp_path / "kernel_result.json"
+    prior.write_text(json.dumps({"claimed_summary": {"claimed_latency": {"tpot_ms": 78.8}}}), encoding="utf-8")
+    brief = {
+        "process": {"prior_state": str(prior), "read_only_paths": [str(prior)]},
+        "baseline_reference": {"metrics": {"tpot_ms": 81.3, "ttft_ms": 676.4}},
+    }
+    assert pd_inputs.latency_slo_source(brief) == {"tpot": 78.8, "ttft": 676.4}
+
+
+def test_latency_slo_source_uses_baseline_when_no_prior_evidence(tmp_path):
+    """上一槽位指针/读数全缺 → 两轴都落冻结基线实测（12040946 数值）。"""
+    brief = {"baseline_reference": {"metrics": {"tpot_ms": 81.3, "ttft_ms": 676.4}}}
+    assert pd_inputs.latency_slo_source(brief) == {"tpot": 81.3, "ttft": 676.4}
 
 
 def test_slo_feasibility_ignores_undeclared_axes_and_missing_baseline():

@@ -10,7 +10,7 @@ from typing import Any
 
 from domain_agents.optix.benchmark_spec import install_named_configs
 from domain_agents.optix.delivery import _flags
-from domain_agents.optix.pd_inputs import optix_settings, prior_slot_latency
+from domain_agents.optix.pd_inputs import latency_slo_source, optix_settings
 from domain_agents.optix.pd_resources import port_allowed
 from tuner.domains.handoff import validate_domain_brief
 
@@ -63,9 +63,9 @@ def prepare(brief_path: Path) -> dict[str, Any]:
         "baseline_flags": flags,
         "resource_grant": brief["resource_grant"],
         "constraints": brief["objective"]["constraints"],
-        # 上一槽位交付的延迟实测（语义同 PD 路径 pd_inputs.prior_slot_latency）：
-        # 用户未声明 SLO 时作 OptiX 必填 TPOT SLO 的合法来源
-        "prior_delivered_latency": prior_slot_latency(brief),
+        # 延迟参照逐轴解析（声明 > 上一槽位交付实测 > 冻结基线实测；语义
+        # 同 PD 路径 pd_inputs.latency_slo_source）
+        "prior_delivered_latency": latency_slo_source(brief),
         "benchmark": bench,
         "benchmark_perf": json.loads(raw)["perf"],
         "optix": settings,

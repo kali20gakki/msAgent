@@ -81,16 +81,59 @@ def check_slo_feasibility(brief):
             )
 
 
-def prior_slot_latency(brief):
+def _valid_ms(value):
+    """毫秒读数合法性：非布尔正数。0/负/类型错都不要。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def latency_slo_source(brief):
+    """Resolve the latency reference per axis; every axis resolves to a value.
+
+    OptiX 的完整性检查要求 TPOT SLO 必填（optix 侧问题单问题 3），"未声明"
+    必须有替代来源，**不允许空值**。每轴的来源优先级：
+
+    1. brief 约束声明（用户显式给的，毫秒）——最高优先级；
+    2. 链上前一槽位交付实测（brief ``process.prior_state`` 指针文件的
+       ``claimed_summary.claimed_latency`` 候选侧读数，kernel 等实测延迟
+       的槽位才有）——"链上前一域优化后已做到的水准"；
+    3. 冻结基线同轴实测（brief ``baseline_reference.metrics``，发车前脊柱
+       实测的底座延迟）——上一槽位没测延迟时的兜底，语义是"起码别比
+       原始底座差"。
+
+    指针文件只认 read_only 白名单内的路径；来源缺数不算错——返回表里
+    缺该轴（毫秒），agent 依 agent.md 的优先级规则取用，两轴全缺才按域
+    契约报 needs_input。
+    """
+    source: dict[str, float] = {}
+    declared = ((brief.get("objective") or {}).get("constraints") or {}).get("latency_slo") or {}
+    for axis in ("ttft", "tpot"):
+        limit = declared.get(axis)
+        if _valid_ms(limit):
+            source[axis] = float(limit)
+    if len(source) == 2:
+        return source
+    prior = _prior_slot_latency(brief)
+    for axis, value in (prior or {}).items():
+        if axis not in source:
+            source[axis] = value
+    if len(source) == 2:
+        return source
+    metrics = brief.get("baseline_reference", {}).get("metrics") or {}
+    for axis in ("ttft", "tpot"):
+        if axis not in source:
+            measured = metrics.get(f"{axis}_ms")
+            if _valid_ms(measured):
+                source[axis] = float(measured)
+    return source
+
+
+def _prior_slot_latency(brief):
     """Read the previous slot's delivered latency from its result file.
 
     brief ``process.prior_state`` 是链上前一槽位 result.json 的指针（脊柱
     装配、随行进 read_only 白名单）。kernel 等会实测延迟的槽位在该文件的
-    ``claimed_summary.claimed_latency`` 带候选侧与基线侧两轴绝对读数——
-    未声明 SLO 时，上一槽位优化后的实测值就是当前链上最合理的延迟参照，
-    prepare 把它显式交给 agent 作 config 的 tpot_slo 来源（OptiX 完整性
-    检查要求 TPOT SLO 必填，见 optix 侧问题单问题 3）。文件缺席、无该键
-    或读数类型不对都返回 None：探不出不填，不猜数。
+    ``claimed_summary.claimed_latency`` 带候选侧两轴绝对读数。文件缺席、
+    无该键或读数类型不对都返回 None：探不出不算数，不猜数。
     """
     pointer = brief.get("process", {}).get("prior_state")
     if not isinstance(pointer, str) or not pointer.strip():
@@ -110,7 +153,7 @@ def prior_slot_latency(brief):
     axes = {}
     for axis, key in (("ttft", "ttft_ms"), ("tpot", "tpot_ms")):
         value = latency.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        if _valid_ms(value):
             axes[axis] = float(value)
     return axes or None
 
@@ -135,7 +178,7 @@ def prepare_inputs(brief):
         # SLO 时这是 OptiX 必填 TPOT SLO 的合法来源——链上前一槽位优化后的
         # 实测值，即"在当前底座上已经做到的水准"。声明了 SLO 的轴以声明为
         # 准（check_slo_feasibility 已按声明面核对），本字段只补未声明轴。
-        "prior_delivered_latency": prior_slot_latency(brief),
+        "prior_delivered_latency": latency_slo_source(brief),
         "optix": optix_settings(brief),
         "resource_grant": brief["resource_grant"],
         "workspace": brief["process"]["workspace_dir"],
