@@ -81,6 +81,40 @@ def check_slo_feasibility(brief):
             )
 
 
+def prior_slot_latency(brief):
+    """Read the previous slot's delivered latency from its result file.
+
+    brief ``process.prior_state`` 是链上前一槽位 result.json 的指针（脊柱
+    装配、随行进 read_only 白名单）。kernel 等会实测延迟的槽位在该文件的
+    ``claimed_summary.claimed_latency`` 带候选侧与基线侧两轴绝对读数——
+    未声明 SLO 时，上一槽位优化后的实测值就是当前链上最合理的延迟参照，
+    prepare 把它显式交给 agent 作 config 的 tpot_slo 来源（OptiX 完整性
+    检查要求 TPOT SLO 必填，见 optix 侧问题单问题 3）。文件缺席、无该键
+    或读数类型不对都返回 None：探不出不填，不猜数。
+    """
+    pointer = brief.get("process", {}).get("prior_state")
+    if not isinstance(pointer, str) or not pointer.strip():
+        return None
+    allowed = {Path(path).resolve() for path in brief["process"].get("read_only_paths") or []}
+    path = Path(pointer).resolve()
+    if path not in allowed or not path.is_file():
+        return None
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    claimed = result.get("claimed_summary")
+    latency = claimed.get("claimed_latency") if isinstance(claimed, dict) else None
+    if not isinstance(latency, dict):
+        return None
+    axes = {}
+    for axis, key in (("ttft", "ttft_ms"), ("tpot", "tpot_ms")):
+        value = latency.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            axes[axis] = float(value)
+    return axes or None
+
+
 def prepare_inputs(brief):
     """Provide explicit inputs without treating them as a runnable PD config."""
     check_slo_feasibility(brief)
@@ -97,6 +131,11 @@ def prepare_inputs(brief):
         "benchmark": benchmark,
         "benchmark_perf": spec["perf"],
         "constraints": brief["objective"]["constraints"],
+        # 上一槽位交付的延迟实测（kernel 等会测延迟的域才有）：用户未声明
+        # SLO 时这是 OptiX 必填 TPOT SLO 的合法来源——链上前一槽位优化后的
+        # 实测值，即"在当前底座上已经做到的水准"。声明了 SLO 的轴以声明为
+        # 准（check_slo_feasibility 已按声明面核对），本字段只补未声明轴。
+        "prior_delivered_latency": prior_slot_latency(brief),
         "optix": optix_settings(brief),
         "resource_grant": brief["resource_grant"],
         "workspace": brief["process"]["workspace_dir"],

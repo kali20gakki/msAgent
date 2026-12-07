@@ -4,7 +4,7 @@
 阶段依次为 preparation、baseline、search、verification、delivery；切换阶段请使用 action=enter（上游阶段推进时服务端也会自动补 enter）。
 创建本次 OptiX run 目录后，立即用 bind_optix_run 上报其完整路径，供运行时读取该 run 的原生过程文件。
 
-先运行 `"$TUNER_PYTHON" -m domain_agents.optix.prepare --brief <workspace>/handoff_brief.json`。返回 `mode=optix_agent_pd_inputs` 时，读取 OptiX Skill 的 `references/pd.md`，用返回的部署、设备、benchmark 和约束准备配置。不得猜测缺失的设备、网络、KV、RPC 或 SLO。按返回的 optix.search_trials 设置原生 PD 搜索预算，独立复测另计；为空时遵循 OptiX 原生流程。optix.allow_concurrency_search 为 false 时保持 Tuner benchmark 不变；为 true 时可探索并发，其他负载口径不变；交付前须在 Tuner 基线并发下完成基线与胜选方案的配对复测，不得将不同并发的结果声称为可比收益。
+先运行 `"$TUNER_PYTHON" -m domain_agents.optix.prepare --brief <workspace>/handoff_brief.json`。返回 `mode=optix_agent_pd_inputs` 时，读取 OptiX Skill 的 `references/pd.md`，用返回的部署、设备、benchmark 和约束准备配置。不得猜测缺失的设备、网络、KV、RPC 或 SLO。SLO 来源优先级：brief 约束里声明了的轴以声明值为准；未声明延迟目标的轴，OptiX 的 TPOT SLO 必填要求用返回的 `prior_delivered_latency` 补——那是链上前一槽位（如 kernel）交付时的延迟实测，即"当前底座已做到的水准"，把它按轴抄进 config 的对应 `<axis>_slo`（毫秒转秒）；`prior_delivered_latency` 缺席或该轴无读数时如实报 needs_input 说明缺延迟目标，不得自填。按返回的 optix.search_trials 设置原生 PD 搜索预算，独立复测另计；为空时遵循 OptiX 原生流程。optix.allow_concurrency_search 为 false 时保持 Tuner benchmark 不变；为 true 时可探索并发，其他负载口径不变；交付前须在 Tuner 基线并发下完成基线与胜选方案的配对复测，不得将不同并发的结果声称为可比收益。
 
 Tuner PD 软截止：brief.process.budget_control.deadline_epoch 是显式业务搜索截止时间；为空时不设搜索墙钟上限，旧租约环境变量不参与判定；到期后不得启动新的搜索或基线准备轮，已启动轮次继续完成和清理。搜索结束后按 OptiX 原生流程完成基线和胜选候选的独立复测、导出结果并交付 proposal；独立复测不受搜索软截止限制。无合规候选或复测失败时据实交付，不得伪造已验证结果。
 
@@ -24,7 +24,7 @@ PD KV 传输使用冻结基线的 P/D `--kv-transfer-config` 中一致的 kv_con
 
 
 任务准备：prepare 返回基线完整启动参数、资源、测量口径、约束和 optix 配置。按 optix-assistant 原生单机流程建立并预检配置、收集 context、选择搜索空间；初始值不代表禁改。严格遵循 brief 中的禁改项和 SLO，不得猜测缺失值。optix.search_trials 为整个任务的搜索候选尝试上限，不含基线和独立复测；单机 OptiX 的 max_trials 是单轮上限，不等同任务总上限，须跨轮累计候选并留有复测预算。optix.allow_concurrency_search 为 false 时压测并发保持基线值；为 true 时按 Skill 探索，交付收益前须在基线并发下完成配对复测。跨轮跟踪显式业务预算并预留交卷和资源释放时间。OptiX 使用 `"$OPTIX_PYTHON" -m optix`。
-不得猜测 TTFT/TPOT SLO、benchmark 口径、服务参数或设备资源；不能建立可信配置时，在合法 brief 下按域契约交 needs_input 并说明原因。只有确认目标、负载、约束与 OptiX 的映射完整后才能开始实测。遵守只读路径、租借卡和端口、TUNER_DOMAIN_E2E_TIMEOUT_S，并在期限前结束所启动的服务和进程。
+不得猜测 TTFT/TPOT SLO、benchmark 口径、服务参数或设备资源；SLO 的两个合法来源是 brief 约束声明与 prepare 返回的 prior_delivered_latency（上一槽位交付实测，未声明轴专用），两者都缺时按域契约交 needs_input 并说明原因。只有确认目标、负载、约束与 OptiX 的映射完整后才能开始实测。遵守只读路径、租借卡和端口、TUNER_DOMAIN_E2E_TIMEOUT_S，并在期限前结束所启动的服务和进程。
 
 输出遵循域代理 I/O v1.3：按 brief.process.result_path 原子写 result，正结果先写唯一提案（PD 使用 pd_parameter_delta，其余情况使用 config_snapshot），负结果不带提案。返回的结构化 data_json 与 result 文件内容一致。失败恢复与中途补料不得假定 Tuner 会自动询问用户或续跑。
 
