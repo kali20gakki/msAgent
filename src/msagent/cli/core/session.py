@@ -196,7 +196,7 @@ class Session:
             async with self.graph_context as graph:
                 self.graph = graph
 
-                await self.message_dispatcher.dispatch(message)
+                await self.message_dispatcher.dispatch(message, propagate_errors=True)
                 if self.run_recorder is not None:
                     self.run_recorder.finish(context=self.context, exit_code=0)
                 return 0
@@ -209,7 +209,8 @@ class Session:
             if self.run_recorder is not None:
                 self.run_recorder.record_error(e)
                 self.run_recorder.finish(context=self.context, exit_code=1)
-            console.print_error(f"Error sending message: {e}")
+            error_msg = MessageDispatcher._format_console_error(e)
+            console.print_error(f"Error sending message: {error_msg}")
             console.print("")
             logger.exception("CLI message error")
             return 1

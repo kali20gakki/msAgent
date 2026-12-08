@@ -112,7 +112,8 @@ async def test_send_finishes_recorder_once_on_success(monkeypatch: pytest.Monkey
     recorder = _FakeRunRecorder()
     restore_calls: list[None] = []
 
-    async def fake_dispatch(_message: str) -> None:
+    async def fake_dispatch(_message: str, **kwargs: Any) -> None:
+        assert kwargs == {"propagate_errors": True}
         return None
 
     monkeypatch.setattr("msagent.cli.core.session.initializer.get_graph", lambda **_kwargs: _FakeGraphContext())
@@ -137,7 +138,8 @@ async def test_send_finishes_recorder_once_on_exception(monkeypatch: pytest.Monk
     restore_calls: list[None] = []
     error = RuntimeError("boom")
 
-    async def fake_dispatch(_message: str) -> None:
+    async def fake_dispatch(_message: str, **kwargs: Any) -> None:
+        assert kwargs == {"propagate_errors": True}
         raise error
 
     monkeypatch.setattr("msagent.cli.core.session.initializer.get_graph", lambda **_kwargs: _FakeGraphContext())

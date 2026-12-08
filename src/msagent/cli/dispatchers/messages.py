@@ -231,8 +231,13 @@ class MessageDispatcher:
         self.message_builder = MessageContentBuilder(Path(session.context.working_dir))
         self._pending_tool_headers: dict[str, DeferredToolHeader] = {}
 
-    async def dispatch(self, content: str) -> None:
-        """Dispatch user message and get AI response."""
+    async def dispatch(self, content: str, *, propagate_errors: bool = False) -> None:
+        """Dispatch a user message and get the AI response.
+
+        Interactive callers contain per-message failures so the session can
+        continue. One-shot callers propagate failures so the process exit status
+        reflects an incomplete turn.
+        """
         try:
             reference_mapping = self.session.prefilled_reference_mapping.copy()
             self.session.prefilled_reference_mapping.clear()
@@ -277,6 +282,9 @@ class MessageDispatcher:
                 )
 
         except Exception as e:
+            if propagate_errors:
+                await self._log_processing_error(e)
+                raise
             recorder = getattr(self.session, "run_recorder", None)
             if recorder is not None:
                 recorder.record_error(e)
