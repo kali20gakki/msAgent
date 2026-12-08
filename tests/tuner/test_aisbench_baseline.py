@@ -317,7 +317,7 @@ def test_relaunch_accepts_single_machine_serve_command(dispatch_inputs):
         def __init__(self):
             self.calls = []
 
-        def start_resolved(self, resolved, *, health_timeout_sec):
+        def start_resolved(self, resolved, *, health_timeout_sec="recipe"):
             self.calls.append((bool(resolved.get("deployment")),
                                bool(resolved.get("serve_command")), health_timeout_sec))
             return {"session_id": "relaunched-s1"}
@@ -328,8 +328,8 @@ def test_relaunch_accepts_single_machine_serve_command(dispatch_inputs):
     resolved["serve_command"] = ["vllm", "serve", "model", "--port", "8000"]
     session = baseline._relaunch_service(deps, resolved)
     assert session == {"id": "relaunched-s1", "deployment": None, "relaunched": True}
-    # 健康等窗沿配方自身的 health_timeout_seconds（None＝不吃缺省 900 掐冷加载）
-    assert manager.calls == [(False, True, None)]
+    # 健康等窗走缺省 "recipe"＝不吃 900 秒缺省，按配方自身的 health_timeout_seconds
+    assert manager.calls == [(False, True, "recipe")]
     # 双配方皆缺＝无冻结配方可重起，退回 None 且不触起服
     manager.calls.clear()
     assert baseline._relaunch_service(deps, {}) is None
@@ -339,7 +339,7 @@ def test_relaunch_accepts_single_machine_serve_command(dispatch_inputs):
     assert baseline._relaunch_service(
         SimpleNamespace(service_manager=lambda: manager, service_ok=lambda _port: False),
         resolved) is None
-    assert manager.calls == [(False, True, None)]
+    assert manager.calls == [(False, True, "recipe")]
 
 
 @pytest.mark.parametrize("prior", [None, "draft", "envelope", "runtime", "delivery", "workload"])

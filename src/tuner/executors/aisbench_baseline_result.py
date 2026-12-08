@@ -111,11 +111,8 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
     state = summary["state"]
     journal = _path(runtime, "task.jsonl")
     events = Journal(runtime, task_id).events
-    # 真源＝runtime 侧 journal 与原生 results；交付根摘要只贡献外壳状态面。
-    # agent 会话写交付根的形态逐 run 漂移（真机 1.95 三连实证：kind- 前缀目录
-    # 名、裸目录名、连 results/ 都不建而把三份摘要合写进 agent-output/）——
-    # 任何按外壳形态做的比对都会随 agent 行为翻车，身份与证据一律从 journal
-    # boundary + runtime 原生 stage-result 取。
+    # 真源＝runtime 侧 journal 与原生 results。交付根摘要由 agent 会话写，
+    # 目录形态逐 run 漂移，身份与证据一律不取自它。
     completed = [event for event in events if event["type"] == "evaluation.completed"]
     if case_ids is None:
         if len(completed) != 1:
@@ -134,9 +131,6 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
 
     by_operation = {event["operation_id"]: event for event in completed}
     if retain:
-        # 保留面：service.json（runtime 登记的真源）+ journal 旁证——不读交付根
-        # 的 service/cleanup 外壳（形态漂移，真机三连实证不可依赖）。offline
-        # （get-status 打不到 runtime）＝服务面状态未知，保留面同样不放行。
         deployed = _read(runtime / "service.json") or {}
         release_events = [event for event in events if event["type"] == "release.completed"]
         released = bool(release_events) or aisbench_service_released(runtime)
@@ -233,22 +227,14 @@ def _case_result(boundary, native_path, delivery, runtime, mode, task_id, servic
             or (data.get("evaluation_type") or mode) != mode):
         raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
     if data.get("service_id") != service["service_id"]:
-        # 柄不一致只在一種形態下可調和：評測任務的凍結 plan 把同一物理服務
-        # 登記成了另一個柄（真機實錘：派單柄 svc-<digest(task_id,bundle)> 是
-        # 部署方 service.json 的，CLI 的 prepare-inputs 對外部服務派生自己的
-        # svc-<digest(endpoint,model)>——同一服務、兩個命名空間）。物理身份
-        # 等價才放行，任何一項缺席或實質不等照舊拒——柄漂移救不了物理漂移。
         plan = _plan_service(delivery, task_id)
         if not _same_physical_service(plan, service):
             raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
     native = _read(native_path)
     if native.get("operation_id") != boundary["operation_id"] or native.get("task_id") != task_id:
         raise ValueError("AISBench evaluation summary does not match the native operation")
-    # 主线 !77 语义并入（58df6d79 native_status 一致性）：交付摘要自带 native_status
-    # 块时，其 service_id 必须与原生件一致——外壳可以缺席（形态逐 run 漂移，真机
-    # 三连实证，身份一律以 boundary+原生件为真源），但**在场就不能自相矛盾**。
-    # 外壳定位面也漂移（kind- 前缀目录/裸目录/agent-output 合写），所以扫交付根
-    # 全部 stage-result 副本，命中 native_status 块才参与判定。
+    # 交付摘要自带 native_status 块时，其 service_id 必须与原生件一致。外壳定位面
+    # 逐 run 漂移，所以扫交付根全部 stage-result 副本，命中才参与判定。
     native_status = None
     for copy in delivery.rglob("stage-result.json"):
         try:
@@ -261,11 +247,7 @@ def _case_result(boundary, native_path, delivery, runtime, mode, task_id, servic
     recorded = native_status.get("service_id") if isinstance(native_status, dict) else None
     if recorded not in (None, native.get("service_id")):
         raise ValueError("AISBench delivery summary contradicts its native evidence")
-    # Accept both publishers of the same native JSON (owned and external).
     checksum = sha256(native_path.read_bytes()).hexdigest()
-    # 主线 !77 兼容层语义并入（f00f763e 收账收据章）：boundary 的 result_sha256
-    # 由 runtime 落笔时已锁原生文件内容哈希，此处再对原生件现场重算——完整
-    # 性核对不降级，身份与漂移判定一律以 boundary data 块为真源。
     mismatches = [k for k in ("service_id", "case_id", "evaluation_type")
                   if data.get(k) is not None and native.get(k) != data.get(k)]
     if (checksum != data.get("result_sha256") or mismatches

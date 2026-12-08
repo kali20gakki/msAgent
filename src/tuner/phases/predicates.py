@@ -518,11 +518,8 @@ def _eval_baseline_gates(inputs: dict[str, Any], *, is_final: bool) -> Decision 
         target = inputs.get("domain_next_phase", DOMAIN_KERNEL)
         return _decision(target or CLOSE, ExitReason.BASELINE_READY, gates, inputs)
 
-    # 产物齐备形态（resume 收账后服务按配方停毕）：baseline.json 已组装且逐门
-    # 语义等价——BL-2/3/4 是产物门（gpqa 验证、perf 完成、schema），BL-1/5 是
-    # 服务在场门。测量已完成、判定依据已落盘，服务面收走正是 resume 收账后的
-    # 正形（真机实锤：resume 重测成功后 close 流程释放服务，BL-1/5 反成死锁）。
-    # 产物门全绿即放行关账；任一产物门缺口仍走下方等待/阻塞路径。
+    # resume 收账后 close 流程已释放服务，BL-1/5 在此形态恒 false 是正形；
+    # 测量已完成且产物在盘，按产物门关账。
     artifact_gates = {"BL-2": gates["BL-2"], "BL-3": gates["BL-3"], "BL-4": gates["BL-4"]}
     if all(artifact_gates.values()) and inputs.get(f"{prefix}_present"):
         if is_final:

@@ -359,8 +359,6 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
             perf = read(root / perf_path)
             if (perf["service_session"] != session
                     and not (session.get("relaunched") and perf["service_session"].get("relaunched") is not True)):
-                # 会话锚的判读面：重起会话（relaunched=True）与 perf 的原会话不
-                # 同属一次启动——同配方重起物理等价，放行；其余漂移照旧拒
                 raise ValueError("Original service changed after baseline performance; start a fresh baseline")
             timeout = max(3600, math.ceil(198 * max_out / perf["throughput_median"] * 1.5))
             params = {"max_out_len": max_out, "timeout_seconds": timeout, "concurrency": int(spec["concurrency"])}
@@ -427,9 +425,7 @@ def _relaunch_service(deps, resolved):
     from domain_agents.common.model_service import PlanError
 
     try:
-        # 等窗沿配方自身的 health_timeout_seconds（PD 冷加载以 1800 冻结），
-        # 不吃 service.start 的 900 缺省——冷加载被中途掐死会把重起变成新故障
-        result = manager.start_resolved(resolved, health_timeout_sec=None)
+        result = manager.start_resolved(resolved)
     except (PlanError, OSError, ValueError):
         return None
     port = int(resolved["aisbench_args"]["port"])
@@ -455,11 +451,12 @@ def _service_session(deps, resolved, *, root=None, relaunch=True):
             if not deps.service_ok(port):
                 raise ValueError("AISBench-deployed service is not healthy")
             return {"id": record[1]["service_id"], "deployment": None}
+    registry_released = False
     try:
         identity = _deployment_identity(_deployment_snapshot(deps, resolved))
     except ValueError:
-        identity = None  # registry 已被释放清走：落到重起分支，不在此处拒
-    if identity is not None:
+        registry_released = True
+    if not registry_released and identity is not None:
         return {"id": identity["session_id"], "deployment": identity}
     lease = read(deps.run_dir / "baseline/service_lease.json") or {}
     pid = deps.service_manager().read_pid()
@@ -485,7 +482,8 @@ def _current_session(deps, resolved, root, task_id, deploy_site):
     """出：此刻的服务会话身份——deploy 路径读 service.json，其余走 _service_session。"""
     if deploy_site is not None:
         return {"id": _deployed_identity(root, task_id)["service_id"], "deployment": None}
-    return _service_session(deps, resolved, root=root)
+    session = _service_session(deps, resolved, root=root)
+    return {"id": session["id"]}
 
 
 async def _run_role(config, root, folder, prompt, task_id, timeout):
@@ -619,14 +617,11 @@ def execute(context, deps, mode):
             raise ValueError("The original AISBench service was released; start a new run")
         if recover and frozen != request:
             if _restart_reconciles(frozen, request):
-                # 服务释放后重起的形态：唯一漂移面是 evaluation.service 的身份
-                # 戳（service_id/endpoint/model 随新会话变），workload 口径逐项
-                # 等价——重置服务身份面后按原冻结单续派，评测口径变了仍拒
                 frozen = {**frozen, "evaluation": {**frozen["evaluation"],
                           "service": request["evaluation"]["service"]}}
                 recover = True
             elif _undispatched_constraints_draft(frozen, request, envelope, runtime, delivery):
-                recover = False  # 未派单草稿：按新单重写（原语义，top 随后覆写）
+                recover = False
             else:
                 raise ValueError("Frozen baseline evaluation differs from the current service or workload")
         if envelope.exists():
@@ -670,12 +665,8 @@ def execute(context, deps, mode):
         if registered_control is None:
             atomic_write_json(control_path, {"tasks": {task_id: control}})
         params = request["evaluation"]["params"]
-        # 真机实锤（1.95 verify run 5）：acc 任务窗=timeout_seconds+STARTUP_ALLOWANCE，
-        # 但 agent 会话编排（router 冻结/发布/派单/收尾，240 次工具调用）远比
-        # 评测本体费时——198 题评测 3.5 分钟跑完，编排却吃掉 85 分钟，收账
-        # _cli 越过 deadline 报 "release timed out"。修法＝两窗分离：
-        # agent 会话窗照旧（预算内跑完编排），收账窗另起一段独立余量——
-        # 评测本体已完成时，收账不该被编排窗的消耗连坐。
+        # 真机实锤（1.95 verify run 5）：agent 会话编排 85 分钟吃满任务窗后，
+        # 收账 _cli 越线报 "release timed out"，已 VERIFIED 的评测证据被丢弃。
         deadline = time.monotonic() + float(params.get("timeout_seconds", 3600)) + STARTUP_ALLOWANCE_SEC
         collect_deadline = deadline + COLLECT_ALLOWANCE_SEC
         if context.extra.get("run_deadline") is not None:
@@ -727,15 +718,9 @@ def execute(context, deps, mode):
             result = collect()
         expected_service, summary, metrics, evidence = result
         if deploy_site is not None:
-            session = {"id": expected_service["service_id"], "deployment": None}
+            session = {"id": expected_service["service_id"]}
         if _current_session(deps, resolved, root, task_id, deploy_site) != session:
-            # 重起形态的读法差：任务开窗走 relaunch 分支（deployment:None+
-            # relaunched 标），评测后登记面已被 start_resolved 写回（deployment
-            # 身份块）——同一 session_id、两种字典形状。判等以 id 为准（部署面
-            # 是否在场不是「服务变没变」的判定面），id 变了才拒。
-            current = _current_session(deps, resolved, root, task_id, deploy_site)
-            if current.get("id") != session.get("id"):
-                raise ValueError("Original service changed during baseline evaluation")
+            raise ValueError("Original service changed during baseline evaluation")
         atomic_write_json(summary_path, summary)
         refs = [p.relative_to(root).as_posix() for p in
                 (top, control_path, summary_path, *inputs, *evidence)]
