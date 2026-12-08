@@ -116,9 +116,15 @@ def test_dual_host_pd_defaults_to_auto_model_sync(pd_recipe):
     assert aisbench_deploy.validate(order)['valid'] is True
 
 
+def _with_model_sync(resolved, setting):
+    settings = dict(resolved.get('aisbench_args') or {})
+    settings['model_sync'] = setting
+    return {**resolved, 'aisbench_args': settings}
+
+
 def test_dual_host_pd_honors_off_switch(pd_recipe):
     resolved, site = pd_recipe
-    resolved = {**resolved, 'model_sync': {'mode': 'off'}}
+    resolved = _with_model_sync(resolved, {'mode': 'off'})
     order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
     _add_perf(order)
     assert order['deployment']['model_sync'] == {'mode': 'off'}
@@ -127,9 +133,19 @@ def test_dual_host_pd_honors_off_switch(pd_recipe):
 
 def test_dual_host_pd_rejects_unknown_model_sync_mode(pd_recipe):
     resolved, site = pd_recipe
-    resolved = {**resolved, 'model_sync': {'mode': 'banana'}}
+    resolved = _with_model_sync(resolved, {'mode': 'banana'})
     with pytest.raises(aisbench_pd.TranslateError, match='auto 或 off'):
         aisbench_pd.prepare(resolved, site, 'bd')
+
+
+def test_top_level_model_sync_is_ignored(pd_recipe):
+    """规范入口只有 aisbench.model_sync；旧的顶层写法不再生效。"""
+    resolved, site = pd_recipe
+    resolved = {**resolved, 'model_sync': {'mode': 'off'}}
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    _add_perf(order)
+    assert order['deployment']['model_sync'] == {'mode': 'auto'}
+    assert plan['deployment']['model_sync'] == {'mode': 'auto'}
 
 
 def test_dual_host_pd_without_container_id_uses_probe_hostname(pd_recipe):

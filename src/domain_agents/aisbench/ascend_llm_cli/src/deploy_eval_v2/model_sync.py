@@ -8,13 +8,11 @@ existing evidence shape and ``MODEL_SYNC_*`` error codes.
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
-import time
-import uuid
 
 from domain_agents.common.artifact_transfer import execute
+from domain_agents.common.artifact_transfer import evidence as transfer_evidence
 from domain_agents.common.artifact_transfer.contract import TransferError
 
 from .protocol import ProtocolError, encode, envelope, now
@@ -149,16 +147,6 @@ def _map_code(code):
     return "MODEL_SYNC_" + code if code else "MODEL_SYNC_INTERNAL"
 
 
-def _write_evidence(binding: dict, mode: str, evidence: dict) -> Path:
-    path = Path(binding["task_root"]) / "evidence" / "model-sync" / (
-        mode + "-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" +
-        uuid.uuid4().hex[:8] + ".json")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(evidence, ensure_ascii=False, sort_keys=True,
-                               indent=2) + "\n", encoding="utf-8")
-    return path
-
-
 def _target_row(target, status, copied_bytes=0):
     row = {"node": target.get("node"), "path": target.get("path"),
            "state": target.get("state")}
@@ -230,12 +218,12 @@ def run(request: dict, config: dict, *, remote_factory=None):
             targets=[row],
             copied_bytes=error.details.get("copied_bytes", 0),
             finished_at=now())
-        _write_evidence(binding, mode, evidence)
+        transfer_evidence.write(evidence_dir, evidence)
         raise ProtocolError(code) from error
     except Exception:
         evidence.update(status="FAILED", error_code="MODEL_SYNC_INTERNAL",
                         finished_at=now())
-        _write_evidence(binding, mode, evidence)
+        transfer_evidence.write(evidence_dir, evidence)
         raise
 
     source = receipt.get("source") or {}
@@ -250,7 +238,7 @@ def run(request: dict, config: dict, *, remote_factory=None):
         targets=[row],
         copied_bytes=receipt.get("copied_bytes", 0),
         finished_at=now())
-    evidence_path = _write_evidence(binding, mode, evidence)
+    evidence_path = transfer_evidence.write(evidence_dir, evidence)
 
     response = envelope(task, 0)
     response["model_sync"] = {

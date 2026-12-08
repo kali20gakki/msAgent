@@ -341,7 +341,7 @@ def prepare(resolved, site, task_id):
     connector, = connectors
     prefill = next(p['id'] for p in peers if p['role'] == 'prefill')
     decode = next(p['id'] for p in peers if p['role'] == 'decode')
-    sync_setting = resolved.get('model_sync') or settings.get('model_sync') or {}
+    sync_setting = settings.get('model_sync') or {}
     if not isinstance(sync_setting, dict):
         raise TranslateError('model_sync 必须是对象')
     mode = sync_setting.get('mode', 'auto')

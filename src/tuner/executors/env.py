@@ -383,8 +383,7 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         ]
         model_paths_exist = all(n["model_path_exists"] for n in compute)
         deployment = resolved.get("deployment") or {}
-        sync_setting = (resolved.get("aisbench_args") or {}).get("model_sync") \
-            or deployment.get("model_sync") or {}
+        sync_setting = (resolved.get("aisbench_args") or {}).get("model_sync") or {}
         sync_mode = sync_setting.get("mode", "auto") if isinstance(sync_setting, dict) else "auto"
         deployment_nodes = deployment.get("nodes") or []
         # existing 双机 PD 默认自动探测并同步；单机 / owned 忽略 model_sync。
