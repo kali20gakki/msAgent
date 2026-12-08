@@ -162,7 +162,12 @@ def test_role_attribution_from_spawn_and_budget_face(tmp_path):
     assert usage["budget"]["exhausted"] is False
 
 
-def test_result_reconcile_records_drift_not_overwrite(tmp_path):
+def test_result_reconcile_records_and_trueups_input(tmp_path):
+    """终局真值补账:报出的 session 累计比逐消息多(隐藏轮次/子代理),补足差额。
+
+    P0 A3 实测形态:逐消息可数 11,598、session 累计真值 14,774——补账后
+    账面收敛到真值;对账面记 pair,真值小于已计时不缩水(预算宁多不少)。
+    """
     _write_trace(tmp_path, "dir1", [
         _row("AssistantMessage", _assistant("s1", "m1", usage={"input_tokens": 42})),
         _row("ResultMessage", {"session_id": "s1", "subtype": "success", "usage": {},
@@ -173,8 +178,8 @@ def test_result_reconcile_records_drift_not_overwrite(tmp_path):
     usage = token_meter.finalize(tmp_path, now=1000)
     rec = usage["reconcile"]["s1"]
     assert rec["reported_input_tokens"] == 14774
-    assert rec["meter_input_tokens"] == 42  # meter 是权威,不被覆盖
-    assert usage["sessions"]["s1"]["input_tokens"] == 42
+    assert rec["trueup_applied"] is True
+    assert usage["sessions"]["s1"]["input_tokens"] == 14774  # 真值补账:收敛到报出
 
 
 def test_no_invocations_fail_open_empty(tmp_path):
@@ -244,3 +249,72 @@ def test_real_trace_slice_regression(tmp_path):
 def account_of(usage: dict) -> str:
     assert len(usage["sessions"]) == 1
     return next(iter(usage["sessions"]))
+
+
+def test_truth_message_with_thinking_no_double_count(tmp_path):
+    """真值链路:output 已含 thinking(P0 W1 口径)——thinking 估算不再入账。"""
+    _write_trace(tmp_path, "dir1", [
+        _row("SystemMessage", _thinking_note("s1", 95, 5)),
+        _row("AssistantMessage", _assistant("s1", "m1",
+            usage={"input_tokens": 100, "output_tokens": 126},
+            text="x" * 80)),
+    ])
+    usage = token_meter.finalize(tmp_path, now=1000)
+    account = usage["sessions"]["s1"]
+    assert account["output_truth_tokens"] == 126
+    assert account["thinking_tokens"] == 0  # 真值内已含,不另计
+    assert usage["budget"]["spent_tokens"] == 226
+
+
+def test_result_trueup_fills_zero_per_message_link(tmp_path):
+    """零逐消息链路(1.95 实测:124 行 input 全 0)——ResultMessage 真值补账。
+
+    真值按差额补:报出 − 已计(含在飞),只补缺口;output 真值先扣已计
+    thinking 估算;被覆盖的在飞消息计数面清零防重复入账。
+    """
+    _write_trace(tmp_path, "dir1", [
+        _row("SystemMessage", _thinking_note("s1", 60, 1)),
+        _row("AssistantMessage", _assistant("s1", "m1",
+            usage={"input_tokens": 0, "output_tokens": 0},
+            text="y" * 52)),
+        _row("ResultMessage", {"session_id": "s1", "subtype": "success",
+                               "usage": {},
+                               "model_usage": {"DeepSeek-V4.1": {
+                                   "inputTokens": 9483, "outputTokens": 97,
+                                   "thinkingTokens": 0,
+                                   "cacheReadInputTokens": 512,
+                                   "cacheCreationInputTokens": 0}}}),
+    ])
+    usage = token_meter.finalize(tmp_path, now=1000)
+    account = usage["sessions"]["s1"]
+    # input/cache 零逐消息 → 全靠补账
+    assert account["input_tokens"] == 9483
+    assert account["cache_read_tokens"] == 512
+    # output 真值 97 先扣已计 thinking 估算 60 → 净 37;在飞消息的估算面已清零
+    assert account["output_truth_tokens"] == 37
+    assert account["output_estimated_tokens"] == 0  # 在飞清零,不再按字符估
+    assert account["output_exact"] is True
+    assert usage["budget"]["spent_tokens"] == 9483 + 512 + 60 + 37
+    rec = usage["reconcile"]["s1"]
+    assert rec["trueup_applied"] is True
+
+
+def test_result_trueup_no_double_count_on_truth_link(tmp_path):
+    """逐消息真值链路:补账差额≈0,不双算。"""
+    rows = []
+    for i in range(3):
+        rows.append(_row("AssistantMessage", _assistant(
+            f"s{i}", f"m{i}", usage={"input_tokens": 100, "output_tokens": 30})))
+        rows.append(_row("ResultMessage", {
+            "session_id": f"s{i}", "subtype": "success", "usage": {},
+            "model_usage": {"GLM": {"inputTokens": 100, "outputTokens": 30,
+                                    "thinkingTokens": 0,
+                                    "cacheReadInputTokens": 0,
+                                    "cacheCreationInputTokens": 0}}}))
+    _write_trace(tmp_path, "dir1", rows)
+    usage = token_meter.finalize(tmp_path, now=1000)
+    for i in range(3):
+        account = usage["sessions"][f"s{i}"]
+        assert account["input_tokens"] == 100
+        assert account["output_truth_tokens"] == 30
+    assert usage["budget"]["spent_tokens"] == 3 * 130

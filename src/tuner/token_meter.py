@@ -137,10 +137,10 @@ def _commit_message(usage: dict, msg: dict) -> None:
     account["cache_creation_tokens"] += msg.get("cache_creation_input_tokens") or 0
     account["output_chars"] += msg.get("text_chars") or 0
     thinking = msg.get("thinking_est") or 0
-    account["thinking_tokens"] += thinking
     output = msg.get("output_tokens") or 0
     if output > 0:
-        # 通道真值链路：output 已含 thinking（P0 W1 实测 126≈95+31），不再加估算。
+        # 通道真值链路：output 已含 thinking（P0 W1 实测 126≈95+31）——thinking
+        # 估算不加入账面（只留在通知流与对账面），防双算。
         account["output_truth_tokens"] += output
         account["output_exact"] = True
         chars = msg.get("text_chars") or 0
@@ -148,6 +148,8 @@ def _commit_message(usage: dict, msg: dict) -> None:
             # 有思考时 output 里混着两部分，字符比不可用——只有纯文本消息才校准。
             _calibrate(usage, output, chars)
     else:
+        if thinking:
+            account["thinking_tokens"] += thinking
         ratio = (usage.get("calibration") or {}).get("output_chars_per_token") \
             or DEFAULT_OUTPUT_CHARS_PER_TOKEN
         account["output_estimated_tokens"] += round((msg.get("text_chars") or 0) / ratio)
@@ -207,23 +209,59 @@ def _scan_system(usage: dict, value: dict) -> None:
         usage.setdefault("pending_thinking", {})[session_id] = float(est)
 
 
-def _reconcile(usage: dict, value: dict) -> None:
-    """ResultMessage 的 model_usage 对账（只记 reported 侧；meter 侧在
-    :func:`_summarize` 收口时配对——reconcile 行在文件里先于最后一条消息的
-    收口被扫到,当时配对会拿不到在飞消息的账）。不改计量账:meter 是权威。"""
+def _reconcile(usage: dict, value: dict, state: dict) -> None:
+    """ResultMessage 的 model_usage 对账 + **真值补账**（P1 §2.1/§2.2）。
+
+    部分网关逐消息 usage 全零（1.95 演示链路实测：124 行 input 全 0），真值只
+    在终局 ResultMessage——只认逐消息会全程漏 input。补账按差额式：报出值 −
+    已计值（含在飞消息），只补缺口；逐消息本来就准的链路差额≈0，不双算。
+    output 真值按 Anthropic 口径**已含 thinking**（P0 W1:126≈95+31）——净补值
+    先扣掉已计的 thinking 估算,再补 output;被真值覆盖的在飞消息各计数面就地
+    清零,防它收口时重复入账。
+
+    中断/被杀的 invocation 无 ResultMessage——拿不到真值,以逐消息自累计为准
+    （设计如此,不是缺陷）;thinking 的 CLI 估算在真值链路里不额外加
+    （_commit_message 同规则）,防 output 真值 + thinking 估算双算。
+    """
     session_id = str(value.get("session_id") or "")
     model_usage = value.get("model_usage") or {}
     if not session_id or not isinstance(model_usage, dict):
         return
-    totals = {"inputTokens": 0, "outputTokens": 0, "thinkingTokens": 0}
+    totals = {"inputTokens": 0, "outputTokens": 0, "thinkingTokens": 0,
+              "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
     for entry in model_usage.values():
         if isinstance(entry, dict):
             for key in totals:
                 totals[key] += _num(entry.get(key))
+    account = _session_account(usage, session_id)
+    # 真值到达＝本笔 query 的消息已收完:先把在飞消息按正常口径物化入账
+    # (差额比较只对已物化账面做,否则在飞的「看见」会被当成「已计」然后丢),
+    # 再做纯账面差额。result 之后同文件不会再有本消息的 chunk。
+    open_msg = state.get("msg") if isinstance(state.get("msg"), dict) else None
+    if open_msg is not None and open_msg.get("session") == session_id:
+        _commit_message(usage, open_msg)
+        state["msg"] = None
+
+    # ── 差额式真值补账（只对已物化账面）──
+    if totals["inputTokens"] > account.get("input_tokens", 0):
+        account["input_tokens"] = totals["inputTokens"]
+    if totals["cacheReadInputTokens"] > account.get("cache_read_tokens", 0):
+        account["cache_read_tokens"] = totals["cacheReadInputTokens"]
+    if totals["cacheCreationInputTokens"] > account.get("cache_creation_tokens", 0):
+        account["cache_creation_tokens"] = totals["cacheCreationInputTokens"]
+    # output 真值已含 thinking(P0 W1 实测口径):同会话的文本估算就地作废
+    # (被真值覆盖),净补值再扣已计 thinking 估算。
+    if totals["outputTokens"] > 0:
+        account["output_estimated_tokens"] = 0
+        net_output = totals["outputTokens"] - account.get("thinking_tokens", 0)
+        if net_output > account.get("output_truth_tokens", 0):
+            account["output_truth_tokens"] = net_output
+        account["output_exact"] = True
     usage.setdefault("reconcile", {})[session_id] = {
         "reported_input_tokens": round(totals["inputTokens"]),
         "reported_output_tokens": round(totals["outputTokens"]),
         "reported_thinking_tokens": round(totals["thinkingTokens"]),
+        "trueup_applied": bool(totals["inputTokens"] > 0 or totals["outputTokens"] > 0),
     }
 
 
@@ -263,7 +301,7 @@ def _scan_file(path: Path, state: dict, usage: dict, dirname: str) -> None:
         elif row_type == "SystemMessage":
             _scan_system(usage, value)
         elif row_type == "ResultMessage":
-            _reconcile(usage, value)
+            _reconcile(usage, value, state)
 
 
 def _role_map(run_dir: Path) -> dict[str, str]:
@@ -332,8 +370,8 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
             (msg.get("input_tokens") or 0)
             + (msg.get("cache_read_input_tokens") or 0)
             + (msg.get("cache_creation_input_tokens") or 0)
-            + (output if output > 0 else round((msg.get("text_chars") or 0) / ratio))
-            + (msg.get("thinking_est") or 0)
+            + (output if output > 0 else
+               round((msg.get("text_chars") or 0) / ratio) + (msg.get("thinking_est") or 0))
         )
         inflight += partial
         if output > 0:
