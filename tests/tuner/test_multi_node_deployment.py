@@ -316,7 +316,7 @@ def test_target_preflight_and_versions_keep_controller_interpreter_separate(tmp_
     assert "decode-node:torch_npu" in result.metrics["tools_missing"]
 
 
-def test_preflight_allows_missing_peer_model_only_for_auto_dual_host_pd(tmp_path):
+def test_preflight_reports_missing_peer_model_for_multi_node_pd(tmp_path):
     from test_executors import make_context
     deps = ExecutorDeps(run_dir=tmp_path)
     deployment = validate_plan(pd_plan())
@@ -330,8 +330,9 @@ def test_preflight_allows_missing_peer_model_only_for_auto_dual_host_pd(tmp_path
     snapshot = {"deployment": deployment, "nodes": nodes}
 
     def report_for(sync):
-        resolved = {"deployment": pd_plan(), "serve_command": ["vllm"],
-                    "aisbench_args": {"model_sync": sync}}
+        resolved = {"deployment": pd_plan(), "serve_command": ["vllm"]}
+        if sync is not None:
+            resolved["aisbench_args"] = {"model_sync": sync}
         with patch("domain_agents.common.model_service.DeploymentManager.probe",
                    return_value=snapshot):
             result = env.preflight_check(
@@ -339,12 +340,11 @@ def test_preflight_allows_missing_peer_model_only_for_auto_dual_host_pd(tmp_path
         assert result.ok
         return result.metrics
 
-    auto = report_for({"mode": "auto"})
-    assert auto["model_path_exists"] is True
-    assert auto["model_path_pending_sync"] is True
-    off = report_for({"mode": "off"})
-    assert off["model_path_exists"] is False
-    assert off["model_path_pending_sync"] is False
+    # 目标路径是否由 AISBench 准备与 tuner 无关；多机 PD 一律只记录、不阻断。
+    for sync in (None, {"mode": "auto"}, {"mode": "off"}):
+        report = report_for(sync)
+        assert report["model_path_exists"] is True
+        assert report["model_path_pending"] is True
 
 
 def test_world_card_snapshot_uses_target_namespaces_and_physical_card_mapping(tmp_path):
