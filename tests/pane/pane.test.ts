@@ -2,7 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 import type { RenderNode } from 'claude-code'
 
 import { autoSkin, lightSkin, skinOf } from '../../hooks/palette'
-import { applyRow, initialState, type PaneState } from '../../hooks/model'
+import { applyRow, initialState, type PaneState, type Row } from '../../hooks/model'
 import { activityRows, barView, paneView, wrapPieces, type Kit, type PaneActions } from '../../hooks/view'
 import { OPTIMIZER, PANE, REVIEWER_A, REVIEWER_B, ROOT, RUN_CHUNKS } from './fixtures'
 import { treeOf } from '../../hooks/model'
@@ -2318,4 +2318,71 @@ describe('domain stage progress in the phase header and expanded step', () => {
       })
     }
   }
+})
+
+describe('the run’s slot ledger on the pane', () => {
+  const ledgerRow = (slots: Record<string, unknown>[]): Row => ({
+    kind: 'runtime_ledger',
+    slots,
+    updatedAt: '2026-12-08T10:00:00+00:00',
+  })
+
+  const quantSlot = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    slot: 'quant',
+    phase: 'delivered',
+    attempt: 1,
+    agentStatus: 'completed',
+    detail: 'agent 交卷（completed） · 提案 1 支',
+    proposals: 1,
+    proposalsRejected: null,
+    claimedE2eDeltaPct: null,
+    claimedVs: null,
+    errorClass: null,
+    error: null,
+    workspace: 'domains/quant/c0-r1',
+    updatedAt: '2026-12-02T18:07:41+00:00',
+    agentProgress: {
+      done: 8, total: 8, stage: 'summary', status: 'completed', message: '量化达标',
+    },
+    ...over,
+  })
+
+  const paneWithLedger = (slots: Record<string, unknown>[]): RenderNode => {
+    const state: PaneState = initialState()
+    applyRow(state, { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' } as Row)
+    applyRow(state, ledgerRow(slots))
+
+    return paneView(KIT, state, { columns: 80, rows: 30, placement: 'right', isStopArmed: false, skin: skinOf('auto') }, ACTIONS) as RenderNode
+  }
+
+  test('the 运行态 section says each slot one line: mark, name, the ledger’s words', () => {
+    const text = stringsOf(paneWithLedger([quantSlot()]))
+
+    expect(text.some(line => line.includes('运行态'))).toBe(true)
+    expect(text.some(line => line.includes('quant') && line.includes('agent 交卷') && line.includes('提案 1 支'))).toBe(true)
+    expect(text.some(line => line.includes('进度 8/8') && line.includes('summary'))).toBe(true)
+  })
+
+  test('a running slot reads as working, a failed one as failed with its why', () => {
+    const text = stringsOf(paneWithLedger([
+      quantSlot({ slot: 'kernel', phase: 'running', detail: '已发车（pid=641011）', proposals: null, agentProgress: { done: 3, total: 7, stage: 'quantize', status: 'running', message: '' } }),
+      quantSlot({
+        slot: 'hyperparam', phase: 'failed', attempt: 2, detail: null, proposals: null,
+        error: '插件进程退出但未交回账件（pid=555）',
+        agentProgress: { done: 2, total: 5, stage: 'search', status: 'running', message: '' },
+      }),
+    ]))
+
+    expect(text.some(line => line.includes('kernel') && line.includes('已发车') && line.includes('进度 3/7'))).toBe(true)
+    expect(text.some(line => line.includes('hyperparam') && line.includes('pid=555'))).toBe(true)
+  })
+
+  test('a run without a ledger says no 运行态 section at all', () => {
+    const state: PaneState = initialState()
+    applyRow(state, { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' } as Row)
+
+    const text = stringsOf(paneView(KIT, state, { columns: 80, rows: 30, placement: 'right', isStopArmed: false, skin: skinOf('auto') }, ACTIONS) as RenderNode)
+
+    expect(text.some(line => line.includes('运行态'))).toBe(false)
+  })
 })
