@@ -1680,6 +1680,71 @@ function footer(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActio
 }
 
 /**
+ * One slot of the run's ledger, as the row the pane draws.
+ *
+ * The mark says where the slot stands (`✓` delivered, `●` running, `✗`
+ * failed); the words beside it are the ledger's own -- the summary it wrote,
+ * the agent's progress read out of its workspace state. A failed slot's
+ * error rides its own line in the error colour: the why is the row's point.
+ */
+export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildren[] {
+  const { Box, Text } = kit
+  const skin = frame.skin
+  const width = Math.max(8, frame.columns)
+  const rows: RenderChildren[] = []
+
+  for (const slot of state.ledger) {
+    const isDelivered = slot.phase === 'delivered'
+    const isFailed = slot.phase === 'failed'
+    const mark = isDelivered ? '✓' : isFailed ? '✗' : '●'
+    const markColor = isDelivered ? skin.good : isFailed ? skin.bad : skin.head
+    const bits: string[] = []
+
+    if (slot.attempt !== null && slot.attempt > 1) {
+      bits.push(`第 ${slot.attempt} 次`)
+    }
+
+    if (slot.progress !== null) {
+      const stage = slot.progress.stage === '' ? '' : ` · ${slot.progress.stage}`
+      bits.push(`进度 ${slot.progress.done}/${slot.progress.total}${stage}`)
+    }
+
+    if (slot.proposals !== null && slot.proposals > 0) {
+      bits.push(`提案 ${slot.proposals} 支`)
+    }
+
+    if (slot.claimedE2eDeltaPct !== null) {
+      bits.push(`声明 ${slot.claimedE2eDeltaPct > 0 ? '+' : ''}${Math.round(slot.claimedE2eDeltaPct * 10) / 10}%`)
+    }
+
+    const head = bits.length > 0 ? ` · ${bits.join(' · ')}` : ''
+    const say = slot.detail !== '' ? `${slot.detail}${head}` : `${slot.phase}${head}`
+
+    for (const line of wrapLine({ text: `${mark} ${slot.slot}${say}`, color: isFailed ? skin.bad : undefined, dim: false, bold: false }, width)) {
+      rows.push(
+        <Box key={`ledger-${slot.slot}-${rows.length}`} {...fill(skin)}>
+          <Text {...paint(skin)}>{'  '}</Text>
+          <Text {...paint(skin, line.color)} dimColor={line.dim} bold={line.bold}>{line.text}</Text>
+        </Box>,
+      )
+    }
+
+    if (isFailed && slot.error !== '') {
+      for (const line of wrapLine({ text: `⎿ ${slot.error}`, dim: true, bold: false }, width)) {
+        rows.push(
+          <Box key={`ledger-${slot.slot}-err-${rows.length}`} {...fill(skin)}>
+            <Text {...paint(skin)}>{'  '}</Text>
+            <Text {...paint(skin, skin.bad)} dimColor={line.dim}>{line.text}</Text>
+          </Box>,
+        )
+      }
+    }
+  }
+
+  return rows
+}
+
+/**
  * The pane.
  *
  * The head is frozen and the body scrolls under it, the way a spreadsheet
@@ -1874,6 +1939,20 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
       }
     }
 
+    drawn = true
+  }
+
+  // The run's slot ledger, at the body's end: one line per slot, what it
+  // stands in and -- when its agent keeps an account -- where that agent
+  // stands in its own work. The executors' own words for "每个域 agent 怎么
+  // 样了", said whether or not the slots' steps above still carry an account.
+  if (state.ledger.length > 0) {
+    if (drawn) {
+      body.push(gapRow(kit, skin, 'gap-ledger'))
+    }
+
+    body.push(rule(kit, bodyFrame, '运行态', bodyWidth))
+    body.push(...ledgerRowsOf(kit, state, bodyFrame))
     drawn = true
   }
 
