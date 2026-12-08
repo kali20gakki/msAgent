@@ -4,11 +4,55 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import sys
+import time
 from . import environments
 from .contracts import validate_command, validate_query, exit_code
 from .protocol import ProtocolError, encode, envelope
 from .ssh_transport import exchange, host_argv
 from .json_io import load_json
+
+
+TERMINAL_EVENTS = frozenset({
+    'deployment.ready', 'evaluation.completed', 'operation.failed', 'operation.cancelled',
+    'release.completed', 'release.unverified', 'runtime.recovery_required', 'task.expired'})
+
+
+def _terminal_error(task, cursor, code, message):
+    response = envelope(task, cursor, 'ERROR')
+    response['error'] = dict(code=code, message=message, retryable=False)
+    return response
+
+
+def _wait_terminal(binding, task, response, timeout_seconds):
+    """Poll wait-event until the side-effect operation reaches a terminal boundary."""
+    root = PurePosixPath(binding['root'])
+    bootstrap = ('import sys; sys.path.insert(0, ' + repr(str(root) + '/runtime') +
+                 '); from deploy_eval_v2.remote_client import main; raise SystemExit(main())')
+    remote = [environments.binding_python(binding, 'control'), '-B', '-c', bootstrap, '--root', str(root)]
+    link = 'local' if binding.get('self') is True else 'ssh'
+    if response.get('status') == 'ERROR':
+        return response
+    deadline = time.monotonic() + timeout_seconds
+    seen = list(response.get('events') or [])
+    while True:
+        if any(event.get('type') in TERMINAL_EVENTS for event in seen):
+            return response
+        cursor = response.get('next_cursor')
+        if type(cursor) is not int:
+            return _terminal_error(task, 0, 'TERMINAL_CURSOR_MISSING',
+                                   'operation response has no next_cursor')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _terminal_error(task, cursor, 'TERMINAL_TIMEOUT',
+                                   'operation did not reach a terminal boundary')
+        wait_ms = int(min(30000, max(1000, remaining * 1000)))
+        request = {'kind': 'wait-event', 'task_id': task, 'protocol_version': '1.0',
+                   'after_seq': cursor, 'wait_ms': wait_ms, 'limit': 10}
+        response = exchange(host_argv(binding['host'], remote, link), request,
+                            timeout=wait_ms / 1000 + 15, response_limit=8192)
+        if response.get('status') == 'ERROR':
+            return response
+        seen.extend(response.get('events') or [])
 
 
 def load(path, limit=65536):
@@ -29,7 +73,11 @@ def main(argv=None):
         parser.add_argument('--config', default=os.environ.get('DEPLOY_EVAL_V2_CONFIG'))
         commands = parser.add_subparsers(dest='kind', required=True)
         for name in ('deploy', 'eval', 'release', 'cancel', 'freeze-inputs', 'verify-inputs','draft-review','package-runtime','publish-task','start-task','check-ready','install-skills','socket-start','stop-runtime','prepare-inputs','export-contracts','validate-top-input','model-sync'):
-            commands.add_parser(name).add_argument('--request', required=True)
+            child = commands.add_parser(name)
+            child.add_argument('--request', required=True)
+            if name in ('deploy', 'eval'):
+                child.add_argument('--wait-terminal', action='store_true')
+                child.add_argument('--terminal-timeout', type=int, default=3600)
         commands.add_parser('identity')
         for name in ('get-status', 'wait-event', 'read-result', 'task-summary'):
             child = commands.add_parser(name)
@@ -103,6 +151,8 @@ def main(argv=None):
             return exit_code(response)
         if not args.config:
             raise ProtocolError('INVALID_INPUT: config required')
+        if getattr(args, 'wait_terminal', False) and args.terminal_timeout <= 0:
+            raise ProtocolError('INVALID_INPUT: terminal timeout')
         config = load(args.config)
         if hasattr(args, 'request'):
             request = load(args.request)
@@ -156,6 +206,8 @@ def main(argv=None):
         response = exchange(host_argv(binding['host'], remote, link), request,
                             timeout=request.get('wait_ms', 30000)/1000+15,
                             response_limit=request.get('max_bytes', 8192))
+        if getattr(args, 'wait_terminal', False) and args.kind in ('deploy', 'eval'):
+            response = _wait_terminal(binding, task, response, args.terminal_timeout)
         code = exit_code(response)
     except (ProtocolError, ValueError, KeyError, OSError, TypeError) as exc:
         error = str(exc).split(':', 1)[0] if isinstance(exc, ProtocolError) else 'INVALID_INPUT'

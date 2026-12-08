@@ -621,7 +621,8 @@ def execute(context, deps, mode):
             order = (f"Freeze these plan and bindings as written: {inputs[0]} and {inputs[1]}. Deploy and run the "
                      "one frozen perf case. For existing dual-host PD, run the model-sync stage "
                      "(mode=sync) before deploy unless the frozen plan sets deployment.model_sync.mode to off. "
-                     "Keep the service and "
+                     "Submit deploy with "
+                     "--wait-terminal and write PHASE deploy only after a terminal boundary. Keep the service and "
                      "its runtime; do not release or stop-runtime."
                      if inputs else
                      "Use prepare-inputs for the one eval_only case. Materialize evaluation.params without changing "

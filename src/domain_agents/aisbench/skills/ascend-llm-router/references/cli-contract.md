@@ -73,6 +73,7 @@ control.json 是受信控制端配置，固定位于交付根 `task_root/control
 ## 事件与错误处理
 
 - RUNNING：保存身份与 next_cursor，用 wait-event 继续观察。提交类命令返回的 `next_cursor` 已消费此前事件（含该命令自身的 `command.accepted`），`wait-event` 只返回其后事件；核验 `command.accepted` 以节点 `task.jsonl` 为准，不要据此判定事件缺失。
+- `deploy`/`eval` 可加 CLI 参数 `--wait-terminal`（默认关闭）与 `--terminal-timeout`（默认 3600 秒）：CLI 会按 `next_cursor` 循环 `wait-event`，只有 `deployment.ready`/`evaluation.completed`/失败终态才返回；超时返回 `TERMINAL_TIMEOUT`。AISBench 派单使用该参数，不得把 RUNNING/WAIT_TIMEOUT 当成阶段完成。
 - EVENTS：按 task_id+seq 去重；has_more 时继续补页，不能自行跳到最新游标。deployment.ready 还须核对健康/冒烟证据。
 - WAIT_TIMEOUT：保持任务运行判断，继续使用安全游标；不重复粘贴服务配置。
 - STALE_VERSION：重读事实并重新决策，不盲改版本重发。
