@@ -126,12 +126,15 @@ class ProgressSnapshot:
     task_history: list[TaskHistoryEntry] = field(default_factory=list)
     stopped: str = ""
     round_budget: dict[str, Any] | None = None
+    token_usage: dict[str, Any] | None = None
 
     def key_lines(self) -> list[str]:
         """出：人可读的摘要行集（纯文本渲染的最小面，供调试与纯终端）。"""
         lines = []
         from tuner.round_budget import progress_lines
         lines.extend(progress_lines(self.round_budget))
+        from tuner.token_meter import display_lines
+        lines.extend(display_lines(self.token_usage))
         if self.phase:
             lines.append(f"phase: {self.phase} (round {self.round_no})")
         if self.optix:
@@ -297,8 +300,11 @@ class RunMonitor:
             rounds = summary(self.run_dir)
         except (OSError, ValueError, KeyError):
             rounds = None
+        from tuner.token_meter import read_usage
+        tokens = read_usage(self.run_dir)
         return ProgressSnapshot(
             round_budget=rounds,
+            token_usage=tokens,
             run_dir=str(self.run_dir),
             phase=self._phase,
             round_no=self._round_no,

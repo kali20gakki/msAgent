@@ -922,3 +922,41 @@ def test_kernel_monitor_hides_legacy_max_turns_with_budget_control(tmp_path: Pat
     monitor._kernel.max_turns = 250
     monitor._read_kernel_budget(workspace)
     assert monitor._kernel.max_turns is None
+
+
+def test_token_usage_lines_when_ledger_present(tmp_path: Path) -> None:
+    """token 账面在场:key_lines/渲染源给出预算行;缺账零打扰(老 run 同形)。"""
+    from tuner import token_budget, token_meter
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    token_budget.ensure(run_dir, {"token_budget": {"total_tokens": 10_000}}, {})
+    trace = run_dir / token_meter.INVOCATIONS / "d1" / "events.jsonl"
+    trace.parent.mkdir(parents=True)
+    row = {"time": "t", "type": "AssistantMessage",
+           "value": {"session_id": "s1", "message_id": "m1",
+                     "usage": {"input_tokens": 1234}, "content": [{"type": "text", "text": "hi"}]}}
+    trace.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    token_meter.finalize(run_dir, now=1000)
+
+    monitor = RunMonitor(run_dir)
+    frame = monitor.poll()
+    assert frame.token_usage is not None
+    lines = frame.key_lines()
+    assert any("Token 预算" in line and "12%" in line for line in lines)
+    assert any("按估算口径" in line for line in lines)
+
+    from tuner.token_meter import display_lines
+
+    token_lines = display_lines(frame.token_usage)
+    assert token_lines and all(line in lines for line in token_lines)
+
+
+def test_token_usage_absent_keeps_frame_shape(tmp_path: Path) -> None:
+    """无账面(未跑 agent/老 run):token_usage=None,key_lines 不多一行。"""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    monitor = RunMonitor(run_dir)
+    frame = monitor.poll()
+    assert frame.token_usage is None
+    assert not any("Token" in line for line in frame.key_lines())

@@ -369,6 +369,15 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
     return usage
 
 
+def read_usage(run_dir: Path) -> dict | None:
+    """出：盘上的 token 账面（展示面只读，不跑计量）。
+
+    follow/pane/快照从这里取数——账面由 collect 轮询与 world_checks 查6 的
+    refresh/finalize 维护；读方永远不触发计量（观察者不写世界）。
+    """
+    return _read_usage(Path(run_dir))
+
+
 def refresh(run_dir: Path, *, now: float | None = None) -> dict:
     """幂等增量刷新 ``state/token-usage.json``。fail-open：读错记 ``meter_error``。
 

@@ -16,6 +16,7 @@ import {
   measuresOf,
   SPINE,
   roleStageStatuses,
+  type TokenBudgetAccount,
   treeOf,
   type ActivityLine,
   type AgentStageView,
@@ -1697,6 +1698,44 @@ function footer(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActio
  * asked for, the wheel over the pane moves the pane's own window, and the rail
  * on the right edge says where that window sits.
  */
+/**
+ * The token budget line, said in the head while the run spends: spent over
+ * effective with the ratio, the exhausted mark, and the accounting scope when
+ * output tokens are estimated on this link -- a person reads what the budget
+ * stands at before anything below. No account (old runs, nothing spent) keeps
+ * the head exactly as it was; a meter failure says itself instead of numbers.
+ */
+function tokenBudgetRow(kit: Kit, account: TokenBudgetAccount | null, frame: PaneFrame): RenderChildren | null {
+  if (account === null) {
+    return null
+  }
+
+  const { Box, Text } = kit
+  const skin = frame.skin
+
+  if (account.meterError !== null) {
+    return (
+      <Box {...fill(skin)}>
+        <Text {...paint(skin, skin.warn)} wrap="truncate-end">Token 计量失明:{account.meterError}</Text>
+      </Box>
+    )
+  }
+
+  const fmt = (n: number): string =>
+    n >= 10_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 10_000 ? `${Math.round(n / 1_000)}k` : n.toLocaleString('en-US')
+
+  const scopeText = account.scope === 'output_estimated' ? ' ·按估算口径' : account.scope === 'output_exact' ? '' : ''
+  const head = account.effective === null
+    ? `Token 消耗:${fmt(account.spent)}${scopeText}`
+    : `Token 预算:${fmt(account.spent)}/${fmt(account.effective)}(${Math.min(999, Math.floor((account.spent / account.effective) * 100))}%${account.exhausted ? ' ·已超限' : ''})${scopeText}`
+
+  return (
+    <Box {...fill(skin)}>
+      <Text {...paint(skin, account.exhausted ? skin.warn : skin.text)} wrap="truncate-end">{head}</Text>
+    </Box>
+  )
+}
+
 export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActions): RenderChildren {
   const { Box, Text } = kit
   const skin = frame.skin
@@ -1734,6 +1773,7 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
     phaseAgent === null
       ? null
       : agentStageRow(kit, phaseAgent, agentStageOf(phaseAgent, state.kernel, state.optix, state.quant, phaseStep), frame),
+    tokenBudgetRow(kit, state.tokenBudget, frame),
   ].filter((row): row is RenderChildren => row !== null)
 
   // Keep small readings in sight. If their wrapped rows take over the window,

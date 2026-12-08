@@ -216,7 +216,9 @@ tuner resume <run_dir> --token-budget 800000
 
 ## 5. 分阶段实施
 
-| 阶段 | 内容 | 行为变化 |
+| 阶段 | 内容 | 行为变化 | 状态 |
+|---|---|---|---|
+| **P1 观察面** | 配置口(yaml/CLI/resolver)+ meter 模块 + `token-usage.json` + follow/pane/world_checks 展示 + 对账 | **零**——只计量展示,不停不杀;可独立合入,立刻有用 | ✅ 已实施(`token_meter.py`/`token_budget.py`/`--token-budget`/查6/collect 挂点/看板面板/pane 行) |
 |---|---|---|
 | **P1 观察面** | 配置口(yaml/CLI/resolver)+ meter 模块 + `invocation.json` 握手 + `token-usage.json` + follow/pane/world_checks 展示 + 校准事件 | **零**——只计量展示,不停不杀;可独立合入,立刻有用 |
 | **P2 停牌** | 梯1 预警面(kernel stopping 消费 token 余量)+ 梯2 看门狗/interrupt()/中断收尾 + 梯3 宽限窗接硬梯 + stopped-by source=token_budget + 发车预算豁免 + `budget_exhausted` 停泊接线 | 超预算的 agent 被优雅停;其余行为不变 |

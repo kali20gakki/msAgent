@@ -263,6 +263,7 @@ class Watcher:
         self._quant_dir = self.run_dir / "domains" / "quant"
         self._quant_sent: dict[str, Any] | None = None
         self._quant_invocation: str | None = None
+        self._token_sent: dict[str, Any] | None = None
 
         # The last live count a poll really read, per task: AISBench rewrites
         # its status file in place, and a read that lands on half of it holds
@@ -321,6 +322,7 @@ class Watcher:
         self._emit_kernel_state()
         self._emit_optix_state()
         self._emit_quant_state()
+        self._emit_token_budget()
         self._refresh_agents()
         self._drain_traces()
         self._drain_transcripts()
@@ -1151,6 +1153,50 @@ class Watcher:
             stepProgress=progress,
             baseline=numbers["baseline"],
             best=numbers["best"],
+            at=_iso(),
+        )
+
+    def _emit_token_budget(self) -> None:
+        """Say the run's token budget ledger when it changed, whole.
+
+        The meter (orchestrator side) keeps ``state/token-usage.json`` -- spent,
+        effective, remaining, exhausted, the per-role split and whether output
+        tokens are exact or estimated (the accounting scope; on gateways that
+        do not relay output usage the display says so instead of pretending).
+        Missing, unreadable or wrongly-shaped is not an error: a run without
+        the ledger (old runs, or none spent yet) is watched exactly as before.
+        """
+        path = self.run_dir / "state" / "token-usage.json"
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+
+        if not isinstance(doc, dict) or doc.get("version") != 1:
+            return
+
+        budget = doc.get("budget")
+        if not isinstance(budget, dict) or budget.get("spent_tokens") is None:
+            return
+
+        if doc == self._token_sent:
+            return
+
+        self._token_sent = doc
+
+        per_role = doc.get("per_role")
+        per_role = per_role if isinstance(per_role, dict) else {}
+
+        self.emitter.emit(
+            "token_budget",
+            spentTokens=budget.get("spent_tokens"),
+            effectiveTokens=budget.get("effective_tokens"),
+            remainingTokens=budget.get("remaining_tokens"),
+            exhausted=bool(budget.get("exhausted")),
+            inflightTokens=doc.get("inflight_tokens"),
+            accountingScope=str(doc.get("accounting_scope") or "") or None,
+            meterError=str(doc.get("meter_error") or "") or None,
+            perRole={str(k): v for k, v in per_role.items()},
             at=_iso(),
         )
 
