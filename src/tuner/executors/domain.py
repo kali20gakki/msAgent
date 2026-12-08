@@ -1475,16 +1475,32 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     # 有界轮询只观察进程退出；写出结果或预算到期均不结束活角色。
     deadline_wait = time.monotonic() + max(0.0, max_wait_s)
+    # 轮询每步顺带 token 计量增量刷新（P1 观察面，token_budget_design §4.2/4.3）：
+    # 5s 粒度保持账面新鲜（world_checks 的每 tick 刷新是粗粒度兜底）；
+    # fail-open——计量失败不碰 collect 语义。
+    from tuner import token_meter
+
     while True:
         alive = _pid_alive(pid)
         if not alive:
             break
+        try:
+            token_meter.refresh(deps.run_dir)
+        except Exception:  # noqa: BLE001 —— 观察面绝不拦收账主路径
+            pass
         if time.monotonic() >= deadline_wait:
             break
         time.sleep(min(POLL_INTERVAL_S, max(0.1, deadline_wait - time.monotonic())))
 
     # ── 终态三分
     alive = _pid_alive(pid)
+    if not alive:
+        # 进程已死：最后一条在飞消息不会再有后续 chunk——终态收口落账
+        # （幂等；失败不拦收账主路径）。
+        try:
+            token_meter.finalize(deps.run_dir)
+        except Exception:  # noqa: BLE001
+            pass
     if verify and not alive:
         cleanup_error = _cleanup_model_services(brief, deps.run_dir)
         if cleanup_error is not None:

@@ -326,6 +326,7 @@ def test_artifact_written_with_expected_shape(tmp_path, cards_unprobed):
         "port",
         "tree",
         "budget",
+        "token",
     }
     datetime.fromisoformat(data["checked_at"])
     assert data["intent_mode"] == "full_loop"
@@ -451,6 +452,7 @@ def test_tick_head_writes_world_checks(tmp_path):
         "port",
         "tree",
         "budget",
+        "token",
     }
     # 首 tick 无 resolved.json：端口面不探（conftest 钉恒真也不改这一事实）
     assert data["port"]["probed"] is False

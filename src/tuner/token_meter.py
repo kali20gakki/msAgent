@@ -292,7 +292,13 @@ def _role_map(run_dir: Path) -> dict[str, str]:
 
 
 def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
-    """收口账面：总消耗、预算面、per_role、口径标注。"""
+    """收口账面：总消耗、预算面、per_role、口径标注。
+
+    在飞消息（最后一条，chunk 可能还在流）的已知量以**临时派生值**计入
+    spent——每次 summarize 从 ``files[].msg`` 现算、不落账，后续 chunk 到达
+    只是替换这个派生值，不存在双算；这让单条长消息生成期间账面也是活的
+    （input 随首 chunk 已知）。commit 后从派生路径自然消失、进正式账。
+    """
     roles = _role_map(run_dir)
     per_role: dict[str, float] = {}
     spent = 0.0
@@ -314,18 +320,41 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         slot = roles.get(str(account.get("invocation_dir") or ""))
         if slot:
             per_role[slot] = per_role.get(slot, 0.0) + total
+    inflight = 0.0
+    ratio = (usage.get("calibration") or {}).get("output_chars_per_token") \
+        or DEFAULT_OUTPUT_CHARS_PER_TOKEN
+    for dirname, state in (usage.get("files") or {}).items():
+        msg = state.get("msg") if isinstance(state, dict) else None
+        if not isinstance(msg, dict):
+            continue
+        output = msg.get("output_tokens") or 0
+        partial = (
+            (msg.get("input_tokens") or 0)
+            + (msg.get("cache_read_input_tokens") or 0)
+            + (msg.get("cache_creation_input_tokens") or 0)
+            + (output if output > 0 else round((msg.get("text_chars") or 0) / ratio))
+            + (msg.get("thinking_est") or 0)
+        )
+        inflight += partial
+        if output > 0:
+            exact_outputs = True
+        slot = roles.get(str(dirname))
+        if slot:
+            per_role[slot] = per_role.get(slot, 0.0) + partial
+    usage["inflight_tokens"] = round(inflight)
     usage["accounting_scope"] = (
-        "output_exact" if exact_outputs else ("output_estimated" if spent > 0 else None)
+        "output_exact" if exact_outputs else ("output_estimated" if spent + inflight > 0 else None)
     )
     from tuner import token_budget
 
     budget = token_budget.read(run_dir)
     effective = (budget or {}).get("effective_tokens")
+    live_spent = spent + inflight  # 预算面吃活账(含在飞派生值);对账面只吃已收口账
     usage["budget"] = {
         "effective_tokens": effective,
-        "spent_tokens": round(spent),
-        "remaining_tokens": round(effective - spent) if effective is not None else None,
-        "exhausted": bool(effective is not None and spent >= effective),
+        "spent_tokens": round(live_spent),
+        "remaining_tokens": round(effective - live_spent) if effective is not None else None,
+        "exhausted": bool(effective is not None and live_spent >= effective),
     }
     usage["per_role"] = {slot: round(value) for slot, value in sorted(per_role.items())}
     for session_id, entry in usage.get("reconcile", {}).items():

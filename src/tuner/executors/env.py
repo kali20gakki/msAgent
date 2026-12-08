@@ -107,6 +107,8 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         args += ["--total-rounds", str(params["total_rounds"])]
     if params.get("budget_minutes") is not None:
         args += ["--budget-minutes", str(params["budget_minutes"])]
+    if params.get("token_budget") is not None:
+        args += ["--token-budget", str(params["token_budget"])]
     if params.get("legacy_round_limits"):
         args += ["--legacy-round-limits"]
 

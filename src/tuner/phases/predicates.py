@@ -223,6 +223,13 @@ def freeze_predicate_inputs(
         inputs["budget_deadline_set"] = bool(budget.get("deadline_set"))
         inputs["budget_exhausted"] = bool(budget.get("exhausted"))
         inputs["budget_remaining_sec"] = budget.get("remaining_sec")
+        token = world.get("token") or {}
+        # token 面为 P1 观察键（C4 additive：老 run 无 world_checks.token 键＝
+        # 以下键缺席＝门 inert）；P2 停牌谓词消费时才升级为判定量
+        inputs["token_budget_set"] = bool(token.get("effective_tokens"))
+        inputs["token_exhausted"] = bool(token.get("exhausted"))
+        inputs["token_spent"] = token.get("spent_tokens")
+        inputs["token_meter_error"] = token.get("meter_error")
     return _finish_freeze(inputs, extra)
 
 

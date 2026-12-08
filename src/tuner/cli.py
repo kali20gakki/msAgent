@@ -98,6 +98,16 @@ def add_tuner_parser(subparsers: Any) -> None:
     run_parser.add_argument("--total-rounds", type=int, default=None,
                             help="总业务轮数上限；默认不限，按角色权重分配，可提前收敛结束")
     run_parser.add_argument(
+        "--token-budget",
+        type=int,
+        default=None,
+        help=(
+            "本次 run 的 token 预算上限（input+output+thinking 累计口径）；"
+            "缺省不设。计量器实时统计消耗并进看板/pane；超限停牌与改预算续跑"
+            "随 P2/P3 落地"
+        ),
+    )
+    run_parser.add_argument(
         "--max-rounds",
         type=int,
         default=None,
@@ -456,6 +466,10 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         positive_int(total_rounds, "--total-rounds")
         if args.max_rounds is not None:
             raise ValueError("--total-rounds conflicts with --max-rounds")
+    token_budget = getattr(args, "token_budget", None)
+    if token_budget is not None:
+        from domain_agents.common.round_budget import positive_int
+        positive_int(token_budget, "--token-budget")
     intent = {
         "mode": args.mode,
         # 延迟 SLO 段（11-25 D3 改名，原 `goal` 段）：两轴上限，缺省 None＝不设。
@@ -474,6 +488,7 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         "port": args.port,
         "max_rounds": args.max_rounds,
         "total_rounds": getattr(args, "total_rounds", None),
+        "token_budget": getattr(args, "token_budget", None),
         "skip_domains": _parse_skip_domains(getattr(args, "skip_domains", None)),
     }
     return {"model": args.model, "intent": intent, **_expand_intent(intent)}
@@ -542,6 +557,7 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
         "port": intent.get("port"),
         "max_rounds": intent.get("max_rounds"),
         "total_rounds": intent.get("total_rounds"),
+        "token_budget": intent.get("token_budget"),
         # 折算报告的 run 级配置（115修 A 的注入面）：五键的值在调优阶段收口
         # 后才已知，故不走 run 子命令的 CLI 旗、随 intent_json 落库——resume
         # 经此展开进顶层参数，handler 派发与 EV-4 谓词同读 self.params。显式段
@@ -596,6 +612,7 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
         ("--budget-minutes", args.budget_minutes),
         ("--max-rounds", args.max_rounds),
         ("--total-rounds", getattr(args, "total_rounds", None)),
+        ("--token-budget", getattr(args, "token_budget", None)),
         ("--dataset", args.dataset),
         ("--npu-devices", args.npu_devices),
         ("--port", args.port),

@@ -452,6 +452,8 @@ def main() -> int:
                         help="仅解析部署与基准配置，不校验角色自有的 profiling 参数")
     parser.add_argument("--total-rounds", type=int, default=None, help="覆盖总业务轮数")
     parser.add_argument("--budget-minutes", type=float, default=None, help="覆盖任务总时间（分钟）")
+    parser.add_argument("--token-budget", type=int, default=None,
+                        help="覆盖本次 run 的 token 预算上限（input+output+thinking 累计口径）")
     parser.add_argument("--legacy-round-limits", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -546,6 +548,22 @@ def main() -> int:
         except (ValueError, TypeError) as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 1
+    # token_budget 段与 round/time 同款纪律:YAML null = 显式不设;CLI 覆盖 YAML;
+    # 只收 {total_tokens} 正整数(计量口径与 P2/P3 停牌/修订见 token_budget_design.md)
+    token_config = None
+    if raw.get("token_budget") is not None or args.token_budget is not None:
+        token_raw = dict(raw.get("token_budget") or {})
+        if args.token_budget is not None:
+            token_raw["total_tokens"] = args.token_budget
+        total = token_raw.get("total_tokens")
+        if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
+            print(f"[ERROR] token_budget.total_tokens 应为正整数，实际为 {total!r}", file=sys.stderr)
+            return 1
+        unknown = set(token_raw) - {"total_tokens"}
+        if unknown:
+            print(f"[ERROR] token_budget 段不认识的键: {sorted(unknown)}", file=sys.stderr)
+            return 1
+        token_config = {"total_tokens": total}
     _validate_kernel(kernel_args)
     bench_args, bench_src = _merge_section(raw, "bench", DEFAULT_BENCH_ARGS)
     _validate_bench(bench_args)
@@ -645,6 +663,7 @@ def main() -> int:
     resolved = {
         **({"round_budget": round_config} if round_config is not None else {}),
         **({"time_budget": time_config} if time_config is not None else {}),
+        **({"token_budget": token_config} if token_config is not None else {}),
         "config_path": str(Path(args.config).resolve()),
         **cfg,
         "environment": environment,
@@ -677,6 +696,7 @@ def main() -> int:
         },
         "value_source": {**source,
                          "round_budget": "cli" if args.total_rounds is not None else "file" if "round_budget" in raw else "default",
+                         "token_budget": "cli" if args.token_budget is not None else "file" if "token_budget" in raw else "default",
                          "serve_args": "file" if raw.get("serve_args") else "default",
                          "kernel": kernel_src,
                          "bench": bench_src,
