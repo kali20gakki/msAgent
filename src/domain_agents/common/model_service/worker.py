@@ -192,22 +192,20 @@ def _probe_peer(peer, ping_bin):
     port = peer.get("port")
     if not host:
         return {"host": host, "reachable": False, "method": "none", "error": "empty host"}
+    ping_error = None
     if ping_bin:
         try:
             proc = subprocess.run(
-                [ping_bin, "-c", "1", "-W", "2", host],
+                [ping_bin, "-c", "1", "-W", "2", "--", host],
                 capture_output=True, text=True, timeout=4,
             )
             if proc.returncode == 0:
                 return {"host": host, "reachable": True, "method": "ping"}
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-            return {
-                "host": host, "reachable": False, "method": "ping",
-                "error": detail[-1][:200] if detail else f"ping exited {proc.returncode}",
-            }
+            ping_error = detail[-1][:200] if detail else f"ping exited {proc.returncode}"
         except (OSError, subprocess.SubprocessError) as exc:
-            return {"host": host, "reachable": False, "method": "ping", "error": str(exc)}
-    if isinstance(port, int) and 1 <= port <= 65535:
+            ping_error = str(exc)
+    if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
         try:
             with socket.create_connection((host, port), timeout=2):
                 return {"host": host, "reachable": True, "method": "tcp"}
@@ -215,7 +213,10 @@ def _probe_peer(peer, ping_bin):
             # A TCP RST proves the peer host is reachable at the IP/routing layer.
             return {"host": host, "reachable": True, "method": "tcp"}
         except OSError as exc:
-            return {"host": host, "reachable": False, "method": "tcp", "error": str(exc)}
+            error = f"{ping_error}; tcp: {exc}" if ping_error else str(exc)
+            return {"host": host, "reachable": False, "method": "tcp", "error": error}
+    if ping_error is not None:
+        return {"host": host, "reachable": False, "method": "ping", "error": ping_error}
     return {"host": host, "reachable": None, "method": "none", "error": "ping not installed and no probe port"}
 
 

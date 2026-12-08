@@ -172,11 +172,11 @@ class DeploymentManager:
         for other in nodes:
             if other["id"] == node["id"] or other["host"] == node["host"]:
                 continue
-            if other["host"] in {"127.0.0.1", "localhost", "::1"} and node["transport"] == "local":
+            if other["host"] in {"127.0.0.1", "localhost", "::1"}:
                 continue
             entry = {"id": other["id"], "host": other["host"]}
             if other.get("transport") == "ssh":
-                entry["port"] = other.get("ssh", {}).get("port", 22)
+                entry["port"] = (other.get("ssh") or {}).get("port", 22)
             peers.append(entry)
         return peers
 
