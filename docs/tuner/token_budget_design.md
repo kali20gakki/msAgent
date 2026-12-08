@@ -60,6 +60,18 @@ total_tokens = input_tokens + output_tokens + cache_creation_input_tokens + cach
 
 工程纪律一则(标定过程自身踩的坑,记下来防 P1 重踩):`ClaudeSDKClient` 流式会话常驻,收到 root ResultMessage 必须 `break`(生产 `execute()` 的写法);傻等流自然结束 = 永久挂起。最初四次探针「超时」全是这个,链路本身全通。
 
+### 2.2 P0 第二轮标定(同日):output/thinking 的带内源(网关带外对账已被否,本节即最终口径)
+
+用户裁定:① 预算口径必须含 output+thinking;② 网关带外对账(newapi 日志)不可用。第二轮三变体(W1 默认 settings / W2 关思考 / W3 生产配方 setting_sources=[])定谳:
+
+**① output 上报差异的根源是两个网关,不是 settings 键**:容器 `~/.claude/settings.json` 的 env 块指向另一网关(113.46.219.251:8080,W1/W2 走的,output 有真值 97/126),生产 `env_195.sh` 的 8787 隧道(W3 走的)不转述 output。**生产链路不换**,计量规则必须带内自足。顺带破案:此前那笔 DeepSeek-V4.1 侧调是 `ANTHROPIC_SMALL_FAST_MODEL`(标题生成等小活)烧的——生产配方下无此键,CLI 退回主模型,侧调缺口有界。
+
+**② thinking 的带内源是 CLI 的分词器级估算通知**,任何时候都在流(实测 thinking disabled 时 GLM 服务端照样思考、通知照样流,三变体 65/36/33 条):`SystemMessage(subtype=thinking_tokens)` 的 `data.estimated_tokens` 是**当前消息的累计估算**(1→95),配 `estimated_tokens_delta`。每条 AssistantMessage 的 thinking 量 = 该消息流内通知的最后一条 `estimated_tokens`;消息间累计求和。三组实测与 thinking 文本字符量吻合(131c/48est、144c/52est、256c/95est ≈ **2.7 字符/token**,即 CLI 用真分词器而非粗除)。
+
+**③ output 的带内规则分两档**:网关报 `usage.output_tokens`(部分链路有)→ 用真值,`accounting_scope=all_exact`;网关报 0(本生产链路)→ 从流式文本估算:`text_chars / output_chars_per_token`,缺省 **2.6**(W1 336c/126t≈2.7、W2 224c/97t≈2.3 的折中,可配),账面标 `accounting_scope=output_estimated`。**自动校准**:当链路报出 output 真值时,meter 用 `真值/字符数` 滚动修正本 run 的比率——跨链路自愈,不靠人工调参。
+
+**④ 预算三件套各记各的精度**:`token-usage.json` 的 session 账面按 input(通道真值)/thinking(CLI 估算)/output(真值或估算)分列并标 `accounting_scope`;预算线总和 = 三者相加。展示面诚实标注估算件,不把估算冒充计费真值。
+
 ## 3. 现状盘点(核过的事实)
 
 | 事实 | 位置 | 对本方案的意义 |
@@ -142,7 +154,7 @@ token_budget:
 
 - **握手**:entry 启动即落 `<workspace>/invocation.json`(`invocation_id`/trace 目录/role),解决编排器算不出 uuid4 路径的问题;meter 主路径读握手文件,兜底 mtime 扫描;
 - **实时账自累计**(P0 ①:interrupt/被杀的 invocation 拿不到终局账):meter 不依赖 ResultMessage——从逐消息增量自己累计成 session 账;正常收尾时用 `model_usage` 对账(session 累计真总账,含 costUSD/侧调),差值落 `token_usage_calibrated` 事件;**被停牌/被杀的 invocation 以 meter 自累计账为准**;
-- **口径受限如实展示**(P0 ②:output/thinking 在部分链路恒 0):`token-usage.json` 带 `accounting_scope` 字段(如 `input_only`),展示面标「按 input 口径」;
+- **三件套分列**(P0 第二轮,用户裁定预算含 output+thinking、网关带外不可用):input 用通道真值;thinking 用 CLI 估算通知(§2.2 ②,消息内取最后 estimated_tokens,消息间求和);output 通道有真值用真值、恒 0 时按 `text_chars/output_chars_per_token`(缺省 2.6)估算并在真值出现时自动校准比率;账面按 `accounting_scope`(如 `all_exact` / `output_estimated`)如实标注,展示面不把估算冒充真值;
 - **防谎报**:trace 由 SDK 适配层(`claude.py`,编排器侧代码)写,agent 授权写面是工作区,写不到 `run_dir/agent-sdk/`(既有不可信纪律);
 - **fail-open**:trace 读不到/解析失败 = `meter_error` 落账、展示面显示「计量失明」、**停牌梯不点火**(探针故障≠世界故障,与 world_checks 两处刻意 fail-open 同立场)——宁可不杀,不可错杀;
 - **增量读**(P0 强化:thinking 通知洪流使 events.jsonl 实测一次 run 达 11.6 万行):meter 持久化各文件的读 offset,只追增量,不全量重扫——这是性能必修不是优化;
@@ -241,8 +253,8 @@ tuner resume <run_dir> --token-budget 800000
 4. **`events.jsonl` 体量**:实测一次 run 可达 11.6 万行(thinking 通知洪流,即使 thinking disabled 仍可能出现)。meter 增量读(文件 offset 游标持久化)是 P1 的性能必修,不是优化项。
 5. **多机形态**:域 agent 在远端机器跑时,trace 落在谁的盘上取决于 run_dir 挂载——与既有产物路径契约(`相对路径契约钉`)同域,首版单机,多机标注不覆盖。
 6. **预警面的角色覆盖**:kernel 有轮边界检查消费预算;未接入 round 协作的角色(quant 等)只有梯2/梯3 兜底,「优雅程度」因角色而异——如实写进文档,不假装全员优雅。
-7. **output/thinking 的带内保真度**(P0 ②):本链路 SDK 路径 output 恒 0,`claude -p` 却有值——同网关不同模式上报不一致。若网关侧(newapi 日志)有全量计费数,可做**带外对账**作为 P2 增强;带内以「可见即计」为准,账面如实标 `accounting_scope`。
-8. **GLM thinking token 的可见性**:P0 探针在 thinking disabled 下跑,`thinkingTokens` 恒 0;样本里 thinking 只以通知流估算出现(usage 账外)。开着 thinking 的链路上 `model_usage.thinkingTokens` 是否有值,待 P1 首次全链 run 复核。
+7. **output 估算误差**(P0 第二轮裁定后的主残差):`output_chars_per_token` 固定比率在文本语种/形态变化时有误差(实测 2.3~2.7),靠「真值出现即校准」缓解;thinking 的 CLI 估算与网关计费口径可能有常数级出入。预算 enforcement 用这套口径自洽可行,**预算≠计费承诺**,文档与展示面均不宣称对账到分。
+8. **网关差异是常态**:同一台机器两个网关(8787 不转述 output / 另一个全报),`claude -p` 与 SDK 路径上报也有差异。meter 一律按「带内可见即计+如实标 scope」处理,不做任何网关特判;换网关不换 meter。
 
 ## 8. 涉及文件清单(预估)
 
