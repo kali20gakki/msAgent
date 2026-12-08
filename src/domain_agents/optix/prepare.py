@@ -10,7 +10,7 @@ from typing import Any
 
 from domain_agents.optix.benchmark_spec import install_named_configs
 from domain_agents.optix.delivery import _flags
-from domain_agents.optix.pd_inputs import optix_settings
+from domain_agents.optix.pd_inputs import latency_slo_source, optix_settings
 from domain_agents.optix.pd_resources import port_allowed
 from tuner.domains.handoff import validate_domain_brief
 
@@ -24,8 +24,9 @@ def prepare(brief_path: Path) -> dict[str, Any]:
     if brief_path.resolve().parent != workspace:
         raise ValueError("brief must be inside workspace")
     if brief["baseline_reference"]["launch"].get("multi_node"):
-        from domain_agents.optix.pd_inputs import prepare_inputs
+        from domain_agents.optix.pd_inputs import check_slo_feasibility, prepare_inputs
 
+        check_slo_feasibility(brief)
         return prepare_inputs(brief)
 
     nodes = brief["resource_grant"]["nodes"]
@@ -62,6 +63,9 @@ def prepare(brief_path: Path) -> dict[str, Any]:
         "baseline_flags": flags,
         "resource_grant": brief["resource_grant"],
         "constraints": brief["objective"]["constraints"],
+        # 延迟参照逐轴解析（声明 > 上一槽位交付实测 > 冻结基线实测；语义
+        # 同 PD 路径 pd_inputs.latency_slo_source）
+        "prior_delivered_latency": latency_slo_source(brief),
         "benchmark": bench,
         "benchmark_perf": json.loads(raw)["perf"],
         "optix": settings,
