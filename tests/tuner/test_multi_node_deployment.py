@@ -664,7 +664,7 @@ def test_probe_passes_peer_targets_and_preflight_records_connectivity(tmp_path, 
     lifecycle = manager(tmp_path / "mgr", transport)
     snapshot = lifecycle.probe(plan)
     assert dict(captured) == {
-        "prefill-node": [{"id": "decode-node", "host": "compute-b"}],
+        "prefill-node": [{"id": "decode-node", "host": "compute-b", "port": 22}],
         "decode-node": [{"id": "prefill-node", "host": "compute-a", "port": 22}],
     }
     assert snapshot["nodes"]["prefill-node"]["peer_connectivity"]["decode-node"]["reachable"] is False
@@ -674,6 +674,7 @@ def test_probe_passes_peer_targets_and_preflight_records_connectivity(tmp_path, 
     (run_dir / "baseline" / "resolved.json").write_text(json.dumps({"deployment": plan}), encoding="utf-8")
 
     monkeypatch.setattr("domain_agents.common.model_service.DeploymentManager.probe", lambda self, value: snapshot)
+    from test_executors import make_context
     deps = ExecutorDeps(run_dir=run_dir)
     res = env.preflight_check(make_context("env.preflight_check", {"resolved": {"deployment": plan}}), deps)
     assert res.ok

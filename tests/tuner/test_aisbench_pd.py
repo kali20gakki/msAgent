@@ -312,7 +312,7 @@ def test_baseline_dispatches_pd_and_gpqa_uses_registered_endpoint(tmp_path, pd_r
     resolved, site = pd_recipe
     resolved.update(aisbench_args={'port': 8200, 'host': 'compute-prefill', 'model_name': 'model'},
                     serve_args={'max_model_len': 4096})
-    monkeypatch.setattr(baseline, '_site', lambda *_: site)
+    monkeypatch.setattr(baseline, '_site', lambda *_, **__: site)
     real_request = baseline._request
     (tmp_path / 'delivery').mkdir()
     registered = {'ownership': 'owned', 'service_id': 'deployed-1', 'endpoint': 'http://192.0.2.10:8200',
