@@ -495,14 +495,36 @@ def _current_session(deps, resolved, root, task_id, deploy_site):
 
 
 async def _run_role(config, root, folder, prompt, task_id, timeout):
+    import asyncio
     from uuid import uuid4
 
     from domain_agents.common.agent_sdk.sdk import AgentSDK
 
-    async with AgentSDK(config_path=config) as sdk:
-        return await sdk.run_role("aisbench-agent", prompt=prompt, workspace=folder,
-                                  run_dir=root, run_id=root.name,
-                                  invocation_id=f"baseline:{task_id}:{uuid4().hex}", timeout_sec=timeout)
+    # 基线 agent 在**一个 tick 内**await 到跑完——期间 world_checks/collect 都
+    # 不推进,token 账面会全程冻结。给它配一个伴飞心跳:5s 一刷计量器
+    # (fail-soft,心跳挂了不碰部署主路径),让 BASELINE 阶段的消耗也实时可见。
+    async def _meter_heartbeat():
+        from tuner import token_meter
+
+        while True:
+            await asyncio.sleep(5)
+            try:
+                await asyncio.to_thread(token_meter.refresh, root)
+            except Exception:  # noqa: BLE001 —— 观察面绝不拦部署主路径
+                pass
+
+    beat = asyncio.create_task(_meter_heartbeat())
+    try:
+        async with AgentSDK(config_path=config) as sdk:
+            return await sdk.run_role("aisbench-agent", prompt=prompt, workspace=folder,
+                                      run_dir=root, run_id=root.name,
+                                      invocation_id=f"baseline:{task_id}:{uuid4().hex}", timeout_sec=timeout)
+    finally:
+        beat.cancel()
+        try:
+            await beat
+        except asyncio.CancelledError:
+            pass
 
 
 def _undispatched_constraints_draft(frozen, request, envelope, runtime, delivery):
