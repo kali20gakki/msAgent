@@ -28,7 +28,7 @@ def main(argv=None):
         parser.add_argument('--version', action='version', version='deploy-eval-v2 0.1.0a17+local.devicemap1; protocol 1.0; production_executor=guarded; acceptance=local-only')
         parser.add_argument('--config', default=os.environ.get('DEPLOY_EVAL_V2_CONFIG'))
         commands = parser.add_subparsers(dest='kind', required=True)
-        for name in ('deploy', 'eval', 'release', 'cancel', 'freeze-inputs', 'verify-inputs','draft-review','package-runtime','publish-task','start-task','check-ready','install-skills','socket-start','stop-runtime','prepare-inputs','export-contracts','validate-top-input'):
+        for name in ('deploy', 'eval', 'release', 'cancel', 'freeze-inputs', 'verify-inputs','draft-review','package-runtime','publish-task','start-task','check-ready','install-skills','socket-start','stop-runtime','prepare-inputs','export-contracts','validate-top-input','model-sync'):
             commands.add_parser(name).add_argument('--request', required=True)
         commands.add_parser('identity')
         for name in ('get-status', 'wait-event', 'read-result', 'task-summary'):
@@ -55,7 +55,7 @@ def main(argv=None):
             from .identity import resolve_identity
             sys.stdout.buffer.write(encode(resolve_identity())+b'\n')
             return 0
-        if args.kind in ('freeze-inputs', 'verify-inputs','draft-review','package-runtime','publish-task','start-task','check-ready','install-skills','socket-start','stop-runtime','prepare-inputs','export-contracts','validate-top-input'):
+        if args.kind in ('freeze-inputs', 'verify-inputs','draft-review','package-runtime','publish-task','start-task','check-ready','install-skills','socket-start','stop-runtime','prepare-inputs','export-contracts','validate-top-input','model-sync'):
             request=load(args.request)
             if args.kind=='validate-top-input':
                 from .top_input import validate
@@ -68,6 +68,11 @@ def main(argv=None):
             elif args.kind=='prepare-inputs':
                 from .stage_inputs import prepare
                 response=prepare(request)
+            elif args.kind=='model-sync':
+                if not args.config:
+                    raise ProtocolError('INVALID_INPUT: config required')
+                from .model_sync import run as model_sync_run
+                response=model_sync_run(request,load(args.config))
             elif args.kind=='export-contracts':
                 from .stage_inputs import export_contracts
                 response=export_contracts(request)

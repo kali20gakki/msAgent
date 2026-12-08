@@ -136,7 +136,16 @@ class OwnedExecutor:
                         dict(service_id=self.service_id,evidence_ref=reference,cleanup_status=result['cleanup_status'],
                              error_code='CANCELLED' if isinstance(error,Cancelled) else 'EVALUATION_FAILED'))
         if command['kind']=='deploy':
-            result=self.deployer(values['compiled.json'],self.nodes,values['plan.json']['execution'],target,cancelled)
+            gate=None
+            from .model_sync import is_applicable, verify_ready
+            if is_applicable(values['plan.json']):
+                gate=lambda: verify_ready(values['plan.json'],values['bindings.json'])
+            if gate is None:
+                result=self.deployer(values['compiled.json'],self.nodes,values['plan.json']['execution'],
+                                     target,cancelled)
+            else:
+                result=self.deployer(values['compiled.json'],self.nodes,values['plan.json']['execution'],
+                                     target,cancelled,gate=gate)
             if result['execution_status']=='SUCCEEDED':
                 service=dict(schema_version='1.0',task_id=self.task_id,service_id=self.service_id,
                     ownership='owned',endpoint=result['endpoint'],model=values['compiled.json']['model'],

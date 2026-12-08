@@ -341,8 +341,17 @@ def prepare(resolved, site, task_id):
     connector, = connectors
     prefill = next(p['id'] for p in peers if p['role'] == 'prefill')
     decode = next(p['id'] for p in peers if p['role'] == 'decode')
+    sync_setting = resolved.get('model_sync') or settings.get('model_sync') or {}
+    if not isinstance(sync_setting, dict):
+        raise TranslateError('model_sync 必须是对象')
+    mode = sync_setting.get('mode', 'auto')
+    if mode not in ('auto', 'off'):
+        raise TranslateError('model_sync.mode 只能是 auto 或 off')
     common = {'id': task_id, 'topology': 'pd', 'model': {'id': TRUSTED_MODEL_ID, 'served_name': served},
               'endpoint': {'instance': router['id'], 'port': 'http'}}
+    # existing 双机 PD 默认自动探测并同步；单机 PD 忽略该字段。
+    if len(nodes) == 2:
+        common['model_sync'] = {'mode': mode}
     request = {'schema_version': 'top-input/3',
                'task': {'id': task_id, 'action': 'deploy_and_eval', 'control_node': control, 'on_idle': 'keep_service'},
                'envs': envs,

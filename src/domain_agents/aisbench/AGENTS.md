@@ -40,6 +40,8 @@
 
 场景与入口的完整对应见 [contract.md](skills/ascend-llm-router/references/top-input/contract.md#action-与拓扑约束)；可复制示例在 [references/examples/](skills/ascend-llm-router/references/examples/)。PD 场景另需 `network`：existing 可由执行方现场取证，owned 必须由派单方给出。
 
+existing 双机 PD 默认自动探测 `deployment.model_sync`：源固定为 self 节点容器内的 `model_paths`，目标为对端节点的同名路径；`mode: off` 是唯一运维开关，用于跳过同步。同步是独立的 `model-sync` 阶段工具，不改变 `deploy` 的单次尝试语义；目标不存在才复制，已存在且一致跳过，其余直接失败，不覆盖、不删除。单机 / owned / 非双机 PD 忽略该字段。
+
 ## 4. 输入：四层与缺失处理
 
 | 级别 | 含义 | 缺失时 |
@@ -95,8 +97,11 @@ deploy-eval-v2 --config <task_root>/control.json task-summary --task-ref <task.i
 ```text
 prepare-inputs（deploy_only / eval_only）
   → package-runtime → draft-review → freeze-inputs → check-ready
-  → publish-task → start-task → deploy →（eval）→ release → stop-runtime
+  → publish-task → start-task → model-sync（existing 双机 PD 默认，mode=sync）
+  → deploy →（eval）→ release → stop-runtime
 ```
+
+`model-sync` 是独立 stage tool，不属于下方固定 phase 枚举；existing 双机 PD 在 `start-task` 之后、`deploy` 之前执行 `mode=sync`（`deployment.model_sync.mode=off` 时跳过），`deploy` 只校验其 marker/证据。
 
 `deploy_and_eval` 自行组装 plan/bindings，不经过 `prepare-inputs`。未完成冻结与 readiness 不进入部署；结果未知时恢复查询，不更换请求身份盲重跑。每个阶段完成（含失败）向 `task_root/progress.log` 追加：
 

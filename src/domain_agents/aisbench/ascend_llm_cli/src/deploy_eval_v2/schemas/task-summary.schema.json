@@ -78,6 +78,7 @@
         },
         "service": {"type": ["object", "null"]},
         "evaluation": {"type": ["object", "null"]},
+        "model_sync": {"type": ["object", "null"]},
         "cleanup": {"type": ["object", "null"]},
         "limitations": {"type": "array", "items": {"type": "string"}},
         "updated_at": {"type": "string"}

@@ -53,6 +53,7 @@
 | `deployment.id` | 需求 | 含部署的动作 | bindings 以 `nodes.<n>.deployments[<deployment.id>]` 索引；与 `task.id` 相同即可 |
 | `deployment.topology` | 需求 | 含部署的动作 | `colocated` / `pd` |
 | `deployment.model` | 需求 | 含部署的动作 | `id` 用于取 `model_paths`，匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`（点号等字符不合法）；`served_name` 传给 vLLM，可保留原始模型名，**可省略，省略即等于 `id`**；冻结包的 `compiled.json` 同时回显 `model`（生效的 served_name）与 `model_id`（`id`），审阅时不必从 argv 反推映射 |
+| `deployment.model_sync` | 需求 | 可选；仅 existing 双机 PD 生效 | `{mode: "auto" \| "off"}`，可省略，缺省即 `auto`。sync 默认在 deploy 前执行，源固定为 self 节点、目标为非 self 模型节点，路径取两侧 `nodes.<id>.model_paths[model.id]`；目标不存在才允许复制，已存在且一致跳过，其余直接失败；不支持覆盖、删除。`mode: "off"` 跳过同步；单机 / owned / 非双机 PD 忽略该字段 |
 | `deployment.image` | 事实 | 仅 owned，owned 必填 | owned 时填镜像摘要，一个部署一个镜像，所有节点共用；`existing_container` 时**省略**，镜像来自 `nodes.<id>.container.image` |
 | `deployment.kv_transfer.connector` | 需求 | `topology=pd` | 全连接统一 connector。值由派单方随镜像 tag 给出，必须是该镜像注册表中存在且可加载的实现；执行方只做只读确认，确认不了记 `UNVERIFIED`，不得自行选择或改写。connector 私有键（如 `ascend_local_comm_res_path`）由参考启动配置或 bootstrap 提供，CLI 不注入、不猜测；CLI 只按实例规模合成与具体 connector 无关的 `kv_connector_extra_config`（prefill/decode 的 dp/tp），审阅时视为预期内容 |
 | `deployment.instances[]` | 需求 | 含部署的动作 | `{id, role, node, devices, args, ports}`；`proxy` 没有 `devices` |

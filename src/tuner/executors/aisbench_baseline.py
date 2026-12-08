@@ -619,7 +619,10 @@ def execute(context, deps, mode):
             state = ("Resume this exact task. Inspect its persisted requests, status and nonce before writing or "
                      "submitting anything; do not redeploy or re-evaluate completed work." if recover else "First dispatch.")
             order = (f"Freeze these plan and bindings as written: {inputs[0]} and {inputs[1]}. Deploy and run the "
-                     "one frozen perf case. Keep the service and its runtime; do not release or stop-runtime."
+                     "one frozen perf case. For existing dual-host PD, run the model-sync stage "
+                     "(mode=sync) before deploy unless the frozen plan sets deployment.model_sync.mode to off. "
+                     "Keep the service and "
+                     "its runtime; do not release or stop-runtime."
                      if inputs else
                      "Use prepare-inputs for the one eval_only case. Materialize evaluation.params without changing "
                      "the workload. Derive the prepare-inputs tester interpreter/aisbench/environment from "

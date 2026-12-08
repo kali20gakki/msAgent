@@ -7,7 +7,7 @@ description: Deploy and Eval v2 的资源释放审阅、归属核验及结果交
 
 依赖 deploy-eval-v2 CLI 0.1 与协议 1.0，先执行 `deploy-eval-v2 --version` 核对。共享 CLI 契约随 ascend_llm_cli 包提供；未安装时按 [安装与前置](../ascend-llm-router/references/installation.md) 安装并复验，安装失败才停止报告，不用其他实现替代。使用已接入的 release/cancel 接口，实机释放仍需验收；不以手工 docker rm 绕过归属守卫。
 
-先读取当前 task/service 身份、版本、活动操作及归属记录。只释放本任务明确拥有的资源；外部服务、共享权重/镜像及未知归属资源不进入默认释放范围。名称或 PID 相同不能证明所有权，须结合任务标签、容器身份和远端命令证据。
+先读取当前 task/service 身份、版本、活动操作及归属记录。只释放本任务明确拥有的资源；外部服务、共享权重/镜像及未知归属资源不进入默认释放范围。名称或 PID 相同不能证明所有权，须结合任务标签、容器身份和远端命令证据。`model-sync` 复制到远端的目标权重是持久缓存，`release` 不删除、不移动。
 
 同服务测试与释放互斥；如果仍有活动操作，按授权使用 cancel 并等待真实清理结果，不把取消已接纳当释放成功。保留原 request_id 做幂等恢复；版本冲突先重读事实。
 

@@ -290,6 +290,23 @@ def _phases(root, frozen_ready, operations, action=None, notes=None):
     return phases
 
 
+def _model_sync(root, plan, errors):
+    """Latest model-sync evidence; not-run is explicit for applicable plans."""
+    folder = root / 'evidence' / 'model-sync'
+    files = sorted(folder.glob('*.json')) if folder.is_dir() else []
+    from .model_sync import is_applicable
+    if not files:
+        return dict(status='NOT_RUN') if is_applicable(plan) else None
+    latest = max(files, key=lambda path: path.stat().st_mtime)
+    value = _read(latest, errors)
+    if not isinstance(value, dict):
+        return dict(status='UNVERIFIED', evidence_ref=latest.relative_to(root).as_posix())
+    return _compact(dict(status=value.get('status'), mode=value.get('mode'),
+                         source=value.get('source'), targets=value.get('targets'),
+                         copied_bytes=value.get('copied_bytes'),
+                         evidence_ref=latest.relative_to(root).as_posix()))
+
+
 def summarize(binding, task, *, status=None, status_error=None):
     """Build the summary envelope. ``status`` is the get-status response when reachable."""
     root = Path(binding['task_root'])
@@ -381,5 +398,6 @@ def summarize(binding, task, *, status=None, status_error=None):
         task=identity, state=state,
         phases=_phases(root, bool(folder), operations, top_input.get('action'), errors),
         operations=operations, service=service, evaluation=evaluation,
-        cleanup=cleanup, limitations=errors[:8], updated_at=now())
+        cleanup=cleanup, model_sync=_model_sync(root, plan, errors),
+        limitations=errors[:8], updated_at=now())
     return response

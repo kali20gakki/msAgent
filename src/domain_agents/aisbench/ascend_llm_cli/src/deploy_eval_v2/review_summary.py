@@ -26,6 +26,9 @@ def summarize(plan,bindings):
         result['evaluation']=copy.deepcopy(plan.get('evaluation'))
         result['authority']=dict(deployment='existing_container' if existing else 'owned',
                                  failure_cleanup=plan.get('policy',{}).get('on_failure'))
+        from .model_sync import is_applicable
+        if is_applicable(plan):
+            result['authority']['model_sync'] = 'create_only'
         if existing:
             result['authority']['cleanup_scope']='task_processes'
     elif plan.get('intent')=='external_eval':

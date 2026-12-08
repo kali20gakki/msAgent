@@ -46,6 +46,24 @@
 - 首次执行 `expected_version=0`；恢复时重读 `get-status`，版本冲突不重放旧值。
 - `request_id` 在重试时保持不变，保证幂等。
 
+## model-sync
+
+existing 双机 PD 默认在 `deploy` 前执行 `mode=sync`；`deployment.model_sync.mode=off` 时跳过。`mode=check` 只读，`mode=sync` 幂等复制：
+
+```json
+{
+  "task_ref": "<task_id>",
+  "input_directory": "<本地>/work/frozen",
+  "runtime_sha256": "<package-runtime 返回值>",
+  "bundle_sha256": "<freeze-inputs 返回值>",
+  "mode": "check"
+}
+```
+
+- 源固定为 self 节点的 `model_paths`，目标为对端节点的同名路径；
+- 目标不存在才复制；已存在且一致跳过；其余直接失败，不覆盖；
+- 证据写入 `task_root/evidence/model-sync/`。
+
 ## get-status / wait-event
 
 ```text

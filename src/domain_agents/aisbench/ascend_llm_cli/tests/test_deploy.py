@@ -9,7 +9,7 @@ from deploy_eval_v2.remote_guard import HostGuard
 
 
 class DeployOrderingTests(unittest.TestCase):
-    def run_deploy(self, folder, fail=None,retries=0,smoke_fail_once=False):
+    def run_deploy(self, folder, fail=None,retries=0,smoke_fail_once=False,gate=None):
         calls=[]
         nodes={}
         groups={}
@@ -49,8 +49,20 @@ class DeployOrderingTests(unittest.TestCase):
             if smoke_fail_once and calls.count('smoke')==1:
                 raise ProtocolError('INVALID_INPUT: smoke unsuccessful')
             return {'status':'VERIFIED'}
-        report=execute_deployment(compiled,nodes,execution,Path(folder)/'result.json',threading.Event(),health=health,smoke=smoke)
+        report=execute_deployment(compiled,nodes,execution,Path(folder)/'result.json',threading.Event(),health=health,smoke=smoke,gate=gate)
         return report,calls,nodes
+
+    def test_model_sync_gate_blocks_before_services_and_releases_claims(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def gate():
+                raise ProtocolError('MODEL_SYNC_NOT_READY')
+            report,calls,nodes=self.run_deploy(folder,gate=gate)
+            self.assertEqual(report['execution_status'],'FAILED')
+            self.assertEqual(report['phase'],'model_sync_gate')
+            self.assertEqual(report['error_code'],'MODEL_SYNC_NOT_READY')
+            self.assertEqual(report['cleanup_status'],'VERIFIED')
+            self.assertFalse(any('start_service' in call for call in calls))
+            self.assertEqual(nodes['a'].create.call_count,0)
 
     def test_known_failed_smoke_retries_after_cleanup_with_fresh_command_ids(self):
         with tempfile.TemporaryDirectory() as folder:

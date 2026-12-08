@@ -106,6 +106,32 @@ def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
     assert plan['policy']['on_idle'] == 'keep_service'
 
 
+def test_dual_host_pd_defaults_to_auto_model_sync(pd_recipe):
+    resolved, site = pd_recipe
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    _add_perf(order)
+    expected = {'mode': 'auto'}
+    assert order['deployment']['model_sync'] == expected
+    assert plan['deployment']['model_sync'] == expected
+    assert aisbench_deploy.validate(order)['valid'] is True
+
+
+def test_dual_host_pd_honors_off_switch(pd_recipe):
+    resolved, site = pd_recipe
+    resolved = {**resolved, 'model_sync': {'mode': 'off'}}
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    _add_perf(order)
+    assert order['deployment']['model_sync'] == {'mode': 'off'}
+    assert plan['deployment']['model_sync'] == {'mode': 'off'}
+
+
+def test_dual_host_pd_rejects_unknown_model_sync_mode(pd_recipe):
+    resolved, site = pd_recipe
+    resolved = {**resolved, 'model_sync': {'mode': 'banana'}}
+    with pytest.raises(aisbench_pd.TranslateError, match='auto 或 off'):
+        aisbench_pd.prepare(resolved, site, 'bd')
+
+
 def test_dual_host_pd_without_container_id_uses_probe_hostname(pd_recipe):
     """self 节点无容器 ID：用预检 hostname 识别本地节点，远端仍要求完整 ID。"""
     resolved, site = pd_recipe
@@ -145,6 +171,7 @@ def test_single_node_pd_without_container_id_uses_the_only_target(pd_recipe):
     site = {**site, 'container_id': None, 'host': 'ai-node'}
     order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
     assert order['nodes']['prefill']['container'] == {'self': True}
+    assert 'model_sync' not in order['deployment']
     compiled = compile_bound_deployment(plan, bindings)
     assert compiled['groups']['prefill/model']['self'] is True
 

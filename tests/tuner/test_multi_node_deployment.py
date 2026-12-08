@@ -316,6 +316,37 @@ def test_target_preflight_and_versions_keep_controller_interpreter_separate(tmp_
     assert "decode-node:torch_npu" in result.metrics["tools_missing"]
 
 
+def test_preflight_allows_missing_peer_model_only_for_auto_dual_host_pd(tmp_path):
+    from test_executors import make_context
+    deps = ExecutorDeps(run_dir=tmp_path)
+    deployment = validate_plan(pd_plan())
+    nodes = {}
+    for node in deployment["nodes"]:
+        nodes[node["id"]] = {"id": node["id"], "cards": node["cards"],
+                             "model_path_exists": node["id"] != "decode-node",
+                             "tools_missing": [], "hostname": node["id"],
+                             "ports": {str(port): True for port in node["ports"]},
+                             "torch_npu_available": True}
+    snapshot = {"deployment": deployment, "nodes": nodes}
+
+    def report_for(sync):
+        resolved = {"deployment": pd_plan(), "serve_command": ["vllm"],
+                    "aisbench_args": {"model_sync": sync}}
+        with patch("domain_agents.common.model_service.DeploymentManager.probe",
+                   return_value=snapshot):
+            result = env.preflight_check(
+                make_context("env.preflight_check", {"resolved": resolved}), deps)
+        assert result.ok
+        return result.metrics
+
+    auto = report_for({"mode": "auto"})
+    assert auto["model_path_exists"] is True
+    assert auto["model_path_pending_sync"] is True
+    off = report_for({"mode": "off"})
+    assert off["model_path_exists"] is False
+    assert off["model_path_pending_sync"] is False
+
+
 def test_world_card_snapshot_uses_target_namespaces_and_physical_card_mapping(tmp_path):
     from tuner.state.checks import _check_cards
     plan = validate_plan(pd_plan())

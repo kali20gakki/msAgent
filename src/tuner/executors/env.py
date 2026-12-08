@@ -381,7 +381,20 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             for peer_id, info in (n.get("peer_connectivity") or {}).items()
             if isinstance(info, dict) and info.get("reachable") is False
         ]
-        report = {"deployment": True, "nodes": nodes, "model_path_exists": all(n["model_path_exists"] for n in compute),
+        model_paths_exist = all(n["model_path_exists"] for n in compute)
+        deployment = resolved.get("deployment") or {}
+        sync_setting = (resolved.get("aisbench_args") or {}).get("model_sync") \
+            or deployment.get("model_sync") or {}
+        sync_mode = sync_setting.get("mode", "auto") if isinstance(sync_setting, dict) else "auto"
+        deployment_nodes = deployment.get("nodes") or []
+        # existing 双机 PD 默认自动探测并同步；单机 / owned 忽略 model_sync。
+        sync_pending = (deployment.get("mechanism") == "pd_disaggregated"
+                        and len(deployment_nodes) == 2
+                        and all(isinstance(n.get("container"), dict) for n in deployment_nodes)
+                        and sync_mode != "off")
+        report = {"deployment": True, "nodes": nodes,
+                  "model_path_exists": model_paths_exist or sync_pending,
+                  "model_path_pending_sync": sync_pending and not model_paths_exist,
                   "tools_missing": missing,
                   "tools_available": not missing,
                   "port_available": all(all(n["ports"].values()) for n in nodes.values()),

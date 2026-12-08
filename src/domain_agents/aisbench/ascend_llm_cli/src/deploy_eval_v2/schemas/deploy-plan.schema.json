@@ -165,6 +165,18 @@
             }
           ]
         },
+        "model_sync": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "enum": [
+                "auto",
+                "off"
+              ]
+            }
+          }
+        },
         "instances": {
           "type": "array",
           "minItems": 1,

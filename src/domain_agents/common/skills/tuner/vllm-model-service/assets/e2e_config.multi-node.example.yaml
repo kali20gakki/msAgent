@@ -24,6 +24,9 @@ envs:
 aisbench:
   model_path: /models/example-model          # 控制端 tokenizer / 模型路径
   gpqa_dataset_dir: /workspace/datasets/gpqa # PF-8 必查：含 gpqa_diamond.csv
+  # existing 双机 PD 默认自动同步权重；仅在需要跳过时覆盖为 "off"。
+  # model_sync:
+  #   mode: "off"
   perf:
     num_prompts: 160
     input_len: 3000
