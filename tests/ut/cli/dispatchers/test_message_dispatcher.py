@@ -247,6 +247,42 @@ async def test_dispatch_logs_detailed_connection_errors(
 
 
 @pytest.mark.asyncio
+async def test_dispatch_propagates_errors_for_one_shot_callers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatcher = MessageDispatcher(_build_session(tmp_path))
+    _patch_dispatch_to_raise_connection_error(dispatcher, monkeypatch)
+    error_messages: list[str] = []
+    monkeypatch.setattr(message_module.console, "print_error", error_messages.append)
+
+    with pytest.raises(APIConnectionError):
+        await dispatcher.dispatch("hello", propagate_errors=True)
+
+    assert error_messages == []
+
+
+@pytest.mark.asyncio
+async def test_dispatch_propagates_errors_after_structured_logging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatcher = MessageDispatcher(_build_session(tmp_path))
+    _patch_dispatch_to_raise_connection_error(dispatcher, monkeypatch)
+    logged: list[Exception] = []
+
+    async def _log_processing_error(error: Exception) -> None:
+        logged.append(error)
+
+    monkeypatch.setattr(dispatcher, "_log_processing_error", _log_processing_error)
+
+    with pytest.raises(APIConnectionError):
+        await dispatcher.dispatch("hello", propagate_errors=True)
+
+    assert len(logged) == 1
+
+
+@pytest.mark.asyncio
 async def test_dispatch_refreshes_skill_cache_before_building_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
