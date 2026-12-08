@@ -154,6 +154,29 @@ def test_slo_converts_tuner_milliseconds_and_rejects_disabled_penalty():
         pd_round.validate_slo_document(config, brief)
 
 
+def test_undeclared_slo_stays_silent_regardless_of_env_and_config():
+    """未声明轴不回退 env：环境变量缺省值与 config 残留值都不产生约束。"""
+    brief = {"objective": {"constraints": {"latency_slo": {}}}}
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setenv("TUNER_OPTIX_TPOT_SLO", "0.05")
+    try:
+        pd_round.validate_slo_document({}, brief)
+        pd_round.validate_slo_document({"tpot_slo": 0.05, "tpot_penalty": 1}, brief)
+        pd_round.validate_slo_document({"tpot_slo": "garbage", "tpot_penalty": 0}, brief)
+    finally:
+        monkeypatch.undo()
+
+
+def test_declared_slo_is_enforced_without_env_fallback():
+    """声明轴必须与 config 一致；config 缺值时拒绝。"""
+    brief = {"objective": {"constraints": {"latency_slo": {"tpot": 50}}}}
+    pd_round.validate_slo_document({"tpot_slo": 0.05, "tpot_penalty": 1}, brief)
+    with pytest.raises(ValueError, match="tpot SLO or penalty"):
+        pd_round.validate_slo_document({}, brief)
+    with pytest.raises(ValueError, match="tpot SLO or penalty"):
+        pd_round.validate_slo_document({"tpot_slo": 0.08, "tpot_penalty": 1}, brief)
+
+
 def test_inflight_round_can_finish_after_deadline(tmp_path, monkeypatch):
     script = """def execute_round(root, number, attempt, purpose, prepare_only, runner):
     runner(['python', '-m', 'optix', '-e', 'vllm_pd', '-b', 'ais_bench', '-c', str(root / 'round.toml')], check=True)
