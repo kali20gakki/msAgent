@@ -1,6 +1,6 @@
 # Round Token 预算:实时计量、优雅退出与改预算续跑方案
 
-状态:设计建议,尚未实施。前置事实核已于 2026-12-08 在真实 run trace 上完成标定。
+状态:设计建议,尚未实施。前置事实核已于 2026-12-08 完成:存量 trace 静态标定 + 1.95.122.2 实机 P0 标定(计量层级/interrupt 语义/原生预算行为,证据档 `scripts/p0_events_195.json`,结论入 §2.1)。
 
 需求原文:「支持用户在输入的时候,输入本次 round 的 token 预算。我们的编排器实时监控这个当前预算的消耗,能够做到在前端展示,然后以及如果预算超标之后,可以让 Agent 优雅退出,退出之后呢,也还支持用户去改这个预算,然后再续跑。」
 
@@ -37,6 +37,28 @@ total_tokens = input_tokens + output_tokens + cache_creation_input_tokens + cach
 实测样例(超参联调真实 run):307 条 AssistantMessage 行去重为 128 轮,总账 input 147,909 + cache_read 20,418,816 + output 0 = **20.57M**。cache_read 占比 99.3% 是常态(上下文逐轮重读),这正是预算线必须写明口径的原因;计费加权口径(cache 读打折)记入开放问题。
 
 **网关保真度告警**:该样例跑在自定义 LLM 网关上,`output_tokens` 恒 0——计量上限受后端 usage 上报保真度约束。自定义网关(如 1.95 链路)接入前必须先做口径标定(P1 验收项)。
+
+### 2.1 P0 实测标定结论(2026-12-08,1.95.122.2 / container_xm / newapi 网关 / GLM-5.3-Flash / SDK 0.2.182)
+
+标定工具:`scripts/probe_token_metering_p0.py`(变体阶梯 + 多轮 + interrupt + 原生预算四阶段),证据档 `scripts/p0_events_195.json`。四条硬结论:
+
+**① 计量层级——三个带内数字,三个含义,别混用:**
+
+| 层级 | 含义(实测) | 用途 |
+|---|---|---|
+| `AssistantMessage.usage` | 单次 API 调用的增量(本链路 input 有值、output 恒 0) | **实时**计量的唯一带内源 |
+| `ResultMessage.usage` | 该笔 query(非 session)的聚合 | query 边界对账 |
+| `ResultMessage.model_usage` | **session 累计**真总账:per-model `inputTokens/outputTokens/thinkingTokens/costUSD` | 终局精确账 + 侧调账 |
+
+实测递进:同 session 三笔 query,A1 model_usage input 5,429 → A2 10,035 → A3 14,774(累计);而各自 ResultMessage.usage 只有本 query 的量(A3:4,739)。**interrupt 死亡的 invocation 拿不到任何带内账**(B 段 result 的 usage/model_usage 全空、cost 0)——停牌梯的 launcher 必须自己从逐消息增量累计落账,不能指望终局 ResultMessage。
+
+**② output/thinking 的链路保真度是分模式的**:`claude -p` 直跑能报 output(19)与侧调(modelUsage 里出现 DeepSeek-V4.1-Flash 1017 一笔 50/42 token 侧调);SDK 流式路径当天 output 恒 0。**本链路实时可精确的只有 input 消耗**;output/thinking 只在部分模式下上报,预算口径按「带内可见即计」并如实显示「口径受限」。
+
+**③ interrupt() 语义定型**:in-flight 中断 → 流干净收口为 ResultMessage `subtype=error_during_execution`、`terminal_reason=aborted_streaming`、is_error、result None;SDK 收流不抛异常。launcher 识别 `aborted_streaming` 即走中断收尾(自落账 + partial 外壳)。**中断后 session 可 resume**:同 session_id 新客户端续话成功(subtype success),但模型会延续中断前的任务上下文——续跑提示必须显式重定向,或走既有 checkpoint 重入(默认)。
+
+**④ CLI 原生 `max_budget_usd` 在本链路可用**:`max_budget_usd=1e-6` → 干净收口 `subtype=error_max_budget_usd`、`terminal_reason=budget_exhausted`、is_error、带部分 model_usage。CLI 按 GLM-5.3-Flash ≈ $4/M input 计价(costBasis=unknown 也有默认表)。token 预算的美元换算在未知模型上不可靠,但该机制可作为**额外背书**或未来 USD 口径预算的原生路径。
+
+工程纪律一则(标定过程自身踩的坑,记下来防 P1 重踩):`ClaudeSDKClient` 流式会话常驻,收到 root ResultMessage 必须 `break`(生产 `execute()` 的写法);傻等流自然结束 = 永久挂起。最初四次探针「超时」全是这个,链路本身全通。
 
 ## 3. 现状盘点(核过的事实)
 
@@ -119,8 +141,11 @@ token_budget:
 关键纪律:
 
 - **握手**:entry 启动即落 `<workspace>/invocation.json`(`invocation_id`/trace 目录/role),解决编排器算不出 uuid4 路径的问题;meter 主路径读握手文件,兜底 mtime 扫描;
-- **防谎报**:trace 由 SDK 适配层(`claude.py`,编排器侧代码)写,agent 授权写面是工作区,写不到 `run_dir/agent-sdk/`(既有不可信纪律);收尾对账:root ResultMessage usage/`total_cost_usd` 与 meter 求和差值落校准事件,超阈值告警不静默;
+- **实时账自累计**(P0 ①:interrupt/被杀的 invocation 拿不到终局账):meter 不依赖 ResultMessage——从逐消息增量自己累计成 session 账;正常收尾时用 `model_usage` 对账(session 累计真总账,含 costUSD/侧调),差值落 `token_usage_calibrated` 事件;**被停牌/被杀的 invocation 以 meter 自累计账为准**;
+- **口径受限如实展示**(P0 ②:output/thinking 在部分链路恒 0):`token-usage.json` 带 `accounting_scope` 字段(如 `input_only`),展示面标「按 input 口径」;
+- **防谎报**:trace 由 SDK 适配层(`claude.py`,编排器侧代码)写,agent 授权写面是工作区,写不到 `run_dir/agent-sdk/`(既有不可信纪律);
 - **fail-open**:trace 读不到/解析失败 = `meter_error` 落账、展示面显示「计量失明」、**停牌梯不点火**(探针故障≠世界故障,与 world_checks 两处刻意 fail-open 同立场)——宁可不杀,不可错杀;
+- **增量读**(P0 强化:thinking 通知洪流使 events.jsonl 实测一次 run 达 11.6 万行):meter 持久化各文件的读 offset,只追增量,不全量重扫——这是性能必修不是优化;
 - **续跑不双算**:session 续话(P3)复用同一 `session_id`,meter 按 session 幂等累计,天然去重。
 
 ### 4.3 前端展示
@@ -143,9 +168,11 @@ bridge 纪律照旧:无文件 = 无行(老 run、未启用预算的 run 不受�
 **梯2 停牌(主动 enforcement,平台一致)**。超限时编排器向当前超限 invocation 的工作区落 `token_stop.json`(reap_mark 锚定,同 `stopped-by.json` 纪律);entry 侧新增**看门狗**(后台线程,2-5s 轮询标记):
 
 1. 看到 token_stop → 调 `ClaudeSDKClient.interrupt()`(SDK 控制通道,**Windows 也能优雅**,与信号面无关);
-2. launcher 走中断收尾:checkpoint 进度(`role_progress` 置 interrupted)、写 result 外壳 `shortfall_reason: token_exhausted` / `provenance.budget_exhausted: true`(kernel 走既有 exit-protocol),进程正常退 0;
-3. collect 认 `token_stop.json` + 中断退出形态 → **不重试、不占发车预算**(复用人工停豁免机制:`stopped-by.json` source=token_budget → `_retry_or_fail` 退款账同款),role 记 `finished/shortfall=token_exhausted`;
+2. 收流按 P0 ③ 定型语义走:ResultMessage `terminal_reason=aborted_streaming` 即中断签名——launcher 走中断收尾:自累计的 meter 账封盘落 workspace、checkpoint 进度(`role_progress` 置 interrupted)、写 result 外壳 `shortfall_reason: token_exhausted` / `provenance.budget_exhausted: true`(kernel 走既有 exit-protocol),进程正常退 0。**不指望中断 result 的带内 usage(实测全零)**;
+3. collect 认 `token_stop.json` + `aborted_streaming` 退出形态 → **不重试、不占发车预算**(复用人工停豁免机制:`stopped-by.json` source=token_budget → `_retry_or_fail` 退款账同款),role 记 `finished/shortfall=token_exhausted`;
 4. run 停泊 `stop_reason=budget_exhausted`(既有停泊态:不清场、不扫其他 role 子进程、resume 无额外门槛),落 `run_stopped` 事件。
+
+另(P0 ④):CLI 原生 `max_budget_usd` 在网关链路上可用且干净收口——留作**可选背书**:按网关单价把剩余 token 折 USD 传给 `ClaudeAgentOptions.max_budget_usd`,让 CLI 自己兜一层;token 精确停牌仍以编排器 meter 为准(未知模型单价不可靠,不承担主路径)。
 
 **梯3 硬梯背书(最后手段)**。停牌标记落下后 agent 若在宽限窗(缺省 60s,对齐 `CLOSE_AGENT_GRACE_S` 品格,参数键 `token_stop_grace_s`)内没退出,走既有 `kernel_stop` 收队梯(POSIX SIGINT→5s→SIGKILL;Windows `taskkill /T /F`)。宽限窗内退出的绝不升级。硬梯致死同样不占发车预算(它就是停牌的延长线,不是故障)。
 
@@ -208,12 +235,14 @@ tuner resume <run_dir> --token-budget 800000
 
 ## 7. 风险与开放问题
 
-1. **interrupt() 语义需 P0 标定**:中断后 CLI 消息流的收口形态(是否仍产 ResultMessage、subtype 是什么)、中断时在飞工具的处置,必须在真实环境先跑通再定契约(与「121 修复」的验尸教训同源:先复现,后定谳)。自定义网关(py_shim/1.95)下更要标定——usage 保真度与中断行为都可能是网关差异点。
+1. ~~interrupt() 语义需 P0 标定~~ **已标定**(2026-12-08,1.95 实机,结论入 §2.1/§4.4):`terminal_reason=aborted_streaming` 收口、session 可 resume、中断 result 无带内账。残留开放项:中断时**在飞工具的处置**(工具执行到一半被打断,工作区可能的半写状态)——P2 验收必须覆盖「中断后工作区一致性」用例;以及 resume 续话时模型延续旧任务上下文的行为(P0 实测),续跑提示必须显式重定向。
 2. **cache_read 口径**:占实测总量 99.3%。若用户预期「token 预算≈成本预算」,纯总量口径会显得预算烧得飞快;`token_budget.metric: total|io` 的可配口径留作 P2 决策,默认 total 透明可解释。
 3. **native 子代理计量**:子代理各自开独立 invocation trace 目录,meter 全目录求和已覆盖;但 root ResultMessage 对账时不含子代理用量——校准事件的阈值要按「root+children」算,否则恒告警。
-4. **`events.jsonl` 体量**:实测一次 run 7.6 万行/每 tick 全量重读的代价。meter 增量读(文件 offset 游标持久化)是 P1 的性能必修,不是优化项。
+4. **`events.jsonl` 体量**:实测一次 run 可达 11.6 万行(thinking 通知洪流,即使 thinking disabled 仍可能出现)。meter 增量读(文件 offset 游标持久化)是 P1 的性能必修,不是优化项。
 5. **多机形态**:域 agent 在远端机器跑时,trace 落在谁的盘上取决于 run_dir 挂载——与既有产物路径契约(`相对路径契约钉`)同域,首版单机,多机标注不覆盖。
 6. **预警面的角色覆盖**:kernel 有轮边界检查消费预算;未接入 round 协作的角色(quant 等)只有梯2/梯3 兜底,「优雅程度」因角色而异——如实写进文档,不假装全员优雅。
+7. **output/thinking 的带内保真度**(P0 ②):本链路 SDK 路径 output 恒 0,`claude -p` 却有值——同网关不同模式上报不一致。若网关侧(newapi 日志)有全量计费数,可做**带外对账**作为 P2 增强;带内以「可见即计」为准,账面如实标 `accounting_scope`。
+8. **GLM thinking token 的可见性**:P0 探针在 thinking disabled 下跑,`thinkingTokens` 恒 0;样本里 thinking 只以通知流估算出现(usage 账外)。开着 thinking 的链路上 `model_usage.thinkingTokens` 是否有值,待 P1 首次全链 run 复核。
 
 ## 8. 涉及文件清单(预估)
 
