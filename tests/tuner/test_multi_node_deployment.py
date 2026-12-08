@@ -611,3 +611,43 @@ def test_real_supervisor_survives_legacy_lease_and_releases_on_stop(tmp_path):
         assert lifecycle.stop()["state"] == "stopped"
     finally:
         lifecycle.stop()
+
+
+def test_probe_passes_peer_targets_and_preflight_records_connectivity(tmp_path, monkeypatch):
+    plan = pd_plan()
+    captured = []
+
+    class ConnectivityTransport(Transport):
+        def __call__(self, node, request):
+            if request["action"] == "probe":
+                captured.append((node["id"], request.get("peers")))
+                result = super().__call__(node, request)
+                result["peer_connectivity"] = {
+                    peer["id"]: {"host": peer["host"], "reachable": node["id"] != "prefill-node", "method": "ping", "error": "Destination Host Unreachable"}
+                    for peer in (request.get("peers") or [])
+                }
+                return result
+            return super().__call__(node, request)
+
+    transport = ConnectivityTransport()
+    lifecycle = manager(tmp_path / "mgr", transport)
+    snapshot = lifecycle.probe(plan)
+    assert dict(captured) == {
+        "prefill-node": [{"id": "decode-node", "host": "compute-b"}],
+        "decode-node": [{"id": "prefill-node", "host": "compute-a", "port": 22}],
+    }
+    assert snapshot["nodes"]["prefill-node"]["peer_connectivity"]["decode-node"]["reachable"] is False
+
+    run_dir = tmp_path / "run"
+    (run_dir / "baseline").mkdir(parents=True)
+    (run_dir / "baseline" / "resolved.json").write_text(json.dumps({"deployment": plan}), encoding="utf-8")
+
+    monkeypatch.setattr("domain_agents.common.model_service.DeploymentManager.probe", lambda self, value: snapshot)
+    deps = ExecutorDeps(run_dir=run_dir)
+    res = env.preflight_check(make_context("env.preflight_check", {"resolved": {"deployment": plan}}), deps)
+    assert res.ok
+    report = json.loads((run_dir / "baseline" / "preflight_report.json").read_text(encoding="utf-8"))
+    assert report["node_connectivity_ok"] is False
+    assert len(report["node_connectivity_failures"]) == 1
+    assert report["node_connectivity_failures"][0]["from"] == "prefill-node"
+    assert report["node_connectivity_failures"][0]["to"] == "decode-node"

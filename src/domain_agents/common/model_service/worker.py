@@ -186,6 +186,56 @@ def ready(spec, env):
         return False
 
 
+def _probe_peer(peer, ping_bin):
+    """Check L3/TCP reachability from this node to a peer node."""
+    host = str(peer.get("host") or "").strip()
+    port = peer.get("port")
+    if not host:
+        return {"host": host, "reachable": False, "method": "none", "error": "empty host"}
+    if ping_bin:
+        try:
+            proc = subprocess.run(
+                [ping_bin, "-c", "1", "-W", "2", host],
+                capture_output=True, text=True, timeout=4,
+            )
+            if proc.returncode == 0:
+                return {"host": host, "reachable": True, "method": "ping"}
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            return {
+                "host": host, "reachable": False, "method": "ping",
+                "error": detail[-1][:200] if detail else f"ping exited {proc.returncode}",
+            }
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"host": host, "reachable": False, "method": "ping", "error": str(exc)}
+    if isinstance(port, int) and 1 <= port <= 65535:
+        try:
+            with socket.create_connection((host, port), timeout=2):
+                return {"host": host, "reachable": True, "method": "tcp"}
+        except ConnectionRefusedError:
+            # A TCP RST proves the peer host is reachable at the IP/routing layer.
+            return {"host": host, "reachable": True, "method": "tcp"}
+        except OSError as exc:
+            return {"host": host, "reachable": False, "method": "tcp", "error": str(exc)}
+    return {"host": host, "reachable": None, "method": "none", "error": "ping not installed and no probe port"}
+
+
+def _probe_peers(peers):
+    if not peers:
+        return {}
+    import concurrent.futures
+    import shutil
+    ping_bin = shutil.which("ping")
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(peers), 16) or 1) as pool:
+        futures = {peer["id"]: pool.submit(_probe_peer, peer, ping_bin) for peer in peers if peer.get("id")}
+        for peer_id, future in futures.items():
+            try:
+                results[peer_id] = future.result()
+            except Exception as exc:
+                results[peer_id] = {"host": "", "reachable": False, "method": "error", "error": str(exc)}
+    return results
+
+
 def probe(request):
     import importlib.metadata
     import importlib.util
@@ -228,10 +278,12 @@ def probe(request):
             smi = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=10).stdout
         except subprocess.SubprocessError:
             pass
+    peer_connectivity = _probe_peers(request.get("peers") or [])
     return {"hostname": socket.gethostname(), "python": sys.executable, "versions": versions,
             "model_path_exists": bool(model and Path(model).is_dir()), "tools_missing": missing,
             "ports": ports, "torch_npu_available": npu_available, "npu_smi": smi,
-            "pid_namespace": os.readlink("/proc/self/ns/pid")}
+            "pid_namespace": os.readlink("/proc/self/ns/pid"),
+            "peer_connectivity": peer_connectivity}
 
 
 def main(request, worker_source):

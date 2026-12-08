@@ -369,10 +369,24 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         missing = [key + ":" + name for key, n in nodes.items() for name in n["tools_missing"]]
         missing += [n["id"] + ":torch_npu" for n in snapshot["deployment"]["nodes"]
                     if n["cards"] and not nodes[n["id"]]["torch_npu_available"]]
+        connectivity_failures = [
+            {
+                "from": key,
+                "to": peer_id,
+                "host": info.get("host"),
+                "method": info.get("method"),
+                "error": info.get("error") or "unreachable",
+            }
+            for key, n in nodes.items()
+            for peer_id, info in (n.get("peer_connectivity") or {}).items()
+            if isinstance(info, dict) and info.get("reachable") is False
+        ]
         report = {"deployment": True, "nodes": nodes, "model_path_exists": all(n["model_path_exists"] for n in compute),
                   "tools_missing": missing,
                   "tools_available": not missing,
                   "port_available": all(all(n["ports"].values()) for n in nodes.values()),
+                  "node_connectivity_ok": not connectivity_failures,
+                  "node_connectivity_failures": connectivity_failures,
                   "target_torch_npu_available": all(n["torch_npu_available"] for n in compute),
                   "torch_npu_available": all(n["torch_npu_available"] for n in compute),
                   "torch_npu_python": None, "torch_npu_probed": [],
@@ -425,6 +439,8 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "tools_available": not missing_tools,
         "port": port,
         "port_available": _port_available(port),
+        "node_connectivity_ok": True,
+        "node_connectivity_failures": [],
         "npu_devices": resolved.get("npu_devices"),
         "profiler_enabled": profiler_enabled(resolved),
         "torch_npu_python": npu_python,

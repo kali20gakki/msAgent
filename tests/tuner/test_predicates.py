@@ -488,6 +488,33 @@ def test_preflight_blocks_when_gateway_key_missing_or_unreachable():
     assert "不可达" in decision2.detail
 
 
+def test_preflight_blocks_when_nodes_unreachable():
+    """PF-15：多机部署节点间网络不通时，在 PREFLIGHT 阶段直接阻塞并点名链路。"""
+    decision = decide_next_phase(
+        _preflight_ready(
+            node_connectivity_ok=False,
+            node_connectivity_failures=[
+                {
+                    "from": "prefill-node",
+                    "to": "decode-node",
+                    "host": "192.168.0.11",
+                    "method": "ping",
+                    "error": "ping exited 1",
+                }
+            ],
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert "PF-15" in decision.detail
+    assert "prefill-node -> decode-node (192.168.0.11)" in decision.detail
+
+    ok_decision = decide_next_phase(_preflight_ready(node_connectivity_ok=True))
+    assert ok_decision is not None
+    assert ok_decision.target == pm.BASELINE
+    assert ok_decision.gate_results["PF-15"] is True
+
+
 def test_agent_runtime_facts_are_recorded_not_gated():
     """事实记录面（sonnet 回退/usage stats 开关）只进报告，不进任何门——
     两个门判读 agent_sdk_importable/claude/gateway，不读这两个键。"""

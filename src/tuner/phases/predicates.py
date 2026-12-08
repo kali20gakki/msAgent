@@ -166,6 +166,8 @@ def freeze_predicate_inputs(
         inputs["anthropic_key_set"] = preflight.get("anthropic_key_set")
         inputs["model_defaulted_sonnet"] = preflight.get("model_defaulted_sonnet")
         inputs["vllm_disable_usage_stats"] = preflight.get("vllm_disable_usage_stats")
+        inputs["node_connectivity_ok"] = preflight.get("node_connectivity_ok")
+        inputs["node_connectivity_failures"] = preflight.get("node_connectivity_failures") or []
     # 软件版本快照（env.versions 的产物）在场与否——PF-10 的读源。快照是
     # brief 装配的必经单源（版本快照刀 d31e589），缺席时 KERNEL 入口装配
     # 会具名停车，在 PREFLIGHT 门拦住比事后停便宜
@@ -371,6 +373,8 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         if ("hyperparam" in skip_domains or hyperparam_raw is None)
         else bool(hyperparam_raw)
     )
+    conn_raw = inputs.get("node_connectivity_ok")
+    node_connectivity_ok = True if conn_raw is None else bool(conn_raw)
 
     gates = {
         "PF-1": bool(inputs.get("resolved_present"))
@@ -411,6 +415,8 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         # 而网关连不通＝发车后首次模型调用必死。两者都要在预检拦下。
         "PF-14": bool(inputs.get("anthropic_key_set"))
         and bool(inputs.get("gateway_reachable")),
+        # PF-15：多机部署时各节点之间网络必须互通（避免启动超时才暴露）。
+        "PF-15": node_connectivity_ok,
     }
     if all(gates.values()):
         return _decision(BASELINE, ExitReason.ENV_READY, gates, inputs)
@@ -475,6 +481,19 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
                 f"；网关 {inputs.get('anthropic_base_url') or '(未配置)'} TCP 不可达"
                 "（隧道/网关服务未起？）"
             )
+        return _blocked("BLOCKED_ENV", inputs, gates, detail)
+    if blocking == ["PF-15"]:
+        failures = inputs.get("node_connectivity_failures") or []
+        pairs = [
+            f"{f.get('from')} -> {f.get('to')} ({f.get('host')}): {f.get('error') or '不可达'}"
+            for f in failures
+            if isinstance(f, dict)
+        ]
+        detail = (
+            "PF-15：多机节点间网络不通，无法进行跨机通信（避免启动阶段超时才失败）。"
+            + ("失败链路：" + "；".join(pairs) if pairs else "详见 baseline/preflight_report.json")
+            + "。请检查节点间路由、防火墙或容器网络模式（建议 host 网络）后重跑预检"
+        )
         return _blocked("BLOCKED_ENV", inputs, gates, detail)
     return _blocked(
         "BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(blocking)}"
