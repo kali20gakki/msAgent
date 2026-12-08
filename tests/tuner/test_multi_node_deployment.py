@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from domain_agents.common.model_service import DeploymentManager, PlanError, validate_plan
+from domain_agents.common.model_service import DeploymentManager, PlanError, validate_plan, worker
 from domain_agents.common.model_service.manager import host_command
 from domain_agents.common.model_service.plan import candidate_overlay, resources
 from tuner.domains.brief import build_domain_brief, lease_from_resolved
@@ -611,3 +611,124 @@ def test_real_supervisor_survives_legacy_lease_and_releases_on_stop(tmp_path):
         assert lifecycle.stop()["state"] == "stopped"
     finally:
         lifecycle.stop()
+
+
+def test_probe_passes_peer_targets_and_preflight_records_connectivity(tmp_path, monkeypatch):
+    plan = pd_plan()
+    captured = []
+
+    class ConnectivityTransport(Transport):
+        def __call__(self, node, request):
+            if request["action"] == "probe":
+                captured.append((node["id"], request.get("peers")))
+                result = super().__call__(node, request)
+                result["peer_connectivity"] = {
+                    peer["id"]: {"host": peer["host"], "reachable": node["id"] != "prefill-node", "method": "ping", "error": "Destination Host Unreachable"}
+                    for peer in (request.get("peers") or [])
+                }
+                return result
+            return super().__call__(node, request)
+
+    transport = ConnectivityTransport()
+    lifecycle = manager(tmp_path / "mgr", transport)
+    snapshot = lifecycle.probe(plan)
+    assert dict(captured) == {
+        "prefill-node": [{"id": "decode-node", "host": "compute-b"}],
+        "decode-node": [{"id": "prefill-node", "host": "compute-a", "port": 22}],
+    }
+    assert snapshot["nodes"]["prefill-node"]["peer_connectivity"]["decode-node"]["reachable"] is False
+
+    run_dir = tmp_path / "run"
+    (run_dir / "baseline").mkdir(parents=True)
+    (run_dir / "baseline" / "resolved.json").write_text(json.dumps({"deployment": plan}), encoding="utf-8")
+
+    monkeypatch.setattr("domain_agents.common.model_service.DeploymentManager.probe", lambda self, value: snapshot)
+    deps = ExecutorDeps(run_dir=run_dir)
+    res = env.preflight_check(make_context("env.preflight_check", {"resolved": {"deployment": plan}}), deps)
+    assert res.ok
+    report = json.loads((run_dir / "baseline" / "preflight_report.json").read_text(encoding="utf-8"))
+    assert report["node_connectivity_ok"] is False
+    assert len(report["node_connectivity_failures"]) == 1
+    assert report["node_connectivity_failures"][0]["from"] == "prefill-node"
+    assert report["node_connectivity_failures"][0]["to"] == "decode-node"
+
+
+def test_peer_targets_skips_loopback_and_handles_none_ssh():
+    nodes = [
+        {"id": "remote-a", "host": "10.0.0.1", "transport": "ssh", "ssh": None},
+        {"id": "local-ctl", "host": "127.0.0.1", "transport": "local"},
+        {"id": "remote-b", "host": "10.0.0.2", "transport": "ssh", "ssh": {"port": 2222}},
+    ]
+    assert DeploymentManager._peer_targets(nodes[0], nodes) == [
+        {"id": "remote-b", "host": "10.0.0.2", "port": 2222},
+    ]
+    assert DeploymentManager._peer_targets(nodes[2], nodes) == [
+        {"id": "remote-a", "host": "10.0.0.1", "port": 22},
+    ]
+
+
+def test_probe_peer_ping_fallback_and_edge_cases(monkeypatch):
+    assert worker._probe_peer({"host": "  "}, "/bin/ping") == {
+        "host": "", "reachable": False, "method": "none", "error": "empty host",
+    }
+    assert worker._probe_peer({"host": "10.0.0.2"}, None) == {
+        "host": "10.0.0.2", "reachable": None, "method": "none",
+        "error": "ping not installed and no probe port",
+    }
+
+    # ping succeeds
+    class OkProc:
+        returncode = 0
+        stderr = ""
+        stdout = ""
+
+    monkeypatch.setattr(worker.subprocess, "run", lambda *a, **kw: OkProc())
+    assert worker._probe_peer({"host": "10.0.0.2", "port": 22}, "/bin/ping") == {
+        "host": "10.0.0.2", "reachable": True, "method": "ping",
+    }
+
+    # ping fails (e.g. ICMP blocked in container), falls back to TCP and succeeds
+    class FailProc:
+        returncode = 1
+        stderr = "ping: socket: Operation not permitted"
+        stdout = ""
+
+    class DummySocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(worker.subprocess, "run", lambda *a, **kw: FailProc())
+    monkeypatch.setattr(worker.socket, "create_connection", lambda *a, **kw: DummySocket())
+    assert worker._probe_peer({"host": "10.0.0.2", "port": 22}, "/bin/ping") == {
+        "host": "10.0.0.2", "reachable": True, "method": "tcp",
+    }
+
+    # ConnectionRefusedError on TCP also proves host IP reachability
+    def raise_refused(*a, **kw):
+        raise ConnectionRefusedError("Connection refused")
+
+    monkeypatch.setattr(worker.socket, "create_connection", raise_refused)
+    assert worker._probe_peer({"host": "10.0.0.2", "port": 22}, None) == {
+        "host": "10.0.0.2", "reachable": True, "method": "tcp",
+    }
+
+    # ping fails AND TCP fails -> reports both errors
+    def raise_timeout(*a, **kw):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(worker.socket, "create_connection", raise_timeout)
+    res = worker._probe_peer({"host": "10.0.0.2", "port": 22}, "/bin/ping")
+    assert res["reachable"] is False
+    assert res["method"] == "tcp"
+    assert "Operation not permitted" in res["error"]
+    assert "timed out" in res["error"]
+
+    # ping fails with no port -> reports ping failure
+    res_no_port = worker._probe_peer({"host": "10.0.0.2"}, "/bin/ping")
+    assert res_no_port == {
+        "host": "10.0.0.2", "reachable": False, "method": "ping",
+        "error": "ping: socket: Operation not permitted",
+    }

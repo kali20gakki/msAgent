@@ -166,10 +166,26 @@ class DeploymentManager:
     def _nodes(self, plan):
         return {node["id"]: node for node in plan["nodes"]}
 
+    @staticmethod
+    def _peer_targets(node, nodes):
+        peers = []
+        for other in nodes:
+            if other["id"] == node["id"] or other["host"] == node["host"]:
+                continue
+            if other["host"] in {"127.0.0.1", "localhost", "::1"}:
+                continue
+            entry = {"id": other["id"], "host": other["host"]}
+            if other.get("transport") == "ssh":
+                entry["port"] = (other.get("ssh") or {}).get("port", 22)
+            peers.append(entry)
+        return peers
+
     def probe(self, value):
         plan = self.bind(value)
-        results = self._parallel(plan["nodes"], lambda node: self.transport(node, {
-            "action": "probe", "node": node, "env": {**node.get("env", {}),
+        nodes = plan["nodes"]
+        results = self._parallel(nodes, lambda node: self.transport(node, {
+            "action": "probe", "node": node, "peers": self._peer_targets(node, nodes),
+            "env": {**node.get("env", {}),
             "ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, node["runtime_device_ids"])),
             "NPU_VISIBLE_DEVICES": ",".join(map(str, node["cards"]))}}))
         save(self.directory / "preflight.json", {"deployment": plan, "nodes": results})
