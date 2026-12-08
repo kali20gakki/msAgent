@@ -1,0 +1,440 @@
+"""Token 计量器：编排器侧的 ground truth（docs/tuner/token_budget_design.md §2/§4.2）。
+
+带内三件套口径（P0 于 1.95 实机标定，§2.1/§2.2）：
+
+- **input**：``AssistantMessage`` 行 ``usage.input_tokens``——单次 API 调用增量，
+  同一响应的流式 chunk 行共享 ``message_id``，按消息去重取一份；
+- **thinking**：``SystemMessage(subtype=thinking_tokens)`` 通知的
+  ``data.estimated_tokens``——当前消息内累计的 CLI 分词器估算，消息收口取末值；
+- **output**：``usage.output_tokens`` 通道真值优先（真值链路上已含 thinking，
+  不再加估算防双算）；恒 0 的链路按 ``text_chars ÷ output_chars_per_token``
+  估算，真值出现时自动校准比率。
+
+纪律：
+
+- 计量器不信任终局 ResultMessage——被中断/被杀的 invocation 带内账全零
+  （P0 实测），逐消息增量自累计为准；``model_usage`` 只做对账，差值落
+  ``reconcile`` 面，不改计量账。
+- fail-open：任何读错只记 ``meter_error``（展示面如实标注「计量失明」），
+  不抛、不拦。
+- 发现面零 agent 侧改动：父调用的 trace 目录从盘上事实推导
+  （``invocation_id = brief_id:reap_mark``，目录名 ``sha256[:24]``，trace.py 同式），
+  native 子代理的 uuid4 目录扫盘归入总量（per_role 只认可推导的父调用）。
+- 增量读是性能必修：thinking 通知洪流使 events.jsonl 一次 run 可达 11 万行，
+  offset 游标持久化在账面自身。同一消息的流式 chunk 可能跨刷新边界——
+  在飞消息状态持久化在 ``files[].msg``，不断链、不重计。
+
+新鲜度：collect 轮询步进内刷新（agent 在飞时段秒级）；终态经
+:func:`finalize` 收口在飞消息（进程已死，最后一条消息不再有后续 chunk）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+from tuner.state.artifacts import atomic_write_json
+
+USAGE = "state/token-usage.json"
+INVOCATIONS = "agent-sdk/invocations"
+VERSION = 1
+
+# P0 §2.2 ③：W1 336c/126t≈2.7、W2 224c/97t≈2.3 的折中；真值出现即滚动校准。
+DEFAULT_OUTPUT_CHARS_PER_TOKEN = 2.6
+
+
+def _digest_invocation(invocation_id: str) -> str:
+    """trace 目录名（trace.py:18 同式：sha256(invocation_id)[:24]）。"""
+    return hashlib.sha256(invocation_id.encode()).hexdigest()[:24]
+
+
+def _num(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return value
+
+
+def _text_chars(value: dict) -> int:
+    content = value.get("content") or []
+    if not isinstance(content, list):
+        return 0
+    total = 0
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        # 新版块带 type="text";旧版 CLI 的块可能缺 type——有 text 键即文本。
+        # 思考块(type="thinking" 或仅 thinking/signature 键)不进 output 口径。
+        if block.get("type") == "text" or (
+            block.get("type") is None and isinstance(block.get("text"), str)
+        ):
+            total += len(block["text"])
+    return total
+
+
+def _new_usage(now: float) -> dict:
+    return {
+        "version": VERSION,
+        "updated_epoch": now,
+        "sessions": {},
+        "files": {},
+        "pending_thinking": {},
+        "calibration": {"output_chars_per_token": DEFAULT_OUTPUT_CHARS_PER_TOKEN, "samples": 0},
+        "budget": None,
+        "per_role": {},
+        "accounting_scope": None,
+        "reconcile": {},
+        "meter_error": None,
+    }
+
+
+def _read_usage(run_dir: Path) -> dict | None:
+    path = run_dir / USAGE
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("version") == VERSION else None
+
+
+def _file_state(usage: dict, dirname: str) -> dict:
+    files = usage.setdefault("files", {})
+    state = files.get(dirname)
+    if not isinstance(state, dict):
+        state = {"offset": 0, "msg": None}
+        files[dirname] = state
+    state.setdefault("offset", 0)
+    if not isinstance(state.get("msg"), dict):
+        state["msg"] = None
+    return state
+
+
+def _session_account(usage: dict, session_id: str) -> dict:
+    sessions = usage.setdefault("sessions", {})
+    account = sessions.get(session_id)
+    if not isinstance(account, dict):
+        account = {"turns": 0, "input_tokens": 0, "cache_read_tokens": 0,
+                   "cache_creation_tokens": 0, "output_truth_tokens": 0,
+                   "output_estimated_tokens": 0, "thinking_tokens": 0,
+                   "output_chars": 0, "output_exact": False, "invocation_dir": None}
+        sessions[session_id] = account
+    return account
+
+
+def _commit_message(usage: dict, msg: dict) -> None:
+    """消息收口：三件套按 P0 口径落 session 账（§2.2 ③ 双算防护）。"""
+    session_id = msg["session"]
+    account = _session_account(usage, session_id)
+    if msg.get("invocation_dir") and account.get("invocation_dir") is None:
+        account["invocation_dir"] = msg["invocation_dir"]
+    account["turns"] += 1
+    account["input_tokens"] += msg.get("input_tokens") or 0
+    account["cache_read_tokens"] += msg.get("cache_read_input_tokens") or 0
+    account["cache_creation_tokens"] += msg.get("cache_creation_input_tokens") or 0
+    account["output_chars"] += msg.get("text_chars") or 0
+    thinking = msg.get("thinking_est") or 0
+    account["thinking_tokens"] += thinking
+    output = msg.get("output_tokens") or 0
+    if output > 0:
+        # 通道真值链路：output 已含 thinking（P0 W1 实测 126≈95+31），不再加估算。
+        account["output_truth_tokens"] += output
+        account["output_exact"] = True
+        chars = msg.get("text_chars") or 0
+        if chars > 0 and not thinking:
+            # 有思考时 output 里混着两部分，字符比不可用——只有纯文本消息才校准。
+            _calibrate(usage, output, chars)
+    else:
+        ratio = (usage.get("calibration") or {}).get("output_chars_per_token") \
+            or DEFAULT_OUTPUT_CHARS_PER_TOKEN
+        account["output_estimated_tokens"] += round((msg.get("text_chars") or 0) / ratio)
+
+
+def _calibrate(usage: dict, output_tokens: float, chars: float) -> None:
+    """真值/字符数的滚动均值校准比率——跨链路自愈，不靠人工调参。"""
+    calibration = usage.setdefault(
+        "calibration", {"output_chars_per_token": DEFAULT_OUTPUT_CHARS_PER_TOKEN, "samples": 0}
+    )
+    samples = calibration.get("samples") or 0
+    old = calibration.get("output_chars_per_token") or DEFAULT_OUTPUT_CHARS_PER_TOKEN
+    observed = chars / output_tokens
+    blended = observed if samples == 0 else (old * samples + observed) / (samples + 1)
+    calibration["output_chars_per_token"] = round(blended, 3)
+    calibration["samples"] = samples + 1
+
+
+def _scan_assistant(state: dict, value: dict, usage: dict, dirname: str) -> None:
+    """AssistantMessage 行入账：同消息 chunk 合并，新消息收口上一条。"""
+    session_id = str(value.get("session_id") or "")
+    message_id = str(value.get("message_id") or "")
+    if not session_id or not message_id:
+        return
+    msg = state["msg"]
+    if msg is None or msg.get("id") != message_id or msg.get("session") != session_id:
+        if msg is not None:
+            _commit_message(usage, msg)
+        pending = usage.setdefault("pending_thinking", {})
+        usage_field = value.get("usage") or {}
+        state["msg"] = {
+            "id": message_id,
+            "session": session_id,
+            "invocation_dir": dirname,
+            "input_tokens": _num(usage_field.get("input_tokens")),
+            "cache_read_input_tokens": _num(usage_field.get("cache_read_input_tokens")),
+            "cache_creation_input_tokens": _num(usage_field.get("cache_creation_input_tokens")),
+            "output_tokens": _num(usage_field.get("output_tokens")),
+            "text_chars": _text_chars(value),
+            "thinking_est": pending.pop(session_id, None),
+        }
+        return
+    # 同一消息的后续 chunk：usage 各 chunk 相同（不重取），文本取更满的一份。
+    msg["text_chars"] = max(msg.get("text_chars") or 0, _text_chars(value))
+
+
+def _scan_system(usage: dict, value: dict) -> None:
+    """thinking_tokens 通知：累计估算，挂到 session 的 pending 上等消息收口。"""
+    if value.get("subtype") != "thinking_tokens":
+        return
+    data = value.get("data") or {}
+    est = data.get("estimated_tokens")
+    if isinstance(est, bool) or not isinstance(est, (int, float)) or est < 0:
+        return
+    session_id = str(value.get("session_id") or data.get("session_id") or "")
+    if session_id:
+        usage.setdefault("pending_thinking", {})[session_id] = float(est)
+
+
+def _reconcile(usage: dict, value: dict) -> None:
+    """ResultMessage 的 model_usage 对账（只记 reported 侧；meter 侧在
+    :func:`_summarize` 收口时配对——reconcile 行在文件里先于最后一条消息的
+    收口被扫到,当时配对会拿不到在飞消息的账）。不改计量账:meter 是权威。"""
+    session_id = str(value.get("session_id") or "")
+    model_usage = value.get("model_usage") or {}
+    if not session_id or not isinstance(model_usage, dict):
+        return
+    totals = {"inputTokens": 0, "outputTokens": 0, "thinkingTokens": 0}
+    for entry in model_usage.values():
+        if isinstance(entry, dict):
+            for key in totals:
+                totals[key] += _num(entry.get(key))
+    usage.setdefault("reconcile", {})[session_id] = {
+        "reported_input_tokens": round(totals["inputTokens"]),
+        "reported_output_tokens": round(totals["outputTokens"]),
+        "reported_thinking_tokens": round(totals["thinkingTokens"]),
+    }
+
+
+def _scan_file(path: Path, state: dict, usage: dict, dirname: str) -> None:
+    """从持久化 offset 追增量。只认完整行；半行留待下次（写侧 append-only）。"""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    if size <= state["offset"]:
+        return
+    try:
+        with path.open("rb") as handle:
+            handle.seek(state["offset"])
+            blob = handle.read()
+    except OSError:
+        return
+    last_nl = blob.rfind(b"\n")
+    if last_nl < 0:
+        return  # 一行未写完，下次再来
+    state["offset"] += last_nl + 1
+    for line in blob[: last_nl + 1].splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue  # 坏行不计，offset 已过——fail-open
+        if not isinstance(row, dict):
+            continue
+        row_type = str(row.get("type") or "")
+        value = row.get("value")
+        value = value if isinstance(value, dict) else {}
+        if row_type == "AssistantMessage":
+            _scan_assistant(state, value, usage, dirname)
+        elif row_type == "SystemMessage":
+            _scan_system(usage, value)
+        elif row_type == "ResultMessage":
+            _reconcile(usage, value)
+
+
+def _role_map(run_dir: Path) -> dict[str, str]:
+    """出：trace 目录名 → slot。父调用从盘上事实推导（零 agent 侧改动）。"""
+    roles: dict[str, str] = {}
+    folders = list((run_dir / "domains").glob("*/"))
+    kernel = run_dir / "kernel"
+    if kernel.is_dir():
+        folders.append(kernel)
+    for folder in folders:
+        slot = folder.name
+        for spawn_path in folder.glob("c*-r*/spawn.json"):
+            try:
+                record = json.loads(spawn_path.read_text(encoding="utf-8"))
+                brief = json.loads(
+                    (spawn_path.parent / "handoff_brief.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                continue
+            reap_mark = str(record.get("reap_mark") or "")
+            brief_id = str(brief.get("brief_id") or "")
+            if not reap_mark or not brief_id:
+                continue
+            roles[_digest_invocation(f"{brief_id}:{reap_mark}")] = slot
+    return roles
+
+
+def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
+    """收口账面：总消耗、预算面、per_role、口径标注。"""
+    roles = _role_map(run_dir)
+    per_role: dict[str, float] = {}
+    spent = 0.0
+    exact_outputs = False
+    for account in usage.get("sessions", {}).values():
+        if not isinstance(account, dict):
+            continue
+        total = (
+            account.get("input_tokens", 0)
+            + account.get("cache_read_tokens", 0)
+            + account.get("cache_creation_tokens", 0)
+            + account.get("output_truth_tokens", 0)
+            + account.get("output_estimated_tokens", 0)
+            + account.get("thinking_tokens", 0)
+        )
+        spent += total
+        if account.get("output_exact"):
+            exact_outputs = True
+        slot = roles.get(str(account.get("invocation_dir") or ""))
+        if slot:
+            per_role[slot] = per_role.get(slot, 0.0) + total
+    usage["accounting_scope"] = (
+        "output_exact" if exact_outputs else ("output_estimated" if spent > 0 else None)
+    )
+    from tuner import token_budget
+
+    budget = token_budget.read(run_dir)
+    effective = (budget or {}).get("effective_tokens")
+    usage["budget"] = {
+        "effective_tokens": effective,
+        "spent_tokens": round(spent),
+        "remaining_tokens": round(effective - spent) if effective is not None else None,
+        "exhausted": bool(effective is not None and spent >= effective),
+    }
+    usage["per_role"] = {slot: round(value) for slot, value in sorted(per_role.items())}
+    for session_id, entry in usage.get("reconcile", {}).items():
+        if not isinstance(entry, dict):
+            continue
+        account = usage.get("sessions", {}).get(session_id) or {}
+        entry["meter_input_tokens"] = account.get("input_tokens", 0)
+        entry["meter_output_tokens"] = (account.get("output_truth_tokens", 0)
+                                         + account.get("output_estimated_tokens", 0))
+        entry["meter_thinking_tokens"] = account.get("thinking_tokens", 0)
+    usage["updated_epoch"] = now
+    return usage
+
+
+def refresh(run_dir: Path, *, now: float | None = None) -> dict:
+    """幂等增量刷新 ``state/token-usage.json``。fail-open：读错记 ``meter_error``。
+
+    挂点：collect 轮询步进（agent 在飞的时段，秒级新鲜度）与 collect 终态
+    收口（:func:`finalize`）；follow/pane/world_checks 只读账面，不跑计量。
+    在飞消息（最后一条，chunk 可能还在流）保持未收口——跨刷新边界不断链，
+    终态由 finalize 收口。
+    """
+    run_dir = Path(run_dir)
+    now = time.time() if now is None else now
+    usage = _read_usage(run_dir) or _new_usage(now)
+    usage["meter_error"] = None
+    invocation_root = run_dir / INVOCATIONS
+    if not invocation_root.is_dir():
+        dirnames = []  # 没有 invocation ＝ 没烧 token,不是错误(老 run/前置阶段)
+    else:
+        try:
+            dirnames = sorted(e.name for e in invocation_root.iterdir() if e.is_dir())
+        except OSError as exc:
+            usage["meter_error"] = f"invocations 不可读: {exc}"
+            atomic_write_json(run_dir / USAGE, usage)
+            return usage
+    for dirname in dirnames:
+        _scan_file(invocation_root / dirname / "events.jsonl",
+                   _file_state(usage, dirname), usage, dirname)
+    usage = _summarize(usage, run_dir, now)
+    atomic_write_json(run_dir / USAGE, usage)
+    return usage
+
+
+def finalize(run_dir: Path, *, now: float | None = None) -> dict:
+    """终态收口：invocation 进程已死,把仍在飞的消息（最后一条）落账。
+
+    collect 观察到进程退出后调用；普通 refresh 不收口在飞消息——chunk 还在流,
+    提前收口会把后续 chunk 记成新一轮。幂等:再调一次没有在飞消息即无操作。
+    """
+    run_dir = Path(run_dir)
+    now = time.time() if now is None else now
+    usage = _read_usage(run_dir) or _new_usage(now)
+    usage["meter_error"] = None
+    invocation_root = run_dir / INVOCATIONS
+    if not invocation_root.is_dir():
+        dirnames = []
+    else:
+        try:
+            dirnames = sorted(e.name for e in invocation_root.iterdir() if e.is_dir())
+        except OSError as exc:
+            usage["meter_error"] = f"finalize 扫描失败: {exc}"
+            dirnames = []
+    for dirname in dirnames:
+        state = _file_state(usage, dirname)
+        _scan_file(invocation_root / dirname / "events.jsonl", state, usage, dirname)
+        if state.get("msg") is not None:
+            _commit_message(usage, state["msg"])
+            state["msg"] = None
+    usage = _summarize(usage, run_dir, now)
+    atomic_write_json(run_dir / USAGE, usage)
+    return usage
+
+
+def display_lines(usage: dict | None) -> list[str]:
+    """出：人可读的预算/消耗行（follow 看板与 key_lines 共用的单一来源）。"""
+    if not isinstance(usage, dict):
+        return []
+    budget = usage.get("budget") or {}
+    spent = budget.get("spent_tokens")
+    if spent is None:
+        return []
+    error = usage.get("meter_error")
+    if error:
+        return [f"Token 消耗：计量失明（{error}）"]
+    effective = budget.get("effective_tokens")
+    scope = usage.get("accounting_scope")
+    scope_text = "" if scope == "output_exact" else (
+        " ·按估算口径" if scope == "output_estimated" else "")
+    lines = []
+    if effective is None:
+        lines.append(f"Token 消耗：已耗 {_human(spent)}{scope_text}")
+    else:
+        ratio = (spent / effective) if effective else 0
+        lines.append(
+            f"Token 预算：已耗 {_human(spent)}/{_human(effective)}（{ratio:.0%}"
+            + (" ·已超限" if budget.get("exhausted") else "") + f"）{scope_text}"
+        )
+    for slot, value in (usage.get("per_role") or {}).items():
+        lines.append(f"  {slot}: {_human(value)}")
+    return lines
+
+
+def _human(value: float) -> str:
+    n = float(value)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 10_000:
+        return f"{n / 1_000:.0f}k"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return f"{n:.0f}"
