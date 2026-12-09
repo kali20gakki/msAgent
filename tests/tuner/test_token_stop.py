@@ -95,8 +95,9 @@ def test_domain_machine_token_gate_parks_run():
                      token_budget_set=True, token_spent=2100000)
     decision = decide_next_domain_state(exhausted)
     assert decision is not None
-    assert decision.target == pm.CLOSE
-    assert decision.reason == pm.ExitReason.STOP_BUDGET
+    # P3 修正:停泊(BLOCKED)而非收口(CLOSE)——改预算 resume 续跑的起跳板
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_TOKEN_BUDGET"
     assert decision.gate_results.get("token_budget") is True
 
     # 计量失明:不点火(宁可不杀,不可错杀)

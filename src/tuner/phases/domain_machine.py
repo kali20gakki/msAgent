@@ -361,19 +361,25 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
     if state == DOMAIN_CONTROL or state not in DOMAIN_STATES:
         return None
 
-    # token 预算门(P2,§4.4 梯2 的判定面):超限且计量未失明 → CLOSE(STOP_BUDGET)
-    # 同一时间预算停泊出口——停牌标记与 interrupt 收尾由 collect 侧承担,这里
-    # 只判「run 该停」。fail-open:token_meter_error 在场(计量失明)时
-    # token_exhausted 由查6 保证为 False,老 run 键缺席同样不点火。
-    # 判序在最前(先于任何域内推进):预算控制动作优先于继续烧。
+    # token 预算门(P2→P3 修正,§4.4):超限且计量未失明 → BLOCKED 停泊。
+    # 停牌标记与 interrupt 收尾由 collect 侧承担,这里只判「run 该停」。
+    # **停泊而非收口**(12091323 实锤的语义错位:首版走 CLOSE(STOP_BUDGET),
+    # run_retired 都跑了,改预算后 resume 只能从 CLOSE 段 stalled——时间预算
+    # 的「墙到了正常收」是终局,token 预算的「烧穿了等修订」是停泊):
+    # BLOCKED 语义=等人工动作(改预算)后继续,resume --token-budget N
+    # 修订即解,与 needs_input 停车同形态。
+    # fail-open:token_meter_error 在场(计量失明)时 token_exhausted 由查6
+    # 保证为 False,老 run 键缺席同样不点火。判序在最前(先于任何域内推进)。
     if inputs.get("token_exhausted") and not inputs.get("token_meter_error"):
         return pm.Decision(
-            target=pm.CLOSE,
-            reason=pm.ExitReason.STOP_BUDGET,
+            target=pm.BLOCKED,
+            reason="blocked_token_budget",
             gate_results={"token_budget": True},
             predicate_inputs=inputs,
-            detail="token 预算已耗尽——停牌收口(超限 invocation 经 token_stop/interrupt "
-            "优雅退出,宽限窗尽走硬梯;resume 可续,改预算走 token-budget 修订)",
+            blocked_reason="BLOCKED_TOKEN_BUDGET",
+            detail="token 预算已耗尽——停牌停泊(超限 invocation 经 token_stop/interrupt "
+            "优雅退出,宽限窗尽走硬梯;改预算后 resume --token-budget N 续跑,"
+            "拒发闸随 effective_tokens 翻新自动解除)",
         )
 
     if state == DOMAIN_YIELD:
