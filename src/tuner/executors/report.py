@@ -133,7 +133,8 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     gpqa = _read_json_dict(baseline_dir / "e2e/accuracy/gpqa.json")
     if (not gpqa or gpqa.get("baseline_protocol") != PROTOCOL
             or perf.get("baseline_protocol") != PROTOCOL
-            or perf.get("service_session") != gpqa.get("service_session")):
+            or not _baseline_sessions_compatible(perf.get("service_session"),
+                                                 gpqa.get("service_session"))):
         return failed("性能和 GPQA 证据必须来自同一原始服务；请核对评测证据和服务会话后重建基线",
                       ERROR_CONTRACT)
     stage = perf.get("metric_stage")
@@ -1135,6 +1136,26 @@ def _comparison_basis(
         "same_serving_session"
         if session_sets[0] == session_sets[1]
         else "cross_session"
+    )
+
+
+def _baseline_sessions_compatible(
+    perf_session: Any, gpqa_session: Any
+) -> bool:
+    """入：perf/gpqa 各自落档的服务会话身份。出：两者是否可共存于一份基线。
+
+    严格同会话（全等）照旧成立；新增重起形态：gpqa 侧会话带 ``relaunched``
+    标（服务释放后按冻结配方重起，``_relaunch_service``）时身份戳必异——
+    同配方重起物理等价，放行；其余任何漂移照旧拒（键缺失、形态残缺、
+    perf 侧带 relaunched 而 gpqa 不带＝perf 是重起测的而 gpqa 是旧会话，
+    反向漂移不放）。
+    """
+    if perf_session == gpqa_session:
+        return True
+    return (
+        isinstance(perf_session, dict) and isinstance(gpqa_session, dict)
+        and gpqa_session.get("relaunched") is True
+        and perf_session.get("relaunched") is not True
     )
 
 

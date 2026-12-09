@@ -154,17 +154,20 @@ class ServiceManager:
             "nodes": plan["nodes"], "receipts": result["receipts"]}), encoding="utf-8")
         return result
 
-    def start_resolved(self, resolved, *, reuse_running=True, health_timeout_sec=900, cwd=None):
+    def start_resolved(self, resolved, *, reuse_running=True, health_timeout_sec="recipe", cwd=None):
         """Shared lifecycle for both local and multi-target execution inputs.
 
         Old PID-backed sessions are stopped before migration. DeploymentManager
         only reuses a matching plan and confirms health of every service.
+        ``health_timeout_sec``: seconds to wait for health, ``None`` to leave the
+        plan's own frozen ``health_timeout_seconds`` untouched, or ``"recipe"``
+        (default) for the same thing.
         """
         from domain_agents.common.model_service.plan import from_resolved, fingerprint
         plan = from_resolved(resolved)
         if cwd is not None and resolved.get("deployment") is None:
             plan["services"][0]["cwd"] = str(cwd)
-        if health_timeout_sec is not None:
+        if health_timeout_sec not in ("recipe", None):
             plan["health_timeout_seconds"] = health_timeout_sec
         old = self.deployment_manager.read()
         same = bool(old and old["state"] != "stopped" and old["plan_sha256"] == fingerprint(plan))

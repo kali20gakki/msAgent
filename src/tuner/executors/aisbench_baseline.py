@@ -34,6 +34,10 @@ DEPLOY_TASK_ID = AISBENCH_DEPLOY_TASK
 # deploy_and_eval 派单比 eval_only 多一条准备链 + 模型冷加载（27B 级实测 931s），
 # agent 会话超时在评测超时之上另加这段。
 STARTUP_ALLOWANCE_SEC = 1800.0
+# 收账窗独立余量：评测本体完成后的 cancel/stop-runtime/task-summary 链不在
+# agent 会话窗内连坐（真机 verify run 5：编排 85 分钟吃满 90 分钟窗，收账
+# _cli 越线报 "release timed out"，评测 VERIFIED 的证据被丢弃）。
+COLLECT_ALLOWANCE_SEC = 900.0
 
 
 def read(path):
@@ -353,7 +357,8 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
                 raise ValueError(f"aisbench.accuracy_max_out_len must be an integer in 16..{capacity}")
         if accuracy_load is None:
             perf = read(root / perf_path)
-            if perf["service_session"] != session:
+            if (perf["service_session"] != session
+                    and not (session.get("relaunched") and perf["service_session"].get("relaunched") is not True)):
                 raise ValueError("Original service changed after baseline performance; start a fresh baseline")
             timeout = max(3600, math.ceil(198 * max_out / perf["throughput_median"] * 1.5))
             params = {"max_out_len": max_out, "timeout_seconds": timeout, "concurrency": int(spec["concurrency"])}
@@ -401,13 +406,43 @@ def _deployed_service(root, task_id):
     return owned_aisbench_service(root / "a" / task_id)
 
 
-def _service_session(deps, resolved, *, root=None):
+def _relaunch_service(deps, resolved):
+    """按冻结配方重起基线服务，出：新会话身份；配方不在场或缺依赖时 None。
+
+    服务释放（blocked 停车 ``service_released``）后 resume，基线 gpqa 无法
+    复用已死的会话——此前的唯一出路是重发新车。会话锚防的是「服务状态漂移
+    污染读数」，而**同配置重起在物理上等价**：vllm 起服 argv 完整冻结在
+    ``resolved``（deployment 配方或单机 ``serve_command``），``start_resolved``
+    按 ``fingerprint`` 判同配方复用、异配方拒收（DeploymentManager 既有语义）。
+    重起只救「服务面」，workload 面的冻结等式门（``frozen != request``）照走
+    ——评测口径变了仍拒。真机实锤（1.95 验证 run 4 resume）：单机混部 run 的
+    resolved 无 deployment 段（起服走 AISBench 派单），重起面必须接受
+    ``serve_command`` 形态。
+    """
+    if resolved.get("deployment") is None and not resolved.get("serve_command"):
+        return None
+    manager = deps.service_manager()
+    from domain_agents.common.model_service import PlanError
+
+    try:
+        result = manager.start_resolved(resolved)
+    except (PlanError, OSError, ValueError):
+        return None
+    port = int(resolved["aisbench_args"]["port"])
+    if not deps.service_ok(port):
+        return None
+    return {"id": result["session_id"], "deployment": None, "relaunched": True}
+
+
+def _service_session(deps, resolved, *, root=None, relaunch=True):
     """出：原始服务的会话身份（贯穿 perf → gpqa → 后续轮次的不变式锚）。
 
     三条读法按优先级：AISBench 的 ``service_id``（``root`` 给出时读
     ``<root>/a/bd/service.json``）→ 旧 deployment 的 session_id → 旧形态的
     ``serve.pid`` + 租约 ``started_at``。服务不健康一律拒——身份对但服务死了
-    的读数不可信。
+    的读数不可信。``relaunch`` 打开时（gpqa resume 形态），服务面全空且
+    deployment 配方在场即按冻结配方重起（:func:`_relaunch_service`）——
+    会话锚防的是服务状态漂移，不是进程身份本身；同配方重起物理等价。
     """
     port = int(resolved["aisbench_args"]["port"])
     if root is not None:
@@ -416,12 +451,20 @@ def _service_session(deps, resolved, *, root=None):
             if not deps.service_ok(port):
                 raise ValueError("AISBench-deployed service is not healthy")
             return {"id": record[1]["service_id"], "deployment": None}
-    identity = _deployment_identity(_deployment_snapshot(deps, resolved))
-    if identity is not None:
+    registry_released = False
+    try:
+        identity = _deployment_identity(_deployment_snapshot(deps, resolved))
+    except ValueError:
+        registry_released = True
+    if not registry_released and identity is not None:
         return {"id": identity["session_id"], "deployment": identity}
     lease = read(deps.run_dir / "baseline/service_lease.json") or {}
     pid = deps.service_manager().read_pid()
     if not pid or not deps.service_ok(port):
+        if relaunch:
+            relaunched = _relaunch_service(deps, resolved)
+            if relaunched is not None:
+                return relaunched
         raise ValueError("Original service is not healthy")
     return {"id": str(pid), "started_at": lease.get("started_at")}
 
@@ -439,7 +482,8 @@ def _current_session(deps, resolved, root, task_id, deploy_site):
     """出：此刻的服务会话身份——deploy 路径读 service.json，其余走 _service_session。"""
     if deploy_site is not None:
         return {"id": _deployed_identity(root, task_id)["service_id"], "deployment": None}
-    return _service_session(deps, resolved, root=root)
+    session = _service_session(deps, resolved, root=root)
+    return {"id": session["id"]}
 
 
 async def _run_role(config, root, folder, prompt, task_id, timeout):
@@ -471,6 +515,29 @@ def _undispatched_constraints_draft(frozen, request, envelope, runtime, delivery
         previous["evaluation"] = {**evaluation, "service": {
             **service, "service_id": request["evaluation"]["service"]["service_id"],
         }}
+    except (KeyError, TypeError):
+        return False
+    return previous == request
+
+
+def _restart_reconciles(frozen, request):
+    """出：冻结单与现请求的差异是否**只是**服务身份面（重起可调和）。
+
+    服务释放后按冻结配方重起，会话身份（service_id 哈希自 session id）必然
+    变，endpoint/model 也可能随重起的登记漂移；这些属「服务面」，配置等价即
+    物理等价。workload 与 tester 面逐项等价才放行——评测口径被改过就照旧拒。
+    旧版未派单草稿（无 constraints 键）走 :func:`_undispatched_constraints_draft`
+    的窄通道（只换 service_id、要求交付面全空），不在此面误吞。
+    """
+    if not isinstance(frozen, dict) or "constraints" not in frozen:
+        return False
+    previous = dict(frozen)
+    try:
+        evaluation = previous["evaluation"]
+        if not isinstance(evaluation.get("service"), dict):
+            return False
+        previous["evaluation"] = {**evaluation,
+                                  "service": request["evaluation"]["service"]}
     except (KeyError, TypeError):
         return False
     return previous == request
@@ -549,9 +616,14 @@ def execute(context, deps, mode):
         if deploy_site is not None and (runtime / "tuner-release-confirmed.json").exists():
             raise ValueError("The original AISBench service was released; start a new run")
         if recover and frozen != request:
-            if not _undispatched_constraints_draft(frozen, request, envelope, runtime, delivery):
+            if _restart_reconciles(frozen, request):
+                frozen = {**frozen, "evaluation": {**frozen["evaluation"],
+                          "service": request["evaluation"]["service"]}}
+                recover = True
+            elif _undispatched_constraints_draft(frozen, request, envelope, runtime, delivery):
+                recover = False
+            else:
                 raise ValueError("Frozen baseline evaluation differs from the current service or workload")
-            recover = False
         if envelope.exists():
             raise ValueError("This baseline was dispatched with the old AISBench contract; start a new run")
         from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.top_input import validate
@@ -593,15 +665,19 @@ def execute(context, deps, mode):
         if registered_control is None:
             atomic_write_json(control_path, {"tasks": {task_id: control}})
         params = request["evaluation"]["params"]
+        # 真机实锤（1.95 verify run 5）：agent 会话编排 85 分钟吃满任务窗后，
+        # 收账 _cli 越线报 "release timed out"，已 VERIFIED 的评测证据被丢弃。
         deadline = time.monotonic() + float(params.get("timeout_seconds", 3600)) + STARTUP_ALLOWANCE_SEC
+        collect_deadline = deadline + COLLECT_ALLOWANCE_SEC
         if context.extra.get("run_deadline") is not None:
             deadline = min(deadline, context.extra["run_deadline"])
+            collect_deadline = min(collect_deadline, context.extra["run_deadline"])
 
         def collect():
             expected = (_deployed_identity(root, task_id) if deploy_site is not None
                         else request["evaluation"]["service"])
             summary, measures, evidence = aisbench_baseline_result.collect(
-                control_path, deadline, delivery, runtime, control,
+                control_path, collect_deadline, delivery, runtime, control,
                 mode, task_id, expected, params, retain=deploy_site is not None,
             )
             return expected, summary, measures, evidence
@@ -621,7 +697,10 @@ def execute(context, deps, mode):
             order = (f"Freeze these plan and bindings as written: {inputs[0]} and {inputs[1]}. Deploy and run the "
                      "one frozen perf case. Keep the service and its runtime; do not release or stop-runtime."
                      if inputs else
-                     "Use prepare-inputs for the one eval_only case. Materialize evaluation.params without changing "
+                     "Use prepare-inputs for the one eval_only case. Pass evaluation.service verbatim as the "
+                     "prepare-inputs service object (service_id included) so the frozen service identity is "
+                     "kept, not re-derived from endpoint+model; a re-derived handle makes the collected "
+                     "evidence unverifiable against the dispatch. Materialize evaluation.params without changing "
                      "the workload. Derive the prepare-inputs tester interpreter/aisbench/environment from "
                      "top_input.envs.aisbench_env; do not copy evaluation.tester verbatim. "
                      "For accuracy use full GPQA; do not set num_prompts. End only the external "
@@ -639,7 +718,7 @@ def execute(context, deps, mode):
             result = collect()
         expected_service, summary, metrics, evidence = result
         if deploy_site is not None:
-            session = {"id": expected_service["service_id"], "deployment": None}
+            session = {"id": expected_service["service_id"]}
         if _current_session(deps, resolved, root, task_id, deploy_site) != session:
             raise ValueError("Original service changed during baseline evaluation")
         atomic_write_json(summary_path, summary)

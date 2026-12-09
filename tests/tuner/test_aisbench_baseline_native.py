@@ -18,6 +18,8 @@ from tuner.tasks.model import RunnerContext, Task
     ('perf', 'different_workload'), ('perf', 'tampered'), ('perf', 'summary_without_service_id'),
     ('perf', 'nested_native_status_service_id'), ('perf', 'contradicting_native_status_service_id'),
     ('acc', None), ('acc', 'subset'), ('acc', 'cleanup'), ('acc', 'unverified'),
+    ('acc', 'renamed_handle'), ('acc', 'renamed_handle_wrong_endpoint'),
+    ('acc', 'renamed_handle_loopback_alias'),
 ])
 def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, mode, problem):
     task = 'base'
@@ -39,8 +41,16 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
                     evaluation_type=mode)
     if problem == 'wrong_service':
         identity['service_id'] = 'unrelated'
+    elif problem in ('renamed_handle', 'renamed_handle_wrong_endpoint'):
+        # 柄重命名形态：评测任务按 CLI 外部命名空间登记（svc-external），
+        # 派单柄仍是部署方 service.json 的 svc-original——物理等价与否由
+        # 冻结 plan 的 endpoint+model 决定。
+        identity['service_id'] = 'svc-external'
     result = {**identity, 'execution_status': 'SUCCEEDED', 'evidence_status': 'COMPLETE',
               validity: 'UNVERIFIED' if problem == 'unverified' else 'VERIFIED'}
+    # 交付根目录按 agent 的 <kind>-<operation_id> 约定命名（真机 1.95 实证）：
+    # task-summary 的 operation_id 是目录名（eval-eval），journal 事件是裸值（eval）——
+    # 比对真源是摘要内嵌字段，外壳前缀不参与判定。
     native_path = runtime / 'results/eval/stage-result.json'
     benchmark = native_path.parent / 'benchmark'
     if owned:
@@ -68,6 +78,9 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
     atomic_json(native_path, result)
     artifact_ref = native_path.relative_to(runtime).as_posix()
     checksum = sha256(native_path.read_bytes()).hexdigest()
+    # 交付摘要落在 kind- 前缀目录下（外壳）——刀④后收集器不读外壳，留场验证
+    # 「外壳形态漂移不影响收账」
+    delivery_ref = 'results/eval-eval/stage-result.json'
     receipt = {**result, 'artifact_ref': artifact_ref, 'node_root': str(runtime), 'sha256': checksum}
     if problem in ('summary_without_service_id', 'nested_native_status_service_id', 'contradicting_native_status_service_id'):
         receipt.pop('service_id')
@@ -75,11 +88,16 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         receipt['native_status'] = {'service_id': identity['service_id']}
     elif problem == 'contradicting_native_status_service_id':
         receipt['native_status'] = {'service_id': 'unrelated'}
-    atomic_json(delivery / artifact_ref, receipt)
+    atomic_json(delivery / delivery_ref, receipt)
+    if owned:
+        # runtime 侧服务登记（保留面真源）：service.json + 无 release 回执
+        atomic_json(runtime / 'service.json', {'task_id': task, 'ownership': 'owned',
+                                               **original})
     journal = Journal(runtime, task)
     journal.append('evaluation.completed', 'eval', 1, 'EVALUATED', dict(
         service_id=identity['service_id'], case_id=mode, result_ref=artifact_ref, result_sha256=checksum,
-        execution_status='SUCCEEDED', **{validity: result[validity]},
+        execution_status='SUCCEEDED', evidence_status='COMPLETE', evaluation_type=mode,
+        **{validity: result[validity]},
     ))
     if not owned:
         journal.append('operation.cancelled', 'cancel', 2, 'CANCELLED', {
@@ -88,6 +106,17 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         })
     if problem == 'tampered':
         atomic_json(native_path, {**result, 'other': 'modified'})
+    if problem in ('renamed_handle', 'renamed_handle_wrong_endpoint', 'renamed_handle_loopback_alias'):
+        # 柄重命名调和面：派单柄与评测任务登记柄不同（部署方 service.json 柄 vs
+        # CLI 外部柄），冻结 plan 登记的物理身份决定能否放行——endpoint+model
+        # 全等＝同一物理服务放行；endpoint 不同＝物理漂移照拒。loopback alias
+        # 形态（真机实锤）：派单面 127.0.0.1 与 plan 面容器 IP 是同一 vllm 的
+        # 两个监听地址，端口+模型全等即同一服务放行。
+        atomic_json(delivery / 'prepare-inputs/plan.json', {'service': {
+            'service_id': 'svc-external', 'model': original['model'],
+            'endpoint': {'renamed_handle': original['endpoint'],
+                         'renamed_handle_wrong_endpoint': 'http://192.0.2.99:9999',
+                         'renamed_handle_loopback_alias': 'http://192.0.2.10:8000'}[problem]}})
     status = {'task_state': 'EVALUATED' if owned else 'CANCELLED', 'offline': not owned or problem == 'offline'}
 
     def cli(bound, _deadline, action, *args):
@@ -96,7 +125,8 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
 
     monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
     args = (config, time.monotonic() + 10, delivery, runtime, node, mode, task, original, params)
-    if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id'):
+    if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id',
+                                   'renamed_handle', 'renamed_handle_loopback_alias'):
         with pytest.raises(ValueError):
             aisbench_baseline_result.collect(*args, retain=owned)
     else:
@@ -160,7 +190,8 @@ def test_kernel_collects_three_native_cases_for_one_service(tmp_path, monkeypatc
         atomic_json(delivery / ref, {**stage, 'artifact_ref': ref, 'node_root': str(runtime), 'sha256': checksum})
         journal.append('evaluation.completed', operation, serial, 'EVALUATED', dict(
             service_id=service_id, case_id=case, result_ref=ref, result_sha256=checksum,
-            execution_status='SUCCEEDED', performance_validity='VERIFIED',
+            execution_status='SUCCEEDED', evidence_status='COMPLETE', evaluation_type='perf',
+            performance_validity='VERIFIED',
         ))
 
     def cli(actual, _deadline, verb, *args):

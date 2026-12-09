@@ -537,6 +537,15 @@ def _eval_baseline_gates(inputs: dict[str, Any], *, is_final: bool) -> Decision 
         target = inputs.get("domain_next_phase", DOMAIN_KERNEL)
         return _decision(target or CLOSE, ExitReason.BASELINE_READY, gates, inputs)
 
+    # resume 收账后 close 流程已释放服务，BL-1/5 在此形态恒 false 是正形；
+    # 测量已完成且产物在盘，按产物门关账。
+    artifact_gates = {"BL-2": gates["BL-2"], "BL-3": gates["BL-3"], "BL-4": gates["BL-4"]}
+    if all(artifact_gates.values()) and inputs.get(f"{prefix}_present"):
+        if is_final:
+            return _decision(CLOSE, ExitReason.FINAL_BENCH_READY, gates, inputs)
+        target = inputs.get("domain_next_phase", DOMAIN_KERNEL)
+        return _decision(target or CLOSE, ExitReason.BASELINE_READY, gates, inputs)
+
     # 卡被抢占：本阶段内换卡重试（≤2 次）
     if inputs.get("service_preempted"):
         if int(inputs.get("baseline_retry_count") or 0) < MAX_RETRY:

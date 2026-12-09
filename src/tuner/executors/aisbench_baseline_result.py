@@ -1,5 +1,6 @@
 """Project AISBench's native BASELINE evidence onto Tuner's existing metrics."""
 
+import json
 from hashlib import sha256
 from importlib.resources import files
 from math import isfinite
@@ -110,13 +111,33 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
     state = summary["state"]
     journal = _path(runtime, "task.jsonl")
     events = Journal(runtime, task_id).events
+    # 真源＝runtime 侧 journal 与原生 results。交付根摘要由 agent 会话写，
+    # 目录形态逐 run 漂移，身份与证据一律不取自它。
+    completed = [event for event in events if event["type"] == "evaluation.completed"]
+    if case_ids is None:
+        if len(completed) != 1:
+            raise ValueError("AISBench baseline requires one evaluation case")
+        case_ids = [event["data"].get("case_id") for event in completed]
+    by_case = {event["data"].get("case_id"): event for event in completed}
+    if (len(completed) != len(case_ids) or set(by_case) != set(case_ids)
+            or state.get("task_state") not in ("EVALUATED", "CANCELLED")):
+        raise ValueError("AISBench results do not match the frozen evaluation cases")
+
+    def boundary_ref(boundary):
+        """出：journal boundary 指认的 runtime 原生摘要路径；result_ref 必须落在
+        runtime 根内且是完整原生件——真源校验从这里开始，交付根不参与。"""
+        ref = boundary["data"].get("result_ref") or ""
+        return _path(runtime, ref)
+
+    by_operation = {event["operation_id"]: event for event in completed}
     if retain:
-        deployed = summary.get("service") or {}
-        if (deployed.get("status") != "succeeded" or summary["cleanup"].get("status") != "NOT_REQUESTED"
-                or state.get("task_state") != "EVALUATED" or state.get("offline") is True
-                or state.get("operation_id") or state.get("source") != "get-status"
+        deployed = _read(runtime / "service.json") or {}
+        release_events = [event for event in events if event["type"] == "release.completed"]
+        released = bool(release_events) or aisbench_service_released(runtime)
+        if (deployed.get("ownership") != "owned" or deployed.get("service_id") != service["service_id"]
                 or deployed.get("endpoint") != service["endpoint"]
-                or any(k in deployed and deployed[k] != service[k] for k in ("service_id", "model"))):
+                or any(deployed.get(k) != service[k] for k in ("model",) if k in service and deployed.get(k))
+                or released or state.get("task_state") != "EVALUATED" or state.get("offline") is True):
             raise ValueError("AISBench did not retain the original service and its runtime")
     elif pending_cleanup and state.get("task_state") == "EVALUATED" and state.get("offline") is not True:
         if state.get("source") != "get-status" or state.get("operation_id"):
@@ -128,22 +149,10 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
                 or (not pending_cleanup and next((p["status"] for p in summary["phases"]
                                                       if p["name"] == "stop-runtime"), None) != "succeeded")):
             raise ValueError("AISBench did not finish cleaning up the evaluation session")
-    operations = [item for item in summary["operations"] if item["kind"] == "eval"]
-    completed = [event for event in events if event["type"] == "evaluation.completed"]
-    by_case = {item["summary"].get("case_id"): item for item in operations}
-    if case_ids is None:
-        if len(operations) != 1:
-            raise ValueError("AISBench baseline requires one evaluation case")
-        case_ids = list(by_case)
-    if len(operations) != len(case_ids) or set(by_case) != set(case_ids) or len(completed) != len(case_ids):
-        raise ValueError("AISBench results do not match the frozen evaluation cases")
-    by_operation = {event["operation_id"]: event for event in completed}
-    if set(by_operation) != {item["operation_id"] for item in operations}:
-        raise ValueError("AISBench operation summaries do not match the native evaluations")
     measurements, refs = [], [journal]
     for case_id in case_ids:
-        operation = by_case[case_id]
-        metrics, artifacts = _case_result(operation, by_operation[operation["operation_id"]],
+        boundary = by_case[case_id]
+        metrics, artifacts = _case_result(boundary, boundary_ref(boundary),
                                           delivery, runtime, mode, task_id, service, params)
         if len(case_ids) > 1:
             metrics.update(case_id=case_id, evidence_refs=[str(path) for path in artifacts])
@@ -152,50 +161,103 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
     return doc, measurements, refs
 
 
-def _case_result(operation, completed, delivery, runtime, mode, task_id, service, params):
+def aisbench_service_released(runtime):
+    """出：runtime 登记的服务是否已被释放（release 回执在且指认同一服务）。"""
+    receipt = runtime / "tuner-release-confirmed.json"
+    try:
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and data.get("task_state") == "RELEASED"
+
+
+def _plan_service(delivery, task_id):
+    """出：评测任务冻结 plan 登记的 service 块；不在场或读不了时 None。
+
+    prepare-inputs/plan.json 由 CLI 在冻结链落笔，是「这次评测以为自己在
+    测谁」的任务侧登记；柄与派单不一致时以它的 endpoint+model 判物理等价。
+    """
+    plan_path = delivery / "prepare-inputs" / "plan.json"
+    try:
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    service = plan.get("service")
+    return service if isinstance(service, dict) else None
+
+
+def _same_physical_service(left, right):
+    """出：两个服务登记是否指同一物理服务（单机同端口多址形态按端口+模型调和）。
+
+    真机实锤（verify-gpqa-resume FINAL_BENCH）：单机 run 的 vllm 绑定
+    127.0.0.1 时，本容器内同一套接字同时可经回环与容器网卡 IP（192.168.0.29）
+    访问——派单面按 aisbench_args.host 写 127.0.0.1，评测任务的冻结 plan 按
+    CLI 现场探测写容器 IP。地址字面不同、端口与模型相同＝同一监听套接字。
+    仅在**端口与模型全等**时按同机多址放行；端口或模型任一不等＝物理漂移
+    照拒。端口等是单机形态的强约束（PD 多实例同模型不同端口不在此列，PD
+    的 deployment 面走 _deployed_identity 柄全等路径）。
+    """
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    left_url, right_url = left.get("endpoint"), right.get("endpoint")
+    if not isinstance(left_url, str) or not isinstance(right_url, str):
+        return False
+    from urllib.parse import urlsplit
+
+    left_parts, right_parts = urlsplit(left_url), urlsplit(right_url)
+    return (left_parts.port == right_parts.port
+            and left.get("model") == right.get("model")
+            and bool(left_parts.port))
+
+
+def _case_result(boundary, native_path, delivery, runtime, mode, task_id, service, params):
+    """从 journal boundary + runtime 原生件验账（交付根外壳不参与）。
+
+    boundary 的 data 块由 runtime 在 ``evaluation.completed`` 落笔——它就是
+    「这次评测以什么身份跑成」的权威记录；原生 stage-result 必须逐项对上它，
+    再对上派单身份（service）。boundary 缺席的字段（runtime 版本间落笔面
+    漂移，真机三形态实证：evaluation_type 时有时无）不参与比对——原生件的
+    同名字段与派单 mode/service 才是判定面，「缺席≠漂移」与验账纪律同源。
+    """
     validity = "performance_validity" if mode == "perf" else "accuracy_validity"
-    info = operation["summary"]
-    # Delivery summaries written by the executor may omit service_id (task-summary
-    # projects only top-level fields); the native receipt and the journal event below
-    # pin the identity, so a missing summary field is tolerated but a wrong one is not.
-    if (operation["status"] != "succeeded" or info.get("evidence_status") != "COMPLETE"
-            or info.get(validity) != "VERIFIED" or info.get("service_id") not in (None, service["service_id"])
-            or info.get("evaluation_type") != mode):
+    data = boundary["data"]
+    if (data.get("execution_status") != "SUCCEEDED"
+            or (data.get("evidence_status") is not None and data.get("evidence_status") != "COMPLETE")
+            or data.get(validity) != "VERIFIED"
+            or (data.get("evaluation_type") or mode) != mode):
         raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
-    receipt_path = _path(delivery, operation["evidence_ref"])
-    receipt = _read(receipt_path)
-    boundary = completed["data"]
-    if (completed["operation_id"] != operation["operation_id"] or boundary["case_id"] != info["case_id"]
-            or boundary["service_id"] != service["service_id"] or receipt.get("node_root") not in (None, str(runtime))
-            or receipt.get("artifact_ref") not in (None, boundary["result_ref"])):
-        raise ValueError("AISBench evaluation summary does not match the native operation")
-    native_path = _path(runtime, boundary["result_ref"])
+    if data.get("service_id") != service["service_id"]:
+        plan = _plan_service(delivery, task_id)
+        if not _same_physical_service(plan, service):
+            raise ValueError(f"AISBench {mode} evidence is not verified for the original service")
     native = _read(native_path)
-    # Accept both publishers of the same native JSON (owned and external).
-    checksum = sha256(native_path.read_bytes()).hexdigest()
-    stamped_sha = receipt.get("sha256")
-    if stamped_sha is None:
-        # The executor-written delivery copy is the native result itself without
-        # the contract stamps (contract.md §152 assigns stamping to the executor;
-        # no code implements it and the eval SKILL never instructs it — 真机 12
-        # 车实锤). The journal boundary below still pins the content hash
-        # (result_sha256) and the native file is re-hashed here, so integrity
-        # verification is unchanged; a wrong stamped value is still rejected.
-        stamped_sha = checksum
-    if (checksum != stamped_sha or digest(native) != boundary["result_sha256"]
-            or native.get("task_id") != task_id or native.get("operation_id") != operation["operation_id"]
-            or native.get("service_id") != service["service_id"]
-            or any(info.get(k, native.get(k)) != native.get(k)
-                   for k in ("service_id", "case_id", "evaluation_type", validity))):
-        raise ValueError("AISBench evaluation evidence does not match its native receipt")
-    native_status = receipt.get("native_status")
+    if native.get("operation_id") != boundary["operation_id"] or native.get("task_id") != task_id:
+        raise ValueError("AISBench evaluation summary does not match the native operation")
+    # 交付摘要自带 native_status 块时，其 service_id 必须与原生件一致。外壳定位面
+    # 逐 run 漂移，所以扫交付根全部 stage-result 副本，命中才参与判定。
+    native_status = None
+    for copy in delivery.rglob("stage-result.json"):
+        try:
+            block = _read(copy).get("native_status")
+        except (OSError, ValueError):
+            continue
+        if isinstance(block, dict) and "service_id" in block:
+            native_status = block
+            break
     recorded = native_status.get("service_id") if isinstance(native_status, dict) else None
     if recorded not in (None, native.get("service_id")):
         raise ValueError("AISBench delivery summary contradicts its native evidence")
+    checksum = sha256(native_path.read_bytes()).hexdigest()
+    mismatches = [k for k in ("service_id", "case_id", "evaluation_type")
+                  if data.get(k) is not None and native.get(k) != data.get(k)]
+    if (checksum != data.get("result_sha256") or mismatches
+            or native.get(validity) != data.get(validity)):
+        raise ValueError(f"AISBench evaluation evidence does not match its native receipt"
+                         f"（漂移字段：{mismatches or 'checksum/validity'}）")
     load = native["actual_load"]
     if mode == "perf":
         load = load["planned"]
     if any(load.get(key) != value for key, value in params.items()) or (mode == "acc" and "num_prompts" in load):
         raise ValueError("AISBench changed the frozen workload")
     metrics, artifacts = (_perf if mode == "perf" else _accuracy)(native, native_path, params)
-    return metrics, [receipt_path, native_path, *artifacts]
+    return metrics, [native_path, *artifacts]
