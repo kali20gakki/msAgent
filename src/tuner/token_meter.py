@@ -305,8 +305,23 @@ def _scan_file(path: Path, state: dict, usage: dict, dirname: str) -> None:
 
 
 def _role_map(run_dir: Path) -> dict[str, str]:
-    """出：trace 目录名 → slot。父调用从盘上事实推导（零 agent 侧改动）。"""
+    """出：trace 目录名 → slot。父调用从盘上事实推导。
+
+    两个来源：域 agent 走 spawn.json+handoff_brief（invocation_id =
+    brief_id:reap_mark）；基线 agent 不发车、无 spawn 记账——读它在 run 根
+    落的 ``invocation.json`` 握手件（``_run_role`` 写入，同构 sha256 目录名）。
+    """
     roles: dict[str, str] = {}
+    invocations = run_dir / INVOCATIONS
+    if invocations.is_dir():
+        for handshake in invocations.glob("*/invocation.json"):
+            try:
+                record = json.loads(handshake.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            role = str(record.get("role") or "")
+            if role:
+                roles.setdefault(handshake.parent.name, role)
     folders = list((run_dir / "domains").glob("*/"))
     kernel = run_dir / "kernel"
     if kernel.is_dir():
@@ -409,6 +424,34 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         entry["meter_output_tokens"] = (account.get("output_truth_tokens", 0)
                                          + account.get("output_estimated_tokens", 0))
         entry["meter_thinking_tokens"] = account.get("thinking_tokens", 0)
+    # final_usage:终局实耗的顶层汇总——reported 是网关报出的计费真值
+    # (每会话 ResultMessage 的 model_usage 合计),meter 是本计量器口径数;
+    # 两数并排,「实际消耗」以 reported 为准,复盘/报告直读不翻 sessions。
+    reported = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
+    for entry in usage.get("reconcile", {}).values():
+        if isinstance(entry, dict):
+            reported["input_tokens"] += entry.get("reported_input_tokens", 0) or 0
+            reported["output_tokens"] += entry.get("reported_output_tokens", 0) or 0
+            reported["thinking_tokens"] += entry.get("reported_thinking_tokens", 0) or 0
+    # meter 口径合计遍历全部 session(无 ResultMessage 的中断会话只有 meter 数)
+    meter_total = 0.0
+    for account in usage.get("sessions", {}).values():
+        if isinstance(account, dict):
+            meter_total += (
+                account.get("input_tokens", 0) + account.get("cache_read_tokens", 0)
+                + account.get("cache_creation_tokens", 0)
+                + account.get("output_truth_tokens", 0)
+                + account.get("output_estimated_tokens", 0)
+                + account.get("thinking_tokens", 0)
+            )
+    usage["final_usage"] = {
+        "reported": {k: round(v) for k, v in reported.items()},
+        "reported_total": round(sum(reported.values())),
+        "meter_total_all_fields": round(meter_total),
+        "per_role": usage["per_role"],
+        "sessions_counted": len(usage.get("reconcile", {})),
+        "sessions_total": len(usage.get("sessions", {})),
+    }
     usage["updated_epoch"] = now
     return usage
 

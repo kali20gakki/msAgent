@@ -339,3 +339,48 @@ def test_result_trueup_no_double_count_on_truth_link(tmp_path):
         assert account["input_tokens"] == 100
         assert account["output_truth_tokens"] == 30
     assert usage["budget"]["spent_tokens"] == 3 * 130
+
+
+def test_baseline_handshake_attributes_role_and_final_usage(tmp_path):
+    """基线 agent 的计量归属:invocation.json 握手 → per_role[baseline];
+    final_usage 顶层汇总 reported 真值合计与 meter 口径合计并排。"""
+    import hashlib
+
+    invocation_id = "baseline:r001-task-0005:abcd1234"
+    digest = hashlib.sha256(invocation_id.encode()).hexdigest()[:24]
+    trace = tmp_path / token_meter.INVOCATIONS / digest / "events.jsonl"
+    trace.parent.mkdir(parents=True)
+    (trace.parent / "invocation.json").write_text(
+        json.dumps({"invocation_id": invocation_id, "role": "baseline"}), encoding="utf-8")
+    rows = [
+        _row("AssistantMessage", _assistant(
+            "s1", "m1", usage={"input_tokens": 5, "output_tokens": 3})),
+        _row("ResultMessage", {"session_id": "s1", "subtype": "success",
+                               "usage": {},
+                               "model_usage": {"M": {"inputTokens": 5, "outputTokens": 3,
+                                                     "thinkingTokens": 0,
+                                                     "cacheReadInputTokens": 0,
+                                                     "cacheCreationInputTokens": 0}}}),
+    ]
+    trace.write_text(chr(10).join(rows) + chr(10), encoding="utf-8")
+    token_budget.ensure(tmp_path, {"token_budget": {"total_tokens": 100}}, {}, now=1)
+    usage = token_meter.finalize(tmp_path, now=1000)
+    assert usage["per_role"] == {"baseline": 8}
+    final = usage["final_usage"]
+    assert final["reported"] == {"input_tokens": 5, "output_tokens": 3, "thinking_tokens": 0}
+    assert final["reported_total"] == 8
+    assert final["meter_total_all_fields"] == 8
+    assert final["per_role"] == {"baseline": 8}
+    assert final["sessions_counted"] == 1
+
+
+def test_final_usage_zero_when_no_reconcile(tmp_path):
+    """无对账面(中断/纯估算):final_usage 的 reported 全零,meter 照汇总。"""
+    _write_trace(tmp_path, "dir1", [
+        _row("AssistantMessage", _assistant("s1", "m1", usage={"input_tokens": 7})),
+    ])
+    usage = token_meter.finalize(tmp_path, now=1000)
+    final = usage["final_usage"]
+    assert final["reported_total"] == 0
+    assert final["meter_total_all_fields"] == 7
+    assert final["sessions_total"] == 1

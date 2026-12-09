@@ -1728,9 +1728,23 @@ function tokenBudgetRow(kit: Kit, account: TokenBudgetAccount | null, frame: Pan
     ? `Token 消耗 ${fmt(account.spent)}`
     : `Token 预算 ${fmt(account.spent)}/${fmt(account.effective)} (${Math.min(999, Math.floor((account.spent / account.effective) * 100))}%${account.exhausted ? ' ·已超限' : ''})`
 
+  // The per-role split, said beside the total when there is one to say: which
+  // agent spent what. A run with no split yet (pre-baseline, or an invocation
+  // the meter could not attribute) keeps the single line.
+  const roleEntries = Object.entries(account.perRole).filter(([, n]) => n > 0)
+  if (roleEntries.length === 0) {
+    return (
+      <Box {...fill(skin)}>
+        <Text {...paint(skin, account.exhausted ? skin.warn : skin.text)} wrap="truncate-end">{head}</Text>
+      </Box>
+    )
+  }
+  const rolesText = roleEntries.map(([role, n]) => `${role} ${fmt(n)}`).join(' · ')
+
   return (
-    <Box {...fill(skin)}>
+    <Box flexDirection="row" {...fill(skin)}>
       <Text {...paint(skin, account.exhausted ? skin.warn : skin.text)} wrap="truncate-end">{head}</Text>
+      <Text {...paint(skin, skin.text)} dimColor wrap="truncate-end">{` · ${rolesText}`}</Text>
     </Box>
   )
 }

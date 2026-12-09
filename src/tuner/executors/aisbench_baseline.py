@@ -514,11 +514,29 @@ async def _run_role(config, root, folder, prompt, task_id, timeout):
                 pass
 
     beat = asyncio.create_task(_meter_heartbeat())
+    invocation_id = f"baseline:{task_id}:{uuid4().hex}"
+    # 计量归属握手(token_meter._role_map 同构):trace 目录名是
+    # sha256(invocation_id)[:24],role_map 经 spawn.json 推导不到基线 agent——
+    # 它不发车,没有 spawn 记账。落一份同构的握手件到 run 根,让基线的
+    # session 账也能归进 per_role(角色分项与 final_usage 汇总都依赖它)。
+    import hashlib
+    import json as _json
+    from pathlib import Path as _Path
+
+    try:
+        digest = hashlib.sha256(invocation_id.encode()).hexdigest()[:24]
+        handshake = _Path(root) / "agent-sdk" / "invocations" / digest / "invocation.json"
+        handshake.parent.mkdir(parents=True, exist_ok=True)
+        handshake.write_text(_json.dumps({
+            "invocation_id": invocation_id, "role": "baseline", "task_id": task_id,
+        }), encoding="utf-8")
+    except OSError:
+        pass  # 握手失败只影响分项归属,不影响部署主路径
     try:
         async with AgentSDK(config_path=config) as sdk:
             return await sdk.run_role("aisbench-agent", prompt=prompt, workspace=folder,
                                       run_dir=root, run_id=root.name,
-                                      invocation_id=f"baseline:{task_id}:{uuid4().hex}", timeout_sec=timeout)
+                                      invocation_id=invocation_id, timeout_sec=timeout)
     finally:
         beat.cancel()
         try:
