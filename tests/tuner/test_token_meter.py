@@ -384,3 +384,61 @@ def test_final_usage_zero_when_no_reconcile(tmp_path):
     assert final["reported_total"] == 0
     assert final["meter_total_all_fields"] == 7
     assert final["sessions_total"] == 1
+
+
+def test_lower_bound_extrapolation_and_stop_signal(tmp_path):
+    """下界外推:零逐消息会话(已计面全零,thinking 估算在场)的提前停牌信号。
+
+    场景对齐 12090524 缺口:该网关逐消息 input/cache 全零,会话进行中只有
+    thinking 估算在账——外推 = turns × context_now / 2(梯形)。
+    """
+    token_budget.ensure(tmp_path, {"token_budget": {"total_tokens": 30000}}, {}, now=1)
+    rows = [
+        _row("SystemMessage", _thinking_note("s1", 8, 1)),
+        _row("AssistantMessage", _assistant("s1", "m1",
+            usage={"input_tokens": 0, "output_tokens": 0}, text="x" * 20)),
+    ]
+    # 三轮:第二轮收口 m1(m2 开张),三轮后 m2 在飞
+    rows.append(_row("AssistantMessage", _assistant("s1", "m2",
+        usage={"input_tokens": 0, "output_tokens": 0}, text="y" * 30)))
+    rows.append(_row("SystemMessage", _thinking_note("s1", 12, 4)))
+    rows.append(_row("AssistantMessage", _assistant("s1", "m3",
+        usage={"input_tokens": 0, "output_tokens": 0}, text="z" * 40)))
+    _write_trace(tmp_path, "dir1", rows)
+    usage = token_meter.refresh(tmp_path, now=1000)
+    # 零逐消息:sessions 里只有已收口轮,turns=1(m1),thinking=8,文本估算~8
+    account = usage["sessions"]["s1"]
+    assert account["input_tokens"] == 0
+    assert account["turns"] >= 1
+    # 在飞消息 m3 的已知量(thinking 12 + 文本 ~15)进 inflight 与外推底座
+    assert usage["inflight_tokens"] > 0
+    # 下界外推在场:lower_bound_spent_tokens ≥ spent(外推只增不减)
+    budget = usage["budget"]
+    assert budget["lower_bound_spent_tokens"] >= budget["spent_tokens"]
+    assert usage["extrapolation"]["lower_bound_tokens"].get("s1", 0) >= 8
+
+    # 停牌判定吃双信号:下界破线即停(真值信号缺位的链路)
+    from tuner import token_stop
+
+    small = tmp_path / "small"
+    small.mkdir()
+    _write_trace(small, "dir1", rows)
+    token_budget.ensure(small, {"token_budget": {"total_tokens": 10}}, {}, now=1)
+    token_meter.refresh(small, now=1000)
+    verdict = token_stop.should_stop(small)
+    assert verdict and verdict["exhausted"] is True
+    assert verdict["signal"] in {"metered", "lower_bound"}
+
+
+def test_stop_signal_true_value_wins_over_lower_bound(tmp_path):
+    """真值信号优先:spent 已破线时 signal=metered(下界只是缺位兜底)。"""
+    _budget_face = token_meter.refresh
+    token_budget.ensure(tmp_path, {"token_budget": {"total_tokens": 100}}, {}, now=1)
+    _write_trace(tmp_path, "dir1", [
+        _row("AssistantMessage", _assistant("s1", "m1", usage={"input_tokens": 200})),
+    ])
+    token_meter.finalize(tmp_path, now=1000)
+    from tuner import token_stop
+
+    verdict = token_stop.should_stop(tmp_path)
+    assert verdict and verdict["signal"] == "metered"

@@ -56,8 +56,16 @@ def budget_face(run_dir: Path) -> dict | None:
 def should_stop(run_dir: Path) -> bool | dict:
     """出:超限判定。True/False/标记(带 role 上下文)。
 
-    只在「设了预算且已耗 ≥ 生效额」时成立;账面缺场(还没起 agent)或失明
-    一律 False——停牌判定永远fail-open。
+    双信号(§4.4 判定的补全,2026-12-09 用户裁定):
+    - **真值信号**:`spent_tokens`(meter 活账,含真值补账与在飞派生值)≥
+      生效额——逐消息/已收口链路的主要路径;
+    - **下界信号**(仅零逐消息链路激活):`lower_bound_spent_tokens`(零逐
+      消息会话的逐轮上下文重读下界外推)≥ 生效额——「预算 30k 烧到 10.5M
+      才停」的缺口补全:宁早停(误杀可豁免重发),不放烧(不可追回)。
+    停牌收口时 ResultMessage 携带该会话精确真值——interrupt 触发的
+    停牌天然构成一次外推/真值对账,meter 在 reconcile 面记差值供调参。
+
+    账面缺场(还没起 agent)或失明一律 False——停牌判定永远 fail-open。
     """
     face = budget_face(run_dir)
     if not face:
@@ -66,9 +74,14 @@ def should_stop(run_dir: Path) -> bool | dict:
     spent = face.get("spent_tokens")
     if effective is None or spent is None:
         return False
-    if spent < effective:
-        return False
-    return {"exhausted": True, "spent_tokens": spent, "effective_tokens": effective}
+    if spent >= effective:
+        return {"exhausted": True, "spent_tokens": spent,
+                 "effective_tokens": effective, "signal": "metered"}
+    lower_bound = face.get("lower_bound_spent_tokens")
+    if lower_bound is not None and lower_bound >= effective:
+        return {"exhausted": True, "spent_tokens": lower_bound,
+                 "effective_tokens": effective, "signal": "lower_bound"}
+    return False
 
 
 def mark_stop(run_dir: Path, workspace: Path, reap_mark: str, slot: str,

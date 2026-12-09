@@ -348,6 +348,27 @@ def _role_map(run_dir: Path) -> dict[str, str]:
     return roles
 
 
+def _inflight_known(usage: dict, session_id: str) -> float:
+    """出：该会话在飞消息的已知量(零逐消息链路自举上下文规模的依据)。"""
+    ratio = (usage.get("calibration") or {}).get("output_chars_per_token") \
+        or DEFAULT_OUTPUT_CHARS_PER_TOKEN
+    for state in (usage.get("files") or {}).values():
+        if not isinstance(state, dict):
+            continue
+        msg = state.get("msg")
+        if not isinstance(msg, dict) or msg.get("session") != session_id:
+            continue
+        output = msg.get("output_tokens") or 0
+        return (
+            (msg.get("input_tokens") or 0)
+            + (msg.get("cache_read_input_tokens") or 0)
+            + (msg.get("cache_creation_input_tokens") or 0)
+            + (output if output > 0 else
+               round((msg.get("text_chars") or 0) / ratio) + (msg.get("thinking_est") or 0))
+        )
+    return 0.0
+
+
 def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
     """收口账面：总消耗、预算面、per_role、口径标注。
 
@@ -409,6 +430,38 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
     usage["accounting_scope"] = (
         "output_exact" if exact_outputs else ("output_estimated" if spent + inflight > 0 else None)
     )
+    # ── 下界外推(P2 补全:零逐消息链路的会话内提前停牌依据)──
+    # 只对「已计面全零」的会话(零逐消息链路的在途会话)估计:每轮 input ≥
+    # 当时上下文规模(逐轮全量重读是下界),上下文规模自举自该会话已见的
+    # thinking 估算+输出估算+在飞消息已知量。外推 = Σ_{k=1..n} C(k) 的梯形
+    # 近似(n×C(n)/2,n≥2;C(n),n=1)。保守方向:宁可早停(误杀可豁免重发,
+    # 放烧不可追回)。真值/逐消息链路该会话已计面非零,外推缺席,判定吃真值。
+    extrapolated = {}
+    for session_id, account in usage.get("sessions", {}).items():
+        if not isinstance(account, dict):
+            continue
+        turns = account.get("turns", 0) or 0
+        if turns <= 0:
+            continue
+        metered = (
+            account.get("input_tokens", 0) + account.get("cache_read_tokens", 0)
+            + account.get("cache_creation_tokens", 0)
+            + account.get("output_truth_tokens", 0)
+            + account.get("output_estimated_tokens", 0)
+            + account.get("thinking_tokens", 0)
+        )
+        context_now = metered
+        if context_now == 0:
+            context_now = _inflight_known(usage, session_id)
+        if turns >= 2 and context_now > 0:
+            extrapolated[session_id] = round(turns * context_now / 2)
+        elif context_now > 0:
+            extrapolated[session_id] = round(context_now)
+    usage["extrapolation"] = {
+        "lower_bound_tokens": extrapolated,
+        "basis": "zero-per-message link: per-turn input >= context size (full re-read); "
+                  "context bootstrapped from metered thinking/output + inflight knowns",
+    }
     budget = token_budget.read(run_dir)
     effective = (budget or {}).get("effective_tokens")
     live_spent = spent + inflight  # 预算面吃活账(含在飞派生值);对账面只吃已收口账
@@ -416,6 +469,7 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         "effective_tokens": effective,
         "metric": metric,
         "spent_tokens": round(live_spent),
+        "lower_bound_spent_tokens": round(live_spent + sum(extrapolated.values())),
         "remaining_tokens": round(effective - live_spent) if effective is not None else None,
         "exhausted": bool(effective is not None and live_spent >= effective),
     }
@@ -428,9 +482,23 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         entry["meter_output_tokens"] = (account.get("output_truth_tokens", 0)
                                          + account.get("output_estimated_tokens", 0))
         entry["meter_thinking_tokens"] = account.get("thinking_tokens", 0)
-    # final_usage:终局实耗的顶层汇总——reported 是网关报出的计费真值
-    # (每会话 ResultMessage 的 model_usage 合计),meter 是本计量器口径数;
-    # 两数并排,「实际消耗」以 reported 为准,复盘/报告直读不翻 sessions。
+    # 停牌外推对账(§2.2 补全):interrupt 收口时 ResultMessage 带来该会话
+    # 精确真值——与触发停牌时的下界外推比对,误差率落 reconcile 面
+    # (extrapolation_error_pct)。调试期看这个字段调外推系数;真值信号触发
+    # 的停牌无外推,不记。
+    prev_extrapolation = usage.get("extrapolation") or {}
+    prev_bounds = prev_extrapolation.get("lower_bound_tokens") or {}
+    for session_id, entry in usage.get("reconcile", {}).items():
+        bound = prev_bounds.get(session_id)
+        if (isinstance(entry, dict) and bound is not None and bound > 0
+                and "extrapolation_error_pct" not in entry):
+            reported = (entry.get("reported_input_tokens", 0)
+                        + entry.get("reported_output_tokens", 0)
+                        + entry.get("reported_thinking_tokens", 0))
+            if reported > 0:
+                entry["extrapolation_error_pct"] = round(
+                    (reported - bound) / reported * 100, 1)
+                entry["extrapolated_lower_bound"] = bound
     reported = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
     for entry in usage.get("reconcile", {}).values():
         if isinstance(entry, dict):
