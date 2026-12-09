@@ -69,6 +69,10 @@ MindStudio-Agent（简称 `msAgent`）是面向昇腾 Ascend NPU 开发、调试
 
 工具的详细使用方法，请参见《[msAgent使用指南](docs/zh/user_guide/usemap.md)》。
 
+## 💡 典型案例
+
+通过典型问题场景帮助用户理解并掌握工具的使用，请参见《[msAgent典型案例](docs/zh/best_practices/README.md)》。
+
 ## 安全提示
 
 - `msagent` 可执行 shell 命令、加载第三方 MCP Server 与 Skill，请仅在可信环境中使用。
