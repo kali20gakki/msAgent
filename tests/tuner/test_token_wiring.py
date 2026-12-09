@@ -119,3 +119,43 @@ def _write_min_trace(run: Path) -> Path:
                      "usage": {"input_tokens": 100}, "content": []}}
     path.write_text(json.dumps(row) + "\n", encoding="utf-8")
     return path
+
+
+def test_token_budget_unit_suffixes_cli():
+    """--token-budget 单位后缀:k/m 不区分大小写;纯数字照收;非法拒收。"""
+    from tuner.cli import _parse_token_budget
+
+    assert _parse_token_budget("30k") == 30_000
+    assert _parse_token_budget("30K") == 30_000
+    assert _parse_token_budget("2M") == 2_000_000
+    assert _parse_token_budget("2m") == 2_000_000
+    assert _parse_token_budget("500000") == 500_000
+
+    import argparse
+
+    for bad in ("0", "-5", "3x", "k", "", "1.5k"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _parse_token_budget(bad)
+
+
+def test_token_budget_unit_suffixes_ledger_and_yaml(tmp_path):
+    """token_budget 账与 yaml 段同规则收单位;CLI(int,已解析)覆盖 YAML。"""
+    budget = token_budget.ensure(tmp_path, {"token_budget": {"total_tokens": "30k"}}, {})
+    assert budget["effective_tokens"] == 30_000
+
+    two = tmp_path / "b2m"
+    two.mkdir()
+    budget = token_budget.ensure(two, {"token_budget": {"total_tokens": "2M"}}, {})
+    assert budget["effective_tokens"] == 2_000_000
+
+    # CLI(已解析 int)覆盖 YAML 字符串单位写法(幂等账:独立目录才测得到覆盖)
+    override = tmp_path / "cli_overrides"
+    override.mkdir()
+    budget = token_budget.ensure(override, {"token_budget": {"total_tokens": "30k"}},
+                                  {"token_budget": 1_000_000})
+    assert budget["effective_tokens"] == 1_000_000
+
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    with pytest.raises(ValueError):
+        token_budget.ensure(bad, {"token_budget": {"total_tokens": "3x"}}, {})

@@ -99,12 +99,12 @@ def add_tuner_parser(subparsers: Any) -> None:
                             help="总业务轮数上限；默认不限，按角色权重分配，可提前收敛结束")
     run_parser.add_argument(
         "--token-budget",
-        type=int,
+        type=_parse_token_budget,
         default=None,
         help=(
             "本次 run 的 token 预算上限（input+output+thinking 累计口径）；"
-            "缺省不设。计量器实时统计消耗并进看板/pane；超限停牌与改预算续跑"
-            "随 P2/P3 落地"
+            "支持单位后缀 k/m（不区分大小写，如 30k、2M、500K）；缺省不设。"
+            "计量器实时统计消耗并进看板/pane；超限停牌与改预算续跑随 P2/P3 落地"
         ),
     )
     run_parser.add_argument(
@@ -508,6 +508,28 @@ def _latency_text(args: argparse.Namespace) -> str | None:
         if value is not None
     ]
     return "，".join(parts) if parts else None
+
+
+def _parse_token_budget(raw: str) -> int:
+    """入：``--token-budget`` 原始值。出：token 数（int）。
+
+    支持单位后缀（不区分大小写）：``30k``＝30,000、``2M``＝2,000,000、
+    ``500K``＝500,000；纯数字照收。非正数/未知单位＝用法错误（argparse
+    转 exit 2）。
+    """
+    text = str(raw).strip()
+    scale = 1
+    if text and text[-1].lower() in ("k", "m"):
+        scale = 1_000 if text[-1].lower() == "k" else 1_000_000
+        text = text[:-1]
+    if not text.isdigit():
+        raise argparse.ArgumentTypeError(
+            f"--token-budget 应为正整数,可带 k/m 单位(如 30k、2M),实际为 {raw!r}"
+        )
+    value = int(text) * scale
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"--token-budget 应为正数,实际为 {raw!r}")
+    return value
 
 
 def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:

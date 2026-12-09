@@ -28,11 +28,32 @@ def _read(path: Path) -> dict | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _token_count(value) -> int | None:
+    """出:token 数;支持单位后缀 k/m(不区分大小写,"30k"/"2M")与纯整数。
+
+    非法形态(bool/负数/未知单位/非数字)返回 None——调用方统一报错。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        scale = 1
+        if text and text[-1].lower() in ("k", "m"):
+            scale = 1_000 if text[-1].lower() == "k" else 1_000_000
+            text = text[:-1]
+        if text.isdigit() and int(text) * scale > 0:
+            return int(text) * scale
+    return None
+
+
 def _resolve(resolved: dict, params: dict) -> tuple[int | None, str]:
     """出：``(total_tokens, metric)``。CLI（params）覆盖 YAML（resolved）。
 
-    ``total_tokens`` 只收正整数（与 ``--total-rounds`` 的 ``positive_int``
-    同口径）；``token_budget:`` 段写成 YAML null 是合法的「显式不设」。
+    ``total_tokens`` 收正整数或带单位写法（``k``/``m`` 不区分大小写——
+    ``30k``＝30,000、``2M``＝2,000,000,与 CLI ``--token-budget`` 同规则）；
+    ``token_budget:`` 段写成 YAML null 是合法的「显式不设」。
 
     metric 口径（2026-12-09 用户裁定：**缓存 token 不折算**，raw 1:1 进总量）：
     ``total``（缺省）＝input+output+thinking+cache 写入+cache 读，全字段
@@ -48,9 +69,11 @@ def _resolve(resolved: dict, params: dict) -> tuple[int | None, str]:
         total = section.get("total_tokens")
     if total is None:
         return None, raw_metric
-    if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
-        raise ValueError(f"token_budget.total_tokens 应为正整数，实际为 {total!r}")
-    return int(total), raw_metric
+    count = _token_count(total)
+    if count is None:
+        raise ValueError(
+            f"token_budget.total_tokens 应为正整数（可带 k/m 单位，如 30k、2M），实际为 {total!r}")
+    return count, raw_metric
 
 
 def effective_total(resolved: dict, params: dict) -> int | None:

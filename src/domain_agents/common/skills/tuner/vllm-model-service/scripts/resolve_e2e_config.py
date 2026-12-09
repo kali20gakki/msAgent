@@ -549,15 +549,32 @@ def main() -> int:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 1
     # token_budget 段与 round/time 同款纪律:YAML null = 显式不设;CLI 覆盖 YAML;
-    # 只收 {total_tokens} 正整数(计量口径与 P2/P3 停牌/修订见 token_budget_design.md)
+    # total_tokens 正整数,支持单位后缀 k/m(不区分大小写,"30k"/"2M"——与 CLI
+    # --token-budget 同规则);计量口径与 P2/P3 停牌/修订见 token_budget_design.md
+    def _token_total(value):
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value if value > 0 else None
+        if isinstance(value, str):
+            text = value.strip()
+            scale = 1
+            if text and text[-1].lower() in ("k", "m"):
+                scale = 1_000 if text[-1].lower() == "k" else 1_000_000
+                text = text[:-1]
+            if text.isdigit() and int(text) * scale > 0:
+                return int(text) * scale
+        return None
+
     token_config = None
     if raw.get("token_budget") is not None or args.token_budget is not None:
         token_raw = dict(raw.get("token_budget") or {})
         if args.token_budget is not None:
             token_raw["total_tokens"] = args.token_budget
-        total = token_raw.get("total_tokens")
-        if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
-            print(f"[ERROR] token_budget.total_tokens 应为正整数，实际为 {total!r}", file=sys.stderr)
+        total = _token_total(token_raw.get("total_tokens"))
+        if total is None:
+            print(f"[ERROR] token_budget.total_tokens 应为正整数（可带 k/m 单位），实际为 "
+                  f"{token_raw.get('total_tokens')!r}", file=sys.stderr)
             return 1
         unknown = set(token_raw) - {"total_tokens", "metric"}
         if unknown:
