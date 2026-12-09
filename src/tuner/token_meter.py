@@ -341,12 +341,19 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
     per_role: dict[str, float] = {}
     spent = 0.0
     exact_outputs = False
+    from tuner import token_budget
+
+    metric = (token_budget.read(run_dir) or {}).get("metric") or "io"
+    # 口径(预算账的 metric 字段,缺省 io):io = input+output+thinking+cache 写入,
+    # 不计 cache 读(§7.2 裁定——agent 逐轮重读上下文,cache 读在总量口径下
+    # 占 95%+,会把预算瞬间撑爆);total = 全字段。账面各分量照记,预算线按口径取数。
+    count_cache_read = metric == "total"
     for account in usage.get("sessions", {}).values():
         if not isinstance(account, dict):
             continue
         total = (
             account.get("input_tokens", 0)
-            + account.get("cache_read_tokens", 0)
+            + ((account.get("cache_read_tokens", 0)) if count_cache_read else 0)
             + account.get("cache_creation_tokens", 0)
             + account.get("output_truth_tokens", 0)
             + account.get("output_estimated_tokens", 0)
@@ -368,7 +375,7 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         output = msg.get("output_tokens") or 0
         partial = (
             (msg.get("input_tokens") or 0)
-            + (msg.get("cache_read_input_tokens") or 0)
+            + ((msg.get("cache_read_input_tokens") or 0) if count_cache_read else 0)
             + (msg.get("cache_creation_input_tokens") or 0)
             + (output if output > 0 else
                round((msg.get("text_chars") or 0) / ratio) + (msg.get("thinking_est") or 0))
@@ -383,13 +390,12 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
     usage["accounting_scope"] = (
         "output_exact" if exact_outputs else ("output_estimated" if spent + inflight > 0 else None)
     )
-    from tuner import token_budget
-
     budget = token_budget.read(run_dir)
     effective = (budget or {}).get("effective_tokens")
     live_spent = spent + inflight  # 预算面吃活账(含在飞派生值);对账面只吃已收口账
     usage["budget"] = {
         "effective_tokens": effective,
+        "metric": metric,
         "spent_tokens": round(live_spent),
         "remaining_tokens": round(effective - live_spent) if effective is not None else None,
         "exhausted": bool(effective is not None and live_spent >= effective),

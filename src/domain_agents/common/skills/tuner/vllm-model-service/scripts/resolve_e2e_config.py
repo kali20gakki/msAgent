@@ -559,11 +559,15 @@ def main() -> int:
         if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
             print(f"[ERROR] token_budget.total_tokens 应为正整数，实际为 {total!r}", file=sys.stderr)
             return 1
-        unknown = set(token_raw) - {"total_tokens"}
+        unknown = set(token_raw) - {"total_tokens", "metric"}
         if unknown:
             print(f"[ERROR] token_budget 段不认识的键: {sorted(unknown)}", file=sys.stderr)
             return 1
-        token_config = {"total_tokens": total}
+        metric = token_raw.get("metric", "io")
+        if metric not in ("io", "total"):
+            print(f"[ERROR] token_budget.metric 只接受 io/total,实际为 {metric!r}", file=sys.stderr)
+            return 1
+        token_config = {"total_tokens": total, "metric": metric}
     _validate_kernel(kernel_args)
     bench_args, bench_src = _merge_section(raw, "bench", DEFAULT_BENCH_ARGS)
     _validate_bench(bench_args)

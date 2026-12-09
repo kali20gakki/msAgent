@@ -212,15 +212,32 @@ def test_bad_json_rows_fail_open(tmp_path):
     assert usage["meter_error"] is None
 
 
-def test_cache_fields_counted(tmp_path):
-    # 11/18 真实形态:cache_read 是大头(99.3%),口径必须计入
+def test_cache_read_counted_only_under_total_metric(tmp_path):
+    """cache 读只在 metric=total 口径计入预算线(§7.2 裁定:io 缺省不计——
+    1.95 实测 59 轮滚 2.7M cache 读,总量口径下预算瞬间撑爆)。"""
     _write_trace(tmp_path, "dir1", [
         _row("AssistantMessage", _assistant("s1", "m1", usage={
             "input_tokens": 21498, "cache_read_input_tokens": 235392,
             "cache_creation_input_tokens": 0, "output_tokens": 0})),
     ])
+    token_budget.ensure(tmp_path, {"token_budget": {"total_tokens": 500_000,
+                                                     "metric": "total"}}, {}, now=1)
     usage = token_meter.finalize(tmp_path, now=1000)
+    assert usage["budget"]["metric"] == "total"
     assert usage["budget"]["spent_tokens"] == 21498 + 235392
+    # io 缺省:cache 读不进预算线,但账面分量照记
+    empty = tmp_path / "io"
+    empty.mkdir()
+    _write_trace(empty, "dir1", [
+        _row("AssistantMessage", _assistant("s1", "m1", usage={
+            "input_tokens": 21498, "cache_read_input_tokens": 235392,
+            "cache_creation_input_tokens": 0, "output_tokens": 0})),
+    ])
+    token_budget.ensure(empty, {"token_budget": {"total_tokens": 500_000}}, {}, now=1)
+    usage = token_meter.finalize(empty, now=1000)
+    assert usage["budget"]["metric"] == "io"
+    assert usage["budget"]["spent_tokens"] == 21498
+    assert usage["sessions"]["s1"]["cache_read_tokens"] == 235392  # 分量照记
 
 
 def test_real_trace_slice_regression(tmp_path):
@@ -294,7 +311,9 @@ def test_result_trueup_fills_zero_per_message_link(tmp_path):
     assert account["output_truth_tokens"] == 37
     assert account["output_estimated_tokens"] == 0  # 在飞清零,不再按字符估
     assert account["output_exact"] is True
-    assert usage["budget"]["spent_tokens"] == 9483 + 512 + 60 + 37
+    # 无预算账 → metric 缺省 io:cache 读不进预算线(分量照记),spent=input+think+output
+    assert usage["budget"]["spent_tokens"] == 9483 + 60 + 37
+    assert usage["budget"]["metric"] == "io"
     rec = usage["reconcile"]["s1"]
     assert rec["trueup_applied"] is True
 

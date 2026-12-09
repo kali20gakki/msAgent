@@ -28,23 +28,34 @@ def _read(path: Path) -> dict | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def effective_total(resolved: dict, params: dict) -> int | None:
-    """出：生效的总 token 预算。CLI（params）覆盖 YAML（resolved）；None＝不限。
+def _resolve(resolved: dict, params: dict) -> tuple[int | None, str]:
+    """出：``(total_tokens, metric)``。CLI（params）覆盖 YAML（resolved）。
 
-    只收正整数（与 ``--total-rounds`` 的 ``positive_int`` 同口径）；
-    ``token_budget:`` 段写成 YAML null 是合法的「显式不设」。
+    ``total_tokens`` 只收正整数（与 ``--total-rounds`` 的 ``positive_int``
+    同口径）；``token_budget:`` 段写成 YAML null 是合法的「显式不设」。
+
+    metric 口径（2026-12-09 裁定，文档 §7.2 决策点落地）：``io``＝input+
+    output+thinking+cache 写入，**不计 cache 读**——agent 逐轮重读上下文会把
+    总量口径瞬间撑爆（实测 59 轮滚出 2.7M cache 读，预算形同虚设）；
+    ``total``＝全四字段。
     """
+    section = resolved.get("token_budget") if isinstance(resolved.get("token_budget"), dict) else {}
+    raw_metric = section.get("metric", "io")
+    if raw_metric not in ("io", "total"):
+        raise ValueError(f"token_budget.metric 只接受 io/total,实际为 {raw_metric!r}")
     total = params.get("token_budget")
     if total is None:
-        section = (resolved.get("token_budget") or {})
-        if not isinstance(section, dict):
-            return None
         total = section.get("total_tokens")
     if total is None:
-        return None
+        return None, raw_metric
     if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
         raise ValueError(f"token_budget.total_tokens 应为正整数，实际为 {total!r}")
-    return int(total)
+    return int(total), raw_metric
+
+
+def effective_total(resolved: dict, params: dict) -> int | None:
+    """出：生效的总 token 预算（None＝不限）。"""
+    return _resolve(resolved, params)[0]
 
 
 def ensure(run_dir: Path, resolved: dict, params: dict, *, now: float | None = None) -> dict | None:
@@ -59,13 +70,14 @@ def ensure(run_dir: Path, resolved: dict, params: dict, *, now: float | None = N
     existing = _read(path)
     if existing is not None:
         return existing
-    total = effective_total(resolved, params)
+    total, metric = _resolve(resolved, params)
     if total is None:
         return None
     budget = {
         "version": VERSION,
         "total_tokens": total,
         "effective_tokens": total,
+        "metric": metric,
         "created_epoch": time.time() if now is None else now,
         "amendments": [],
     }
