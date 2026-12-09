@@ -1,0 +1,116 @@
+"""Token 预算停牌(P2,token_budget_design.md §4.4):编排器侧的停牌标记与判定。
+
+三梯中的梯 2 主路径——超限时**编排器**向超限 invocation 的工作区落
+``token_stop.json``(reap_mark 锚定,与 ``stopped-by.json`` 同一条纪律),
+entry 侧看门狗(token_stop_watchdog,域 agent 入口)轮询标记、调 SDK
+``interrupt()`` 中断会话、走中断收尾。P0 已定型中断语义:
+ResultMessage ``terminal_reason=aborted_streaming`` 即中断签名。
+
+梯 3(硬梯背书)在编排器侧:停牌标记落下后,collect 的轮询环里给宽限窗
+(缺省 ``TOKEN_STOP_GRACE_S``,对齐 CLOSE_AGENT_GRACE_S 品格),窗尽进程
+还在 → 交既有 ``kernel_stop`` 收队梯;窗内退出的绝不升级。
+
+纪律:
+- 判定只吃 ``state/token-usage.json`` 的预算面(meter 是权威);账面失明
+  (``meter_error``)时**不点火**——探针故障≠世界故障,与 world_checks 的
+  fail-open 同立场:宁可不杀,不可错杀。
+- 标记只认「当前在飞的那次发车」(reap_mark 锚定)——重试换号后旧标记
+  不冒充;编排器幂等:已落标记不重写(内容不变),不重复发事件。
+- 停牌死是**预算控制动作**,不是失败模式:collect 侧按 ``stopped_by_human``
+  同款豁免(发车预算退款、熔断过滤),豁免语义经既有链路自动继承。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from tuner.state.artifacts import atomic_write_json
+
+# 停牌标记文件名(workspace 级,与 stopped-by.json 同目录同纪律)
+STOP_FILE_NAME = "token_stop.json"
+# 停牌来源(写入 stopped-by.json 豁免链的 source 值;stop_source 同值)
+STOP_SOURCE = "token_budget"
+
+# 宽限窗(秒):标记落下载入进程侧看门狗→interrupt→收尾的整段时间预算。
+# 对齐 CLOSE_AGENT_GRACE_S(40s)与 --grace 停机预算的品格——人已表态(预算
+# 控制),窗口给的是「优雅收尾」的机会而不是无限等待。
+TOKEN_STOP_GRACE_S = 60.0
+
+
+def budget_face(run_dir: Path) -> dict | None:
+    """出:token-usage.json 的预算面;不可读/无预算面＝None(判定方不点火)。"""
+    try:
+        data = json.loads((Path(run_dir) / "state" / "token-usage.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("meter_error"):
+        return None  # 计量失明:不点火(宁可不杀,不可错杀)
+    face = data.get("budget")
+    return face if isinstance(face, dict) else None
+
+
+def should_stop(run_dir: Path) -> bool | dict:
+    """出:超限判定。True/False/标记(带 role 上下文)。
+
+    只在「设了预算且已耗 ≥ 生效额」时成立;账面缺场(还没起 agent)或失明
+    一律 False——停牌判定永远fail-open。
+    """
+    face = budget_face(run_dir)
+    if not face:
+        return False
+    effective = face.get("effective_tokens")
+    spent = face.get("spent_tokens")
+    if effective is None or spent is None:
+        return False
+    if spent < effective:
+        return False
+    return {"exhausted": True, "spent_tokens": spent, "effective_tokens": effective}
+
+
+def mark_stop(run_dir: Path, workspace: Path, reap_mark: str, slot: str,
+              *, now: float | None = None) -> dict | None:
+    """向超限 invocation 的工作区落停牌标记(幂等:已存在不重写)。
+
+    出:标记内容(新落或既有);workspace 不可写＝None(fail-open——硬梯
+    兜底路径还在,不因标记失败拦判定)。
+    """
+    workspace = Path(workspace)
+    path = workspace / STOP_FILE_NAME
+    try:
+        if path.is_file():
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and existing.get("reap_mark") == reap_mark:
+                return existing
+        marker = {
+            "source": STOP_SOURCE,
+            "reap_mark": reap_mark,
+            "slot": slot,
+            "ts": time.time() if now is None else now,
+        }
+        atomic_write_json(path, marker)
+        return marker
+    except (OSError, ValueError):
+        return None
+
+
+def read_stop(workspace: Path, reap_mark: str) -> dict | None:
+    """出:本发车的停牌标记(锚定失效＝None)。entry 侧看门狗读这个。"""
+    try:
+        marker = json.loads((Path(workspace) / STOP_FILE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(marker, dict) or marker.get("reap_mark") != reap_mark:
+        return None
+    return marker
+
+
+def clear_stop(workspace: Path) -> None:
+    """修订预算后续跑前清旧标记(重发车自然换号,此为显式兜底)。"""
+    try:
+        (Path(workspace) / STOP_FILE_NAME).unlink()
+    except OSError:
+        pass

@@ -1479,7 +1479,13 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 5s 粒度保持账面新鲜（world_checks 的每 tick 刷新是粗粒度兜底）；
     # fail-open——计量失败不碰 collect 语义。
     from tuner import token_meter
+    from tuner import token_stop
 
+    # P2 停牌梯(§4.4):判定吃 meter 账面(fail-open);超限 → 落
+    # token_stop.json(reap_mark 锚定),entry 侧看门狗 interrupt 收尾;
+    # 标记落下后再给宽限窗,窗尽仍活 → 硬梯背书(kernel_stop 收队,它自己
+    # 落 stopped-by.json 豁免标记)。停牌死经人工来源豁免链不占发车预算。
+    grace_deadline: float | None = None
     while True:
         alive = _pid_alive(pid)
         if not alive:
@@ -1487,6 +1493,18 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         try:
             token_meter.refresh(deps.run_dir)
         except Exception:  # noqa: BLE001 —— 观察面绝不拦收账主路径
+            pass
+        try:
+            if grace_deadline is None:
+                if token_stop.should_stop(deps.run_dir):
+                    mark = token_stop.mark_stop(
+                        deps.run_dir, workspace, str(record.get("reap_mark") or ""), slot)
+                    if mark is not None:
+                        grace_deadline = time.monotonic() + token_stop.TOKEN_STOP_GRACE_S
+            elif time.monotonic() >= grace_deadline and _pid_alive(pid):
+                from tuner.kernel_stop import stop_domain_attempts
+                stop_domain_attempts(deps.run_dir, source=token_stop.STOP_SOURCE)
+        except Exception:  # noqa: BLE001 —— 停牌面绝不拦轮询主路径
             pass
         if time.monotonic() >= deadline_wait:
             break

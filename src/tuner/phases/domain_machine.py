@@ -361,6 +361,21 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
     if state == DOMAIN_CONTROL or state not in DOMAIN_STATES:
         return None
 
+    # token 预算门(P2,§4.4 梯2 的判定面):超限且计量未失明 → CLOSE(STOP_BUDGET)
+    # 同一时间预算停泊出口——停牌标记与 interrupt 收尾由 collect 侧承担,这里
+    # 只判「run 该停」。fail-open:token_meter_error 在场(计量失明)时
+    # token_exhausted 由查6 保证为 False,老 run 键缺席同样不点火。
+    # 判序在最前(先于任何域内推进):预算控制动作优先于继续烧。
+    if inputs.get("token_exhausted") and not inputs.get("token_meter_error"):
+        return pm.Decision(
+            target=pm.CLOSE,
+            reason=pm.ExitReason.STOP_BUDGET,
+            gate_results={"token_budget": True},
+            predicate_inputs=inputs,
+            detail="token 预算已耗尽——停牌收口(超限 invocation 经 token_stop/interrupt "
+            "优雅退出,宽限窗尽走硬梯;resume 可续,改预算走 token-budget 修订)",
+        )
+
     if state == DOMAIN_YIELD:
         if inputs.get("stop_failed"):
             # 自家 serve 停不掉＝现场问题（外部依赖/僵尸占用），相位层 BLOCKED

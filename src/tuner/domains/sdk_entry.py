@@ -159,6 +159,7 @@ def _invoke_role(
     timeout_sec: float | None,
     progress_store=None,
     cooperative_budget: bool = False,
+    reap_mark: str = "",
 ) -> Any:
     """出：AgentResult（同步壳包 asyncio——单发进程，无并发语义）。"""
 
@@ -168,13 +169,46 @@ def _invoke_role(
     async def _run() -> Any:
         watcher = None
         registry = None
+        stop_dog = None
         if progress_store is not None:
             from domain_agents.optix.progress import tool_registry, watch
 
             registry = tool_registry(progress_store)
             watcher = asyncio.create_task(watch(progress_store))
+
+        async def _token_stop_watchdog(sdk):
+            """P2 停牌梯的 entry 侧(§4.4 梯2):轮询本工作区的
+            token_stop.json(reap_mark 锚定),见标记即 interrupt 根会话。
+
+            SDK 控制通道中断(P0 标定:收口 aborted_streaming,平台一致);
+            中断后 SDK 正常收尾走既有 finally 链——meter 自累计账封盘,
+            豁免由编排器侧 stopped-by.json 承担。轮询 2.5s(编排器侧宽限窗
+            60s 的零头,给 interrupt 留足生效余量)。fail-soft:狗挂了不碰
+            执行主路径,硬梯背书还在。
+            """
+            from tuner import token_stop
+
+            invocation = None
+
+            def _capture(state):
+                nonlocal invocation
+                invocation = state
+
+            sdk.on_invocation = _capture
+            try:
+                while True:
+                    await asyncio.sleep(2.5)
+                    marker = token_stop.read_stop(workspace, reap_mark)
+                    if marker is None or invocation is None:
+                        continue
+                    await invocation.interrupt()
+                    return  # 中断已发,SDK 收口链自己走完
+            except asyncio.CancelledError:
+                pass
+
         try:
             async with AgentSDK(config_path=config_path) as sdk:
+                stop_dog = asyncio.create_task(_token_stop_watchdog(sdk))
                 return await sdk.run_role(
                     role_id,
                     prompt=prompt,
@@ -189,6 +223,12 @@ def _invoke_role(
                     cooperative_budget=cooperative_budget,
                 )
         finally:
+            if stop_dog is not None:
+                stop_dog.cancel()
+                try:
+                    await stop_dog
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
             if watcher is not None:
                 watcher.cancel()
                 try:
@@ -304,6 +344,7 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
                 timeout_sec=None,
                 progress_store=progress_store,
                 cooperative_budget=cooperative_budget,
+                reap_mark=reap_mark,
             )
         finally:
             if progress_store is not None:
