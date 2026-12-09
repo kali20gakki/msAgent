@@ -563,7 +563,7 @@ def main() -> int:
         if unknown:
             print(f"[ERROR] token_budget 段不认识的键: {sorted(unknown)}", file=sys.stderr)
             return 1
-        metric = token_raw.get("metric", "io")
+        metric = token_raw.get("metric", "total")
         if metric not in ("io", "total"):
             print(f"[ERROR] token_budget.metric 只接受 io/total,实际为 {metric!r}", file=sys.stderr)
             return 1

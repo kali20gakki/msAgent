@@ -225,7 +225,7 @@ def test_cache_read_counted_only_under_total_metric(tmp_path):
     usage = token_meter.finalize(tmp_path, now=1000)
     assert usage["budget"]["metric"] == "total"
     assert usage["budget"]["spent_tokens"] == 21498 + 235392
-    # io 缺省:cache 读不进预算线,但账面分量照记
+    # metric=io 显式配置:cache 读不进预算线,但账面分量照记
     empty = tmp_path / "io"
     empty.mkdir()
     _write_trace(empty, "dir1", [
@@ -233,7 +233,8 @@ def test_cache_read_counted_only_under_total_metric(tmp_path):
             "input_tokens": 21498, "cache_read_input_tokens": 235392,
             "cache_creation_input_tokens": 0, "output_tokens": 0})),
     ])
-    token_budget.ensure(empty, {"token_budget": {"total_tokens": 500_000}}, {}, now=1)
+    token_budget.ensure(empty, {"token_budget": {"total_tokens": 500_000,
+                                                 "metric": "io"}}, {}, now=1)
     usage = token_meter.finalize(empty, now=1000)
     assert usage["budget"]["metric"] == "io"
     assert usage["budget"]["spent_tokens"] == 21498
@@ -311,9 +312,10 @@ def test_result_trueup_fills_zero_per_message_link(tmp_path):
     assert account["output_truth_tokens"] == 37
     assert account["output_estimated_tokens"] == 0  # 在飞清零,不再按字符估
     assert account["output_exact"] is True
-    # 无预算账 → metric 缺省 io:cache 读不进预算线(分量照记),spent=input+think+output
-    assert usage["budget"]["spent_tokens"] == 9483 + 60 + 37
-    assert usage["budget"]["metric"] == "io"
+    # 无预算账 → metric 缺省 total(2026-12-09 裁定:raw 1:1 不折算):
+    # cache 读原样进预算线
+    assert usage["budget"]["spent_tokens"] == 9483 + 512 + 60 + 37
+    assert usage["budget"]["metric"] == "total"
     rec = usage["reconcile"]["s1"]
     assert rec["trueup_applied"] is True
 

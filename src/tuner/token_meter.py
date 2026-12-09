@@ -343,11 +343,11 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
     exact_outputs = False
     from tuner import token_budget
 
-    metric = (token_budget.read(run_dir) or {}).get("metric") or "io"
-    # 口径(预算账的 metric 字段,缺省 io):io = input+output+thinking+cache 写入,
-    # 不计 cache 读(§7.2 裁定——agent 逐轮重读上下文,cache 读在总量口径下
-    # 占 95%+,会把预算瞬间撑爆);total = 全字段。账面各分量照记,预算线按口径取数。
-    count_cache_read = metric == "total"
+    metric = (token_budget.read(run_dir) or {}).get("metric") or "total"
+    # 口径(预算账的 metric 字段,缺省 total):全字段 raw 1:1、无折算(2026-12-09
+    # 用户裁定——缓存 token 照算);io = 不计 cache 读(显式配置才生效)。
+    # 账面各分量始终照记,预算线按口径取数。
+    count_cache_read = metric != "io"
     for account in usage.get("sessions", {}).values():
         if not isinstance(account, dict):
             continue

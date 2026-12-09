@@ -34,13 +34,13 @@ def _resolve(resolved: dict, params: dict) -> tuple[int | None, str]:
     ``total_tokens`` 只收正整数（与 ``--total-rounds`` 的 ``positive_int``
     同口径）；``token_budget:`` 段写成 YAML null 是合法的「显式不设」。
 
-    metric 口径（2026-12-09 裁定，文档 §7.2 决策点落地）：``io``＝input+
-    output+thinking+cache 写入，**不计 cache 读**——agent 逐轮重读上下文会把
-    总量口径瞬间撑爆（实测 59 轮滚出 2.7M cache 读，预算形同虚设）；
-    ``total``＝全四字段。
+    metric 口径（2026-12-09 用户裁定：**缓存 token 不折算**，raw 1:1 进总量）：
+    ``total``（缺省）＝input+output+thinking+cache 写入+cache 读，全字段
+    原样计数、无任何权重——「消耗了多少 token」就是字面意义的全部流量；
+    ``io``＝不计 cache 读（约束新工作量的视角，需要时显式配置）。
     """
     section = resolved.get("token_budget") if isinstance(resolved.get("token_budget"), dict) else {}
-    raw_metric = section.get("metric", "io")
+    raw_metric = section.get("metric", "total")
     if raw_metric not in ("io", "total"):
         raise ValueError(f"token_budget.metric 只接受 io/total,实际为 {raw_metric!r}")
     total = params.get("token_budget")

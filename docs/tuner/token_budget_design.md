@@ -250,7 +250,7 @@ tuner resume <run_dir> --token-budget 800000
 ## 7. 风险与开放问题
 
 1. ~~interrupt() 语义需 P0 标定~~ **已标定**(2026-12-08,1.95 实机,结论入 §2.1/§4.4):`terminal_reason=aborted_streaming` 收口、session 可 resume、中断 result 无带内账。残留开放项:中断时**在飞工具的处置**(工具执行到一半被打断,工作区可能的半写状态)——P2 验收必须覆盖「中断后工作区一致性」用例;以及 resume 续话时模型延续旧任务上下文的行为(P0 实测),续跑提示必须显式重定向。
-2. **cache_read 口径**:占实测总量 99.3%。若用户预期「token 预算≈成本预算」,纯总量口径会显得预算烧得飞快;`token_budget.metric: total|io` 的可配口径留作 P2 决策,默认 total 透明可解释。
+2. ~~cache_read 口径~~ **已裁(2026-12-09,用户)**:缓存 token 不折算,raw 1:1 进总量——缺省 `total`(全四字段,「消耗」即字面全部流量,透明可解释);`metric: io`(不计 cache 读)留作显式可配项。业界是打折计费+单列展示,本仓取字面总量口径,预算额须按链路缓存量级设定(实测该网关 59 轮 agent 会话滚 2.7M cache 读)。
 3. **native 子代理计量**:子代理各自开独立 invocation trace 目录,meter 全目录求和已覆盖;但 root ResultMessage 对账时不含子代理用量——校准事件的阈值要按「root+children」算,否则恒告警。
 4. **`events.jsonl` 体量**:实测一次 run 可达 11.6 万行(thinking 通知洪流,即使 thinking disabled 仍可能出现)。meter 增量读(文件 offset 游标持久化)是 P1 的性能必修,不是优化项。
 5. **多机形态**:域 agent 在远端机器跑时,trace 落在谁的盘上取决于 run_dir 挂载——与既有产物路径契约(`相对路径契约钉`)同域,首版单机,多机标注不覆盖。
