@@ -186,7 +186,7 @@ def test_no_invocations_fail_open_empty(tmp_path):
     usage = token_meter.refresh(tmp_path, now=1000)
     assert usage["budget"]["spent_tokens"] == 0
     assert usage["accounting_scope"] is None
-    assert token_meter.display_lines(usage) == ["Token 消耗：已耗 0"]
+    assert token_meter.display_lines(usage) == ["Token 消耗 已耗 0"]
 
 
 def test_display_lines_formats(tmp_path):

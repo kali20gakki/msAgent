@@ -499,11 +499,11 @@ def display_lines(usage: dict | None) -> list[str]:
     # 对账细节由 reconcile 面与方案文档承载)。
     lines = []
     if effective is None:
-        lines.append(f"Token 消耗：已耗 {_human(spent)}")
+        lines.append(f"Token 消耗 已耗 {_human(spent)}")
     else:
         ratio = (spent / effective) if effective else 0
         lines.append(
-            f"Token 预算：已耗 {_human(spent)}/{_human(effective)}（{ratio:.0%}"
+            f"Token 预算 已耗 {_human(spent)}/{_human(effective)} （{ratio:.0%}"
             + (" ·已超限" if budget.get("exhausted") else "") + "）"
         )
     for slot, value in (usage.get("per_role") or {}).items():
