@@ -517,16 +517,18 @@ async def _run_role(config, root, folder, prompt, task_id, timeout):
     invocation_id = f"baseline:{task_id}:{uuid4().hex}"
     # 计量归属握手(token_meter._role_map 同构):trace 目录名是
     # sha256(invocation_id)[:24],role_map 经 spawn.json 推导不到基线 agent——
-    # 它不发车,没有 spawn 记账。落一份同构的握手件到 run 根,让基线的
-    # session 账也能归进 per_role(角色分项与 final_usage 汇总都依赖它)。
+    # 它不发车,没有 spawn 记账。握手件写 **invocations 根** 下的独立子文件
+    # (不动 trace 目录——InvocationTrace 以 mkdir(exist_ok=False) 独创它,
+    # 抢先建目录会让基线部署直接 File exists 崩,12090416 验收轮实锤)。
     import hashlib
     import json as _json
     from pathlib import Path as _Path
 
     try:
         digest = hashlib.sha256(invocation_id.encode()).hexdigest()[:24]
-        handshake = _Path(root) / "agent-sdk" / "invocations" / digest / "invocation.json"
-        handshake.parent.mkdir(parents=True, exist_ok=True)
+        invocations_root = _Path(root) / "agent-sdk" / "invocations"
+        invocations_root.mkdir(parents=True, exist_ok=True)
+        handshake = invocations_root / f"{digest}.invocation.json"
         handshake.write_text(_json.dumps({
             "invocation_id": invocation_id, "role": "baseline", "task_id": task_id,
         }), encoding="utf-8")

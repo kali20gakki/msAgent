@@ -314,14 +314,18 @@ def _role_map(run_dir: Path) -> dict[str, str]:
     roles: dict[str, str] = {}
     invocations = run_dir / INVOCATIONS
     if invocations.is_dir():
-        for handshake in invocations.glob("*/invocation.json"):
+        # 基线握手件在 invocations 根下(``<digest>.invocation.json``——不进
+        # trace 目录:InvocationTrace 以 mkdir(exist_ok=False) 独创目录,握手
+        # 先建目录会让基线部署 File exists 崩。
+        for handshake in invocations.glob("*.invocation.json"):
             try:
                 record = json.loads(handshake.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             role = str(record.get("role") or "")
-            if role:
-                roles.setdefault(handshake.parent.name, role)
+            digest = handshake.name[: -len(".invocation.json")]
+            if role and digest:
+                roles.setdefault(digest, role)
     folders = list((run_dir / "domains").glob("*/"))
     kernel = run_dir / "kernel"
     if kernel.is_dir():

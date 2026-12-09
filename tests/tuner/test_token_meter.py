@@ -350,7 +350,7 @@ def test_baseline_handshake_attributes_role_and_final_usage(tmp_path):
     digest = hashlib.sha256(invocation_id.encode()).hexdigest()[:24]
     trace = tmp_path / token_meter.INVOCATIONS / digest / "events.jsonl"
     trace.parent.mkdir(parents=True)
-    (trace.parent / "invocation.json").write_text(
+    (tmp_path / token_meter.INVOCATIONS / f"{digest}.invocation.json").write_text(
         json.dumps({"invocation_id": invocation_id, "role": "baseline"}), encoding="utf-8")
     rows = [
         _row("AssistantMessage", _assistant(
