@@ -8,7 +8,7 @@
 
 同时支持[源码安装](#32-源码安装)方式。
 
-> 一键安装默认使用 uv 隔离工具环境；若 uv 安装失败并选择虚拟环境回退，则安装到独立 venv。请按实际安装方式卸载，命令见[按安装方式选择升级与卸载命令](#52-按安装方式选择升级与卸载命令)。
+> 一键安装默认使用 uv 隔离工具环境；若 uv 安装失败并选择虚拟环境回退，则安装到独立 venv。请按实际安装方式卸载，命令见[按安装方式选择升级与卸载命令](#62-按安装方式选择升级与卸载命令)。
 
 ## 2. 环境要求
 
@@ -25,7 +25,7 @@
 
 ### 3.1 一键安装
 
-> **默认安装方式**：uv 隔离工具环境（安装器执行 `uv tool install`），不经过 pip。若 uv 安装失败，安装器通常会询问是否使用虚拟环境回退；设置 `MSAGENT_YES=1` 时会自动选择回退，设置 `MSAGENT_NO_FALLBACK=1` 时则跳过回退。回退会安装到独立 venv，默认路径为 `~\.msagent-venv`（Linux/macOS 为 `~/.msagent-venv`），也可通过 `MSAGENT_FALLBACK_VENV` 指定。升级、卸载命令见[按安装方式选择升级与卸载命令](#52-按安装方式选择升级与卸载命令)。
+> **默认安装方式**：uv 隔离工具环境（安装器执行 `uv tool install`），不经过 pip。若 uv 安装失败，安装器通常会询问是否使用虚拟环境回退；设置 `MSAGENT_YES=1` 时会自动选择回退，设置 `MSAGENT_NO_FALLBACK=1` 时则跳过回退。回退会安装到独立 venv，默认路径为 `~\.msagent-venv`（Linux/macOS 为 `~/.msagent-venv`），也可通过 `MSAGENT_FALLBACK_VENV` 指定。升级、卸载命令见[按安装方式选择升级与卸载命令](#62-按安装方式选择升级与卸载命令)。
 
 安装器默认使用国内镜像（安装快）；若镜像尚未同步最新版本，会自动改用官方 PyPI 获取最新版。
 
@@ -65,7 +65,7 @@ msagent --version
 
 ### 3.2 源码安装
 
-> **安装方式**：`pip install` 到当前 Python 环境（镜像容器或虚拟环境）；升级用重新构建的 wheel 执行 `pip install -U`，卸载用该环境的 `pip uninstall mindstudio-agent`，见[按安装方式选择升级与卸载命令](#52-按安装方式选择升级与卸载命令)。
+> **安装方式**：`pip install` 到当前 Python 环境（镜像容器或虚拟环境）；升级用重新构建的 wheel 执行 `pip install -U`，卸载用该环境的 `pip uninstall mindstudio-agent`，见[按安装方式选择升级与卸载命令](#62-按安装方式选择升级与卸载命令)。
 
 #### 3.2.1 环境准备
 
@@ -162,7 +162,11 @@ uv tool uninstall mindstudio-agent
 
 以上操作不会卸载 uv 或 Python，也不会删除 `~\.msagent` 中的用户配置和运行数据。除非确认该虚拟环境只用于 msagent，否则不要直接删除整个目录。
 
-## 5. 升级与卸载
+## 5. 安装后配置
+
+msAgent安装完成后，须配置LLM API Key来调用模型，详细配置请参见[配置 LLM](../quick_start/msagent_quick_start.md#2-配置-llm)。
+
+## 6. 升级与卸载
 
 `msagent` 将用户配置和运行状态保存在 `MSAGENT_HOME`（默认 `~/.msagent/`），不会在工作目录生成新的 `.msagent/`。
 
@@ -170,7 +174,7 @@ uv tool uninstall mindstudio-agent
 
 升级版本时需要关注版本配套关系，请参见《[版本说明](https://gitcode.com/Ascend/release-management/blob/master/MindStudio/master/release_notes.md)》。
 
-### 5.1 先确认当前是哪种安装方式
+### 6.1 先确认当前是哪种安装方式
 
 升级、卸载命令随安装方式不同而不同，先自检：
 
@@ -182,7 +186,7 @@ pip show mindstudio-agent   # 有输出 → 该 pip 环境还装有一份（源�
 
 一键安装默认使用 uv；只有 uv 安装失败且用户选择虚拟环境回退时，才会通过 pip 将其安装到 venv。对 uv 工具环境执行 `pip uninstall mindstudio-agent` 不会卸载该版本。
 
-### 5.2 按安装方式选择升级与卸载命令
+### 6.2 按安装方式选择升级与卸载命令
 
 | 安装方式 | 升级 | 卸载 |
 | --- | --- | --- |
