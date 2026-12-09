@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from msagent.configs import LLMConfig
 from msagent.llms.factory import LLMFactory
 
@@ -140,6 +142,44 @@ def test_llm_factory_disables_responses_api_for_openai_compatible_endpoint(
     assert captured["kwargs"]["base_url"] == "https://api.deepseek.com/v1"
     assert captured["kwargs"]["use_responses_api"] is False
     assert captured["kwargs"]["stream_usage"] is True
+
+
+@pytest.mark.parametrize(
+    ("base_url", "use_responses_api"),
+    [
+        ("https://gateway.example/v1", True),
+        ("https://api.openai.com/v1", False),
+    ],
+)
+def test_llm_factory_preserves_explicit_responses_api_setting(
+    monkeypatch,
+    base_url: str,
+    use_responses_api: bool,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_init_chat_model(model_name: str, **kwargs):
+        captured["model_name"] = model_name
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(model_name=model_name, kwargs=kwargs)
+
+    monkeypatch.setattr("msagent.llms.factory.init_chat_model", fake_init_chat_model)
+
+    config = LLMConfig(
+        provider="openai",
+        model="gpt-5.4",
+        alias="default",
+        base_url=base_url,
+        max_tokens=0,
+        temperature=0.1,
+        streaming=True,
+        request_timeout_seconds=120,
+        params={"use_responses_api": use_responses_api},
+    )
+
+    LLMFactory().create(config)
+
+    assert captured["kwargs"]["use_responses_api"] is use_responses_api
 
 
 def test_llm_factory_preserves_deepseek_base_url_without_v1(

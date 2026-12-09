@@ -115,7 +115,7 @@ class LLMFactory:
 
         if provider == "openai":
             patch_chat_openai_reasoning_content_support()
-            kwargs["use_responses_api"] = self._should_use_openai_responses_api(normalized_base_url)
+            kwargs.setdefault("use_responses_api", self._should_use_openai_responses_api(normalized_base_url))
             # Keep token usage metrics populated while streaming.
             kwargs["stream_usage"] = bool(cfg.streaming)
 
