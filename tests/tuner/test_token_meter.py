@@ -553,3 +553,37 @@ def test_user_message_content_chars_accumulate(tmp_path):
     account = usage["sessions"]["s1"]
     # 工具结果 170 + assistant 文本 40 = 210
     assert account["context_chars"] == 170 + 40
+
+
+def test_user_message_without_session_id_attributed_v3(tmp_path):
+    """v3:SDK 的 UserMessage asdict 不带 session_id(12091536 实锤:350 行
+    98 万字符被首判空全丢,context_chars=0——外推追不上实耗的根因)。
+
+    归属链:在飞消息的 session → last_session(收口后仍可归);都没有才跳过。
+    """
+    rows = [
+        # assistant 先开张(定 last_session)
+        _row("AssistantMessage", _assistant("s1", "m1",
+            usage={"input_tokens": 0, "output_tokens": 0}, text="hi")),
+        # m1 收口(m2 开张)后,工具结果回传(无 session_id)——归 s1
+        _row("AssistantMessage", _assistant("s1", "m2",
+            usage={"input_tokens": 0, "output_tokens": 0}, text="")),
+        _row("UserMessage", {"content": [{"tool_use_id": "t1", "content": "x" * 5000}]}),
+    ]
+    _write_trace(tmp_path, "dir1", rows)
+    usage = token_meter.finalize(tmp_path, now=1000)
+    account = usage["sessions"]["s1"]
+    # 归到 s1 不再丢;+2 来自 assistant 文本("hi" 2 字符也进 context_chars)
+    assert account["context_chars"] == 5002
+
+    # 在飞消息也在场时:UserMessage 归在飞 session
+    rows2 = [
+        _row("AssistantMessage", _assistant("s2", "m1",
+            usage={"input_tokens": 0, "output_tokens": 0}, text="a")),
+        _row("UserMessage", {"content": [{"tool_use_id": "t2", "content": "y" * 300}]}),
+    ]
+    _write_trace(tmp_path, "dir2", rows2)
+    usage = token_meter.finalize(tmp_path, now=2000)
+    assert usage["sessions"]["s2"]["context_chars"] == 301  # 300 工具结果 + "a" 1 字符
+    # 外推面吃到了工具结果(m1 在飞,1 轮)
+    assert usage["extrapolation"]["lower_bound_tokens"].get("s2", 0) >= 300 // 4

@@ -177,6 +177,9 @@ def _scan_assistant(state: dict, value: dict, usage: dict, dirname: str) -> None
     message_id = str(value.get("message_id") or "")
     if not session_id or not message_id:
         return
+    # 最近活跃 session(UserMessage 无 session_id 时的归属锚——SDK 的 asdict
+    # 不带它,v3:工具结果回传经此归账,见 _scan_user)
+    state["last_session"] = session_id
     msg = state["msg"]
     if msg is None or msg.get("id") != message_id or msg.get("session") != session_id:
         if msg is not None:
@@ -204,14 +207,26 @@ def _scan_assistant(state: dict, value: dict, usage: dict, dirname: str) -> None
 CONTENT_CHARS_PER_TOKEN = 3.5
 
 
-def _scan_user(usage: dict, value: dict) -> None:
-    """UserMessage 行入账:工具结果/用户内容的字符量(外推底座 v2 的主料)。
+def _scan_user(usage: dict, value: dict, state: dict) -> None:
+    """UserMessage 行入账:工具结果/用户内容的字符量(外推底座 v3 的主料)。
 
-    会话的 input 大头是逐轮回传的工具结果(trace 实测:工具结果字符 30 万
+    会话的 input 大头是逐轮回传的工具结果(trace 实测:工具结果字符 98 万
     vs assistant 内容 7.6 万)——thinking 估算不含它们(v1 外推保守 12 倍的
-    根因)。累计进 session 账的 ``context_chars``,外推底座 v2 用它折 token。
+    根因)。累计进 session 账的 ``context_chars``,外推底座用它折 token。
+
+    **v3 修(12091536 实锤)**:SDK 的 UserMessage asdict 不带 session_id
+    (350 行 98 万字符全被首判空丢弃,账面 context_chars=0——外推追不上
+    实耗 200 倍剪刀差的直接根因)。归属规则:UserMessage 无 session 时,
+    归到本 invocation 的在飞消息 session(工具结果是它的回传;单文件单
+    会话常态);在飞也没有则跳过(会话尚未开张)。
     """
     session_id = str(value.get("session_id") or "")
+    if not session_id and isinstance(state, dict):
+        msg = state.get("msg")
+        if isinstance(msg, dict):
+            session_id = str(msg.get("session") or "")
+        if not session_id:
+            session_id = str(state.get("last_session") or "")
     if not session_id:
         return
     account = _session_account(usage, session_id)
@@ -329,7 +344,7 @@ def _scan_file(path: Path, state: dict, usage: dict, dirname: str) -> None:
         elif row_type == "SystemMessage":
             _scan_system(usage, value)
         elif row_type == "UserMessage":
-            _scan_user(usage, value)
+            _scan_user(usage, value, state)
         elif row_type == "ResultMessage":
             _reconcile(usage, value, state)
 
