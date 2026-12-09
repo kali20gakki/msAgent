@@ -478,10 +478,18 @@ def _deployed_identity(root, task_id):
             "model": deployed["model"]}
 
 
+def _session_of(expected_service):
+    return {"id": expected_service["service_id"], "deployment": None}
+
+
+def _same_session(current, expected):
+    return current.get("id") == expected.get("id")
+
+
 def _current_session(deps, resolved, root, task_id, deploy_site):
     """出：此刻的服务会话身份——deploy 路径读 service.json，其余走 _service_session。"""
     if deploy_site is not None:
-        return {"id": _deployed_identity(root, task_id)["service_id"], "deployment": None}
+        return _session_of(_deployed_identity(root, task_id))
     session = _service_session(deps, resolved, root=root)
     return {"id": session["id"]}
 
@@ -718,8 +726,9 @@ def execute(context, deps, mode):
             result = collect()
         expected_service, summary, metrics, evidence = result
         if deploy_site is not None:
-            session = {"id": expected_service["service_id"]}
-        if _current_session(deps, resolved, root, task_id, deploy_site) != session:
+            session = _session_of(expected_service)
+        if not _same_session(
+                _current_session(deps, resolved, root, task_id, deploy_site), session):
             raise ValueError("Original service changed during baseline evaluation")
         atomic_write_json(summary_path, summary)
         refs = [p.relative_to(root).as_posix() for p in

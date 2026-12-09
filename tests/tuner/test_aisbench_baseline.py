@@ -574,3 +574,26 @@ def test_cli_runtime_rejects_a_different_venv_even_with_the_same_base_python(mon
 def test_python_prefix_rejects_an_unrunnable_interpreter(tmp_path):
     with pytest.raises(ValueError, match="无法执行"):
         baseline._python_prefix(str(tmp_path / "missing-python"))
+
+
+def test_baseline_session_identity_holds_on_deploy_path(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        baseline, "_deployed_identity",
+        lambda *_: {"service_id": "svc-1", "endpoint": "http://h:1", "model": "m"},
+    )
+    current = baseline._current_session(None, {}, tmp_path, "bd-1", object())
+    expected = baseline._session_of({"service_id": "svc-1"})
+    assert baseline._same_session(current, expected)
+    assert current["id"] == "svc-1"
+
+
+def test_baseline_session_identity_holds_on_eval_only_path(monkeypatch, tmp_path):
+    monkeypatch.setattr(baseline, "_service_session", lambda *_, **__: {"id": "original"})
+    current = baseline._current_session(None, {}, tmp_path, "bp", None)
+    assert baseline._same_session(current, {"id": "original"})
+
+
+def test_baseline_session_identity_reports_real_change(monkeypatch, tmp_path):
+    monkeypatch.setattr(baseline, "_deployed_identity", lambda *_: {"service_id": "svc-2"})
+    current = baseline._current_session(None, {}, tmp_path, "bd-1", object())
+    assert not baseline._same_session(current, baseline._session_of({"service_id": "svc-1"}))
