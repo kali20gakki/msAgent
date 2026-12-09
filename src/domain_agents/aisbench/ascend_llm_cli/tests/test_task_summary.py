@@ -136,6 +136,24 @@ class TaskSummaryTests(unittest.TestCase):
         self.assertLessEqual(len(encode(response)), 8192)
         Draft202012Validator(SCHEMA).validate(response)
 
+    def test_summary_exposes_latest_model_sync_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)/'t'
+            fixtures(root)
+            write(root/'evidence/model-sync/sync-1.json', {
+                'schema_version': '1.0', 'task_id': 't', 'mode': 'sync',
+                'status': 'COPIED', 'copied_bytes': 42,
+                'source': {'node': 'n1', 'path': '/models/src'},
+                'targets': [{'node': 'n2', 'path': '/models/dst', 'state': 'COPIED'}],
+            })
+            response = summarize(binding(root), 't', status={
+                'task_state': 'READY', 'task_version': 3, 'operation_id': None})
+            sync = response['summary']['model_sync']
+            self.assertEqual(sync['status'], 'COPIED')
+            self.assertEqual(sync['copied_bytes'], 42)
+            self.assertEqual(sync['evidence_ref'], 'evidence/model-sync/sync-1.json')
+            Draft202012Validator(SCHEMA).validate(response)
+
     def test_external_eval_frozen_bundle_needs_no_compiled_topology(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)/'t'

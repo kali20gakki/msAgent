@@ -703,7 +703,9 @@ def execute(context, deps, mode):
             state = ("Resume this exact task. Inspect its persisted requests, status and nonce before writing or "
                      "submitting anything; do not redeploy or re-evaluate completed work." if recover else "First dispatch.")
             order = (f"Freeze these plan and bindings as written: {inputs[0]} and {inputs[1]}. Deploy and run the "
-                     "one frozen perf case. Keep the service and its runtime; do not release or stop-runtime."
+                     "one frozen perf case. Submit deploy with "
+                     "--wait-terminal and write PHASE deploy only after a terminal boundary. Keep the service and "
+                     "its runtime; do not release or stop-runtime."
                      if inputs else
                      "Use prepare-inputs for the one eval_only case. Pass evaluation.service verbatim as the "
                      "prepare-inputs service object (service_id included) so the frozen service identity is "

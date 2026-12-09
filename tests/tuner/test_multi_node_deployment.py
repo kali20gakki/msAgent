@@ -316,6 +316,37 @@ def test_target_preflight_and_versions_keep_controller_interpreter_separate(tmp_
     assert "decode-node:torch_npu" in result.metrics["tools_missing"]
 
 
+def test_preflight_reports_missing_peer_model_for_multi_node_pd(tmp_path):
+    from test_executors import make_context
+    deps = ExecutorDeps(run_dir=tmp_path)
+    deployment = validate_plan(pd_plan())
+    nodes = {}
+    for node in deployment["nodes"]:
+        nodes[node["id"]] = {"id": node["id"], "cards": node["cards"],
+                             "model_path_exists": node["id"] != "decode-node",
+                             "tools_missing": [], "hostname": node["id"],
+                             "ports": {str(port): True for port in node["ports"]},
+                             "torch_npu_available": True}
+    snapshot = {"deployment": deployment, "nodes": nodes}
+
+    def report_for(sync):
+        resolved = {"deployment": pd_plan(), "serve_command": ["vllm"]}
+        if sync is not None:
+            resolved["aisbench_args"] = {"model_sync": sync}
+        with patch("domain_agents.common.model_service.DeploymentManager.probe",
+                   return_value=snapshot):
+            result = env.preflight_check(
+                make_context("env.preflight_check", {"resolved": resolved}), deps)
+        assert result.ok
+        return result.metrics
+
+    # 目标路径是否由 AISBench 准备与 tuner 无关；多机 PD 一律只记录、不阻断。
+    for sync in (None, {"mode": "auto"}, {"mode": "off"}):
+        report = report_for(sync)
+        assert report["model_path_exists"] is True
+        assert report["model_path_pending"] is True
+
+
 def test_world_card_snapshot_uses_target_namespaces_and_physical_card_mapping(tmp_path):
     from tuner.state.checks import _check_cards
     plan = validate_plan(pd_plan())
@@ -633,7 +664,7 @@ def test_probe_passes_peer_targets_and_preflight_records_connectivity(tmp_path, 
     lifecycle = manager(tmp_path / "mgr", transport)
     snapshot = lifecycle.probe(plan)
     assert dict(captured) == {
-        "prefill-node": [{"id": "decode-node", "host": "compute-b"}],
+        "prefill-node": [{"id": "decode-node", "host": "compute-b", "port": 22}],
         "decode-node": [{"id": "prefill-node", "host": "compute-a", "port": 22}],
     }
     assert snapshot["nodes"]["prefill-node"]["peer_connectivity"]["decode-node"]["reachable"] is False
@@ -643,6 +674,7 @@ def test_probe_passes_peer_targets_and_preflight_records_connectivity(tmp_path, 
     (run_dir / "baseline" / "resolved.json").write_text(json.dumps({"deployment": plan}), encoding="utf-8")
 
     monkeypatch.setattr("domain_agents.common.model_service.DeploymentManager.probe", lambda self, value: snapshot)
+    from test_executors import make_context
     deps = ExecutorDeps(run_dir=run_dir)
     res = env.preflight_check(make_context("env.preflight_check", {"resolved": {"deployment": plan}}), deps)
     assert res.ok

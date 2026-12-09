@@ -10,7 +10,7 @@ from .release import release_host_resources
 from .protocol import ProtocolError
 
 
-def execute_deployment(compiled, nodes, execution, evidence_path, cancelled, *, health=None, smoke=None):
+def execute_deployment(compiled, nodes, execution, evidence_path, cancelled, *, health=None, smoke=None, gate=None):
     """Retry only confirmed failures after verified cleanup, within one deadline."""
     target=Path(evidence_path)
     # Standalone adapter tests also get one root, not a log per retry.
@@ -22,7 +22,7 @@ def execute_deployment(compiled, nodes, execution, evidence_path, cancelled, *, 
         path=target.parent/'attempts'/str(attempt)/target.name
         path.parent.mkdir(parents=True,exist_ok=True)
         result=_execute_attempt(compiled,nodes,execution,path,cancelled,health=health,smoke=smoke,
-                                deadline=deadline,attempt=attempt)
+                                deadline=deadline,attempt=attempt,gate=gate)
         attempts.append(dict(attempt=attempt,evidence_ref=path.relative_to(target.parent).as_posix(),
                              execution_status=result['execution_status'],cleanup_status=result['cleanup_status']))
         if (result['execution_status']!='FAILED' or result['cleanup_status']!='VERIFIED' or
@@ -34,7 +34,7 @@ def execute_deployment(compiled, nodes, execution, evidence_path, cancelled, *, 
     return result
 
 
-def _execute_attempt(compiled, nodes, execution, evidence_path, cancelled, *, health=None, smoke=None,deadline,attempt):
+def _execute_attempt(compiled, nodes, execution, evidence_path, cancelled, *, health=None, smoke=None,deadline,attempt,gate=None):
     """Run frozen topology. nodes are local/SSH adapters keyed by bound node.
 
     Health/smoke adapters receive the single phase deadline and cancellation event.
@@ -47,6 +47,7 @@ def _execute_attempt(compiled, nodes, execution, evidence_path, cancelled, *, he
     smoke = smoke or (lambda endpoint, deadline, flag: smoke_completion(endpoint,compiled['model'],deadline,flag))
     groups = topology['groups']
     created, attempted, phase = {}, set(), 'claim'
+    gate_result = None
     evidence_path = Path(evidence_path)
     def command(group, kind, instance=''):
         return kind+'-'+digest([attempt,group,instance])[:32]
@@ -63,6 +64,10 @@ def _execute_attempt(compiled, nodes, execution, evidence_path, cancelled, *, he
         if cancelled.is_set():
             raise Cancelled('Deployment cancelled')
     try:
+        if gate is not None:
+            phase = 'model_sync_gate'
+            gate_result = gate()
+            phase = 'claim'
         for key, group in groups.items():
             check()
             node = nodes[group['node']]
@@ -106,6 +111,8 @@ def _execute_attempt(compiled, nodes, execution, evidence_path, cancelled, *, he
         smoke_evidence = smoke(topology['endpoint'],min(deadline,time.monotonic()+execution['smoke_timeout_seconds']),cancelled)
         report = dict(schema_version='1.0',execution_status='SUCCEEDED',containers=created,
                       endpoint=topology['endpoint'],health=health_evidence,smoke=smoke_evidence,cleanup_status='NOT_REQUESTED')
+        if gate_result is not None:
+            report['model_sync'] = gate_result
         atomic_json(evidence_path,report)
         return report
     except Exception as error:

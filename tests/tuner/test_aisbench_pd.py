@@ -106,6 +106,48 @@ def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
     assert plan['policy']['on_idle'] == 'keep_service'
 
 
+def test_dual_host_pd_leaves_model_sync_to_aisbench(pd_recipe):
+    resolved, site = pd_recipe
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    _add_perf(order)
+    assert 'model_sync' not in order['deployment']
+    assert 'model_sync' not in plan['deployment']
+    assert aisbench_deploy.validate(order)['valid'] is True
+
+
+def _with_model_sync(resolved, setting):
+    settings = dict(resolved.get('aisbench_args') or {})
+    settings['model_sync'] = setting
+    return {**resolved, 'aisbench_args': settings}
+
+
+def test_dual_host_pd_passes_explicit_model_sync_through(pd_recipe):
+    resolved, site = pd_recipe
+    resolved = _with_model_sync(resolved, {'mode': 'off'})
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    _add_perf(order)
+    assert order['deployment']['model_sync'] == {'mode': 'off'}
+    assert plan['deployment']['model_sync'] == {'mode': 'off'}
+
+
+def test_model_sync_shape_is_validated_by_aisbench(pd_recipe):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.protocol import ProtocolError
+    resolved, site = pd_recipe
+    resolved = _with_model_sync(resolved, {'mode': 'banana'})
+    with pytest.raises(ProtocolError, match='deploy plan schema'):
+        aisbench_pd.prepare(resolved, site, 'bd')
+
+
+def test_top_level_model_sync_is_ignored(pd_recipe):
+    """规范入口只有 aisbench.model_sync；旧的顶层写法不再生效。"""
+    resolved, site = pd_recipe
+    resolved = {**resolved, 'model_sync': {'mode': 'off'}}
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    _add_perf(order)
+    assert 'model_sync' not in order['deployment']
+    assert 'model_sync' not in plan['deployment']
+
+
 def test_dual_host_pd_without_container_id_uses_probe_hostname(pd_recipe):
     """self 节点无容器 ID：用预检 hostname 识别本地节点，远端仍要求完整 ID。"""
     resolved, site = pd_recipe
@@ -145,6 +187,7 @@ def test_single_node_pd_without_container_id_uses_the_only_target(pd_recipe):
     site = {**site, 'container_id': None, 'host': 'ai-node'}
     order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
     assert order['nodes']['prefill']['container'] == {'self': True}
+    assert 'model_sync' not in order['deployment']
     compiled = compile_bound_deployment(plan, bindings)
     assert compiled['groups']['prefill/model']['self'] is True
 
@@ -269,7 +312,7 @@ def test_baseline_dispatches_pd_and_gpqa_uses_registered_endpoint(tmp_path, pd_r
     resolved, site = pd_recipe
     resolved.update(aisbench_args={'port': 8200, 'host': 'compute-prefill', 'model_name': 'model'},
                     serve_args={'max_model_len': 4096})
-    monkeypatch.setattr(baseline, '_site', lambda *_: site)
+    monkeypatch.setattr(baseline, '_site', lambda *_, **__: site)
     real_request = baseline._request
     (tmp_path / 'delivery').mkdir()
     registered = {'ownership': 'owned', 'service_id': 'deployed-1', 'endpoint': 'http://192.0.2.10:8200',

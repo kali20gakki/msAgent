@@ -381,7 +381,16 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             for peer_id, info in (n.get("peer_connectivity") or {}).items()
             if isinstance(info, dict) and info.get("reachable") is False
         ]
-        report = {"deployment": True, "nodes": nodes, "model_path_exists": all(n["model_path_exists"] for n in compute),
+        model_paths_exist = all(n["model_path_exists"] for n in compute)
+        deployment = resolved.get("deployment") or {}
+        deployment_nodes = deployment.get("nodes") or []
+        # 多机 PD 的目标路径由目标侧在部署时准备；预检只记录事实，不阻断。
+        model_path_pending = (deployment.get("mechanism") == "pd_disaggregated"
+                              and len(deployment_nodes) > 1
+                              and not model_paths_exist)
+        report = {"deployment": True, "nodes": nodes,
+                  "model_path_exists": model_paths_exist or model_path_pending,
+                  "model_path_pending": model_path_pending,
                   "tools_missing": missing,
                   "tools_available": not missing,
                   "port_available": all(all(n["ports"].values()) for n in nodes.values()),

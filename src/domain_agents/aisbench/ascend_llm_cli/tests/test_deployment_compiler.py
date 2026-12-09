@@ -285,7 +285,7 @@ class ContainerDeviceIdMapTests(unittest.TestCase):
         plan, bound = deploy_plan(), bindings()
         bound['nodes']['node_b'] = copy.deepcopy(bound['nodes']['node_a'])
         node_a, node_b = bound['nodes']['node_a'], bound['nodes']['node_b']
-        node_a['container'] = dict(id='c'*64, image='sha256:'+'d'*64,
+        node_a['container'] = dict(id='c'*64, image='sha256:'+'d'*64, self=True,
                                    device_id_map={'0': 0, '1': 1, '2': 2, '3': 3})
         node_a['container_work_root'] = '/workspace/tasks'
         node_b['container'] = dict(id='e'*64, image='sha256:'+'f'*64,

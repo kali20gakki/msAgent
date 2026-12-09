@@ -55,7 +55,7 @@ existing 是**全容器内闭环**：所有节点（含 tester）的路径、解
 | 单机混部 + 评测 | `deploy_and_eval` | `colocated` | `perf` / `acc` | `on_idle`、`evaluation.tester` |
 | 单机 PD 只部署 | `deploy_only` | `pd` | — | `kv_transfer.connector`、proxy 节点 `paths.proxy_program`、`network`（existing 必填） |
 | 单机 PD + 评测 | `deploy_and_eval` | `pd` | `perf` / `acc` | 同上 |
-| 双机 PD 只部署 | `deploy_only` | `pd` | — | 两侧 `network`、各自 `model_paths` |
+| 双机 PD 只部署 | `deploy_only` | `pd` | — | 两侧 `network`、各自 `model_paths`；`deployment.model_sync` 默认自动同步（`mode: off` 关闭） |
 | 双机 PD + 评测 | `deploy_and_eval` | `pd` | `perf` / `acc` | 同上 |
 | 外部服务只评测 | `eval_only` | 无部署 | `perf` / `acc` | `evaluation.service`（示例仅 acc） |
 

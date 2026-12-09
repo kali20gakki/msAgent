@@ -43,6 +43,8 @@ def expand(value, context, shell=False):
 
 def compile_bound_deployment(plan, bindings):
     validate_deploy_plan(plan)
+    from .model_sync import derive_spec
+    derive_spec(plan, bindings)
     schema = load_json(Path(__file__).parent/'schemas/deploy-bindings.schema.json')
     error = next(Draft202012Validator(schema, format_checker=FormatChecker()).iter_errors(bindings), None)
     if error is not None:

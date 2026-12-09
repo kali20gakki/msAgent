@@ -343,6 +343,9 @@ def prepare(resolved, site, task_id):
     decode = next(p['id'] for p in peers if p['role'] == 'decode')
     common = {'id': task_id, 'topology': 'pd', 'model': {'id': TRUSTED_MODEL_ID, 'served_name': served},
               'endpoint': {'instance': router['id'], 'port': 'http'}}
+    # 同步策略由 AISBench 解释；tuner 只原样透传用户显式配置。
+    if settings.get('model_sync') is not None:
+        common['model_sync'] = settings['model_sync']
     request = {'schema_version': 'top-input/3',
                'task': {'id': task_id, 'action': 'deploy_and_eval', 'control_node': control, 'on_idle': 'keep_service'},
                'envs': envs,

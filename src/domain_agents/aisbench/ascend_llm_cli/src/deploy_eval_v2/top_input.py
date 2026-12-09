@@ -399,6 +399,64 @@ def _validate_deployment(data, task, nodes, issues):
                 if "proxy_program" not in (node.get("paths") or {}):
                     _issue(issues, "PROXY_PROGRAM", "nodes." + str(item.get("node")) + ".paths",
                            "proxy 所在节点必须有 proxy_program")
+    _validate_model_sync(dep, task, nodes, instances, topology, has_container, model, issues)
+
+
+def _validate_model_sync(dep, task, nodes, instances, topology, has_container, model, issues):
+    """Validate the optional self→peer weight sync declaration.
+
+    Sync is automatic for existing dual-host PD; the field only carries the
+    operational switch ``mode: auto|off``. Any other deployment shape ignores
+    ``deployment.model_sync`` completely, so the field never changes behaviour
+    for single-host or owned plans.
+    """
+    if "model_sync" not in dep:
+        return
+    if topology != "pd" or not has_container or len(nodes) != 2:
+        return
+    self_nodes = [key for key, node in nodes.items()
+                  if isinstance(node, dict)
+                  and isinstance(node.get("container"), dict)
+                  and node["container"].get("self") is True]
+    if len(self_nodes) != 1:
+        return
+    sync = dep.get("model_sync")
+    base = "deployment.model_sync"
+    if not isinstance(sync, dict):
+        _issue(issues, "MODEL_SYNC_SHAPE", base, "必须是对象")
+        return
+    extra = sorted(set(sync) - {"mode"})
+    if extra:
+        _issue(issues, "MODEL_SYNC_SHAPE", base,
+               "未知字段：" + ",".join(extra) + "；只允许 mode")
+    mode = sync.get("mode", "auto")
+    if mode not in ("auto", "off"):
+        _issue(issues, "MODEL_SYNC_MODE", base + ".mode", "只能是 auto 或 off")
+        return
+    if mode == "off":
+        return
+    if task.get("action") not in DEPLOY_ACTIONS:
+        _issue(issues, "MODEL_SYNC_ACTION", base, "只在含部署的 action 下生效")
+        return
+    source = self_nodes[0]
+    if task.get("control_node") != source:
+        _issue(issues, "MODEL_SYNC_SOURCE", base, "源节点必须是 control_node")
+    model_nodes = {item.get("node") for item in instances
+                   if isinstance(item, dict) and item.get("role") in {"prefill", "decode"}}
+    if source not in model_nodes:
+        _issue(issues, "MODEL_SYNC_SOURCE", base, "源节点必须承载 prefill/decode 模型实例")
+    targets = sorted(model_nodes - {source})
+    if len(targets) != 1:
+        _issue(issues, "MODEL_SYNC_TARGET", base, "必须恰好一个非 self 模型目标节点")
+        return
+    target = targets[0]
+    model_id = model.get("id")
+    if model_id:
+        for node_id in (source, target):
+            paths = nodes.get(node_id, {}).get("model_paths")
+            if not isinstance(paths, dict) or model_id not in paths or not _path(paths[model_id]):
+                _issue(issues, "MODEL_SYNC_MODEL_PATH", "nodes." + str(node_id) + ".model_paths",
+                       "源和目标都必须声明 model_paths[%s]" % model_id)
 
 
 def _validate_evaluation(data, task, nodes, issues):

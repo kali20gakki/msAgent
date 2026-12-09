@@ -70,6 +70,7 @@
 | `aisbench.post_run_accuracy_timeout_seconds` | `int` | `7200` | 收尾精度评测超时（秒） |
 | `aisbench.post_run_performance_timeout_seconds` | `int` | `1800` | 收尾性能评测超时（秒） |
 | `aisbench.pd_guard_root` | `str` | `"/var/lib/deploy-eval-v2/guard"` | PD 模式下 AISBench 守卫目录（须为绝对路径） |
+| `aisbench.model_sync` | `object` | 无 | 可选，tuner 原样传入冻结 plan；AISBench 对 existing 双机 PD 缺省 `auto`、`mode:"off"` 跳过，单机 / owned / 非双机 PD 忽略 |
 | `aisbench.perf.num_prompts` | `int` | `200` | 每轮压测请求总数（建议 `>= 3-5 × batch_size`） |
 | `aisbench.perf.input_len` | `int` | `128` | 合成请求输入长度 |
 | `aisbench.perf.output_len` | `int` | `32` | 合成请求输出长度 |

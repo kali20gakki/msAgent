@@ -9,9 +9,9 @@ description: Deploy and Eval v2 的部署阶段交接与事件处理，检查冻
 
 部署前核对 plan_ref 的冻结输入、审阅摘要、绑定和 runtime 版本；首次 expected_version=0。不能覆盖已有任务产物。用唯一 request_id 保存请求文件，恢复时保留原业务内容和幂等键。
 
-目标执行顺序：核验输入 → 主机级资源声明 → 分发与共享存储核验 → 占用检查 → 容器就绪（owned：创建全部容器；existing：只 `docker inspect`，不创建、不启动、不停止、不删除）→ 全部依赖检查 → 模型/代理启动 → 健康 → 冒烟 → 保存部署证据。代理门控、完整 KV 参数、挂载与容器基线不能因拆分而丢失。
+目标执行顺序：核验输入 → 主机级资源声明 → 分发与共享存储核验 → 占用检查 → 容器就绪（owned：创建全部容器；existing：只 `docker inspect`，不创建、不启动、不停止、不删除）→ 全部依赖检查 → 模型/代理启动 → 健康 → 冒烟 → 保存部署证据。existing 双机 PD 默认先执行 `model-sync`（`mode=sync`），再进入 `deploy`；`deployment.model_sync.mode=off` 时跳过。`deploy` 在启动服务前只校验 marker 与目标 stat，未就绪即失败。代理门控、完整 KV 参数、挂载与容器基线不能因拆分而丢失。
 
-工具返回 RUNNING 就保存操作和游标继续等待。收到 deployment.ready 后核对 service_id、endpoint、model、ownership、部署摘要、健康/冒烟时间及保留策略。注意 `ownership=owned` 表示服务由本任务管理（可在 release 时处置），existing 容器同样为 owned，**不代表容器由本任务创建**；容器归属以 runtime.mode 与 container.self 为准，报告中两者都应写明。仅事件名不足以证明真实可用；模拟结果必须标为模拟。
+提交 deploy 使用 `deploy --wait-terminal`；工具返回 RUNNING 时不得写 `PHASE deploy`，只有等到 `deployment.ready` 或失败终态后才记录阶段完成。收到 deployment.ready 后核对 service_id、endpoint、model、ownership、部署摘要、健康/冒烟时间及保留策略。注意 `ownership=owned` 表示服务由本任务管理（可在 release 时处置），existing 容器同样为 owned，**不代表容器由本任务创建**；容器归属以 runtime.mode 与 container.self 为准，报告中两者都应写明。仅事件名不足以证明真实可用；模拟结果必须标为模拟。
 
 失败检查 cleanup_status 和逐资源证据；部分创建的自有资源由 runtime 收尾，Agent 不按容器名称或 PID 猜测归属。existing_container 的失败清场边界写在 draft-review 产物 `review-draft/review-summary.json`（重试副本为 `review-draft-NNN`）的 `authority` 里：`cleanup_scope=task_processes`，`failure_cleanup` 取自 `policy.on_failure`（如 `release_owned`），表示失败清场只覆盖本任务进程和自有资源，不触碰借用容器；报告引用该摘要，不自行推断。结果未知时不重新创建容器。仅部署任务按已授权策略保留并交付释放方式；端到端任务把 service handle 交回路由选择 eval。
 
