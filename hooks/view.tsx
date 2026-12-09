@@ -1724,10 +1724,9 @@ function tokenBudgetRow(kit: Kit, account: TokenBudgetAccount | null, frame: Pan
   const fmt = (n: number): string =>
     n >= 10_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 10_000 ? `${Math.round(n / 1_000)}k` : n.toLocaleString('en-US')
 
-  const scopeText = account.scope === 'output_estimated' ? ' ·按估算口径' : account.scope === 'output_exact' ? '' : ''
   const head = account.effective === null
-    ? `Token 消耗:${fmt(account.spent)}${scopeText}`
-    : `Token 预算:${fmt(account.spent)}/${fmt(account.effective)}(${Math.min(999, Math.floor((account.spent / account.effective) * 100))}%${account.exhausted ? ' ·已超限' : ''})${scopeText}`
+    ? `Token 消耗:${fmt(account.spent)}`
+    : `Token 预算:${fmt(account.spent)}/${fmt(account.effective)}(${Math.min(999, Math.floor((account.spent / account.effective) * 100))}%${account.exhausted ? ' ·已超限' : ''})`
 
   return (
     <Box {...fill(skin)}>

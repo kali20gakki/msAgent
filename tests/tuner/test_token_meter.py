@@ -199,7 +199,7 @@ def test_display_lines_formats(tmp_path):
     usage = token_meter._read_usage(tmp_path)
     lines = token_meter.display_lines(usage)
     assert any("Token 预算" in line and "12%" in line for line in lines)
-    assert any("按估算口径" in line for line in lines)
+    assert all("按估算口径" not in line for line in lines)  # 口径不上界面文字
 
 
 def test_bad_json_rows_fail_open(tmp_path):

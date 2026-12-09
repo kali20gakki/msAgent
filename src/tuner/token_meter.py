@@ -488,17 +488,17 @@ def display_lines(usage: dict | None) -> list[str]:
     if error:
         return [f"Token 消耗：计量失明（{error}）"]
     effective = budget.get("effective_tokens")
-    scope = usage.get("accounting_scope")
-    scope_text = "" if scope == "output_exact" else (
-        " ·按估算口径" if scope == "output_estimated" else "")
+    # 口径标注只留在账面 JSON 的 accounting_scope 字段与设计文档里,不上界面
+    # 文字(2026-12-09 用户裁定:展示行保持干净;估算/真值的切换本质是账面校正,
+    # 对账细节由 reconcile 面与方案文档承载)。
     lines = []
     if effective is None:
-        lines.append(f"Token 消耗：已耗 {_human(spent)}{scope_text}")
+        lines.append(f"Token 消耗：已耗 {_human(spent)}")
     else:
         ratio = (spent / effective) if effective else 0
         lines.append(
             f"Token 预算：已耗 {_human(spent)}/{_human(effective)}（{ratio:.0%}"
-            + (" ·已超限" if budget.get("exhausted") else "") + f"）{scope_text}"
+            + (" ·已超限" if budget.get("exhausted") else "") + "）"
         )
     for slot, value in (usage.get("per_role") or {}).items():
         lines.append(f"  {slot}: {_human(value)}")
