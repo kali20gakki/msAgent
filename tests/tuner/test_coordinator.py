@@ -80,6 +80,10 @@ PREFLIGHT_OK = {
     "msprof_mcp_available": True,
     "msprof_analyze_available": True,
     "hyperparam_env_ok": True,
+    # cannbot 知识面（PF-17）满绿：真探针在本机无知识库会触发真 clone
+    "cannbot_skills_ok": True,
+    "cannbot_resolve_level": "default",
+    "cannbot_install_error": None,
 }
 
 
@@ -1069,6 +1073,14 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path, monkeypatch):
         "gateway_reachable": True,
         "model_defaulted_sonnet": False,
         "vllm_disable_usage_stats": False,
+    })
+    # cannbot 知识面（PF-17）同款注入——并钉死探针不触发真 clone
+    monkeypatch.setattr(env_exec, "_probe_cannbot_env", lambda: {
+        "cannbot_skills_ok": True,
+        "cannbot_skills_root": "/workspace/code/cannbot-skills",
+        "cannbot_resolve_level": "default",
+        "cannbot_skill_count": 200,
+        "cannbot_install_error": None,
     })
 
     model_dir = tmp_path / "model"

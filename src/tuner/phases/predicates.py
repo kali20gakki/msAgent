@@ -169,6 +169,12 @@ def freeze_predicate_inputs(
         inputs["vllm_disable_usage_stats"] = preflight.get("vllm_disable_usage_stats")
         inputs["node_connectivity_ok"] = preflight.get("node_connectivity_ok")
         inputs["node_connectivity_failures"] = preflight.get("node_connectivity_failures") or []
+        # kernel 知识面事实（PF-17 读源）：cannbot skills 载荷。报告缺席（旧
+        # run）＝None，谓词按「探不出不拦」降级——与 msprof/quant 键同款。
+        inputs["cannbot_skills_ok"] = preflight.get("cannbot_skills_ok")
+        inputs["cannbot_skills_root"] = preflight.get("cannbot_skills_root")
+        inputs["cannbot_resolve_level"] = preflight.get("cannbot_resolve_level")
+        inputs["cannbot_install_error"] = preflight.get("cannbot_install_error")
     # 软件版本快照（env.versions 的产物）在场与否——PF-10 的读源。快照是
     # brief 装配的必经单源（版本快照刀 d31e589），缺席时 KERNEL 入口装配
     # 会具名停车，在 PREFLIGHT 门拦住比事后停便宜
@@ -387,6 +393,12 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
     )
     conn_raw = inputs.get("node_connectivity_ok")
     node_connectivity_ok = True if conn_raw is None else bool(conn_raw)
+    cannbot_raw = inputs.get("cannbot_skills_ok")
+    cannbot_ok = (
+        True
+        if ("kernel" in skip_domains or cannbot_raw is None)
+        else bool(cannbot_raw)
+    )
 
     gates = {
         "PF-1": bool(inputs.get("resolved_present"))
@@ -416,6 +428,10 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         # CLI——这些依赖此前只在 KERNEL spawn 才被撞上，BASELINE（起服+压测
         # ~50min）烧完才知道。探不到也放行的形态不存在：裸 resume 丢 PYTHONPATH
         # 的实锤（usage unknown 关预算）说明这条链上任何一环缺失都是烧钱故障。
+        # PF-17：kernel 知识面（cannbot skills）载荷就位——kernel agent 的
+        # CANN 知识检索全走它，载荷缺席时 MCP 连接照常成功而工具全部报缺失，
+        # 静默失去算子调优参考库（软失败，run 走完但质量劣化）。报告缺席
+        # （旧 run）按「探不出不拦」降级；skip_domains 含 kernel 时放行。
         "PF-13": bool(inputs.get("agent_sdk_importable"))
         and bool(inputs.get("claude_cli_path"))
         and bool(inputs.get("claude_version"))
@@ -429,6 +445,8 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         and bool(inputs.get("gateway_reachable")),
         # PF-15：多机部署时各节点之间网络必须互通（避免启动超时才暴露）。
         "PF-15": node_connectivity_ok,
+        # PF-17：cannbot skills 载荷（kernel 知识面，判据见上）。
+        "PF-17": cannbot_ok,
     }
     if all(gates.values()):
         return _decision(BASELINE, ExitReason.ENV_READY, gates, inputs)
@@ -505,6 +523,24 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             "PF-15：多机节点间网络不通，无法进行跨机通信（避免启动阶段超时才失败）。"
             + ("失败链路：" + "；".join(pairs) if pairs else "详见 baseline/preflight_report.json")
             + "。请检查节点间路由、防火墙或容器网络模式（建议 host 网络）后重跑预检"
+        )
+        return _blocked("BLOCKED_ENV", inputs, gates, detail)
+    if blocking == ["PF-17"]:
+        root = inputs.get("cannbot_skills_root") or "(未解析到)"
+        level = inputs.get("cannbot_resolve_level") or "none"
+        install_error = inputs.get("cannbot_install_error")
+        detail = (
+            "PF-17：cannbot skills 知识载荷缺失——kernel agent 的 CANN 知识检索"
+            f"全走它，缺席是静默劣化（run 照走但丢算子调优参考库）。当前解析级别"
+            f"{level}，根目录 {root}（判据：目录存在且含 SKILL.md）。"
+        )
+        if install_error:
+            # 预检已试过自动 clone（探针层自愈），失败原因如实点名——
+            # 别让人再走一遍注定同样失败的下载
+            detail += f"自动安装已尝试且失败：{install_error}；"
+        detail += (
+            "处置：设置 CANNBOT_SKILLS_DIR 指向知识库（或修好网络后重跑预检"
+            "触发再次自动安装）；或用 --skip-domains kernel 跳过 kernel 域"
         )
         return _blocked("BLOCKED_ENV", inputs, gates, detail)
     return _blocked(

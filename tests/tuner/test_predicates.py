@@ -169,6 +169,11 @@ def test_preflight_blocks_on_env_failure():
             resolved_has_serve_command=True,
             preflight_checked=True,
             aisbench_env_ok=True,
+        # PF-17 的满绿基线：cannbot 知识载荷就位。逐用例按需打掉一项。
+        cannbot_skills_ok=True,
+        cannbot_skills_root="/workspace/code/cannbot-skills",
+        cannbot_resolve_level="default",
+        cannbot_install_error=None,
             gpqa_dataset_present=True,
             model_path_exists=False,
             tools_available=True,
@@ -709,3 +714,108 @@ def test_preflight_check_probes_msprof_and_hyperparam_env(tmp_path, monkeypatch)
     assert res_missing.metrics["msprof_analyze_available"] is False
     assert res_missing.metrics["hyperparam_env_ok"] is False
     assert set(res_missing.metrics["hyperparam_missing"]) == {"MSMODELING_ROOT", "OPTIX_PYTHON"}
+
+
+def test_preflight_blocks_cannbot_unless_skipped():
+    """PF-17：cannbot 知识载荷缺失拦在预检（静默劣化形态）；跳过 kernel 域
+    或旧 run 报告缺席时放行；自愈失败原因进 blocked detail。"""
+    decision = decide_next_phase(_preflight_ready(cannbot_skills_ok=False))
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_ENV"
+    assert "PF-17" in decision.detail
+    assert "cannbot" in decision.detail
+
+    # 自愈已试且失败：失败原因点名，处置文案不再指「重跑触发安装」单行
+    decision2 = decide_next_phase(
+        _preflight_ready(cannbot_skills_ok=False,
+                         cannbot_install_error="exit=128: network unreachable")
+    )
+    assert decision2 is not None
+    assert decision2.target == pm.BLOCKED
+    assert "自动安装已尝试且失败" in decision2.detail
+    assert "network unreachable" in decision2.detail
+
+    skipped = decide_next_phase(
+        _preflight_ready(cannbot_skills_ok=False, skip_domains=["kernel"])
+    )
+    assert skipped is not None
+    assert skipped.target == pm.BASELINE
+    assert skipped.gate_results["PF-17"] is True
+
+    # 旧 run 报告缺席：cannbot_skills_ok=None ＝不拦
+    legacy = decide_next_phase(_preflight_ready(cannbot_skills_ok=None))
+    assert legacy is not None
+    assert legacy.target == pm.BASELINE
+    assert legacy.gate_results["PF-17"] is True
+
+
+def test_preflight_check_probes_cannbot_env(tmp_path, monkeypatch):
+    """探针级：载荷缺失时自愈（clone→复验）走通；自愈失败保持缺失事实并带
+    install_error。全程桩化 git，不碰真网。"""
+    from types import SimpleNamespace
+    from tuner.executors import env as env_exec
+    from tuner.executors.base import ExecutorDeps
+    from tuner.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=SimpleNamespace())
+    ctx = RunnerContext(
+        task=Task(
+            task_id="t-cannbot",
+            kind="env.preflight_check",
+            params={
+                "resolved": {"model_path": str(model_dir), "port": 0, "serve_command": ["vllm"]},
+                "tools": [],
+                "probe_torch_npu": False,
+            },
+        ),
+        run_dir=run_dir,
+        extra={},
+    )
+
+    # 桩 cannbot_mcp.ROOT 指向空目录（载荷缺失形态），桩 install 到 tmp 假装
+    # clone 成功并造出 SKILL.md——探针应复验成功并把 ok 落 True
+    import domain_agents.common.cannbot_mcp as cannbot_mcp
+    empty_root = tmp_path / "cannbot-empty"
+    empty_root.mkdir()
+    monkeypatch.setattr(cannbot_mcp, "ROOT", empty_root)
+    monkeypatch.setattr(env_exec.os, "environ", {**env_exec.os.environ, "CANNBOT_SKILLS_DIR": str(empty_root)})
+
+    installed_root = tmp_path / "cannbot-installed"
+    skill_dir = installed_root / "some-category" / "some-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("# x", encoding="utf-8")
+
+    def fake_install(target_dir=None):
+        assert True  # 被调用即自愈路径生效
+        return {"ok": True, "action": "clone", "dest": str(installed_root), "error": None}
+
+    monkeypatch.setattr(env_exec, "install_cannbot_skills", fake_install)
+    # 复验面也桩到 installed_root（真实实现重读 ROOT；桩 install 后手动把
+    # ROOT 指到 installed_root 模拟「clone 落到解析位」）
+    monkeypatch.setattr(cannbot_mcp, "ROOT", installed_root)
+    monkeypatch.setattr(env_exec.os, "environ", {**env_exec.os.environ, "CANNBOT_SKILLS_DIR": str(installed_root)})
+
+    res = env_exec.preflight_check(ctx, deps)
+    assert res.ok
+    metrics = res.metrics
+    assert metrics["cannbot_skills_ok"] is True
+    assert metrics["cannbot_skill_count"] >= 1
+    assert metrics["cannbot_install_error"] is None
+
+    # 形态 B：自愈失败——ok 保持 False，install_error 原样落盘（不掩盖事实）
+    monkeypatch.setattr(cannbot_mcp, "ROOT", empty_root)
+    monkeypatch.setattr(env_exec.os, "environ", {**env_exec.os.environ, "CANNBOT_SKILLS_DIR": str(empty_root)})
+    monkeypatch.setattr(env_exec, "install_cannbot_skills", lambda target_dir=None: {
+        "ok": False, "action": "clone", "dest": str(empty_root),
+        "error": "exit=128: network unreachable",
+    })
+    res2 = env_exec.preflight_check(ctx, deps)
+    assert res2.ok  # 事实探明即成功，拦不拦归谓词
+    assert res2.metrics["cannbot_skills_ok"] is False
+    assert res2.metrics["cannbot_install_error"] == "exit=128: network unreachable"
