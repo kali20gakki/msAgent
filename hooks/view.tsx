@@ -1720,7 +1720,7 @@ export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): Rend
     const head = bits.length > 0 ? ` · ${bits.join(' · ')}` : ''
     const say = slot.detail !== '' ? `${slot.detail}${head}` : `${slot.phase}${head}`
 
-    for (const line of wrapLine({ text: `${mark} ${slot.slot}${say}`, color: isFailed ? skin.bad : undefined, dim: false, bold: false }, width)) {
+    for (const line of wrapLine({ text: `${mark} ${slot.slot} ${say}`, color: isFailed ? skin.bad : undefined, dim: false, bold: false }, width)) {
       rows.push(
         <Box key={`ledger-${slot.slot}-${rows.length}`} {...fill(skin)}>
           <Text {...paint(skin)}>{'  '}</Text>

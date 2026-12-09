@@ -2359,7 +2359,9 @@ describe('the run’s slot ledger on the pane', () => {
     const text = stringsOf(paneWithLedger([quantSlot()]))
 
     expect(text.some(line => line.includes('运行态'))).toBe(true)
-    expect(text.some(line => line.includes('quant') && line.includes('agent 交卷') && line.includes('提案 1 支'))).toBe(true)
+    // The slot name and its words are two words: a space between `quant` and
+    // what the ledger says -- `quantagent` reads as one mangled token.
+    expect(text.some(line => line.includes('quant agent 交卷') && line.includes('提案 1 支'))).toBe(true)
     expect(text.some(line => line.includes('进度 8/8') && line.includes('summary'))).toBe(true)
   })
 
