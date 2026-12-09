@@ -208,6 +208,16 @@ def add_tuner_parser(subparsers: Any) -> None:
         help="外部 kernel agent 单次调起的轮次预算",
     )
     resume_parser.add_argument(
+        "--token-budget",
+        type=_parse_token_budget,
+        default=None,
+        help=(
+            "修订本次 run 的 token 预算上限（支持 k/m 单位不区分大小写）；"
+            "仅停泊态可改（amendments 链式记账防篡改）；剩余=新预算−已耗，"
+            "修订落地后拒发自动解除，续跑继续计量"
+        ),
+    )
+    resume_parser.add_argument(
         "--detach",
         action="store_true",
         help=(
@@ -1488,6 +1498,32 @@ def _resume(args: argparse.Namespace) -> int:
         )
         store.close()
         return 1
+    # P3 修订门:--token-budget 在此落账(探活守卫已过=无活驱动,单写者纪律)。
+    # 停泊态校验+amendment 链+effective 翻新;拒发闸读 effective,修订落地
+    # 后自动解除。fail-closed:修订失败(无预算账/非法值/在飞 run)即退出,
+    # 不带着旧预算静默续跑。
+    if getattr(args, "token_budget", None) is not None:
+        from tuner import token_budget
+
+        stop_reason = run.get("stop_reason") or ""
+        if stop_reason not in token_budget.AMENDABLE_STOP_REASONS:
+            console.print_error(
+                f"run 停止原因栏为 {stop_reason or '(running/未停)'}——token 预算修订"
+                "只对停泊态开放(活驱动在场时改预算=双写账面)"
+            )
+            store.close()
+            return 1
+        try:
+            amended = token_budget.amend(run_dir, args.token_budget)
+        except ValueError as exc:
+            console.print_error(f"token 预算修订失败：{exc}")
+            store.close()
+            return 1
+        console.print(
+            f"token 预算已修订：{amended['amendments'][-1]['old']:,} → "
+            f"{amended['effective_tokens']:,}(第 {len(amended['amendments'])} 次修订,剩余"
+            "由计量面刷新)"
+        )
     # detach：探活过后转投子进程，父侧即返回；子进程回前台路径拿驱动锁
     if args.detach:
         store.close()

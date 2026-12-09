@@ -111,3 +111,57 @@ def ensure(run_dir: Path, resolved: dict, params: dict, *, now: float | None = N
 def read(run_dir: Path) -> dict | None:
     """出：盘上的预算账（无＝None）。读方（meter/展示）只经此处取数。"""
     return _read(Path(run_dir) / BUDGET)
+
+
+# 允许修订的 run 停泊态:stop_reason 在这些值时 --token-budget 修订可落。
+# running 在场=活驱动在跑,修订被拒(单写者纪律——账只有一个编排器写)。
+AMENDABLE_STOP_REASONS = frozenset({
+    "budget_exhausted",  # token/时间预算停泊(P2 的主形态)
+    "stopped",           # 人工硬停
+    "paused",            # 暂停
+    "blocked",           # 阻塞待处置(改预算后 --unblock 续)
+    "crashed",           # 崩溃收口
+    "stalled",
+    "tick_limit",
+    "closed",            # 收口后改预算=给「重开额度」留的口子(配 resume 从 CLOSE 段续)
+})
+
+
+def amend(run_dir: Path, new_total, *, actor: str = "user", note: str = "",
+          now: float | None = None) -> dict:
+    """P3 修订门:``resume --token-budget N`` 的落账面。
+
+    入:``new_total`` 新总额(支持 k/m 单位,同 _token_count);调用方已校验
+    run 处于停泊态(AMENDABLE_STOP_REASONS)且无活驱动。
+    出:修订后的账。
+    抛:``ValueError``——run 无预算账(首跑没设预算,修订无对象:先设后改)、
+    非法总额。
+
+    修订语义:``amendments`` 追加链(谁/何时/旧值/新值/说明),``effective_tokens``
+    即刻翻新;剩余 = 新预算 − 已耗(meter 的 spent 下轮 refresh 自然对上)。
+    拒发闸吃 ``effective_tokens``——修订落地后自动解除,这是「改预算续跑」
+    的解法:不改闸,改闸读的数。
+    """
+    run_dir = Path(run_dir)
+    path = run_dir / BUDGET
+    budget = _read(path)
+    if budget is None:
+        raise ValueError(
+            "run 未设 token 预算(resume --token-budget 的修订对象不存在);"
+            "首次预算请在启动时 --token-budget 给出")
+    count = _token_count(new_total)
+    if count is None:
+        raise ValueError(
+            f"token 预算修订值应为正整数(可带 k/m 单位,如 30k、2M),实际为 {new_total!r}")
+    budget["amendments"] = list(budget.get("amendments") or [])
+    budget["amendments"].append({
+        "epoch": time.time() if now is None else now,
+        "actor": actor,
+        "old": budget.get("effective_tokens"),
+        "new": count,
+        "note": note,
+    })
+    budget["effective_tokens"] = count
+    budget["amended_epoch"] = time.time() if now is None else now
+    atomic_write_json(path, budget)
+    return budget

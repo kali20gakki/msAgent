@@ -120,7 +120,8 @@ def _session_account(usage: dict, session_id: str) -> dict:
         account = {"turns": 0, "input_tokens": 0, "cache_read_tokens": 0,
                    "cache_creation_tokens": 0, "output_truth_tokens": 0,
                    "output_estimated_tokens": 0, "thinking_tokens": 0,
-                   "output_chars": 0, "output_exact": False, "invocation_dir": None}
+                   "output_chars": 0, "output_exact": False, "invocation_dir": None,
+                   "context_chars": 0}
         sessions[session_id] = account
     return account
 
@@ -136,6 +137,8 @@ def _commit_message(usage: dict, msg: dict) -> None:
     account["cache_read_tokens"] += msg.get("cache_read_input_tokens") or 0
     account["cache_creation_tokens"] += msg.get("cache_creation_input_tokens") or 0
     account["output_chars"] += msg.get("text_chars") or 0
+    # 外推底座 v2:assistant 内容字符也进 context(会话上下文的一部分)
+    account["context_chars"] = (account.get("context_chars") or 0) + (msg.get("text_chars") or 0)
     thinking = msg.get("thinking_est") or 0
     output = msg.get("output_tokens") or 0
     if output > 0:
@@ -194,6 +197,31 @@ def _scan_assistant(state: dict, value: dict, usage: dict, dirname: str) -> None
         return
     # 同一消息的后续 chunk：usage 各 chunk 相同（不重取），文本取更满的一份。
     msg["text_chars"] = max(msg.get("text_chars") or 0, _text_chars(value))
+
+
+# 内容字符→token 的折算比(gpqa 实测标定:377,556 字符 ÷ 3.5 ≈ 107,873,
+# 对报出真值 input 112,025,误差 3.7%——工具结果/文本为主的混合内容)。
+CONTENT_CHARS_PER_TOKEN = 3.5
+
+
+def _scan_user(usage: dict, value: dict) -> None:
+    """UserMessage 行入账:工具结果/用户内容的字符量(外推底座 v2 的主料)。
+
+    会话的 input 大头是逐轮回传的工具结果(trace 实测:工具结果字符 30 万
+    vs assistant 内容 7.6 万)——thinking 估算不含它们(v1 外推保守 12 倍的
+    根因)。累计进 session 账的 ``context_chars``,外推底座 v2 用它折 token。
+    """
+    session_id = str(value.get("session_id") or "")
+    if not session_id:
+        return
+    account = _session_account(usage, session_id)
+    chars = 0
+    content = value.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict):
+                chars += len(str(block.get("content") or ""))
+    account["context_chars"] = (account.get("context_chars") or 0) + chars
 
 
 def _scan_system(usage: dict, value: dict) -> None:
@@ -300,6 +328,8 @@ def _scan_file(path: Path, state: dict, usage: dict, dirname: str) -> None:
             _scan_assistant(state, value, usage, dirname)
         elif row_type == "SystemMessage":
             _scan_system(usage, value)
+        elif row_type == "UserMessage":
+            _scan_user(usage, value)
         elif row_type == "ResultMessage":
             _reconcile(usage, value, state)
 
@@ -497,7 +527,12 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         )
         if truth_face > 0:
             continue  # 真值已在:判定吃真值,外推缺席(不引入估计误差)
-        context_now = (
+        # 底座 v2(12090745 实测标定,误差 3.7%):上下文 token 规模 ≈
+        # 内容字符(工具结果+assistant 文本)/3.5 + thinking 估算。v1 只吃
+        # thinking(保守 12 倍)——input 的大头是工具结果回传,字符量在
+        # trace 里现成,UserMessage 扫描累计进 context_chars。
+        content_tokens = round((account.get("context_chars") or 0) / CONTENT_CHARS_PER_TOKEN)
+        context_now = content_tokens + (
             account.get("thinking_tokens", 0)
             + account.get("output_estimated_tokens", 0)
         )

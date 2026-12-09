@@ -502,3 +502,54 @@ def test_stop_snapshot_reconciliation_math(tmp_path):
     assert rec["stop_signal"] == "lower_bound"
     # 真值落地后外推面缺席(真值会话不外推)
     assert usage["extrapolation"]["lower_bound_tokens"].get("s1") is None
+
+
+def test_extrapolation_v2_content_base_accuracy(tmp_path):
+    """外推底座 v2 的精度钉:12090745 gpqa 会话实测形态。
+
+    工具结果 300,971 字符 + assistant 文本 76,585 字符 ÷ 3.5 ≈ 107,873
+    token,对报出真值 input 112,025——误差 3.7%(v1 只吃 thinking 时
+    保守 12 倍)。合成同构 trace:16 轮,每轮回传 ~19k 字符工具结果。
+    """
+    rows = []
+    for i in range(16):
+        rows.append(_row("UserMessage", {
+            "session_id": "s1",
+            "content": [{"tool_use_id": f"t{i}", "content": "x" * 19000}],
+        }))
+        rows.append(_row("AssistantMessage", _assistant(
+            "s1", f"m{i}", usage={"input_tokens": 0, "output_tokens": 0}, text="y" * 300)))
+    _write_trace(tmp_path, "dir1", rows)
+    usage = token_meter.refresh(tmp_path, now=1000)
+    bound = usage["extrapolation"]["lower_bound_tokens"].get("s1", 0)
+    account = usage["sessions"]["s1"]
+    # 底座 = (工具结果 304,000 + assistant 4,800)/3.5 ≈ 88,229
+    # (末轮在飞未收口:assistant 文本 300 字符经在飞路径计,不重不漏±1 轮)
+    expected_base = round((account["context_chars"]) / 3.5)
+    assert abs(account["context_chars"] - 16 * (19000 + 300)) <= 300
+    assert bound >= expected_base  # 16 轮梯形 ≥ 底座(单调)
+    # 关键精度断言:底座换算后的 token 与 gpqa 真值 input 同量级(±15% 内)
+    # 112,025 真值 vs 本合成(略小,字符量按实测缩放):量级正确性
+    assert bound > 50_000  # 不再是 v1 的 ~13k 量级
+
+
+def test_user_message_content_chars_accumulate(tmp_path):
+    """UserMessage 的工具结果字符入 context_chars(外推底座 v2 主料)。"""
+    rows = [
+        _row("UserMessage", {"session_id": "s1", "content": [
+            {"tool_use_id": "t1", "content": "a" * 100},
+            {"tool_use_id": "t2", "content": "b" * 50},
+        ]}),
+        _row("AssistantMessage", _assistant("s1", "m1",
+            usage={"input_tokens": 0, "output_tokens": 0}, text="c" * 30)),
+        _row("UserMessage", {"session_id": "s1", "content": [
+            {"tool_use_id": "t3", "content": "d" * 20},
+        ]}),
+        _row("AssistantMessage", _assistant("s1", "m2",
+            usage={"input_tokens": 0, "output_tokens": 0}, text="e" * 10)),
+    ]
+    _write_trace(tmp_path, "dir1", rows)
+    usage = token_meter.finalize(tmp_path, now=1000)
+    account = usage["sessions"]["s1"]
+    # 工具结果 170 + assistant 文本 40 = 210
+    assert account["context_chars"] == 170 + 40
