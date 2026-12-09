@@ -149,3 +149,34 @@ def test_spawn_gate_refuses_when_token_exhausted(tmp_path, monkeypatch):
     _budget_face(tmp_path, 1000, 500)
     result = domain_mod.spawn(_Ctx(), _Deps())
     assert result.metrics.get("token_budget_exhausted") is None
+
+
+def test_control_decision_token_blocked_wins_over_time_budget():
+    """判序修正(12091707 实锤):时间预算门与 token 门同开时,BLOCKED 优先
+    于 CLOSE——时间门先判会把 run CLOSE 收走,改预算后 resume 无活可续。"""
+    from tuner.phases import model as pm
+    from tuner.phases.domain_machine import control_decision
+
+    base = {"round_outcome": "retry", "result_status": None,
+            "cycle_gain_pct": None, "macro_cycle": 0, "round_no": 2,
+            "max_rounds": None, "search_space_remaining": True,
+            "next_domain_phase": "DOMAIN_KERNEL",
+            "remaining_budget_s": 1781.0, "min_run_window_s": 3600,
+            "env_blocking": []}
+
+    # 时间门单开(无 token 超限):照旧 CLOSE(STOP_BUDGET)——时间墙语义不变
+    decision = control_decision(dict(base))
+    assert decision.target == pm.CLOSE
+    assert decision.reason == pm.ExitReason.STOP_BUDGET
+
+    # 两门同开:token BLOCKED 优先——停泊等修订,不是收口
+    both = dict(base, token_exhausted=True, token_meter_error=None,
+                token_budget_set=True)
+    decision = control_decision(both)
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_TOKEN_BUDGET"
+
+    # 计量失明:token 门不点火,时间门照旧
+    blind = dict(base, token_exhausted=True, token_meter_error="失明")
+    decision = control_decision(blind)
+    assert decision.target == pm.CLOSE

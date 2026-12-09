@@ -608,6 +608,22 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     if parked is not None:
         return parked
 
+    # token 超限停泊门(P2→P3,12091707 实锤的判序修正):时间预算门与
+    # token 门同时开火时,BLOCKED 优先于 CLOSE——时间预算的「墙到了收口」
+    # 是终局,token 预算的「烧穿了等修订」是停泊;若时间门先判,run 会被
+    # CLOSE 收走,改预算后 resume 无活可续(三轮终验同形态)。token 停泊
+    # detail 直接给出修订出路。
+    if inputs.get("token_exhausted") and not inputs.get("token_meter_error"):
+        return pm.Decision(
+            target=pm.BLOCKED,
+            reason="blocked_token_budget",
+            gate_results={"token_budget": True},
+            predicate_inputs=inputs,
+            blocked_reason="BLOCKED_TOKEN_BUDGET",
+            detail="token 预算已耗尽——停泊等修订(resume --token-budget N 续跑,"
+            "拒发闸随 effective_tokens 翻新自动解除;时间预算余量不再参与判停)",
+        )
+
     disposable = inputs.get("remaining_budget_s")
     min_window = inputs.get("min_run_window_s")
     if not dispatch_gate_open(disposable, min_window):
