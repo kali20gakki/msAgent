@@ -85,8 +85,13 @@ def should_stop(run_dir: Path) -> bool | dict:
 
 
 def mark_stop(run_dir: Path, workspace: Path, reap_mark: str, slot: str,
-              *, now: float | None = None) -> dict | None:
+              *, now: float | None = None, verdict: dict | None = None) -> dict | None:
     """向超限 invocation 的工作区落停牌标记(幂等:已存在不重写)。
+
+    入参 ``verdict`` 是 :func:`should_stop` 的判定结果——**外推对账快照**
+    定格在标记落盘这一刻(触发停牌时的 spent/lower_bound 值),ResultMessage
+    真值到达时 meter 与这份快照比对(误差率落 reconcile 面),不再拿真值
+    落地后被污染的外推面比对(12090701 实锤的时序 bug)。
 
     出:标记内容(新落或既有);workspace 不可写＝None(fail-open——硬梯
     兜底路径还在,不因标记失败拦判定)。
@@ -104,6 +109,11 @@ def mark_stop(run_dir: Path, workspace: Path, reap_mark: str, slot: str,
             "slot": slot,
             "ts": time.time() if now is None else now,
         }
+        if isinstance(verdict, dict):
+            # 对账快照:触发停牌时的判定依据(signal 说明谁点的火)
+            marker["signal"] = verdict.get("signal")
+            marker["spent_at_stop"] = verdict.get("spent_tokens")
+            marker["effective_tokens"] = verdict.get("effective_tokens")
         atomic_write_json(path, marker)
         return marker
     except (OSError, ValueError):

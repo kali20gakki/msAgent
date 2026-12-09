@@ -442,3 +442,63 @@ def test_stop_signal_true_value_wins_over_lower_bound(tmp_path):
 
     verdict = token_stop.should_stop(tmp_path)
     assert verdict and verdict["signal"] == "metered"
+
+
+def test_stop_snapshot_reconciliation_math(tmp_path):
+    """停牌快照对账:快照定格在标记落盘时(spent_at_stop),真值到达后
+    与快照比对——不是与被真值污染后的外推面比(12090701 时序 bug 的回归钉)。
+    """
+    import hashlib
+
+    # 域 agent 工作区:spawn 记账给出 invocation 目录归属
+    folder = tmp_path / "domains" / "quant" / "c0-r1"
+    folder.mkdir(parents=True)
+    (folder / "handoff_brief.json").write_text(
+        json.dumps({"brief_id": "bq"}), encoding="utf-8")
+    (folder / "spawn.json").write_text(
+        json.dumps({"reap_mark": "mk"}), encoding="utf-8")
+    invocation_id = "bq:mk"
+    digest = hashlib.sha256(invocation_id.encode()).hexdigest()[:24]
+
+    # 触发停牌时:会话已 5 轮 thinking 估算共 5000(下界外推 ~12.5k),
+    # 停牌快照记录 spent_at_stop=12500(下界信号)
+    token_budget.ensure(tmp_path, {"token_budget": {"total_tokens": 12500}}, {}, now=1)
+    rows = []
+    for i in range(5):
+        rows.append(_row("SystemMessage", _thinking_note("s1", 1000 + i * 50, 10)))
+        rows.append(_row("AssistantMessage", _assistant(
+            "s1", f"m{i}", usage={"input_tokens": 0, "output_tokens": 0}, text="")))
+    _write_trace(tmp_path, digest, rows)
+    usage = token_meter.refresh(tmp_path, now=1000)
+    # 下界信号:外推破线(梯形:5 轮 × 底座 1200/2 ≈ 3000?——按外推面断言在场即可)
+    assert usage["extrapolation"]["lower_bound_tokens"].get("s1", 0) > 0
+
+    # 快照落盘(模拟 collect 侧 verdict 写入)
+    from tuner import token_stop
+
+    verdict = {"exhausted": True, "spent_tokens": 12500,
+               "effective_tokens": 12500, "signal": "lower_bound"}
+    marker = token_stop.mark_stop(tmp_path, folder, "mk", "quant", verdict=verdict)
+    assert marker["spent_at_stop"] == 12500
+    assert marker["signal"] == "lower_bound"
+
+    # 真值到达(ResultMessage)+ 更多轮:外推面已缺席(真值在场),
+    # 对账必须用快照 12500 而不是任何当前账面
+    rows.append(_row("ResultMessage", {"session_id": "s1", "subtype": "success",
+                                        "usage": {},
+                                        "model_usage": {"M": {"inputTokens": 60000,
+                                                              "outputTokens": 5000,
+                                                              "thinkingTokens": 0,
+                                                              "cacheReadInputTokens": 50000,
+                                                              "cacheCreationInputTokens": 0}}}))
+    path = tmp_path / token_meter.INVOCATIONS / digest / "events.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(rows[-1] + "\n")
+    usage = token_meter.finalize(tmp_path, now=2000)
+    rec = usage["reconcile"]["s1"]
+    # 误差 = (真值 65000 − 快照 12500)/65000 ≈ 80.8%(外推保守,低于真值)
+    assert rec["extrapolation_error_pct"] == 80.8
+    assert rec["extrapolated_lower_bound"] == 12500
+    assert rec["stop_signal"] == "lower_bound"
+    # 真值落地后外推面缺席(真值会话不外推)
+    assert usage["extrapolation"]["lower_bound_tokens"].get("s1") is None

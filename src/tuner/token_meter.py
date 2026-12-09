@@ -348,6 +348,48 @@ def _role_map(run_dir: Path) -> dict[str, str]:
     return roles
 
 
+def _stop_snapshot_of(run_dir: Path, session_id: str, usage: dict) -> dict | None:
+    """出:该会话所属 invocation 工作区的停牌快照(token_stop.json)。
+
+    路径推导:session 账的 invocation_dir → 该目录若归属某域工作区
+    (spawn 记账/握手推导出的 role 工作区),读其 token_stop.json。
+    基线 agent 的握手件不含工作区,快照缺席(基线停牌时对账经 run 根
+    的世界面兜底——本函数返回 None,对账跳过,不是错误)。
+    """
+    account = (usage.get("sessions") or {}).get(session_id) or {}
+    dirname = str(account.get("invocation_dir") or "")
+    if not dirname:
+        return None
+    invocations = Path(run_dir) / INVOCATIONS
+    workspace = None
+    # 域 agent:invocation 目录名 = sha256(brief_id:reap_mark),遍历域工作区
+    # 匹配 spawn 记账
+    for folder in list((Path(run_dir) / "domains").glob("*/")) + [Path(run_dir) / "kernel"]:
+        for spawn_path in folder.glob("c*-r*/spawn.json"):
+            try:
+                record = json.loads(spawn_path.read_text(encoding="utf-8"))
+                brief = json.loads(
+                    (spawn_path.parent / "handoff_brief.json").read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                continue
+            reap_mark = str(record.get("reap_mark") or "")
+            brief_id = str(brief.get("brief_id") or "")
+            if reap_mark and brief_id and \
+                    _digest_invocation(f"{brief_id}:{reap_mark}") == dirname:
+                workspace = spawn_path.parent
+                break
+        if workspace is not None:
+            break
+    if workspace is None:
+        return None
+    try:
+        marker = json.loads((workspace / "token_stop.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return marker if isinstance(marker, dict) else None
+
+
 def _inflight_known(usage: dict, session_id: str) -> float:
     """出：该会话在飞消息的已知量(零逐消息链路自举上下文规模的依据)。"""
     ratio = (usage.get("calibration") or {}).get("output_chars_per_token") \
@@ -431,11 +473,16 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         "output_exact" if exact_outputs else ("output_estimated" if spent + inflight > 0 else None)
     )
     # ── 下界外推(P2 补全:零逐消息链路的会话内提前停牌依据)──
-    # 只对「已计面全零」的会话(零逐消息链路的在途会话)估计:每轮 input ≥
-    # 当时上下文规模(逐轮全量重读是下界),上下文规模自举自该会话已见的
-    # thinking 估算+输出估算+在飞消息已知量。外推 = Σ_{k=1..n} C(k) 的梯形
-    # 近似(n×C(n)/2,n≥2;C(n),n=1)。保守方向:宁可早停(误杀可豁免重发,
-    # 放烧不可追回)。真值/逐消息链路该会话已计面非零,外推缺席,判定吃真值。
+    # 只对「真值不可得」的会话估计:每轮 input ≥ 当时上下文规模(逐轮全量
+    # 重读是下界),上下文规模自举自该会话**外推专用底座**——thinking 估算
+    # +输出估算+在飞消息已知量。外推 = Σ_{k=1..n} C(k) 的梯形近似
+    # (n×C(n)/2,n≥2;C(n),n=1)。
+    #
+    # 底座纪律(12090701 验收对账实锤的 1500 倍高估根因):
+    # ①绝不混入补账后的真值面(input/cache/output_truth)——真值落地后该
+    #   会话的外推本该缺席,若拿真值当上下文再乘轮数就是量级爆炸;
+    # ②激活判据看真值面而非「metered 合计」——只有 input/cache 真值全零
+    #   (零逐消息链路)才外推;估算面(thinking/输出估算)非零不算。
     extrapolated = {}
     for session_id, account in usage.get("sessions", {}).items():
         if not isinstance(account, dict):
@@ -443,14 +490,17 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         turns = account.get("turns", 0) or 0
         if turns <= 0:
             continue
-        metered = (
+        truth_face = (
             account.get("input_tokens", 0) + account.get("cache_read_tokens", 0)
             + account.get("cache_creation_tokens", 0)
             + account.get("output_truth_tokens", 0)
-            + account.get("output_estimated_tokens", 0)
-            + account.get("thinking_tokens", 0)
         )
-        context_now = metered
+        if truth_face > 0:
+            continue  # 真值已在:判定吃真值,外推缺席(不引入估计误差)
+        context_now = (
+            account.get("thinking_tokens", 0)
+            + account.get("output_estimated_tokens", 0)
+        )
         if context_now == 0:
             context_now = _inflight_known(usage, session_id)
         if turns >= 2 and context_now > 0:
@@ -460,7 +510,8 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
     usage["extrapolation"] = {
         "lower_bound_tokens": extrapolated,
         "basis": "zero-per-message link: per-turn input >= context size (full re-read); "
-                  "context bootstrapped from metered thinking/output + inflight knowns",
+                  "context bootstrapped ONLY from thinking/output estimates + inflight knowns "
+                  "(never the true-up face)",
     }
     budget = token_budget.read(run_dir)
     effective = (budget or {}).get("effective_tokens")
@@ -483,22 +534,29 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
                                          + account.get("output_estimated_tokens", 0))
         entry["meter_thinking_tokens"] = account.get("thinking_tokens", 0)
     # 停牌外推对账(§2.2 补全):interrupt 收口时 ResultMessage 带来该会话
-    # 精确真值——与触发停牌时的下界外推比对,误差率落 reconcile 面
-    # (extrapolation_error_pct)。调试期看这个字段调外推系数;真值信号触发
-    # 的停牌无外推,不记。
-    prev_extrapolation = usage.get("extrapolation") or {}
-    prev_bounds = prev_extrapolation.get("lower_bound_tokens") or {}
+    # 精确真值——与**停牌快照**(token_stop.json 落盘时的判定值,collect 侧
+    # 写入)比对,误差率落 reconcile 面(extrapolation_error_pct)。
+    # 快照纪律(12090701 实锤的时序 bug):真值落地后再拿当时的外推面比对,
+    # 拿到的是被真值污染后的外推——对账必须在快照与真值之间,不在两个
+    # 会变的账面之间。真值信号(metered)触发的停牌快照即 spent 本身,
+    # 误差恒 0,不记。
     for session_id, entry in usage.get("reconcile", {}).items():
-        bound = prev_bounds.get(session_id)
-        if (isinstance(entry, dict) and bound is not None and bound > 0
-                and "extrapolation_error_pct" not in entry):
-            reported = (entry.get("reported_input_tokens", 0)
-                        + entry.get("reported_output_tokens", 0)
-                        + entry.get("reported_thinking_tokens", 0))
-            if reported > 0:
-                entry["extrapolation_error_pct"] = round(
-                    (reported - bound) / reported * 100, 1)
-                entry["extrapolated_lower_bound"] = bound
+        if not isinstance(entry, dict) or "extrapolation_error_pct" in entry:
+            continue
+        stop_snapshot = _stop_snapshot_of(run_dir, session_id, usage)
+        if stop_snapshot is None:
+            continue
+        stopped_at = stop_snapshot.get("spent_at_stop")
+        if stopped_at is None or stopped_at <= 0:
+            continue
+        reported = (entry.get("reported_input_tokens", 0)
+                    + entry.get("reported_output_tokens", 0)
+                    + entry.get("reported_thinking_tokens", 0))
+        if reported > 0:
+            entry["extrapolation_error_pct"] = round(
+                (reported - stopped_at) / reported * 100, 1)
+            entry["extrapolated_lower_bound"] = round(stopped_at)
+            entry["stop_signal"] = stop_snapshot.get("signal")
     reported = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
     for entry in usage.get("reconcile", {}).values():
         if isinstance(entry, dict):

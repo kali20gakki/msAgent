@@ -1513,9 +1513,11 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             pass
         try:
             if grace_deadline is None:
-                if token_stop.should_stop(deps.run_dir):
+                verdict = token_stop.should_stop(deps.run_dir)
+                if verdict:
                     mark = token_stop.mark_stop(
-                        deps.run_dir, workspace, str(record.get("reap_mark") or ""), slot)
+                        deps.run_dir, workspace, str(record.get("reap_mark") or ""), slot,
+                        verdict=verdict)
                     if mark is not None:
                         grace_deadline = time.monotonic() + token_stop.TOKEN_STOP_GRACE_S
             elif time.monotonic() >= grace_deadline and _pid_alive(pid):
