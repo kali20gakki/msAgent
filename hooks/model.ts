@@ -305,6 +305,9 @@ export type LedgerRow = {
   detail: string
   proposals: number | null
   proposalsRejected: number | null
+  /** Whether this row is a problem the pane must show: failed, or an agent
+   * that asked for a person (needs_input) instead of delivering. */
+  isProblem: boolean
   claimedE2eDeltaPct: number | null
   claimedVs: string
   errorClass: string

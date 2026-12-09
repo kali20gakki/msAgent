@@ -2355,19 +2355,26 @@ describe('the run’s slot ledger on the pane', () => {
     return paneView(KIT, state, { columns: 80, rows: 30, placement: 'right', isStopArmed: false, skin: skinOf('auto') }, ACTIONS) as RenderNode
   }
 
-  test('the 运行态 section says each slot one line: mark, name, the ledger’s words', () => {
-    const text = stringsOf(paneWithLedger([quantSlot()]))
+  test('the 运行态 section shows only problems: needs_input and failed, not a normal delivery', () => {
+    const text = stringsOf(paneWithLedger([
+      quantSlot({ agentStatus: 'needs_input', detail: 'agfsm 开工门不过（command not found）', proposals: null, agentProgress: { done: 0, total: 8, stage: 'goal', status: 'running', message: '' } }),
+    ]))
 
     expect(text.some(line => line.includes('运行态'))).toBe(true)
     // The slot name and its words are two words: a space between `quant` and
     // what the ledger says -- `quantagent` reads as one mangled token.
-    expect(text.some(line => line.includes('quant agent 交卷') && line.includes('提案 1 支'))).toBe(true)
-    expect(text.some(line => line.includes('进度 8/8') && line.includes('summary'))).toBe(true)
+    expect(text.some(line => line.includes('quant agfsm 开工门不过'))).toBe(true)
+    expect(text.some(line => line.includes('进度 0/8'))).toBe(true)
   })
 
-  test('a running slot reads as working, a failed one as failed with its why', () => {
+  test('a normal delivery stays off the 运行态 block: the spine already said it', () => {
+    const text = stringsOf(paneWithLedger([quantSlot()]))
+
+    expect(text.some(line => line.includes('运行态'))).toBe(false)
+  })
+
+  test('a failed slot keeps its row: mark ✗, the why, and the death words', () => {
     const text = stringsOf(paneWithLedger([
-      quantSlot({ slot: 'kernel', phase: 'running', detail: '已发车（pid=641011）', proposals: null, agentProgress: { done: 3, total: 7, stage: 'quantize', status: 'running', message: '' } }),
       quantSlot({
         slot: 'hyperparam', phase: 'failed', attempt: 2, detail: null, proposals: null,
         error: '插件进程退出但未交回账件（pid=555）',
@@ -2375,7 +2382,6 @@ describe('the run’s slot ledger on the pane', () => {
       }),
     ]))
 
-    expect(text.some(line => line.includes('kernel') && line.includes('已发车') && line.includes('进度 3/7'))).toBe(true)
     expect(text.some(line => line.includes('hyperparam') && line.includes('pid=555'))).toBe(true)
   })
 

@@ -1687,17 +1687,27 @@ function footer(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActio
  * the agent's progress read out of its workspace state. A failed slot's
  * error rides its own line in the error colour: the why is the row's point.
  */
+/**
+ * The run's slot ledger, at the body's end -- problems only.
+ *
+ * A slot appears here when something is wrong: the executor marked it
+ * `failed`, or its agent asked for a person (`needs_input`) instead of
+ * delivering. A normal delivery is the spine's own good news -- the step
+ * rows and the 读数 above already say it -- and stays off this block.
+ */
 export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildren[] {
   const { Box, Text } = kit
   const skin = frame.skin
   const width = Math.max(8, frame.columns)
   const rows: RenderChildren[] = []
 
-  for (const slot of state.ledger) {
-    const isDelivered = slot.phase === 'delivered'
+  for (const slot of state.ledger.filter(item => item.isProblem)) {
     const isFailed = slot.phase === 'failed'
-    const mark = isDelivered ? '✓' : isFailed ? '✗' : '●'
-    const markColor = isDelivered ? skin.good : isFailed ? skin.bad : skin.head
+    // A needs_input slot delivered a question, not a failure: the mark says
+    // "stopped to ask" (?), the words stay the agent's own.
+    const isAsking = slot.agentStatus === 'needs_input'
+    const mark = isFailed ? '✗' : isAsking ? '?' : '●'
+    const markColor = isFailed ? skin.bad : isAsking ? skin.warn : skin.head
     const bits: string[] = []
 
     if (slot.attempt !== null && slot.attempt > 1) {
