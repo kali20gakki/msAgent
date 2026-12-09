@@ -633,6 +633,23 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                               int(params.get("macro_cycle", 0)),
                               int(params.get("round_no", 0)))
     )
+    # P2 token 停牌拒发闸(§4.4):预算已耗尽时不再发新车——停牌死的豁免
+    # (不占发车预算)本是为「P3 改预算后续跑不被故障护栏挡」,反向不能把
+    # 「预算没了仍无限重试」也放行(12090420 验收轮实锤:停牌-重发-再停牌
+    # 死循环)。拒发后相位层走域机 token 门收口 CLOSE(STOP_BUDGET)。
+    # fail-open:判定吃 meter 账面,失明/无预算不拦。
+    from tuner import token_stop
+
+    try:
+        if token_stop.should_stop(deps.run_dir):
+            return failed(
+                "token 预算已耗尽——拒发新车(改预算 resume --token-budget 续跑,"
+                "停牌豁免不等于无限重试)",
+                ERROR_ENVIRONMENT,
+                metrics={"token_budget_exhausted": True},
+            )
+    except Exception:  # noqa: BLE001 —— 拒发面自身故障不拦发车主路径
+        pass
     try:
         with exclusive_lock(workspace / (".kernel-spawn.lock" if is_kernel else ".domain-spawn.lock")):
             previous = read_spawn_record(workspace) or {}

@@ -111,3 +111,40 @@ def test_domain_machine_token_gate_parks_run():
     legacy = dict(base)
     decision = decide_next_domain_state(legacy)
     assert decision is None or decision.gate_results.get("token_budget") is not True
+
+
+def test_spawn_gate_refuses_when_token_exhausted(tmp_path, monkeypatch):
+    """发车闸:token 超限时拒发新车(停牌豁免不等于无限重试)。
+
+    12090420 验收轮实锤的收口缺口:豁免让停牌死不占发车预算,但预算耗尽
+    时重试形成死循环——拒发闸在源头掐断,拒发面 fail-open(判定故障不拦)。
+    """
+    import argparse
+
+    from tuner.executors import domain as domain_mod
+
+    _budget_face(tmp_path, 1000, 1500)  # 超限态
+    captured = {}
+
+    class _Deps:
+        run_dir = tmp_path
+
+    class _Ctx:
+        task = argparse.Namespace(params={"slot": "quant", "macro_cycle": 0, "round_no": 1})
+
+    real_spawn = domain_mod._spawn
+
+    def _spy(ctx, deps):
+        captured["spawned"] = True
+        return real_spawn(ctx, deps)
+
+    monkeypatch.setattr(domain_mod, "_spawn", _spy)
+    result = domain_mod.spawn(_Ctx(), _Deps())
+    assert captured.get("spawned") is not True  # 拒发:没到 _spawn
+    assert result.ok is False
+    assert result.metrics.get("token_budget_exhausted") is True
+
+    # 未超限:放行(走锁,无 previous 记录 → _spawn 真跑,assert 不在拒发位)
+    _budget_face(tmp_path, 1000, 500)
+    result = domain_mod.spawn(_Ctx(), _Deps())
+    assert result.metrics.get("token_budget_exhausted") is None
