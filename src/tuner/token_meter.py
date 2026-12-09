@@ -584,6 +584,13 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         stopped_at = stop_snapshot.get("spent_at_stop")
         if stopped_at is None or stopped_at <= 0:
             continue
+        # metered 信号的快照就是 meter 口径数(含 cache/真值补账),与
+        # reported(网关三字段)不同面——对账无意义(12091436 实锤误记
+        # -6612.8%:29.6M 含 cache 的 spent vs 662k 不含 cache 的 reported)。
+        # 只记 lower_bound 信号的外推误差;metered 只留信号标注。
+        if stop_snapshot.get("signal") == "metered":
+            entry["stop_signal"] = "metered"
+            continue
         reported = (entry.get("reported_input_tokens", 0)
                     + entry.get("reported_output_tokens", 0)
                     + entry.get("reported_thinking_tokens", 0))
