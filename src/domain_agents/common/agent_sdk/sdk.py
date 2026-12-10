@@ -80,7 +80,7 @@ class AgentSDK:
         self._resuming: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
         self._closed = False
-        # 停牌中断口(P2):宿主看门狗注册的回调,每次根 invocation 建立/
+        # 停牌中断口:宿主看门狗注册的回调,每次根 invocation 建立/
         # 收口时通知(回调收到 ClaudeInvocation——它的 interrupt() 直达
         # 当前流式 client)。子 invocation 不通知:停牌只打断根会话。
         self.on_invocation = None

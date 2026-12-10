@@ -531,7 +531,7 @@ def test_extrapolation_v2_content_base_accuracy(tmp_path):
 
 
 def test_user_message_content_chars_accumulate(tmp_path):
-    """UserMessage 的工具结果字符入 context_chars(外推底座 v2 主料)。"""
+    """UserMessage 的工具结果字符入 context_chars。"""
     rows = [
         _row("UserMessage", {"session_id": "s1", "content": [
             {"tool_use_id": "t1", "content": "a" * 100},
