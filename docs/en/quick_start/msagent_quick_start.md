@@ -121,7 +121,7 @@ When tool calls made by an agent produce long output (for example, logs, configu
 
 ### 4.5 Saving Long-Term Memory
 
-If some information needs to remain effective in subsequent sessions, you can use `/remember` to save it as long-term memory for the current project. The memory is written to `~/.msagent/state/projects/<project-id>/memory.md`, and subsequent sessions read it automatically.
+If some information needs to remain effective in subsequent sessions, you can use `/remember` to save it as long-term memory for the current project. The memory is written to `~/.msagent/state/projects/<project-id>/memory.md`. Later turns in the same session reread this file, and the agent can update it with `edit_file`.
 
 | Command | Description |
 | --- | --- |

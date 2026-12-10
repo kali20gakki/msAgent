@@ -33,6 +33,7 @@ from msagent.tools.catalog.tools import (
     get_tool,
     run_tool,
 )
+from msagent.tools.factory import ToolFactory
 from msagent.tools.web_search import web_search
 
 
@@ -100,6 +101,13 @@ async def test_fetch_tools_supports_dict_context_shape() -> None:
     )
 
     assert result.splitlines() == ["read_file"]
+
+
+def test_builtin_catalog_lists_recursive_delete() -> None:
+    names = [preview.name for preview in ToolFactory().get_catalog_tools()]
+
+    assert "delete" in names
+    assert names.index("delete") == names.index("edit_file") + 1
 
 
 @pytest.mark.asyncio

@@ -46,6 +46,7 @@ class ToolFactory:
         ToolPreview("read_file", "Read a file from the workspace"),
         ToolPreview("write_file", "Write file content to the workspace"),
         ToolPreview("edit_file", "Apply targeted edits to an existing file"),
+        ToolPreview("delete", "Delete a file or directory recursively"),
         ToolPreview("glob", "Find files by glob patterns"),
         ToolPreview("grep", "Search text content in files"),
         ToolPreview("execute", "Execute shell commands in the local backend"),

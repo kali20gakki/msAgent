@@ -33,7 +33,7 @@ def test_default_approval_interrupts_cover_filesystem_boundary_tools() -> None:
     payload = ToolApprovalConfig().to_interrupt_on_payload()
 
     assert payload is not None
-    assert set(payload) >= {"execute", "ls", "read_file", "write_file", "edit_file", "glob", "grep"}
+    assert set(payload) >= {"execute", "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"}
 
 
 @pytest.mark.asyncio

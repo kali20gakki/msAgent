@@ -156,7 +156,7 @@ def _default_interrupt_on_rules() -> dict[str, InterruptOnRule]:
             description="Review shell command execution before running.",
         ),
     }
-    for tool_name in ("ls", "read_file", "write_file", "edit_file", "glob", "grep"):
+    for tool_name in ("ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"):
         rules[tool_name] = InterruptOnRule(
             allowed_decisions=["approve", "reject"],
             description="Review access outside the project before continuing.",

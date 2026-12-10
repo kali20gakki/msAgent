@@ -235,3 +235,35 @@ def test_render_hotkeys_lists_shortcuts_when_multiple_bindings_are_registered(
     assert "Keyboard Shortcuts" in output
     assert "Ctrl+C" in output and "Interrupt" in output
     assert "Ctrl+O" in output and "Browse tool output" in output
+
+
+def test_execute_display_prefixes_exit_code_when_artifact_has_one() -> None:
+    message = ToolMessage(
+        content="done",
+        name="execute",
+        tool_call_id="call-1",
+        artifact={"exit_code": 0},
+    )
+
+    display = Renderer._build_tool_message_display(message)
+
+    assert display is not None
+    assert display.preview_content == "exit code: 0\ndone"
+    assert display.full_content == "exit code: 0\ndone"
+
+
+def test_execute_display_leaves_output_unchanged_without_an_exit_code() -> None:
+    missing_artifact = ToolMessage(content="done", name="execute", tool_call_id="call-1")
+    other_tool = ToolMessage(
+        content="done",
+        name="read_file",
+        tool_call_id="call-2",
+        artifact={"exit_code": 1},
+    )
+    missing_key = ToolMessage(content="done", name="run_command", tool_call_id="call-3", artifact={"output": "done"})
+
+    for message in (missing_artifact, other_tool, missing_key):
+        display = Renderer._build_tool_message_display(message)
+        assert display is not None
+        assert display.preview_content == "done"
+        assert display.full_content == "done"

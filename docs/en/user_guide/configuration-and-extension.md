@@ -54,31 +54,31 @@ The runtime generates the following files or directories on demand:
 | /remember \<content\> | Appends a piece of long-term memory. The first use automatically creates the project memory file. |
 | /showmemory | Displays the long-term memory saved for the current project. |
 
-Later sessions automatically read the memory file of the corresponding project and provide it to the agent as `<user-memory>` context. The default template content is not injected as valid memory.
+Later turns in the same session reread this file and inject it into the context, and the agent can update it with `edit_file` using the listed path. The default template content is not injected as valid memory.
 
 Long-term memory is suitable for stable information. You are advised not to write sensitive data such as API keys, passwords, or tokens into it.
 
 ## 4. Command Approval and Permission Management
 
-When `msagent` runs a shell command for the first time, it asks you to select an approval mode. In non-interactive or automated scenarios, you can preset the mode with a startup argument:
+Shell approval is `manual` or `auto`. `Shift+Tab` changes the interaction tier, not this mode. Change the mode with `/permissions mode` or `--execute-approval-mode`.
+
+In Manual, ordinary commands ask for confirmation unless a saved project rule matches. In Auto, ordinary commands run, and commands classified as dangerous still ask. Filesystem tools that name a path outside the project, including recursive `delete`, ask for directory approval before the call continues. Allowing a directory does not skip shell approval for the command itself.
+
+| Command | Purpose |
+|---|---|
+| `/permissions` | Show the current mode, where it came from, and the project rules. |
+| `/permissions mode manual` | Switch the current project to Manual. |
+| `/permissions mode auto` | Switch the current project to Auto. |
+| `/permissions remove <rule-id>` | Remove one project rule by the ID listed in `/permissions`. |
+| `/permissions clear-project` | Clear saved approval rules for the current project and keep the shell mode. |
+| `/permissions explain <command>` | Show how a command is classified and which rule matches. This only inspects the command text. |
 
 ```bash
-msagent --execute-approval-mode safe "Tasks requiring step-by-step confirmation"
-msagent --execute-approval-mode convenience "Trusted automation tasks"
+msagent --execute-approval-mode manual
+msagent --execute-approval-mode auto "Analyze the test results in the current project"
 ```
 
-When `--execute-approval-mode` is not specified, an interactive session still prompts you to select a mode when it runs a shell command for the first time.
-
-In Safe Mode, commands on the allowlist are approved by default, while commands on the denylist and regular commands require one-by-one confirmation. In Convenience Mode, commands on the allowlist and regular commands are approved by default, while commands on the denylist require one-by-one confirmation. The allowlist and denylist are used only for heuristic classification and do not constitute a security boundary. Interpreters, scripts, aliases, command substitution, and other wrapper forms may indirectly run sensitive operations. Therefore, you still need to review the actual command. `approve`/`reject` take effect only for the current invocation. `always_approve`/`always_reject` for the denylist are saved only within the session, while the `always` rules for regular commands in Safe Mode are persisted per project to `~/.msagent/state/projects/<project-id>/config.approval.json`.
-
-`/permissions` is the only entry point for permission management:
-
-- `/permissions`: Displays the current mode, session-level rules, and project-level rules.
-- `/permissions mode safe`: Switches to Safe Mode.
-- `/permissions mode convenience`: Switches to Convenience Mode.
-- `/permissions clear-project`: Clears the persisted approval rules of the current project.
-
-Security statement: Convenience Mode prioritizes efficiency, while Safe Mode requires confirmation for commands on the denylist and regular commands before execution. Once you select project-level `always_approve`/`always_reject`, only invocations whose command text exactly matches the current one are automatically approved or rejected across sessions under the current user and the current project, until you clear them with `/permissions clear-project`. You bear the related execution risks.
+An explicit startup argument overrides the mode saved for the project. When neither is set, an interactive session asks the first time it needs to run a shell command. The mode and rules are stored in `~/.msagent/state/projects/<project-id>/config.approval.json`.
 
 ## 5. Configuration Loading
 
