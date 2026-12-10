@@ -2,7 +2,7 @@
 
 默认不设轮次和时间上限。配置两者时同时生效，先达到一个就停止继续优化；达标、收敛等可以提前结束。上限不要求跑满。
 
-另有一维 **token 预算**（`--token-budget` / `token_budget.total_tokens`）：input+output+thinking 累计口径的 run 级消耗预算，编排器实时计量并在看板/pane 展示；与本文的时间/轮次预算相互独立（token 账不冻结、可修订，超限停牌与改预算续跑按 [token_budget_design.md](token_budget_design.md) 的 P2/P3 落地）。
+另有一维 **token 预算**（`--token-budget` / `token_budget.total_tokens`）：input+output+thinking 累计口径的 run 级消耗预算，编排器实时计量并在看板/pane 展示；与本文的时间/轮次预算相互独立（token 账不冻结、可修订，超限停牌与改预算续跑见 [token_budget_design.md](token_budget_design.md)）。
 
 本次实现 workflow 的配置、分配、持久化、传递和进度汇总，以及 Kernel 内部消费。OptiX／量化等其他角色内部没有改动，负责人按 [角色接入说明](role_budget_integration.md) 后续接入。未接入的角色仍收到预算，完成轮数显示“未核验”。
 
