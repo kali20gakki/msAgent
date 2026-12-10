@@ -318,18 +318,48 @@ class _FilteredSkillsMiddleware(SkillsMiddleware):
         return {"skills_metadata": self._sorted_filtered_skills(list(update.get("skills_metadata", [])), runtime)}
 
 
+_DEEPAGENTS_VERSION_AT_LEAST_0_7: bool | None = None
+
+
+def _deepagents_at_least_0_7() -> bool:
+    """Return whether the installed deepagents release is 0.7 or newer."""
+    global _DEEPAGENTS_VERSION_AT_LEAST_0_7
+    if _DEEPAGENTS_VERSION_AT_LEAST_0_7 is not None:
+        return _DEEPAGENTS_VERSION_AT_LEAST_0_7
+    try:
+        detected = Version(get_dist_version("deepagents")) >= Version("0.7.0")
+    except Exception:
+        logger.warning(
+            "Failed to detect deepagents version; assuming a pre-0.7 release",
+            exc_info=True,
+        )
+        detected = False
+    _DEEPAGENTS_VERSION_AT_LEAST_0_7 = detected
+    return detected
+
+
 def _deepagents_dropped_todo_middleware() -> bool:
     """deepagents >= 0.7 no longer injects TodoListMiddleware, so the todo
     tool must be provided by msagent's own middleware stack.
     """
-    try:
-        return Version(get_dist_version("deepagents")) >= Version("0.7.0")
-    except Exception:
-        logger.warning(
-            "Failed to detect deepagents version; assuming TodoListMiddleware is provided by deepagents itself",
-            exc_info=True,
-        )
+    return _deepagents_at_least_0_7()
+
+
+def _register_compression_middleware(
+    middleware: list[AgentMiddleware[Any, Any, Any]],
+    compression_middleware: AgentMiddleware[Any, Any, Any] | None,
+) -> bool:
+    """Register custom compression for deepagents 0.7 name replacement.
+
+    The same instance is appended only when the SDK replaces a default
+    middleware whose ``.name`` matches. Older releases keep using the
+    summarization factory patch and must not see a second middleware with
+    the same name.
+    """
+    if compression_middleware is None or not _deepagents_at_least_0_7():
         return False
+    middleware.append(compression_middleware)
+    return True
 
 
 def patch_third_party_prompt_defaults() -> None:
@@ -352,10 +382,12 @@ def patch_third_party_prompt_defaults() -> None:
         )
     )
 
+    # Filesystem and execution prompts are injected by the middleware subclass
+    # below. deepagents 0.7 removed FILESYSTEM_SYSTEM_PROMPT and
+    # EXECUTION_SYSTEM_PROMPT, so rewriting those module globals no longer
+    # reaches the model.
     for module, attr, prompt in (
         (deepagents_graph, "BASE_AGENT_PROMPT", _COMPACT_BASE_AGENT_PROMPT),
-        (deepagents_filesystem, "FILESYSTEM_SYSTEM_PROMPT", _COMPACT_FILESYSTEM_SYSTEM_PROMPT),
-        (deepagents_filesystem, "EXECUTION_SYSTEM_PROMPT", _COMPACT_EXECUTION_SYSTEM_PROMPT),
         (deepagents_memory, "MEMORY_SYSTEM_PROMPT", _COMPACT_MEMORY_SYSTEM_PROMPT),
     ):
         setattr(module, attr, prompt)
@@ -650,9 +682,12 @@ class AgentFactory:
             # standard stack, so without patching we would end up with two
             # instances sharing the same name and langchain would reject the
             # graph. The patch also keeps auto and manual compaction aligned on
-            # the exact same instance.
+            # the exact same instance. deepagents >= 0.7 can replace that
+            # default by middleware name; registering the same instance covers
+            # a factory that no longer calls create_summarization_middleware.
             import deepagents.graph as deepagents_graph
 
+            name_replacement = _register_compression_middleware(middleware, compression_middleware)
             original_create_summarization = deepagents_graph.create_summarization_middleware
             patch_hit = False
 
@@ -669,12 +704,17 @@ class AgentFactory:
             finally:
                 deepagents_graph.create_summarization_middleware = original_create_summarization
 
-            if not patch_hit:
+            if not patch_hit and not name_replacement:
                 logger.warning(
                     "Custom compression patch was never applied: deepagents did "
                     "not route summarization-middleware creation through the "
                     "patched factory (the SDK version likely changed). The custom "
                     "compression configuration may be silently ignored."
+                )
+            elif not patch_hit:
+                logger.info(
+                    "Summarization factory patch was not used; custom compression "
+                    "is registered for deepagents middleware name replacement."
                 )
         else:
             graph = create_deep_agent(**kwargs)

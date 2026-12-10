@@ -7,6 +7,7 @@
 When you hand the agent a repository URL or a local repository path, it does not merely read the documentation statically. Instead, it executes the steps in the actual `README` one by one.
 
 - Starts with the `README` and identifies the installation, quick start, and runtime documentation directly associated with it
+- Before the live walkthrough, can run the skill's offline scripts to check local links, heading anchors, images, local paths named by commands, unexplained placeholders, `sudo`, and download-and-execute commands. That pass only records evidence and does not replace following the documented steps
 - Reuses the prepared base environment first based on the environment information you provide, rather than reinstalling it
 - Executes the real steps in the documentation and checks whether the commands, dependencies, paths, configurations, and startup process work
 - Records these issues explicitly if the documentation contains missing steps, incorrect commands, implicit prerequisites, or platform differences
