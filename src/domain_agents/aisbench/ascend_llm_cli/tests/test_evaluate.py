@@ -51,6 +51,8 @@ class EvaluateTests(unittest.TestCase):
                     result=execute_external_case(plan,bindings,'c',folder,threading.Event(),verified_local_host='h')
                 self.assertEqual(result['performance_validity'],expected)
                 self.assertEqual(result['prefix_metric_status'],'UNVERIFIED')
+                if ratio:
+                    self.assertIn('WARMUP_ROUTE_COVERAGE_UNVERIFIED',result['limitations'])
 
     def test_native_config_preserves_load(self):
         plan, _ = normalize_external_plan(external_plan())

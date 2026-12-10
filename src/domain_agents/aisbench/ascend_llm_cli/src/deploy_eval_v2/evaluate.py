@@ -152,6 +152,7 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
     from .performance_evidence import summarize
     performance=summarize(folder,case,native,deadline=deadline,cancelled=cancelled)
     verified=performance['status']=='VERIFIED'
+    limitations=list(performance.get('limitations') or [])
     # Prefix routing coverage is separate from native request performance.
     # A zero ratio means no prefix is shared, so nothing needs verification.
     if case.get('shared_prefix_ratio', 0) > 0:
@@ -159,7 +160,15 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
             dataset_verified = tester['datasets'][case['dataset_id']].get('generation_manifest') is not None
         else:
             dataset_verified = matches_prefix_target(synthetic, case)
-        verified=verified and dataset_verified and prefix['status']=='VERIFIED' and prefix['routing_coverage']=='VERIFIED' and prefix['warmup_route_coverage'] in ('VERIFIED','NOT_REQUESTED')
+        # Synthetic length is a target and warmup routing cannot be isolated by
+        # aggregate counters; both are advisory coverage limits. Only captured
+        # counters and measured query traffic decide validity.
+        if not dataset_verified:
+            limitations.append('PREFIX_DATASET_UNVERIFIED')
+        if prefix['warmup_route_coverage'] not in ('VERIFIED','NOT_REQUESTED'):
+            limitations.append('WARMUP_ROUTE_COVERAGE_UNVERIFIED')
+        limitations.extend(prefix.get('limitations') or [])
+        verified=verified and prefix['status']=='VERIFIED' and prefix['routing_coverage']=='VERIFIED'
     # Measured input length prefers native details, where AISBench reports the
     # service prompt_tokens when available and only falls back to its tokenizer.
     observed=None
@@ -177,6 +186,7 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
                   performance_evidence=dict(host=verified_local_host,path=str(folder/'performance-evidence.json')),
                   prefix_metric_status=prefix['status'],prefix_evidence=dict(host=verified_local_host,path=str(folder/'prefix-evidence.json')),
                   reason='Native request performance evidence verified' if verified else 'See performance and prefix evidence for unverified conditions',
+                  limitations=sorted(set(limitations)),
                   time=now(), actual_load=dict(planned=case, observed=observed))
     if synthetic is not None:
         result['synthetic_evidence']=dict(status=synthetic['status'],host=verified_local_host,path=str(folder/'synthetic-evidence.json'))

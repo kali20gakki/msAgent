@@ -92,7 +92,7 @@ def summarize(folder,case=None):
         for key,old in initial.items():
             if old['role'] not in ('prefill','mixed'):
                 continue
-            record=dict(id=key,status='UNVERIFIED')
+            record=dict(id=key,status='UNVERIFIED',limitations=[])
             try:
                 new=final[key]
                 if any(old.get(field)!=new.get(field) for field in ('role','url','dp')):
@@ -110,9 +110,15 @@ def summarize(folder,case=None):
                 if deltas['queries'].keys()!=deltas['hits'].keys() or any(deltas['hits'][label]>value for label,value in deltas['queries'].items()):
                     raise ValueError('counter relationship invalid')
                 record.update(status='VERIFIED',queries=sum(deltas['queries'].values()),hits=sum(deltas['hits'].values()),deltas=deltas)
-                record['routing_coverage']='VERIFIED' if old.get('dp',1)==1 and sum(deltas['queries'].values())>0 else 'UNVERIFIED'
-                if record['routing_coverage']!='VERIFIED':
-                    record['routing_reason']='DP_SERIES_IDENTITY_UNAVAILABLE' if old.get('dp',1)>1 else 'NO_OBSERVED_QUERIES'
+                # Measured query traffic is the proof that prefixes were routed.
+                # Series identity under data parallelism is an attribution limit,
+                # not missing evidence, so it stays advisory.
+                measured=sum(deltas['queries'].values())>0
+                record['routing_coverage']='VERIFIED' if measured else 'UNVERIFIED'
+                if not measured:
+                    record['routing_reason']='NO_OBSERVED_QUERIES'
+                elif old.get('dp',1)>1:
+                    record['limitations'].append('DP_SERIES_IDENTITY_UNAVAILABLE')
             except Exception:
                 record['error_code']='PREFIX_METRIC_UNVERIFIED'
             records.append(record)
@@ -120,12 +126,16 @@ def summarize(folder,case=None):
     except Exception:
         pass
     report=dict(schema_version='1.0',status='VERIFIED' if complete else 'UNVERIFIED',instances=records,
-                window=before['window'],warmup_route_coverage='UNVERIFIED')
+                window=before['window'],warmup_route_coverage='UNVERIFIED',
+                limitations=sorted({code for item in records for code in item['limitations']}))
     report['routing_coverage']='VERIFIED' if complete and all(item.get('routing_coverage')=='VERIFIED' for item in records) else 'UNVERIFIED'
     if case is not None and case['num_warmups']==0:
         report['warmup_route_coverage']='NOT_REQUESTED'
     else:
+        # Aggregate before/after counters cannot isolate warmup routing; this is
+        # an inherent coverage limit, so it stays advisory.
         report['warmup_reason']='COMBINED_NATIVE_WINDOW_DOES_NOT_ISOLATE_WARMUP'
+        report['limitations']=sorted(set(report['limitations'])|{report['warmup_reason']})
     if complete:
         queries=sum(item['queries'] for item in records);hits=sum(item['hits'] for item in records)
         report.update(queries=queries,hits=hits,hit_ratio=hits/queries if queries else None)

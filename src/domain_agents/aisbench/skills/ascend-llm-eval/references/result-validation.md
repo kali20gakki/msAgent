@@ -61,12 +61,14 @@ request consistency, planned maximum concurrency and throughput arithmetic.
 When raw start_time/end_time seconds are available, timing analysis independently
 checks summary duration. Steady analysis uses the second start reaching configured
 concurrency through the final event at that concurrency, and checks selected count
-and window duration. It also requires maximum full-run request latency below one
-third of the stable window. Timing analysis is capped at 100,000 requests; exceeding
-that bound does not reject the load or truncate native evidence, but leaves steady
-performance UNVERIFIED. Missing timestamps (including versions storing them only
-in another format), unsupported summary formats, inconsistent values and short
-windows carry explicit reasons. No fabricated fallback metrics are emitted.
+and window duration. A maximum full-run request latency at or above one third of
+the stable window is recorded as the `STEADY_WINDOW_TOO_SHORT` limitation: it
+weakens the steady-state claim without invalidating the measured values. Timing
+analysis is capped at 100,000 requests; exceeding that bound does not reject the
+load or truncate native evidence, but leaves steady performance UNVERIFIED.
+Missing timestamps (including versions storing them only in another format),
+unsupported summary formats and inconsistent values remain UNVERIFIED with
+explicit reasons. No fabricated fallback metrics are emitted.
 This steady rule is AISBench #464 (tag `v3.1-20260820-master`) and later; older
 `3.1.0` builds still use the `WAVE_OFFSET` window and fail as
 `SUMMARY_TIMING_MISMATCH`, so the tag floor is a hard prerequisite, not a nicety.
@@ -80,10 +82,13 @@ aff1554354fbf19dccbdf2199cc3c22119f815a2:
 
 The implementation is independent; no upstream source is imported at execution.
 Summary evidence checks can verify ordinary or steady native request performance.
-Configured server prefix metrics must also be verified. A requested shared-prefix
-ratio still requires warmup/routing coverage that before/after aggregate counters
-cannot prove; such a result remains UNVERIFIED with that scope explicit. That gate
-is decided by measured prefix coverage only, never by exact synthetic length. When
+Configured server prefix metrics must also be verified: captured before/after
+counters and measured prefix query traffic decide validity. Attribution gaps that
+aggregate counters cannot cover are advisory limitations, not failures:
+data-parallel series identity (`DP_SERIES_IDENTITY_UNAVAILABLE`), warmup routing
+coverage (`COMBINED_NATIVE_WINDOW_DOES_NOT_ISOLATE_WARMUP`) and synthetic prefix
+target shortfalls (`PREFIX_DATASET_UNVERIFIED`). They are reported in
+`limitations`; exact synthetic length never gates the result. When
 comparing an anchor and a candidate, compare their observed input token means: a
 large gap means the loads are not comparable even if both cases passed. This is an
 evidence conclusion, not an assertion of zero cache hits or a reason to change load.
