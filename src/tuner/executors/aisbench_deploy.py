@@ -359,6 +359,14 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
         "TP_SOCKET_IFNAME": interface,
         "HCCL_SOCKET_IFNAME": interface,
     }
+    # aisbench_env 的 environment 映射「同时承担部署与评测」——此前只进 tester
+    # 绑定,服务进程拿不到:服务脚本经 agent Bash 工具链起,调用方的 CANN 环境
+    # (PYTHONPATH/LD_LIBRARY_PATH)在那层丢失,vllm worker `import acl`
+    # 会失败。并进 launch.env,deploy_scripts.py 逐键 export 进
+    # main.service.sh,部署进程与评测进程同源同环境;显式映射覆盖派生网络值。
+    for key, value in (site.get("aisbench_environment") or {}).items():
+        if isinstance(key, str) and isinstance(value, str):
+            launch_env[key] = value
 
     instances = []
     for item in deployment["instances"]:

@@ -1835,3 +1835,64 @@ def test_accuracy_truncation_warning_emits_bridge_warning(tmp_path: Path) -> Non
     warnings = [item for item in emitted if item.get("kind") == "bridge_warning"]
     assert len(warnings) == 1
     assert "aisbench.accuracy_max_out_len" in warnings[0]["message"]
+
+
+def test_token_budget_is_said_whole_and_only_on_change(tmp_path: Path) -> None:
+    """token 账面:缺账零打扰;落账一行 kind=token_budget;内容未变不重发。"""
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer), fresh=True, poll_seconds=0.0)
+
+    # 老 run(无账面):一行不发
+    watcher._emit_token_budget()
+    assert buffer.getvalue() == ""
+
+    # 落账:整档一行,字段与 meter 账面对齐
+    state = tmp_path / "state"
+    state.mkdir(parents=True)
+    (state / "token-usage.json").write_text(json.dumps({
+        "version": 1,
+        "budget": {"effective_tokens": 10000, "spent_tokens": 1234,
+                   "remaining_tokens": 8766, "exhausted": False},
+        "inflight_tokens": 0, "accounting_scope": "output_estimated",
+        "meter_error": None, "per_role": {"kernel": 1234},
+        "sessions": {}, "files": {}, "pending_thinking": {},
+        "calibration": {"output_chars_per_token": 2.6, "samples": 0},
+        "updated_at": "2026-12-10T00:16:40+00:00",
+    }), encoding="utf-8")
+    watcher._emit_token_budget()
+    rows = [json.loads(line) for line in buffer.getvalue().splitlines() if line.strip()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["kind"] == "token_budget"
+    assert row["spentTokens"] == 1234
+    assert row["effectiveTokens"] == 10000
+    assert row["remainingTokens"] == 8766
+    assert row["exhausted"] is False
+    assert row["accountingScope"] == "output_estimated"
+    assert row["perRole"] == {"kernel": 1234}
+
+    # 内容未变:不重发(整档去重,同 _emit_quant_state 纪律)
+    watcher._emit_token_budget()
+    assert len(buffer.getvalue().splitlines()) == 1
+
+    # 账面变化:整档重发
+    data = json.loads((state / "token-usage.json").read_text(encoding="utf-8"))
+    data["budget"]["spent_tokens"] = 2468
+    (state / "token-usage.json").write_text(json.dumps(data), encoding="utf-8")
+    watcher._emit_token_budget()
+    rows = [json.loads(line) for line in buffer.getvalue().splitlines() if line.strip()]
+    assert len(rows) == 2
+    assert rows[-1]["spentTokens"] == 2468
+
+
+def test_token_budget_bad_shapes_are_silence_not_errors(tmp_path: Path) -> None:
+    """坏 JSON/坏形状/缺键:安静跳过,不炸 watcher(观察面 fail-open)。"""
+    state = tmp_path / "state"
+    state.mkdir(parents=True)
+    for content in ("not-json", '{"version": 2}', '{"version": 1, "budget": null}',
+                    '{"version": 1, "budget": {"spent_tokens": null}}'):
+        (state / "token-usage.json").write_text(content, encoding="utf-8")
+        buffer = io.StringIO()
+        watcher = Watcher(tmp_path, Emitter(buffer), fresh=True, poll_seconds=0.0)
+        watcher._emit_token_budget()
+        assert buffer.getvalue() == ""

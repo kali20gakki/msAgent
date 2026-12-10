@@ -26,6 +26,9 @@ decide_next_phase 预相位段读出 BLOCKED_ENV（可解除停车：误判代�
 5. **预算** —— run 截止时刻的对账事实（deadline_set/exhausted/remaining_sec）。
    **停机语义留在 run() 顶既有的 budget_exhausted**（行为等价门：本模块不另开
    第二停机路径——run() 每 tick 前已查过，tick 内再加一道只是重复记账）。
+6. **token** —— token 计量与预算的对账事实（spent/effective/remaining/
+   exhausted/scope/meter_error）；每 tick 顺带跑一次计量器增量刷新。纯
+   观察，停牌语义同样不在此处开执行面。
 
 fail-soft：每查独立守卫，任一查抛异常只记该查的 ``error``，整份报告永远
 可写可读；快照写盘失败＝本 tick 无快照＝freeze 键缺席＝门 inert。两处
@@ -217,6 +220,29 @@ def _check_budget(deadline: float | None, now: float) -> dict[str, Any]:
     }
 
 
+def _check_token(run_dir: Path) -> dict[str, Any]:
+    """查6：token 计量与预算对账。只记观察事实，不终止任何角色。
+
+    每 tick 顺带跑一次计量器增量刷新（幂等、fail-open：读错只落
+    ``meter_error``）——world_checks 是「一个 tick 一次」的自然挂点，collect
+    轮询步进内的刷新提供更细粒度；本查再读刷新后的账面。停牌语义与
+    「查5 停机语义留在 run() 顶」同纪律，不在此处另开执行面。
+    """
+    from tuner import token_meter
+
+    usage = token_meter.refresh(run_dir)
+    budget = usage.get("budget") or {}
+    return {
+        "spent_tokens": budget.get("spent_tokens"),
+        "effective_tokens": budget.get("effective_tokens"),
+        "remaining_tokens": budget.get("remaining_tokens"),
+        "exhausted": budget.get("exhausted"),
+        "accounting_scope": usage.get("accounting_scope"),
+        "meter_error": usage.get("meter_error"),
+        "updated_at": usage.get("updated_at"),
+    }
+
+
 def run_world_checks(
     run_dir: Path,
     *,
@@ -269,6 +295,7 @@ def run_world_checks(
         ),
         "tree": _guard(lambda: _check_tree(run_dir)),
         "budget": _guard(lambda: _check_budget(deadline, now)),
+        "token": _guard(lambda: _check_token(run_dir)),
     }
     try:
         path = run_dir / WORLD_CHECKS_REL_PATH

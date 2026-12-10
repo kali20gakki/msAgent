@@ -633,6 +633,22 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                               int(params.get("macro_cycle", 0)),
                               int(params.get("round_no", 0)))
     )
+    # token 停牌拒发闸:预算已耗尽时不再发新车——停牌死的豁免(不占发车
+    # 预算)是为「改预算后续跑不被故障护栏挡」,反向不能把「预算没了仍
+    # 无限重试」也放行(停牌-重发-再停牌死循环)。拒发后相位层走 token 门
+    # 停泊(BLOCKED)。fail-open:判定吃 meter 账面,失明/无预算不拦。
+    from tuner import token_stop
+
+    try:
+        if token_stop.should_stop(deps.run_dir):
+            return failed(
+                "token 预算已耗尽——拒发新车(改预算 resume --token-budget 续跑,"
+                "停牌豁免不等于无限重试)",
+                ERROR_ENVIRONMENT,
+                metrics={"token_budget_exhausted": True},
+            )
+    except Exception:  # noqa: BLE001 —— 拒发面自身故障不拦发车主路径
+        pass
     try:
         with exclusive_lock(workspace / (".kernel-spawn.lock" if is_kernel else ".domain-spawn.lock")):
             previous = read_spawn_record(workspace) or {}
@@ -1475,16 +1491,52 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     # 有界轮询只观察进程退出；写出结果或预算到期均不结束活角色。
     deadline_wait = time.monotonic() + max(0.0, max_wait_s)
+    # 轮询每步顺带 token 计量增量刷新（token_budget_design.md）：
+    # 5s 粒度保持账面新鲜（world_checks 的每 tick 刷新是粗粒度兜底）；
+    # fail-open——计量失败不碰 collect 语义。
+    from tuner import token_meter
+    from tuner import token_stop
+
+    # 停牌梯:判定吃 meter 账面(fail-open);超限 → 落
+    # token_stop.json(reap_mark 锚定),entry 侧看门狗 interrupt 收尾;
+    # 标记落下后再给宽限窗,窗尽仍活 → 硬梯背书(kernel_stop 收队,它自己
+    # 落 stopped-by.json 豁免标记)。停牌死经人工来源豁免链不占发车预算。
+    grace_deadline: float | None = None
     while True:
         alive = _pid_alive(pid)
         if not alive:
             break
+        try:
+            token_meter.refresh(deps.run_dir)
+        except Exception:  # noqa: BLE001 —— 观察面绝不拦收账主路径
+            pass
+        try:
+            if grace_deadline is None:
+                verdict = token_stop.should_stop(deps.run_dir)
+                if verdict:
+                    mark = token_stop.mark_stop(
+                        deps.run_dir, workspace, str(record.get("reap_mark") or ""), slot,
+                        verdict=verdict)
+                    if mark is not None:
+                        grace_deadline = time.monotonic() + token_stop.TOKEN_STOP_GRACE_S
+            elif time.monotonic() >= grace_deadline and _pid_alive(pid):
+                from tuner.kernel_stop import stop_domain_attempts
+                stop_domain_attempts(deps.run_dir, source=token_stop.STOP_SOURCE)
+        except Exception:  # noqa: BLE001 —— 停牌面绝不拦轮询主路径
+            pass
         if time.monotonic() >= deadline_wait:
             break
         time.sleep(min(POLL_INTERVAL_S, max(0.1, deadline_wait - time.monotonic())))
 
     # ── 终态三分
     alive = _pid_alive(pid)
+    if not alive:
+        # 进程已死：最后一条在飞消息不会再有后续 chunk——终态收口落账
+        # （幂等；失败不拦收账主路径）。
+        try:
+            token_meter.finalize(deps.run_dir)
+        except Exception:  # noqa: BLE001
+            pass
     if verify and not alive:
         cleanup_error = _cleanup_model_services(brief, deps.run_dir)
         if cleanup_error is not None:

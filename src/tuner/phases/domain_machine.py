@@ -361,6 +361,26 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
     if state == DOMAIN_CONTROL or state not in DOMAIN_STATES:
         return None
 
+    # token 预算门:超限且计量未失明 → BLOCKED 停泊。停牌标记与 interrupt
+    # 收尾由 collect 侧承担,这里只判「run 该停」。
+    # **停泊而非收口**:时间预算的「墙到了正常收」是终局,token 预算的
+    # 「烧穿了等修订」是停泊——
+    # BLOCKED 语义=等人工动作(改预算)后继续,resume --token-budget N
+    # 修订即解,与 needs_input 停车同形态。
+    # fail-open:token_meter_error 在场(计量失明)时 token_exhausted 由查6
+    # 保证为 False,老 run 键缺席同样不点火。判序在最前(先于任何域内推进)。
+    if inputs.get("token_exhausted") and not inputs.get("token_meter_error"):
+        return pm.Decision(
+            target=pm.BLOCKED,
+            reason="blocked_token_budget",
+            gate_results={"token_budget": True},
+            predicate_inputs=inputs,
+            blocked_reason="BLOCKED_TOKEN_BUDGET",
+            detail="token 预算已耗尽——停牌停泊(超限 invocation 经 token_stop/interrupt "
+            "优雅退出,宽限窗尽走硬梯;改预算后 resume --token-budget N 续跑,"
+            "拒发闸随 effective_tokens 翻新自动解除)",
+        )
+
     if state == DOMAIN_YIELD:
         if inputs.get("stop_failed"):
             # 自家 serve 停不掉＝现场问题（外部依赖/僵尸占用），相位层 BLOCKED
@@ -586,6 +606,21 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     parked = _needs_input_park(inputs)
     if parked is not None:
         return parked
+
+    # token 超限停泊门:时间预算门与 token 门同时开火时,BLOCKED 优先于
+    # CLOSE——时间预算的「墙到了收口」是终局,token 预算的「烧穿了等修订」
+    # 是停泊;若时间门先判,run 会被 CLOSE 收走,改预算后 resume 无活可续。
+    # token 停泊 detail 直接给出修订出路。
+    if inputs.get("token_exhausted") and not inputs.get("token_meter_error"):
+        return pm.Decision(
+            target=pm.BLOCKED,
+            reason="blocked_token_budget",
+            gate_results={"token_budget": True},
+            predicate_inputs=inputs,
+            blocked_reason="BLOCKED_TOKEN_BUDGET",
+            detail="token 预算已耗尽——停泊等修订(resume --token-budget N 续跑,"
+            "拒发闸随 effective_tokens 翻新自动解除;时间预算余量不再参与判停)",
+        )
 
     disposable = inputs.get("remaining_budget_s")
     min_window = inputs.get("min_run_window_s")

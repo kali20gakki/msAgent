@@ -125,6 +125,11 @@ def _compose(
     if frame.round_budget is not None:
         from tuner.round_budget import progress_lines
         parts.append(Panel(Text("\n".join(progress_lines(frame.round_budget))), title="业务轮次"))
+    if frame.token_usage is not None:
+        from tuner.token_meter import display_lines
+        token_lines = display_lines(frame.token_usage)
+        if token_lines:
+            parts.append(Panel(Text("\n".join(token_lines)), title="Token 预算"))
     if running_panel is not None:
         parts.append(running_panel)
     if prelude_panel is not None:

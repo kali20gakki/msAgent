@@ -98,6 +98,16 @@ def add_tuner_parser(subparsers: Any) -> None:
     run_parser.add_argument("--total-rounds", type=int, default=None,
                             help="总业务轮数上限；默认不限，按角色权重分配，可提前收敛结束")
     run_parser.add_argument(
+        "--token-budget",
+        type=_parse_token_budget,
+        default=None,
+        help=(
+            "本次 run 的 token 预算上限（input+output+thinking 累计口径）；"
+            "支持单位后缀 k/m（不区分大小写，如 30k、2M、500K）；缺省不设。"
+            "计量器实时统计消耗并进看板/pane；超限时停牌停泊，可改预算续跑"
+        ),
+    )
+    run_parser.add_argument(
         "--max-rounds",
         type=int,
         default=None,
@@ -196,6 +206,16 @@ def add_tuner_parser(subparsers: Any) -> None:
     resume_parser.add_argument(
         "--agent-max-turns", type=int, default=None,
         help="外部 kernel agent 单次调起的轮次预算",
+    )
+    resume_parser.add_argument(
+        "--token-budget",
+        type=_parse_token_budget,
+        default=None,
+        help=(
+            "修订本次 run 的 token 预算上限（支持 k/m 单位不区分大小写）；"
+            "仅停泊态可改（amendments 链式记账防篡改）；剩余=新预算−已耗，"
+            "修订落地后拒发自动解除，续跑继续计量"
+        ),
     )
     resume_parser.add_argument(
         "--detach",
@@ -456,6 +476,10 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         positive_int(total_rounds, "--total-rounds")
         if args.max_rounds is not None:
             raise ValueError("--total-rounds conflicts with --max-rounds")
+    token_budget = getattr(args, "token_budget", None)
+    if token_budget is not None:
+        from domain_agents.common.round_budget import positive_int
+        positive_int(token_budget, "--token-budget")
     intent = {
         "mode": args.mode,
         # 延迟 SLO 段（11-25 D3 改名，原 `goal` 段）：两轴上限，缺省 None＝不设。
@@ -474,6 +498,7 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         "port": args.port,
         "max_rounds": args.max_rounds,
         "total_rounds": getattr(args, "total_rounds", None),
+        "token_budget": getattr(args, "token_budget", None),
         "skip_domains": _parse_skip_domains(getattr(args, "skip_domains", None)),
     }
     return {"model": args.model, "intent": intent, **_expand_intent(intent)}
@@ -493,6 +518,28 @@ def _latency_text(args: argparse.Namespace) -> str | None:
         if value is not None
     ]
     return "，".join(parts) if parts else None
+
+
+def _parse_token_budget(raw: str) -> int:
+    """入：``--token-budget`` 原始值。出：token 数（int）。
+
+    支持单位后缀（不区分大小写）：``30k``＝30,000、``2M``＝2,000,000、
+    ``500K``＝500,000；纯数字照收。非正数/未知单位＝用法错误（argparse
+    转 exit 2）。
+    """
+    text = str(raw).strip()
+    scale = 1
+    if text and text[-1].lower() in ("k", "m"):
+        scale = 1_000 if text[-1].lower() == "k" else 1_000_000
+        text = text[:-1]
+    if not text.isdigit():
+        raise argparse.ArgumentTypeError(
+            f"--token-budget 应为正整数,可带 k/m 单位(如 30k、2M),实际为 {raw!r}"
+        )
+    value = int(text) * scale
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"--token-budget 应为正数,实际为 {raw!r}")
+    return value
 
 
 def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
@@ -542,6 +589,7 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
         "port": intent.get("port"),
         "max_rounds": intent.get("max_rounds"),
         "total_rounds": intent.get("total_rounds"),
+        "token_budget": intent.get("token_budget"),
         # 折算报告的 run 级配置（115修 A 的注入面）：五键的值在调优阶段收口
         # 后才已知，故不走 run 子命令的 CLI 旗、随 intent_json 落库——resume
         # 经此展开进顶层参数，handler 派发与 EV-4 谓词同读 self.params。显式段
@@ -596,6 +644,7 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
         ("--budget-minutes", args.budget_minutes),
         ("--max-rounds", args.max_rounds),
         ("--total-rounds", getattr(args, "total_rounds", None)),
+        ("--token-budget", getattr(args, "token_budget", None)),
         ("--dataset", args.dataset),
         ("--npu-devices", args.npu_devices),
         ("--port", args.port),
@@ -1449,6 +1498,32 @@ def _resume(args: argparse.Namespace) -> int:
         )
         store.close()
         return 1
+    # 修订门:--token-budget 在此落账(探活守卫已过=无活驱动,单写者纪律)。
+    # 停泊态校验+amendment 链+effective 翻新;拒发闸读 effective,修订落地
+    # 后自动解除。fail-closed:修订失败(无预算账/非法值/在飞 run)即退出,
+    # 不带着旧预算静默续跑。
+    if getattr(args, "token_budget", None) is not None:
+        from tuner import token_budget
+
+        stop_reason = run.get("stop_reason") or ""
+        if stop_reason not in token_budget.AMENDABLE_STOP_REASONS:
+            console.print_error(
+                f"run 停止原因栏为 {stop_reason or '(running/未停)'}——token 预算修订"
+                "只对停泊态开放(活驱动在场时改预算=双写账面)"
+            )
+            store.close()
+            return 1
+        try:
+            amended = token_budget.amend(run_dir, args.token_budget)
+        except ValueError as exc:
+            console.print_error(f"token 预算修订失败：{exc}")
+            store.close()
+            return 1
+        console.print(
+            f"token 预算已修订：{amended['amendments'][-1]['old']:,} → "
+            f"{amended['effective_tokens']:,}(第 {len(amended['amendments'])} 次修订,剩余"
+            "由计量面刷新)"
+        )
     # detach：探活过后转投子进程，父侧即返回；子进程回前台路径拿驱动锁
     if args.detach:
         store.close()

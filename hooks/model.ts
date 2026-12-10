@@ -259,6 +259,24 @@ export type QuantAccount = OptixAccount & {
 }
 
 /**
+ * The run's token budget ledger out of a token_budget row: the meter's whole
+ * account (spent / effective / remaining / exhausted), whether output tokens
+ * are exact or estimated on this link (the pane says the scope instead of
+ * pretending precision), and the per-role split. A null effective is "no
+ * budget set" -- spent still says itself.
+ */
+export type TokenBudgetAccount = {
+  spent: number
+  effective: number | null
+  remaining: number | null
+  exhausted: boolean
+  inflight: number | null
+  scope: string | null
+  meterError: string | null
+  perRole: Record<string, number>
+}
+
+/**
  * The phases the run walks, in order -- the pane's own map of the machine's
  * spine (`src/tuner/phases/model.py`). The engine retired PROFILE: BASELINE
  * hands straight to the kernel slot and the profiling work lives inside its
@@ -369,6 +387,7 @@ export type PaneState = {
   optix: OptixAccount | null
   /** The quant agent's own account, the same deal in the chain's head slot: domains/quant/<cX-rY>/state.json. */
   quant: QuantAccount | null
+  tokenBudget: TokenBudgetAccount | null
   stopped: string
   /** The tasks the run says are running, with the live count a bench round carries. */
   running: { taskId: string; taskKind: string; requests: number | null; total: number | null }[]
@@ -658,6 +677,41 @@ const readQuantAccount = (row: Row): QuantAccount | null => {
 }
 
 /**
+ * The run's token budget account out of a token_budget row. A spent that is
+ * not a number is no account at all (the row stays on the wire for other
+ * consumers); the per-role split keeps only number readings, the same "a
+ * number is a reading" discipline the quant account keeps.
+ */
+const readTokenBudgetAccount = (row: Row): TokenBudgetAccount | null => {
+  const spent = numberOrNull(row.spentTokens)
+  if (spent === null) {
+    return null
+  }
+
+  const perRole: Record<string, number> = {}
+  const raw = row.perRole
+  if (raw !== null && typeof raw === 'object') {
+    for (const [key, value] of Object.entries(raw)) {
+      const n = numberOrNull(value)
+      if (n !== null) {
+        perRole[key] = n
+      }
+    }
+  }
+
+  return {
+    spent,
+    effective: numberOrNull(row.effectiveTokens),
+    remaining: numberOrNull(row.remainingTokens),
+    exhausted: row.exhausted === true,
+    inflight: numberOrNull(row.inflightTokens),
+    scope: text(row.accountingScope) || null,
+    meterError: text(row.meterError) || null,
+    perRole,
+  }
+}
+
+/**
  * The measure chains' counts out of a run's state, or null when it carried
  * none -- a run older than the counts keeps whatever the pane already had.
  */
@@ -699,6 +753,7 @@ export function initialState(): PaneState {
     kernel: null,
     optix: null,
     quant: null,
+    tokenBudget: null,
     stopped: '',
     running: [],
     done: { succeeded: 0, failed: 0, other: 0 },
@@ -900,6 +955,20 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
       }
 
       state.quant = account
+
+      return state
+    }
+
+    case 'token_budget': {
+      // The meter's whole account, whole on every change: the pane never mixes
+      // two reads, the same discipline every _emit_* channel keeps.
+      const account = readTokenBudgetAccount(row)
+
+      if (account === null) {
+        return state
+      }
+
+      state.tokenBudget = account
 
       return state
     }

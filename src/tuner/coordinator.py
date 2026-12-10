@@ -439,6 +439,20 @@ class Coordinator:
         #    （BLOCKED_ENV，可解除停车）；查5 预算仅记录观察结果，不终止活角色。
         #    KERNEL 租借
         #    发车后不探端口：脊柱服务已让渡，端口可能被 agent 合法占用。
+        # token 预算账（token_budget_design.md）：每 tick 头幂等
+        # ensure——resolved.json 在 env 相位之后才存在，YAML 里的预算只有从第二个
+        # tick 起才取得到。CLI 覆盖 YAML；既有账沿用（resume 语义）；fail-open：
+        # 预算是观察面，坏配置落事件后按无预算继续，不拦 run。
+        from tuner import token_budget
+        try:
+            token_budget.ensure(self.run_dir, self._load_resolved(), self.params)
+        except (ValueError, OSError) as exc:
+            self.store.append_event(
+                "token_budget_invalid",
+                {"error": str(exc)},
+                phase=phase,
+                round_no=round_no,
+            )
         run_world_checks(
             self.run_dir,
             intent_mode=self.params.get("intent_mode", "full_loop"),

@@ -80,6 +80,10 @@ class AgentSDK:
         self._resuming: set[str] = set()
         self._tasks: set[asyncio.Task] = set()
         self._closed = False
+        # 停牌中断口:宿主看门狗注册的回调,每次根 invocation 建立/
+        # 收口时通知(回调收到 ClaudeInvocation——它的 interrupt() 直达
+        # 当前流式 client)。子 invocation 不通知:停牌只打断根会话。
+        self.on_invocation = None
 
     async def __aenter__(self):
         return self
@@ -179,6 +183,11 @@ class AgentSDK:
         state = ClaudeInvocation(call, trace, None)
         # Native children and independent sessions consume the same call-tree budget.
         state.execution_limits = (self.max_depth - depth, self.max_concurrency, budget)
+        if depth == 0 and self.on_invocation is not None:
+            try:
+                self.on_invocation(state)
+            except Exception:  # noqa: BLE001 —— 观察口失败不碰执行主路径
+                pass
         state.delegate_factory = lambda child_call, child_trace, child_depth: self._delegate(
             child_call, child_trace, depth + child_depth, budget, deadline
         )

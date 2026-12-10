@@ -56,6 +56,22 @@ class ClaudeInvocation:
         self.execution_limits = (0, 1, {"remaining": 0})
         self.native_agents = None
         self.runtime_tools: set[str] = set()
+        # 停牌中断口:execute 期间持当前 client,宿主看门狗经
+        # interrupt() 发 SDK 控制通道;会话未起/已收口时为 no-op。
+        self._client = None
+
+    async def interrupt(self) -> bool:
+        """出:是否成功发出中断。流式会话走 SDK 控制通道(收口为
+        ``aborted_streaming``,Windows 也能优雅——与信号面无关)。"""
+        client = self._client
+        if client is None:
+            return False
+        try:
+            await client.interrupt()
+        except Exception:  # noqa: BLE001 —— 中断失败由调用方的硬梯兜底
+            return False
+        self.trace.event("token_stop_interrupt", {"sent": True})
+        return True
 
     async def execute(self, gate) -> tuple[str, dict | None]:
         import claude_agent_sdk as cc
@@ -68,16 +84,23 @@ class ClaudeInvocation:
         # 连接、读取、断开必须在同一异步任务内，确保 SDK 回收进程和 MCP 连接。
         try:
             async with cc.ClaudeSDKClient(options=options) as client:
-                await client.query(self._prompt())
-                async with aclosing(client.receive_messages()) as messages:
-                    async for message in messages:
-                        self._consume(cc, message)
-                        if (isinstance(message, cc.ResultMessage)
-                                and not getattr(message, "parent_tool_use_id", None)
-                                and self.structured is not None):
-                            self._output()  # 校验最终外壳，不能以任意 success 提前结束。
-                            self.trace.event("completion", {"reason": "structured_root_result"})
-                            break
+                # 停牌中断口:宿主看门狗经 invocation.interrupt() 触达本
+                # client——流式会话的 interrupt 走 SDK 控制通道(收口形态
+                # aborted_streaming,平台一致)。
+                self._client = client
+                try:
+                    await client.query(self._prompt())
+                    async with aclosing(client.receive_messages()) as messages:
+                        async for message in messages:
+                            self._consume(cc, message)
+                            if (isinstance(message, cc.ResultMessage)
+                                    and not getattr(message, "parent_tool_use_id", None)
+                                    and self.structured is not None):
+                                self._output()  # 校验最终外壳，不能以任意 success 提前结束。
+                                self.trace.event("completion", {"reason": "structured_root_result"})
+                                break
+                finally:
+                    self._client = None
                 self.trace.event("shutdown", {"state": "disconnecting"})
             self.trace.event("shutdown", {"state": "disconnected"})
         finally:
