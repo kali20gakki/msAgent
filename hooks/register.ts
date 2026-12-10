@@ -57,10 +57,12 @@ const RUNS_DIR = 'runs'
  */
 const REPORT_REL = 'final_report.md'
 
+type BridgeEnv = Partial<Record<'TRACEPARENT' | 'MSAGENT_DEBUG_RUN_REGISTRY', string>>
+
 type Host = {
   exists: (path: string) => Promise<boolean>
   read: (path: string) => Promise<string | null>
-  spawn: (argv: string[], cwd: string) => AsyncIterable<unknown>
+  spawn: (argv: string[], cwd: string, env?: BridgeEnv) => AsyncIterable<unknown>
   run: (argv: string[], cwd: string) => Promise<{ code: number | null; stdout: string; stderr: string }>
   openPane: (pane: { id: string; title?: string }) => Promise<unknown>
   invalidate: () => void
@@ -93,7 +95,7 @@ function hostOf($: EngineInterface): Host {
         return null
       }
     },
-    spawn: (argv, cwd) => spawnOf($, argv, cwd),
+    spawn: (argv, cwd, env) => spawnOf($, argv, cwd, env),
     run: async (argv, cwd) => exitOf(await runOf($, argv, cwd)),
     openPane: pane => $.ui.open(pane),
     invalidate: () => $.ui.invalidate('ui.render'),
@@ -122,10 +124,32 @@ function hostOf($: EngineInterface): Host {
  * variable: the engine reads what this module calls off its own source, and a
  * noun behind an alias is a noun it cannot see declared.
  */
-function spawnOf($: EngineInterface, argv: string[], cwd: string): AsyncIterable<unknown> {
-  const stream: unknown = $.process.spawn({ argv, cwd })
+function spawnOf($: EngineInterface, argv: string[], cwd: string, env?: BridgeEnv): AsyncIterable<unknown> {
+  const stream: unknown = $.process.spawn({ argv, cwd, ...(env && { env }) })
 
   return stream as AsyncIterable<unknown>
+}
+
+/** Pass the trace carrier and optional archive registration directory to the bridge. */
+async function commandBridgeEnv($: EngineInterface): Promise<BridgeEnv | undefined> {
+  const env: BridgeEnv = {}
+  try {
+    const { TRACEPARENT } = await $.process.hookEnv()
+    if (TRACEPARENT) {
+      env.TRACEPARENT = TRACEPARENT
+    }
+  } catch {
+    // Older engines can start the bridge without trace propagation.
+  }
+  try {
+    const registry = await $.env.get('MSAGENT_DEBUG_RUN_REGISTRY')
+    if (registry) {
+      env.MSAGENT_DEBUG_RUN_REGISTRY = registry
+    }
+  } catch {
+    // The bridge still receives the environment inherited from Claude Code.
+  }
+  return Object.keys(env).length > 0 ? env : undefined
 }
 
 function runOf($: EngineInterface, argv: string[], cwd: string): Promise<unknown> {
@@ -287,14 +311,14 @@ export function register(on: On, raw: PluginOptions) {
    * would leave the child blocked on a full pipe, and the run would look hung
    * while it was fine.
    */
-  function pump(where: Host, argv: string[]): void {
+  function pump(where: Host, argv: string[], env?: BridgeEnv): void {
     detach()
     disarmStop(null)
 
     reader = new LineReader()
     state.isLive = true
 
-    const iterator = where.spawn(argv, pluginRoot)[Symbol.asyncIterator]()
+    const iterator = where.spawn(argv, pluginRoot, env)[Symbol.asyncIterator]()
 
     stream = iterator
 
@@ -421,7 +445,7 @@ export function register(on: On, raw: PluginOptions) {
 
   // --------------------------------------------------------------- commands
 
-  async function startTest(where: Host, args: TestArgs): Promise<string> {
+  async function startTest(where: Host, args: TestArgs, env?: BridgeEnv): Promise<string> {
     const repo = await repoOf(where)
 
     if (repo === null) {
@@ -471,7 +495,7 @@ export function register(on: On, raw: PluginOptions) {
     }
 
     await openPane(where)
-    pump(where, argv)
+    pump(where, argv, env)
 
     // The command's output row stays in the model's requests, so this text is
     // what teaches the next turn where the answer will be. It says where to
@@ -509,7 +533,7 @@ export function register(on: On, raw: PluginOptions) {
    * of the plugin's. The pane joins the run where it stands -- the history it
    * already told is `/msagent-watch`'s to replay -- and follows it from there.
    */
-  async function resumeRun(where: Host, args: ResumeArgs): Promise<string> {
+  async function resumeRun(where: Host, args: ResumeArgs, env?: BridgeEnv): Promise<string> {
     const repo = await repoOf(where)
 
     if (repo === null) {
@@ -535,7 +559,7 @@ export function register(on: On, raw: PluginOptions) {
     }
 
     await openPane(where)
-    pump(where, argv)
+    pump(where, argv, env)
 
     return `resuming ${state.runId} in ${runDir} — the pane follows it from here; when asked about the result, read ${runDir}/${REPORT_REL} with the Read tool once it has finished`
   }
@@ -748,7 +772,7 @@ export function register(on: On, raw: PluginOptions) {
       return { text: parsed.message }
     }
 
-    return { text: await startTest(where, parsed.value) }
+    return { text: await startTest(where, parsed.value, await commandBridgeEnv($)) }
   })
 
   on('command.run', { command: 'msagent-watch' }, async ($, e) => {
@@ -770,7 +794,7 @@ export function register(on: On, raw: PluginOptions) {
       return { text: parsed.message }
     }
 
-    return { text: await resumeRun(where, parsed.value) }
+    return { text: await resumeRun(where, parsed.value, await commandBridgeEnv($)) }
   })
 
   on('ui.render', { component: 'Pane' }, ($, e, next) => {

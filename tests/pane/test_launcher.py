@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
+from bridge import launcher
 
 from bridge.launcher import (
     STDERR_LOG,
+    LaunchError,
     LaunchSpec,
     build_env,
     environment_problems,
@@ -16,6 +24,7 @@ from bridge.launcher import (
     resolve_python,
     resolve_repo,
     running_python,
+    start,
 )
 
 
@@ -78,6 +87,99 @@ def test_the_logs_sit_beside_the_run_so_an_empty_run_directory_stays_empty(tmp_p
 
     assert spec.log_dir == spec.run_dir.with_name(f"{spec.run_dir.name}.plugin")
     assert not spec.run_dir.exists(), "the run directory is the run's to create"
+
+
+def test_started_run_and_resumes_register_only_distinct_sampled_traces(tmp_path: Path, monkeypatch) -> None:
+    spec = spec_of(tmp_path, python=running_python())
+    first, second, parent = "1" * 32, "2" * 32, "3" * 16
+    monkeypatch.setenv("TRACEPARENT", f"00-{first}-{parent}-01")
+    assert start(spec).wait(timeout=10) == 0
+    spec.run_dir.mkdir(parents=True)
+    spec.verb = "resume"
+    monkeypatch.setenv("TRACEPARENT", f"00-{second}-{parent}-03")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        children = list(workers.map(start, [spec, spec]))
+    assert all(child.wait(timeout=10) == 0 for child in children)
+    assert {f.name: f.read_bytes() for f in (spec.log_dir / "traces").iterdir()} == {first: b"", second: b""}
+
+
+def test_debug_registry_distinguishes_duplicate_names_and_survives_concurrent_resume(tmp_path: Path, monkeypatch) -> None:
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    projects = tmp_path / "claude home" / "projects"
+    monkeypatch.setenv(launcher.DEBUG_REGISTRY_ENV, str(registry))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(projects.parent))
+    monkeypatch.delenv("TRACEPARENT", raising=False)
+    spec = spec_of(tmp_path, python=running_python())
+    specs = [replace(spec, run_dir=tmp_path / parent / "batch #1") for parent in ("team A", "team β")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for child in pool.map(start, specs):
+            assert child.wait(timeout=10) == 0
+    specs[0].run_dir.mkdir()
+    resume = replace(specs[0], verb="resume")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for child in pool.map(start, [resume, resume]):
+            assert child.wait(timeout=10) == 0
+    expected = {}
+    for batch in specs:
+        run = batch.run_dir.resolve()
+        key = hashlib.sha256(os.fsencode(run) + b"\0" + os.fsencode(projects)).hexdigest()
+        expected[key + ".json"] = {"run": str(run), "projects": str(projects)}
+    assert {p.name: json.loads(p.read_bytes()) for p in registry.iterdir()} == expected
+
+
+def test_debug_registry_only_registers_a_successful_launch_with_an_explicit_directory(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    spec = spec_of(tmp_path)
+    monkeypatch.setenv(launcher.DEBUG_REGISTRY_ENV, str(registry))
+    with pytest.raises(LaunchError):
+        start(spec)
+    assert not list(registry.iterdir())
+
+    monkeypatch.delenv(launcher.DEBUG_REGISTRY_ENV)
+    spec.python = running_python()
+    assert start(spec).wait(timeout=10) == 0
+    assert not list(registry.iterdir())
+
+    monkeypatch.setenv(launcher.DEBUG_REGISTRY_ENV, str(registry))
+    assert start(spec).wait(timeout=10) == 0
+    record, = registry.iterdir()
+    assert json.loads(record.read_bytes()) == {"run": str(spec.run_dir), "projects": str((Path.home() / ".claude/projects").resolve())}
+
+
+def test_missing_registry_never_interrupts_a_tuning_run(tmp_path: Path, monkeypatch) -> None:
+    missing = tmp_path / "previous-activation"
+    monkeypatch.setenv(launcher.DEBUG_REGISTRY_ENV, str(missing))
+    spec = spec_of(tmp_path, python=running_python())
+    assert start(spec).wait(timeout=10) == 0
+    assert not missing.exists()
+
+
+@pytest.mark.parametrize("carrier", [
+    "", "bad", f"00-{'1' * 32}-{'2' * 16}-00", f"ff-{'1' * 32}-{'2' * 16}-01",
+    f"00-{'0' * 32}-{'2' * 16}-01", f"00-{'1' * 32}-{'0' * 16}-01", f"00-{'1' * 32}-{'2' * 16}-01-extra",
+])
+def test_unsampled_or_malformed_traceparent_creates_no_index(tmp_path: Path, monkeypatch, carrier: str) -> None:
+    spec = spec_of(tmp_path, python=running_python())
+    monkeypatch.setenv("TRACEPARENT", carrier)
+    assert start(spec).wait(timeout=10) == 0
+    assert not (spec.log_dir / "traces").exists()
+
+
+def test_failed_spawn_has_no_marker_and_unwritable_index_does_not_break_launch(tmp_path: Path, monkeypatch) -> None:
+    spec = spec_of(tmp_path)
+    monkeypatch.setenv("TRACEPARENT", f"00-{'1' * 32}-{'2' * 16}-01")
+    with pytest.raises(LaunchError):
+        start(spec)  # the fixture's empty file cannot execute
+    assert not (spec.log_dir / "traces").exists()
+    (spec.log_dir / "traces").write_text("occupied")
+    spec.python = running_python()
+    assert start(spec).wait(timeout=10) == 0
+    assert (spec.log_dir / "traces").read_text() == "occupied"
 
 
 def test_a_run_directory_that_already_holds_something_is_refused(tmp_path: Path) -> None:
