@@ -50,7 +50,7 @@ deploy-eval-v2 --version
 精度 case 与性能 case 同级，使用 `mode=acc` 和 `aisbench_task` 数据绑定，不允许混入性能字段：
 
 ```json
-{"stage":"eval","destination":"prepared-acc","task_id":"acc-01","endpoint":"http://node.example:8000","model":"served-model","tester":{"host":"node.example","work_root":"/work/tasks","python":"/venv/bin/python","aisbench":"/venv/bin/ais_bench","model_path":"/models/tokenizer","datasets":{"gpqa":{"type":"aisbench_task","task":"gpqa_gen_0_shot_cot_chat_prompt","path":"/data/datasets/gpqa"}}},"cases":[{"case_id":"gpqa_diamond_acc","mode":"acc","dataset_id":"gpqa","concurrency":8,"max_out_len":512,"timeout_seconds":3600}]}
+{"stage":"eval","destination":"prepared-acc","task_id":"acc-01","endpoint":"http://node.example:8000","model":"served-model","tester":{"host":"node.example","work_root":"/work/tasks","python":"/venv/bin/python","aisbench":"/venv/bin/ais_bench","model_path":"/models/tokenizer","datasets":{"gpqa":{"type":"aisbench_task","task":"gpqa_gen_0_shot_cot_chat_prompt","path":"/data/datasets/gpqa"}}},"cases":[{"case_id":"gpqa_diamond_acc","mode":"acc","dataset_id":"gpqa","concurrency":8,"max_out_len":16384,"timeout_seconds":3600,"generation_kwargs":{"temperature":1.0,"top_p":0.95}}]}
 ```
 
 `path` 必须是数据集绝对目录：GPQA 含 `gpqa_diamond.csv`，GSM8K 含 `train.jsonl` 与 `test.jsonl`。样本数由预检在测试机现场统计，不在代码或 schema 写死；case 可写 `num_prompts` 走 `--num-prompts` 取前 N 条（不得超过实际条数；mini 模板默认 30，结果标注 subset 且不可与全量对比）；命令固定 `--mode all`，不写 `test_range`、不重置缓存、不采集性能指标。结果报告 AISBench 评测器返回的 `accuracy`（百分制）与 `accuracy_validity`。

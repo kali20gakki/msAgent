@@ -37,7 +37,7 @@ When `num_prompts` is below the counted samples the run is a subset:
 `VERIFIED`, but it is a smoke/regression check only and must not be compared with
 full-set accuracy.
 
-Accuracy 还须核对输出截断：逐条比较原生预测的 `finish_reason=length`（若提供）或输出长度是否达到 case 的 `max_out_len`。截断样本占比 ≥ 5% 时，`accuracy_validity` 记 `UNVERIFIED`，在 accuracy-evidence.json 记录 `ACC_OUTPUT_TRUNCATED` 与截断计数，accuracy 仍转发但不得作为能力结论；0 < 占比 < 5% 时保持 `VERIFIED`，但必须在 `limitations` 写明截断样本数。证据文件完整性仍由 `evidence_status` 独立判定。
+Accuracy 还须核对输出截断：逐条比较原生预测的 `finish_reason=length`（若提供）或输出长度是否达到 case 的 `max_out_len`。截断样本占比 ≥ 5% 时，在 accuracy-evidence.json 记录 `ACC_OUTPUT_TRUNCATED`、`truncated_samples` 与 limitation；accuracy 仍转发，`accuracy_validity` 仍由证据完整性决定，不因截断自动改为 `UNVERIFIED`。0 < 占比 < 5% 时同样在 limitations 写明截断样本数。是否把截断作为失败门禁由上层验收决定（例如 E2E 的 C03 要求 < 5%）。证据文件完整性仍由 `evidence_status` 独立判定。
 
 Use the event's result_sha256 when reading a stage result:
 

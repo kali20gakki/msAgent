@@ -124,7 +124,7 @@ def dispatch_inputs(tmp_path, monkeypatch):
     executable = python.with_name("ais_bench.exe" if os.name == "nt" else "ais_bench")
     resolved = {
         "aisbench_args": settings,
-        "serve_args": {"max_model_len": 4096},
+        "serve_args": {"max_model_len": 40960},
         "environment": {
             "schema_version": "environment/2",
             "source": "test",
@@ -216,14 +216,14 @@ def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candid
     default = baseline._request(root, "acc", resolved, session, spec=spec)
     assert default["evaluation"]["dataset"]["scope"] == "full"
     frozen = default["evaluation"]["params"]
-    assert frozen["max_out_len"] == 512
+    assert frozen["max_out_len"] == 16384
 
     settings["accuracy_max_out_len"] = 1024
     override = baseline._request(root, "acc", resolved, session, spec=spec)
     assert override["evaluation"]["params"]["max_out_len"] == 1024
     candidate = baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
-    assert candidate["evaluation"]["params"]["max_out_len"] == 512
-    for invalid in (True, 15, 3073):
+    assert candidate["evaluation"]["params"]["max_out_len"] == 16384
+    for invalid in (True, 15, 39937):
         settings["accuracy_max_out_len"] = invalid
         with pytest.raises(ValueError, match="aisbench.accuracy_max_out_len"):
             baseline._request(root, "acc", resolved, session, spec=spec)

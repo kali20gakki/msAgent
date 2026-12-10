@@ -28,7 +28,7 @@ PERF = "baseline.aisbench_perf"
 GPQA = "baseline.aisbench_gpqa"
 ACCURACY_PATH = "baseline/e2e/accuracy/gpqa.json"
 PERF_PATH = "baseline/e2e/perf_summary.json"
-DEFAULT_ACCURACY_MAX_OUT_LEN = 512
+DEFAULT_ACCURACY_MAX_OUT_LEN = 16384
 # 原始服务「起服 + 性能基线」的派单身份；service.json 落在 <run>/a/<此值>/。
 DEPLOY_TASK_ID = AISBENCH_DEPLOY_TASK
 # deploy_and_eval 派单比 eval_only 多一条准备链 + 模型冷加载（27B 级实测 931s），
