@@ -15,7 +15,8 @@ export type World = {
   toasts: string[]
   statuses: string[]
   invalidations: number
-  spawns: { argv: string[]; cwd: string }[]
+  spawns: { argv: string[]; cwd: string; env?: Readonly<Record<string, string>> }[]
+  hookEnv: Record<string, string> | Error
   runs: { argv: string[]; cwd: string }[]
   /** What the next `$.process.run` answers. */
   runResult: { code: number; stdout: string; stderr: string }
@@ -46,6 +47,7 @@ export function worldOf(
     statuses: [],
     invalidations: 0,
     spawns: [],
+    hookEnv: {},
     runs: [],
     runResult: { code: 0, stdout: '', stderr: '' },
     chunks: [...chunks],
@@ -55,13 +57,21 @@ export function worldOf(
   }
 
   on('process.spawn', async function* ($, e) {
-    world.spawns.push({ argv: e.argv.map(String), cwd: String(e.cwd ?? '') })
+    world.spawns.push({ argv: e.argv.map(String), cwd: String(e.cwd ?? ''), env: e.env })
 
     for (const chunk of world.chunks) {
       yield { stream: 'stdout', text: chunk }
     }
 
     return { value: { ended: world.ended } }
+  })
+
+  on('process.hookEnv', () => {
+    if (world.hookEnv instanceof Error) {
+      throw world.hookEnv
+    }
+
+    return { value: world.hookEnv }
   })
 
   on('session.start', ($, e) => ({ cwd: e.cwd }))

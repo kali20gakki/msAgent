@@ -13,13 +13,18 @@ observation window closing must never stop a run.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .discovery import projects_root
 
 # The tools a tuner run refuses to start without: its preflight (PF-2) wants
 # vllm and npu-smi on the PATH the run inherits, and the pressure load PROFILE
@@ -34,6 +39,7 @@ REQUIRED_TOOLS = ("vllm", "npu-smi", "ais_bench")
 PLUGIN_SUBDIR = ".plugin"
 STDOUT_LOG = "run.stdout.log"
 STDERR_LOG = "run.stderr.log"
+DEBUG_REGISTRY_ENV = "MSAGENT_DEBUG_RUN_REGISTRY"
 
 
 def log_dir_for(run_dir: Path) -> Path:
@@ -274,6 +280,59 @@ def read_dotenv(path: Path) -> dict[str, str]:
     return out
 
 
+def _record_trace(log_dir: Path, traceparent: str) -> None:
+    """Register the sampled command trace for replay after its child starts."""
+    match = re.fullmatch(r"(?!ff)([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(-\S+)?", traceparent)
+    if match is None:
+        return
+    version, trace_id, parent_id, flags, extra = match.groups()
+    if (version == "00" and extra) or not int(trace_id, 16) or not int(parent_id, 16) or not int(flags, 16) & 1:
+        return
+
+    directory = log_dir / "traces"
+    try:
+        directory.mkdir(exist_ok=True)
+        if not directory.is_symlink():
+            with (directory / trace_id).open("xb"):
+                pass
+    except OSError:
+        # A repeated trace already has a marker; an unavailable index does not interrupt the run.
+        pass
+
+
+def _debug_registry(env: dict[str, str]) -> Path | None:
+    value = env.get(DEBUG_REGISTRY_ENV)
+    if not value or not os.path.isabs(value):
+        return None
+    directory = Path(value)
+    return directory if directory.is_dir() and not directory.is_symlink() else None
+
+
+def _register_debug_run(spec: LaunchSpec, env: dict[str, str]) -> None:
+    """Publish the producer paths after launch, independently of trace sampling."""
+    tmp = None
+    try:
+        registry = _debug_registry(env)
+        if registry is None:
+            return
+        run = (spec.repo_root / spec.run_dir).resolve()
+        projects = (spec.repo_root / projects_root()).resolve()
+        key = hashlib.sha256(os.fsencode(run) + b"\0" + os.fsencode(projects)).hexdigest()
+        with tempfile.NamedTemporaryFile(mode="w", dir=registry, prefix=".", encoding="utf-8", delete=False) as stream:
+            tmp = Path(stream.name)
+            json.dump({"run": str(run), "projects": str(projects)}, stream)
+        tmp.replace(registry / (key + ".json"))
+    except (OSError, ValueError, RuntimeError):
+        # Failure to publish debugging metadata must not interrupt the launched run.
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def start(spec: LaunchSpec) -> subprocess.Popen[bytes]:
     """Start the run in its own session, with its output kept beside it."""
     problems = preflight(spec)
@@ -290,10 +349,11 @@ def start(spec: LaunchSpec) -> subprocess.Popen[bytes]:
     stderr = (spec.log_dir / STDERR_LOG).open("ab")
 
     try:
-        return subprocess.Popen(
+        env = build_env(spec.repo_root)
+        process = subprocess.Popen(
             spec.argv(),
             cwd=str(spec.repo_root),
-            env=build_env(spec.repo_root),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=stdout,
             stderr=stderr,
@@ -306,6 +366,10 @@ def start(spec: LaunchSpec) -> subprocess.Popen[bytes]:
         # The child holds its own copies of the descriptors.
         stdout.close()
         stderr.close()
+
+    _record_trace(spec.log_dir, env.get("TRACEPARENT", ""))
+    _register_debug_run(spec, env)
+    return process
 
 
 def running_python() -> Path:

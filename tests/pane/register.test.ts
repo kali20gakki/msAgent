@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from 'claude-code/testing'
+import { describe, expect, mock, test, type Engine } from 'claude-code/testing'
 import type { EngineInterface, On } from 'claude-code'
 
 import { PANE_ID, paneFailed } from '../../hooks/register'
@@ -38,7 +38,7 @@ type Seated = { world: World; clock: ReturnType<typeof mock.clock> }
  * the test first calls `$`, exactly as a module registers them in `register()`.
  */
 async function seated(
-  $: EngineInterface,
+  $: Engine,
   on: On,
   chunks: readonly string[] = [],
   files: readonly string[] = CHECKOUT,
@@ -85,6 +85,50 @@ describe('the commands a session gets', () => {
     expect(answer.text).toContain('starting Qwen3-0.6B')
     expect(argv[argv.indexOf('--model') + 1], 'the config names the model, so no flag has to').toBe('Qwen3-0.6B')
     expect(argv[argv.indexOf('--run-dir') + 1]).toMatch(/\/runs\/Qwen3-0\.6B-\d{8}$/)
+    expect(world.spawns[0]?.env).toBeUndefined()
+  })
+
+  test('start and resume pass only their trace carrier and archive registration directory', async ($, on) => {
+    const registry = '/work/debug registrations'
+    mock.env(on, { MSAGENT_DEBUG_RUN_REGISTRY: registry })
+    const { world } = await seated($, on, RUN_CHUNKS, [...CHECKOUT, RUN_DIR])
+    const first = '00-00000000000000000000000000000001-0000000000000001-01'
+    const second = '00-00000000000000000000000000000002-0000000000000002-01'
+    world.hookEnv = { TRACEPARENT: first, CLAUDE_CODE_SESSION_ID: 'outer-session' }
+
+    await $.command.run(command('msagent-tuner', '--model qwen'))
+    world.hookEnv.TRACEPARENT = second
+    await $.command.run(command('msagent-resume', RUN_DIR))
+    await $.command.run(command('msagent-watch', RUN_DIR))
+
+    expect(world.spawns.map(spawn => spawn.env)).toEqual([
+      { TRACEPARENT: first, MSAGENT_DEBUG_RUN_REGISTRY: registry },
+      { TRACEPARENT: second, MSAGENT_DEBUG_RUN_REGISTRY: registry },
+      undefined,
+    ])
+  })
+
+  test('an unsampled command can still pass its archive registration directory', async ($, on) => {
+    const registry = '/work/debug registrations'
+    mock.env(on, { MSAGENT_DEBUG_RUN_REGISTRY: registry })
+    const { world } = await seated($, on, RUN_CHUNKS, [...CHECKOUT, RUN_DIR])
+    world.hookEnv = new Error('process.hookEnv is unavailable')
+
+    await $.command.run(command('msagent-tuner', '--model qwen'))
+
+    expect(world.spawns[0]?.env).toEqual({ MSAGENT_DEBUG_RUN_REGISTRY: registry })
+  })
+
+  test('start and resume still launch when the engine rejects hookEnv', async ($, on) => {
+    const { world } = await seated($, on, RUN_CHUNKS, [...CHECKOUT, RUN_DIR])
+    world.hookEnv = new Error('process.hookEnv is unavailable')
+
+    const started = await $.command.run(command('msagent-tuner', '--model qwen'))
+    const resumed = await $.command.run(command('msagent-resume', RUN_DIR))
+
+    expect(started.text).toContain('starting qwen')
+    expect(resumed.text).toContain('resuming')
+    expect(world.spawns.map(spawn => spawn.env)).toEqual([undefined, undefined])
   })
 
   test('a run whose config names no model is refused, and says both ways out', async ($, on) => {
