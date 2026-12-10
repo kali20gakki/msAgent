@@ -183,6 +183,36 @@ def test_new_kernel_dispatch_uses_original_control_without_an_agent_report(tmp_p
     assert (unrelated / 'service.json').is_file()
 
 
+def test_new_kernel_dispatch_without_top_input_python_binding(tmp_path, monkeypatch):
+    from domain_agents.common.model_service.aisbench_cleanup import DELIVERY, DISPATCH, kernel_task_id
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    from tuner.resources import aisbench_release
+
+    kernel = tmp_path / 'kernel/c0-r1'
+    task = kernel_task_id(kernel, 'o0', shared=True)
+    runtime, service = _deployment(kernel, tmp_path / 'a', task, report=False, sequence='o0')
+    folder = kernel / DISPATCH / 'o0'
+    (folder / 'aisbench-task.json').unlink()
+    top = folder / 'top_input.json'
+    request = json.loads(top.read_text(encoding='utf-8'))
+    request['deliverables'] = {'local_dir': str(kernel / DELIVERY)}
+    # Two-entry environments keep the interpreter in envs/control.json; the
+    # dispatch node intentionally has no python field.
+    request['nodes']['control'].update(host='real-host')
+    request['nodes']['control'].pop('python', None)
+    _write(top, request)
+    config = kernel / DELIVERY / task / 'control.json'
+    _write(config, {'tasks': {task: {
+        'self': True, 'root': str(runtime), 'task_root': str(config.parent),
+        'allowed_root': str(runtime.parent), 'host': 'real-host', 'python': '/venv/bin/python',
+    }}})
+    calls = []
+    monkeypatch.setattr(aisbench_release, 'stop_owned', lambda *args, **kwargs: calls.append((args, kwargs)))
+
+    assert cleanup_workspace(kernel, tmp_path)['aisbench_tasks'] == [task]
+    assert calls == [((runtime, service), {'config': config})]
+
+
 def test_kernel_rejects_unlinked_shared_task_and_never_releases_it(tmp_path, monkeypatch):
     from domain_agents.common.model_service.manager import cleanup_workspace
     from tuner.resources import aisbench_release

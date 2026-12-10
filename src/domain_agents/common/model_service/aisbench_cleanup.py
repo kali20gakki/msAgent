@@ -82,7 +82,8 @@ def _dispatches(workspace, run_root, snapshot):
             entry = (read_record(config) or {}).get('tasks', {}).get(task_id, {})
             if (entry.get('self') is not True or entry.get('root') != str(runtime)
                     or entry.get('task_root') != str(delivery) or entry.get('allowed_root') != str(root)
-                    or entry.get('host') != control['host'] or entry.get('python') != control['python']):
+                    or entry.get('host') != control['host']
+                    or ('python' in control and entry.get('python') != control['python'])):
                 raise PlanError(f'AISBench control binding differs from its dispatch: {config}')
         service = read_record(runtime / 'service.json')
         if service is None:
