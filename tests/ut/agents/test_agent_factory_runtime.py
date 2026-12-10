@@ -1514,3 +1514,107 @@ def test_create_deep_agent_should_merge_middleware_channels_with_msagent_state_s
     result = asyncio.run(agent.ainvoke({"messages": [HumanMessage("hi")]}))
     assert result["skills_metadata"] == ["demo"]
     assert [m.content for m in result["messages"]] == ["hi", "ok"]
+
+
+class _MemoryDownload:
+    def __init__(self, content: bytes | None, error: str | None = None) -> None:
+        self.content = content
+        self.error = error
+
+
+class _MemoryBackend:
+    def __init__(self, content: bytes) -> None:
+        self.content = content
+        self.paths: list[list[str]] = []
+
+    def download_files(self, paths: list[str]) -> list[_MemoryDownload]:
+        self.paths.append(list(paths))
+        return [_MemoryDownload(self.content) for _ in paths]
+
+    async def adownload_files(self, paths: list[str]) -> list[_MemoryDownload]:
+        return self.download_files(paths)
+
+
+def test_resolve_existing_paths_uses_parent_for_a_single_skill_directory(tmp_path: Path) -> None:
+    skill = tmp_path / "repo" / "my-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: my-skill\n---\n", encoding="utf-8")
+
+    sources = AgentFactory._resolve_existing_paths([skill, skill])
+
+    assert sources == [str(skill.parent)]
+
+
+def test_resolve_existing_paths_keeps_category_and_grouped_layouts(tmp_path: Path) -> None:
+    category = tmp_path / "skills" / "minos"
+    nested = category / "document-ux-review"
+    nested.mkdir(parents=True)
+    (nested / "SKILL.md").write_text("---\nname: document-ux-review\n---\n", encoding="utf-8")
+
+    assert AgentFactory._resolve_existing_paths(category) == [str(category)]
+    assert AgentFactory._resolve_existing_paths(tmp_path / "skills") == [str(category)]
+
+
+def test_resolve_memory_sources_keeps_path_when_file_is_missing(tmp_path: Path) -> None:
+    sources = AgentFactory._resolve_memory_sources(tmp_path)
+
+    assert sources == [str(tmp_path / "memory.md")]
+    assert not (tmp_path / "memory.md").exists()
+
+
+def test_refreshing_memory_middleware_reloads_after_cached_contents() -> None:
+    backend = _MemoryBackend(b"- prefer Chinese\n")
+    middleware = factory_module._RefreshingMemoryMiddleware(
+        backend=backend,
+        sources=["/tmp/memory.md"],
+        system_prompt=factory_module._COMPACT_MEMORY_SYSTEM_PROMPT,
+    )
+
+    update = middleware.before_agent(
+        {"memory_contents": {"/tmp/memory.md": "stale"}},
+        None,
+        None,
+    )
+
+    assert update is not None
+    assert update["memory_contents"]["/tmp/memory.md"] == "- prefer Chinese\n"
+    assert "edit_file" in middleware.system_prompt
+    assert "unchanged" in middleware.system_prompt
+    assert "does not start with" in factory_module._COMPACT_FILESYSTEM_SYSTEM_PROMPT
+    assert "`delete`" in factory_module._COMPACT_FILESYSTEM_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_refreshing_memory_middleware_reloads_async() -> None:
+    backend = _MemoryBackend(b"- prefer Chinese\n")
+    middleware = factory_module._RefreshingMemoryMiddleware(
+        backend=backend,
+        sources=["/tmp/memory.md"],
+        system_prompt=factory_module._COMPACT_MEMORY_SYSTEM_PROMPT,
+    )
+
+    update = await middleware.abefore_agent(
+        {"memory_contents": {"/tmp/memory.md": "stale"}},
+        None,
+        None,
+    )
+
+    assert update is not None
+    assert update["memory_contents"]["/tmp/memory.md"] == "- prefer Chinese\n"
+
+
+def test_subagent_middleware_includes_memory_and_todo_on_deepagents_0_7(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(factory_module, "_DEEPAGENTS_VERSION_AT_LEAST_0_7", True)
+    factory_module.patch_third_party_prompt_defaults()
+    extra = AgentFactory()._subagent_extra_middleware(
+        sub=SimpleNamespace(retry=None, tools=None, skills=None),
+        agent_backend=object(),
+        fallback_retry=None,
+        skills_sources=[],
+        memory_sources=["/tmp/memory.md"],
+        allowed_skills=None,
+    )
+    names = [type(item).__name__ for item in extra]
+
+    assert "_RefreshingMemoryMiddleware" in names
+    assert any("TodoList" in name for name in names)

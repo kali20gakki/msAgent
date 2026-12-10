@@ -60,9 +60,11 @@
 - 点击、`Ctrl+O` 或 `Enter`：展开或折叠完整输出
 - `Esc`：关闭查看器
 
+`execute` 或 `run_command` 的结果如果带有退出码，输出开头会有一行 `exit code: <n>`。没有退出码时，输出内容与工具返回的文本相同。
+
 ## 4. 长期记忆
 
-`msagent` 支持把需要跨会话保留的信息保存为项目记忆。记忆内容会写入 `~/.msagent/state/projects/<project-id>/memory.md`，后续会话启动和消息处理时会自动读取非空记忆并注入上下文。
+`msagent` 支持把需要跨会话保留的信息保存为项目记忆。记忆内容会写入 `~/.msagent/state/projects/<project-id>/memory.md`。同一会话的后续轮次会重新读取这份文件并注入上下文，Agent 也可以用 `edit_file` 按列出的路径直接更新它。
 
 | 命令 | 说明 |
 |---|---|

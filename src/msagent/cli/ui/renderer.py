@@ -881,9 +881,6 @@ class Renderer:
         preview_text = str(preview_source or "")
         full_text = str(content or "")
 
-        if not preview_text.strip() and not full_text.strip():
-            return None
-
         parsed_todos = parse_todos_for_panel(preview_text) or parse_todos_for_panel(full_text)
         if parsed_todos:
             return ToolMessageDisplay(
@@ -895,6 +892,14 @@ class Renderer:
                 is_todo_panel=True,
                 todos=parsed_todos,
             )
+
+        exit_line = Renderer._execute_exit_code_line(message)
+        if exit_line:
+            preview_text = f"{exit_line}\n{preview_text}" if preview_text else exit_line
+            full_text = f"{exit_line}\n{full_text}" if full_text else exit_line
+
+        if not preview_text.strip() and not full_text.strip():
+            return None
 
         preview_text = Renderer._strip_frontmatter_fences(preview_text)
         full_text = Renderer._strip_frontmatter_fences(full_text)
@@ -910,6 +915,16 @@ class Renderer:
             can_expand=can_expand,
             is_error=is_error,
         )
+
+    @staticmethod
+    def _execute_exit_code_line(message: ToolMessage) -> str | None:
+        """Return a display line when an execute result already carries an exit code."""
+        if getattr(message, "name", None) not in {"execute", "run_command"}:
+            return None
+        artifact = getattr(message, "artifact", None)
+        if not isinstance(artifact, dict) or "exit_code" not in artifact:
+            return None
+        return f"exit code: {artifact['exit_code']}"
 
     @staticmethod
     def _truncate_tool_content_for_display(content: str) -> str:

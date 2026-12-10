@@ -19,6 +19,7 @@ Once you enter the interactive session, you can type your questions directly, or
 | `/showmemory` | View the long-term memory saved for the current project. |
 | `/offload` | Compress and offload earlier conversation messages. |
 | `/tool-output` | Open the most recent expandable tool output. |
+| `/permissions` | Show the current shell approval mode, where it came from, and the project rules. See [Command Approval and Permission Management](configuration-and-extension.md#4-command-approval-and-permission-management). |
 | `/clear` | Clear the screen and start a new thread. |
 | `/exit` | Exit the current session. |
 
@@ -43,7 +44,7 @@ When you start `msagent`, specify the `--agent` parameter to launch a sub-featur
 |---|---|
 | Ctrl+C | Clears the input box when it has content. Pressing it twice exits the session. |
 | Ctrl+J | Inserts a line break for multi-line input. |
-| Shift+Tab | Cycles through approval modes. |
+| Shift+Tab | Cycles through interaction tiers. Shell Manual and Auto are set with `/permissions mode` or `--execute-approval-mode`. |
 | Ctrl+B | Toggles bash mode. |
 | Ctrl+K | Opens the keyboard shortcut help directly. |
 | Ctrl+O | Opens the most recent expandable tool output. |
@@ -59,9 +60,11 @@ When a tool call supports expandable viewing, press `Ctrl+O` or use `/tool-outpu
 - Click, `Ctrl+O`, or `Enter`: expand or collapse the full output.
 - `Esc`: close the viewer.
 
+When an `execute` or `run_command` result includes an exit code, the output starts with `exit code: <n>`. Without an exit code, the output is the tool text unchanged.
+
 ## 4. Long-Term Memory
 
-`msagent` can save information that needs to persist across sessions as project memory. The memory content is written to `~/.msagent/state/projects/<project-id>/memory.md`. When subsequent sessions start and process messages, they automatically read any non-empty memory and inject it into the context.
+`msagent` can save information that needs to persist across sessions as project memory. The memory content is written to `~/.msagent/state/projects/<project-id>/memory.md`. Later turns in the same session reread this file and inject it into the context, and the agent can update it with `edit_file` using the listed path.
 
 | Command | Description |
 |---|---|

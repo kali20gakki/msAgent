@@ -55,7 +55,7 @@ from msagent.tools.catalog import (
     run_tool,
 )
 from msagent.tools.factory import ToolFactory
-from msagent.tools.internal.memory import is_default_memory_content, read_memory_file
+from msagent.tools.internal.memory import get_memory_file_path
 from msagent.tools.web_search import web_search
 from msagent.utils.deepagents_compat import patch_deepagents_windows_absolute_paths
 from msagent.utils.offload import render_compression_summary_prompt
@@ -80,6 +80,7 @@ _SEARCH_TOOL_NAME_KEYWORDS = ("search", "web_search")
 _SEARCH_TOOL_DESCRIPTION_KEYWORDS = ("search", "web", "internet", "query")
 _THIRD_PARTY_PROMPTS_PATCHED = False
 _TODO_MIDDLEWARE_FACTORY: Callable[[], AgentMiddleware] | None = None
+_DEEPAGENTS_VERSION_AT_LEAST_0_7: bool | None = None
 
 
 _DEFAULT_MODEL_RETRY_ON_EXCEPTIONS = (
@@ -109,7 +110,8 @@ _COMPACT_FILESYSTEM_SYSTEM_PROMPT = """## Filesystem Tools
 Use filesystem tools instead of shell for reading, searching, and editing files.
 - Read a file before editing it.
 - Use pagination (`offset` / `limit`) for large files.
-- All file paths must be absolute and start with `/`."""
+- Use absolute paths. Copy a host path exactly, including one that does not start with `/`.
+- Use `delete` only when the user asked to remove that file or directory. It is recursive and cannot be undone."""
 _COMPACT_EXECUTION_SYSTEM_PROMPT = """## Execute Tool `execute`
 
 Use `execute` for shell commands, scripts, tests, and builds.
@@ -125,10 +127,11 @@ _COMPACT_MEMORY_SYSTEM_PROMPT = """<agent_memory>
 </agent_memory>
 
 <memory_guidelines>
-Persist only durable preferences, role instructions, and reusable task context.
-- Do not store transient details or secrets.
+The memory file path is listed above. Persist only durable preferences, role instructions, and reusable task context.
+- When the user explicitly asks to remember durable information, update that file with `edit_file` in the same turn.
+- Copy the listed path into `edit_file` unchanged.
+- Do not store transient details, secrets, or credentials.
 - Ask for missing identifiers before acting.
-- If the user explicitly asks to remember durable information, update memory promptly.
 </memory_guidelines>
 """
 
@@ -225,6 +228,25 @@ class _SystemMessageMiddleware(AgentMiddleware[Any, Any, Any]):
     async def awrap_model_call(self, request, handler):
         request = self._render_request_system_message(request)
         return await handler(request)
+
+
+class _RefreshingMemoryMiddleware(MemoryMiddleware):
+    """Reload memory files on every turn.
+
+    deepagents skips sources once ``memory_contents`` is in state, so
+    ``/remember`` and ``edit_file`` updates stay invisible until the graph is
+    rebuilt. Drop the cached channel before the normal load.
+    """
+
+    def before_agent(self, state, runtime, config):
+        load_state = dict(state)
+        load_state.pop("memory_contents", None)
+        return super().before_agent(load_state, runtime, config)
+
+    async def abefore_agent(self, state, runtime, config):
+        load_state = dict(state)
+        load_state.pop("memory_contents", None)
+        return await super().abefore_agent(load_state, runtime, config)
 
 
 class _FilteredSkillsMiddleware(SkillsMiddleware):
@@ -576,15 +598,12 @@ class AgentFactory:
             mcp_module_map=mcp_module_map,
             mcp_servers=mcp_servers,
             tool_timeout=tool_timeout,
+            memory_sources=memory_sources,
         )
         metadata_backend = FilesystemBackend(virtual_mode=False)
-        if memory_sources:
-            middleware.append(
-                MemoryMiddleware(
-                    backend=metadata_backend,
-                    sources=memory_sources,
-                )
-            )
+        memory_middleware = self._build_memory_middleware(memory_sources)
+        if memory_middleware is not None:
+            middleware.append(memory_middleware)
         if enable_skills_middleware:
             middleware.append(
                 _FilteredSkillsMiddleware(
@@ -830,6 +849,7 @@ class AgentFactory:
         agent_backend: Any,
         skills_sources: list[str],
         allowed_skills: list[Any] | None,
+        memory_sources: list[str],
         catalog_runtime_tools: list[Any],
         catalog_mcp_tools: list[Any],
         mcp_module_map: dict[str, str],
@@ -896,6 +916,7 @@ class AgentFactory:
                 agent_backend=agent_backend,
                 fallback_retry=main_retry,
                 skills_sources=skills_sources,
+                memory_sources=memory_sources,
                 allowed_skills=self._filter_skills_by_patterns(
                     allowed_skills,
                     patterns=list(getattr(getattr(sub, "skills", None), "patterns", []) or []),
@@ -914,9 +935,15 @@ class AgentFactory:
         agent_backend: Any,
         fallback_retry: RetryPolicyConfig | None,
         skills_sources: list[str],
+        memory_sources: list[str],
         allowed_skills: list[Any] | None,
     ) -> list[AgentMiddleware[Any, Any, Any]]:
         extra: list[AgentMiddleware[Any, Any, Any]] = []
+        memory_middleware = self._build_memory_middleware(memory_sources)
+        if memory_middleware is not None:
+            extra.append(memory_middleware)
+        if _deepagents_dropped_todo_middleware() and _TODO_MIDDLEWARE_FACTORY is not None:
+            extra.append(_TODO_MIDDLEWARE_FACTORY())
         retry_cfg = sub.retry if sub.retry is not None else fallback_retry
         model_retry_middleware = self._build_model_retry_middleware(retry_cfg)
         if model_retry_middleware is not None:
@@ -1337,6 +1364,12 @@ class AgentFactory:
                 for child in child_dirs
                 if any((skill_dir / "SKILL.md").is_file() for skill_dir in child.iterdir() if skill_dir.is_dir())
             )
+            # A directory that is itself one skill is not a scan root. deepagents
+            # reads ``source/<skill>/SKILL.md``, so expose the parent instead.
+            if (path / "SKILL.md").is_file() and str(path) not in sources:
+                parent = str(path.parent)
+                if parent not in sources:
+                    sources.append(parent)
         return sources
 
     @staticmethod
@@ -1355,14 +1388,22 @@ class AgentFactory:
 
     @staticmethod
     def _resolve_memory_sources(state_dir: Path) -> list[str]:
-        memory_content = read_memory_file(state_dir=state_dir)
-        if not memory_content or is_default_memory_content(memory_content):
-            return []
+        """Return the project memory path even when the file is still empty.
 
-        from msagent.tools.internal.memory import ensure_memory_file
+        Attaching the middleware only after the first `/remember` leaves the
+        running graph without a memory channel, so later writes never reload.
+        """
+        return [str(get_memory_file_path(state_dir=state_dir))]
 
-        memory_file = ensure_memory_file(state_dir=state_dir)
-        return [str(memory_file)]
+    @staticmethod
+    def _build_memory_middleware(sources: list[str]) -> _RefreshingMemoryMiddleware | None:
+        if not sources:
+            return None
+        return _RefreshingMemoryMiddleware(
+            backend=FilesystemBackend(virtual_mode=False),
+            sources=sources,
+            system_prompt=_COMPACT_MEMORY_SYSTEM_PROMPT,
+        )
 
     @staticmethod
     def _build_agent_backend(

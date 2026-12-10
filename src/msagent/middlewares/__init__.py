@@ -18,7 +18,7 @@
 """Middleware - now provided by deepagents."""
 
 # Deepagents provides:
-# - FilesystemMiddleware (ls, read_file, write_file, edit_file, glob, grep, execute)
+# - FilesystemMiddleware (ls, read_file, write_file, edit_file, delete, glob, grep, execute)
 # - SkillsMiddleware (skill loading)
 # - MemoryMiddleware (AGENTS.md memory)
 # - TodoListMiddleware (todos tool)
