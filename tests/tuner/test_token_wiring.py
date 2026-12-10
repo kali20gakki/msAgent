@@ -61,7 +61,7 @@ def test_ensure_semantics_idempotent_and_cli_overrides_yaml(tmp_path):
     # CLI 覆盖 YAML
     budget = token_budget.ensure(tmp_path, {"token_budget": {"total_tokens": 50}}, {"token_budget": 80})
     assert budget["effective_tokens"] == 80
-    # 幂等:已存在以盘上为准(P1 不开修订门——resume 沿用原预算)
+    # 幂等:已存在以盘上为准(修订只在停泊态经 amend 落——resume 沿用原预算)
     again = token_budget.ensure(tmp_path, {"token_budget": {"total_tokens": 999}}, {})
     assert again["effective_tokens"] == 80
     # YAML null = 显式不设,不落文件
@@ -90,7 +90,7 @@ def test_env_executor_passes_token_budget_flag():
 
 
 def test_world_checks_token_face_and_freeze_keys(tmp_path, cards_unprobed):
-    """查6:token 面=P1 纯观察;无 trace/预算时键齐、值空。"""
+    """查6:token 面纯观察;无 trace/预算时键齐、值空。"""
     run = tmp_path / "run"
     token_budget.ensure(run, {"token_budget": {"total_tokens": 1000}}, {})
     _trace = _write_min_trace(run)

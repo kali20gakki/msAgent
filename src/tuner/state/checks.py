@@ -27,8 +27,8 @@ decide_next_phase 预相位段读出 BLOCKED_ENV（可解除停车：误判代�
    **停机语义留在 run() 顶既有的 budget_exhausted**（行为等价门：本模块不另开
    第二停机路径——run() 每 tick 前已查过，tick 内再加一道只是重复记账）。
 6. **token** —— token 计量与预算的对账事实（spent/effective/remaining/
-   exhausted/scope/meter_error）；每 tick 顺带跑一次计量器增量刷新。P1 纯
-   观察，停牌语义属 P2，同样不在此处开执行面。
+   exhausted/scope/meter_error）；每 tick 顺带跑一次计量器增量刷新。纯
+   观察，停牌语义同样不在此处开执行面。
 
 fail-soft：每查独立守卫，任一查抛异常只记该查的 ``error``，整份报告永远
 可写可读；快照写盘失败＝本 tick 无快照＝freeze 键缺席＝门 inert。两处
@@ -221,12 +221,12 @@ def _check_budget(deadline: float | None, now: float) -> dict[str, Any]:
 
 
 def _check_token(run_dir: Path) -> dict[str, Any]:
-    """查6：token 计量与预算对账。只记观察事实（P1 纯观察面），不终止任何角色。
+    """查6：token 计量与预算对账。只记观察事实，不终止任何角色。
 
     每 tick 顺带跑一次计量器增量刷新（幂等、fail-open：读错只落
     ``meter_error``）——world_checks 是「一个 tick 一次」的自然挂点，collect
-    轮询步进内的刷新提供更细粒度；本查再读刷新后的账面。预算停牌语义
-    （P2）与「查5 停机语义留在 run() 顶」同纪律，不在此处另开执行面。
+    轮询步进内的刷新提供更细粒度；本查再读刷新后的账面。停牌语义与
+    「查5 停机语义留在 run() 顶」同纪律，不在此处另开执行面。
     """
     from tuner import token_meter
 

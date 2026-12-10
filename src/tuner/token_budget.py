@@ -2,8 +2,8 @@
 
 轮次/时间预算走 ``state/budget-plan.json`` 的冻结纪律（配置漂移即报错，
 ``tuner/budget.py``）。token 预算按设计是**用户控制面**：单写者是编排器
-进程，文件从第一天起就带 ``amendments`` 修订链（P3 的 ``resume
---token-budget`` 落地时启用），P1 只在 run 启动时写一次、此后幂等只读。
+进程，run 启动时写一次、此后幂等只读；停泊态的修订（``resume
+--token-budget``）经 ``amendments`` 链落账。
 
 不设预算（CLI/YAML 都没有）＝不写文件：计量照跑（消耗统计与预算正交），
 ``token-usage.json`` 的 budget 面为 null。
@@ -55,7 +55,7 @@ def _resolve(resolved: dict, params: dict) -> tuple[int | None, str]:
     ``30k``＝30,000、``2M``＝2,000,000,与 CLI ``--token-budget`` 同规则）；
     ``token_budget:`` 段写成 YAML null 是合法的「显式不设」。
 
-    metric 口径（2026-12-09 用户裁定：**缓存 token 不折算**，raw 1:1 进总量）：
+    metric 口径（**缓存 token 不折算**，raw 1:1 进总量）：
     ``total``（缺省）＝input+output+thinking+cache 写入+cache 读，全字段
     原样计数、无任何权重——「消耗了多少 token」就是字面意义的全部流量；
     ``io``＝不计 cache 读（约束新工作量的视角，需要时显式配置）。
@@ -82,11 +82,11 @@ def effective_total(resolved: dict, params: dict) -> int | None:
 
 
 def ensure(run_dir: Path, resolved: dict, params: dict, *, now: float | None = None) -> dict | None:
-    """run 启动时落预算账（幂等：已存在则以既有账为准——P1 不开修订门）。
+    """run 启动时落预算账（幂等：已存在则以既有账为准）。
 
     出：生效的预算账（无预算时 None，不落文件）。盘上已有账而本次配置又给了
     不同值时不报错、不改账——resume 沿用原预算，与时间预算同语义；
-    修订（amendment）走 P3 的显式门，不在这里悄悄变。
+    修订（amendment）走 amend 的显式门，不在这里悄悄变。
     """
     run_dir = Path(run_dir)
     path = run_dir / BUDGET
@@ -116,7 +116,7 @@ def read(run_dir: Path) -> dict | None:
 # 允许修订的 run 停泊态:stop_reason 在这些值时 --token-budget 修订可落。
 # running 在场=活驱动在跑,修订被拒(单写者纪律——账只有一个编排器写)。
 AMENDABLE_STOP_REASONS = frozenset({
-    "budget_exhausted",  # token/时间预算停泊(P2 的主形态)
+    "budget_exhausted",  # token/时间预算停泊的主形态
     "stopped",           # 人工硬停
     "paused",            # 暂停
     "blocked",           # 阻塞待处置(改预算后 --unblock 续)
@@ -129,7 +129,7 @@ AMENDABLE_STOP_REASONS = frozenset({
 
 def amend(run_dir: Path, new_total, *, actor: str = "user", note: str = "",
           now: float | None = None) -> dict:
-    """P3 修订门:``resume --token-budget N`` 的落账面。
+    """修订门:``resume --token-budget N`` 的落账面。
 
     入:``new_total`` 新总额(支持 k/m 单位,同 _token_count);调用方已校验
     run 处于停泊态(AMENDABLE_STOP_REASONS)且无活驱动。

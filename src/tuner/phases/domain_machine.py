@@ -361,11 +361,10 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
     if state == DOMAIN_CONTROL or state not in DOMAIN_STATES:
         return None
 
-    # token 预算门(P2→P3 修正,§4.4):超限且计量未失明 → BLOCKED 停泊。
-    # 停牌标记与 interrupt 收尾由 collect 侧承担,这里只判「run 该停」。
-    # **停泊而非收口**(12091323 实锤的语义错位:首版走 CLOSE(STOP_BUDGET),
-    # run_retired 都跑了,改预算后 resume 只能从 CLOSE 段 stalled——时间预算
-    # 的「墙到了正常收」是终局,token 预算的「烧穿了等修订」是停泊):
+    # token 预算门:超限且计量未失明 → BLOCKED 停泊。停牌标记与 interrupt
+    # 收尾由 collect 侧承担,这里只判「run 该停」。
+    # **停泊而非收口**:时间预算的「墙到了正常收」是终局,token 预算的
+    # 「烧穿了等修订」是停泊——
     # BLOCKED 语义=等人工动作(改预算)后继续,resume --token-budget N
     # 修订即解,与 needs_input 停车同形态。
     # fail-open:token_meter_error 在场(计量失明)时 token_exhausted 由查6
@@ -608,11 +607,10 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     if parked is not None:
         return parked
 
-    # token 超限停泊门(P2→P3,12091707 实锤的判序修正):时间预算门与
-    # token 门同时开火时,BLOCKED 优先于 CLOSE——时间预算的「墙到了收口」
-    # 是终局,token 预算的「烧穿了等修订」是停泊;若时间门先判,run 会被
-    # CLOSE 收走,改预算后 resume 无活可续(三轮终验同形态)。token 停泊
-    # detail 直接给出修订出路。
+    # token 超限停泊门:时间预算门与 token 门同时开火时,BLOCKED 优先于
+    # CLOSE——时间预算的「墙到了收口」是终局,token 预算的「烧穿了等修订」
+    # 是停泊;若时间门先判,run 会被 CLOSE 收走,改预算后 resume 无活可续。
+    # token 停泊 detail 直接给出修订出路。
     if inputs.get("token_exhausted") and not inputs.get("token_meter_error"):
         return pm.Decision(
             target=pm.BLOCKED,

@@ -1,9 +1,9 @@
-"""Token 预算停牌(P2,token_budget_design.md §4.4):编排器侧的停牌标记与判定。
+"""Token 预算停牌(token_budget_design.md):编排器侧的停牌标记与判定。
 
 三梯中的梯 2 主路径——超限时**编排器**向超限 invocation 的工作区落
 ``token_stop.json``(reap_mark 锚定,与 ``stopped-by.json`` 同一条纪律),
 entry 侧看门狗(token_stop_watchdog,域 agent 入口)轮询标记、调 SDK
-``interrupt()`` 中断会话、走中断收尾。P0 已定型中断语义:
+``interrupt()`` 中断会话、走中断收尾:
 ResultMessage ``terminal_reason=aborted_streaming`` 即中断签名。
 
 梯 3(硬梯背书)在编排器侧:停牌标记落下后,collect 的轮询环里给宽限窗
@@ -56,7 +56,7 @@ def budget_face(run_dir: Path) -> dict | None:
 def should_stop(run_dir: Path) -> bool | dict:
     """出:超限判定。True/False/标记(带 role 上下文)。
 
-    双信号(§4.4 判定的补全,2026-12-09 用户裁定):
+    双信号:
     - **真值信号**:`spent_tokens`(meter 活账,含真值补账与在飞派生值)≥
       生效额——逐消息/已收口链路的主要路径;
     - **下界信号**(仅零逐消息链路激活):`lower_bound_spent_tokens`(零逐
@@ -91,7 +91,7 @@ def mark_stop(run_dir: Path, workspace: Path, reap_mark: str, slot: str,
     入参 ``verdict`` 是 :func:`should_stop` 的判定结果——**外推对账快照**
     定格在标记落盘这一刻(触发停牌时的 spent/lower_bound 值),ResultMessage
     真值到达时 meter 与这份快照比对(误差率落 reconcile 面),不再拿真值
-    落地后被污染的外推面比对(12090701 实锤的时序 bug)。
+    落地后被污染的外推面比对。
 
     出:标记内容(新落或既有);workspace 不可写＝None(fail-open——硬梯
     兜底路径还在,不因标记失败拦判定)。

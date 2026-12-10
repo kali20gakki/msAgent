@@ -944,7 +944,7 @@ def test_token_usage_lines_when_ledger_present(tmp_path: Path) -> None:
     assert frame.token_usage is not None
     lines = frame.key_lines()
     assert any("Token 预算" in line and "12%" in line for line in lines)
-    # 口径标注只留账面 JSON 的 accounting_scope,不上界面文字(2026-12-09 裁定)
+    # 口径标注只留账面 JSON 的 accounting_scope,不上界面文字
     assert all("按估算口径" not in line for line in lines)
     assert frame.token_usage["accounting_scope"] == "output_estimated"
 

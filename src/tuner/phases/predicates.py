@@ -224,7 +224,7 @@ def freeze_predicate_inputs(
         inputs["budget_exhausted"] = bool(budget.get("exhausted"))
         inputs["budget_remaining_sec"] = budget.get("remaining_sec")
         token = world.get("token") or {}
-        # token 面为 P2 停牌判定量(C4 additive:老 run 无 world_checks.token 键＝
+        # token 面为停牌判定量(additive:老 run 无 world_checks.token 键＝
         # 以下键缺席＝门 inert)。计量失明(meter_error)时 exhausted 恒落 False——
         # world_checks 查6 已保证失明时 exhausted 不点火,这里只转录。
         inputs["token_budget_set"] = bool(token.get("effective_tokens"))

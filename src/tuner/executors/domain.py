@@ -633,11 +633,10 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                               int(params.get("macro_cycle", 0)),
                               int(params.get("round_no", 0)))
     )
-    # P2 token 停牌拒发闸(§4.4):预算已耗尽时不再发新车——停牌死的豁免
-    # (不占发车预算)本是为「P3 改预算后续跑不被故障护栏挡」,反向不能把
-    # 「预算没了仍无限重试」也放行(12090420 验收轮实锤:停牌-重发-再停牌
-    # 死循环)。拒发后相位层走域机 token 门收口 CLOSE(STOP_BUDGET)。
-    # fail-open:判定吃 meter 账面,失明/无预算不拦。
+    # token 停牌拒发闸:预算已耗尽时不再发新车——停牌死的豁免(不占发车
+    # 预算)是为「改预算后续跑不被故障护栏挡」,反向不能把「预算没了仍
+    # 无限重试」也放行(停牌-重发-再停牌死循环)。拒发后相位层走 token 门
+    # 停泊(BLOCKED)。fail-open:判定吃 meter 账面,失明/无预算不拦。
     from tuner import token_stop
 
     try:
@@ -1492,13 +1491,13 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     # 有界轮询只观察进程退出；写出结果或预算到期均不结束活角色。
     deadline_wait = time.monotonic() + max(0.0, max_wait_s)
-    # 轮询每步顺带 token 计量增量刷新（P1 观察面，token_budget_design §4.2/4.3）：
+    # 轮询每步顺带 token 计量增量刷新（token_budget_design.md）：
     # 5s 粒度保持账面新鲜（world_checks 的每 tick 刷新是粗粒度兜底）；
     # fail-open——计量失败不碰 collect 语义。
     from tuner import token_meter
     from tuner import token_stop
 
-    # P2 停牌梯(§4.4):判定吃 meter 账面(fail-open);超限 → 落
+    # 停牌梯:判定吃 meter 账面(fail-open);超限 → 落
     # token_stop.json(reap_mark 锚定),entry 侧看门狗 interrupt 收尾;
     # 标记落下后再给宽限窗,窗尽仍活 → 硬梯背书(kernel_stop 收队,它自己
     # 落 stopped-by.json 豁免标记)。停牌死经人工来源豁免链不占发车预算。

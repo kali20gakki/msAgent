@@ -550,7 +550,7 @@ def main() -> int:
             return 1
     # token_budget 段与 round/time 同款纪律:YAML null = 显式不设;CLI 覆盖 YAML;
     # total_tokens 正整数,支持单位后缀 k/m(不区分大小写,"30k"/"2M"——与 CLI
-    # --token-budget 同规则);计量口径与 P2/P3 停牌/修订见 token_budget_design.md
+    # --token-budget 同规则);计量口径与停牌/修订见 token_budget_design.md
     def _token_total(value):
         if isinstance(value, bool):
             return None

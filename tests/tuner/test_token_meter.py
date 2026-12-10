@@ -1,7 +1,6 @@
-"""Token 计量器契约:P0 三件套口径、增量幂等、fail-open、角色推导、预算面。
+"""Token 计量器契约:三件套口径、增量幂等、fail-open、角色推导、预算面。
 
-行形态对齐真实 trace(trace.py:每行 {"time", "type", "value"},value 是消息 asdict);
-数字对齐 P0 标定(docs/tuner/token_budget_design.md §2.1/§2.2)。
+行形态对齐真实 trace(trace.py:每行 {"time", "type", "value"},value 是消息 asdict)。
 """
 
 import json
@@ -80,7 +79,7 @@ def test_chunk_dedup_input_once_and_text_fullest(tmp_path):
 
 
 def test_output_truth_includes_thinking_and_calibrates(tmp_path):
-    # P0 W1:真值链路 output 已含 thinking,不加估算;纯文本消息滚动校准比率
+    # 真值链路 output 已含 thinking,不加估算;纯文本消息滚动校准比率
     _write_trace(tmp_path, "dir1", [
         _row("AssistantMessage", _assistant(
             "s1", "m1",
@@ -165,8 +164,7 @@ def test_role_attribution_from_spawn_and_budget_face(tmp_path):
 def test_result_reconcile_records_and_trueups_input(tmp_path):
     """终局真值补账:报出的 session 累计比逐消息多(隐藏轮次/子代理),补足差额。
 
-    P0 A3 实测形态:逐消息可数 11,598、session 累计真值 14,774——补账后
-    账面收敛到真值;对账面记 pair,真值小于已计时不缩水(预算宁多不少)。
+    补账后账面收敛到真值;对账面记 pair,真值小于已计时不缩水(预算宁多不少)。
     """
     _write_trace(tmp_path, "dir1", [
         _row("AssistantMessage", _assistant("s1", "m1", usage={"input_tokens": 42})),
@@ -213,8 +211,7 @@ def test_bad_json_rows_fail_open(tmp_path):
 
 
 def test_cache_read_counted_only_under_total_metric(tmp_path):
-    """cache 读只在 metric=total 口径计入预算线(§7.2 裁定:io 缺省不计——
-    1.95 实测 59 轮滚 2.7M cache 读,总量口径下预算瞬间撑爆)。"""
+    """cache 读只在 metric=total 口径计入预算线(io 口径不计;分量照记)。"""
     _write_trace(tmp_path, "dir1", [
         _row("AssistantMessage", _assistant("s1", "m1", usage={
             "input_tokens": 21498, "cache_read_input_tokens": 235392,
@@ -242,10 +239,10 @@ def test_cache_read_counted_only_under_total_metric(tmp_path):
 
 
 def test_real_trace_slice_regression(tmp_path):
-    """真实 trace 切片回归:11/18 超参联调 run 的头一轮(194 条思考通知+5 行 chunk)。
+    """真实 trace 形状回归:头一轮(194 条思考通知+3 行 chunk)。
 
-    数字取自 P0 静态标定:首轮 input 21498、思考估算末值 269、output 恒 0(网关
-    不转述)——夹具见 tests/tuner/fixtures/token_trace_slice.jsonl。
+    首轮 input 21498、思考估算末值 269、output 恒 0(网关不转述)——
+    夹具见 tests/tuner/fixtures/token_trace_slice.jsonl。
     """
     import shutil
 
@@ -270,7 +267,7 @@ def account_of(usage: dict) -> str:
 
 
 def test_truth_message_with_thinking_no_double_count(tmp_path):
-    """真值链路:output 已含 thinking(P0 W1 口径)——thinking 估算不再入账。"""
+    """真值链路:output 已含 thinking——thinking 估算不再入账。"""
     _write_trace(tmp_path, "dir1", [
         _row("SystemMessage", _thinking_note("s1", 95, 5)),
         _row("AssistantMessage", _assistant("s1", "m1",
@@ -285,7 +282,7 @@ def test_truth_message_with_thinking_no_double_count(tmp_path):
 
 
 def test_result_trueup_fills_zero_per_message_link(tmp_path):
-    """零逐消息链路(1.95 实测:124 行 input 全 0)——ResultMessage 真值补账。
+    """零逐消息链路(逐行 input 全 0)——ResultMessage 真值补账。
 
     真值按差额补:报出 − 已计(含在飞),只补缺口;output 真值先扣已计
     thinking 估算;被覆盖的在飞消息计数面清零防重复入账。
@@ -312,7 +309,7 @@ def test_result_trueup_fills_zero_per_message_link(tmp_path):
     assert account["output_truth_tokens"] == 37
     assert account["output_estimated_tokens"] == 0  # 在飞清零,不再按字符估
     assert account["output_exact"] is True
-    # 无预算账 → metric 缺省 total(2026-12-09 裁定:raw 1:1 不折算):
+    # 无预算账 → metric 缺省 total(raw 1:1 不折算):
     # cache 读原样进预算线
     assert usage["budget"]["spent_tokens"] == 9483 + 512 + 60 + 37
     assert usage["budget"]["metric"] == "total"
@@ -389,7 +386,7 @@ def test_final_usage_zero_when_no_reconcile(tmp_path):
 def test_lower_bound_extrapolation_and_stop_signal(tmp_path):
     """下界外推:零逐消息会话(已计面全零,thinking 估算在场)的提前停牌信号。
 
-    场景对齐 12090524 缺口:该网关逐消息 input/cache 全零,会话进行中只有
+    零逐消息会话:逐消息 input/cache 全零,会话进行中只有
     thinking 估算在账——外推 = turns × context_now / 2(梯形)。
     """
     token_budget.ensure(tmp_path, {"token_budget": {"total_tokens": 30000}}, {}, now=1)
@@ -446,7 +443,7 @@ def test_stop_signal_true_value_wins_over_lower_bound(tmp_path):
 
 def test_stop_snapshot_reconciliation_math(tmp_path):
     """停牌快照对账:快照定格在标记落盘时(spent_at_stop),真值到达后
-    与快照比对——不是与被真值污染后的外推面比(12090701 时序 bug 的回归钉)。
+    与快照比对——不是与被真值污染后的外推面比。
     """
     import hashlib
 
@@ -505,11 +502,11 @@ def test_stop_snapshot_reconciliation_math(tmp_path):
 
 
 def test_extrapolation_v2_content_base_accuracy(tmp_path):
-    """外推底座 v2 的精度钉:12090745 gpqa 会话实测形态。
+    """外推底座的精度钉:内容字符÷3.5 折算的量级正确性。
 
-    工具结果 300,971 字符 + assistant 文本 76,585 字符 ÷ 3.5 ≈ 107,873
-    token,对报出真值 input 112,025——误差 3.7%(v1 只吃 thinking 时
-    保守 12 倍)。合成同构 trace:16 轮,每轮回传 ~19k 字符工具结果。
+    真实链路参照:工具结果 300,971 字符 + assistant 文本 76,585 字符
+    ÷ 3.5 ≈ 107,873 token,对报出真值 input 112,025(误差 3.7%)。
+    合成同构 trace:16 轮,每轮回传 ~19k 字符工具结果。
     """
     rows = []
     for i in range(16):
@@ -528,8 +525,8 @@ def test_extrapolation_v2_content_base_accuracy(tmp_path):
     expected_base = round((account["context_chars"]) / 3.5)
     assert abs(account["context_chars"] - 16 * (19000 + 300)) <= 300
     assert bound >= expected_base  # 16 轮梯形 ≥ 底座(单调)
-    # 关键精度断言:底座换算后的 token 与 gpqa 真值 input 同量级(±15% 内)
-    # 112,025 真值 vs 本合成(略小,字符量按实测缩放):量级正确性
+    # 关键精度断言:底座换算后的 token 与真实链路真值 input 同量级
+    # (112,025 vs 本合成略小,字符量按真实链路缩放):量级正确性
     assert bound > 50_000  # 不再是 v1 的 ~13k 量级
 
 
@@ -556,8 +553,7 @@ def test_user_message_content_chars_accumulate(tmp_path):
 
 
 def test_user_message_without_session_id_attributed_v3(tmp_path):
-    """v3:SDK 的 UserMessage asdict 不带 session_id(12091536 实锤:350 行
-    98 万字符被首判空全丢,context_chars=0——外推追不上实耗的根因)。
+    """SDK 的 UserMessage asdict 不带 session_id——归属链兜底。
 
     归属链:在飞消息的 session → last_session(收口后仍可归);都没有才跳过。
     """

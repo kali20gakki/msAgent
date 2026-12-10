@@ -1,6 +1,6 @@
-"""Token 计量器：编排器侧的 ground truth（docs/tuner/token_budget_design.md §2/§4.2）。
+"""Token 计量器：编排器侧的 ground truth（docs/tuner/token_budget_design.md）。
 
-带内三件套口径（P0 于 1.95 实机标定，§2.1/§2.2）：
+带内三件套口径：
 
 - **input**：``AssistantMessage`` 行 ``usage.input_tokens``——单次 API 调用增量，
   同一响应的流式 chunk 行共享 ``message_id``，按消息去重取一份；
@@ -12,8 +12,8 @@
 
 纪律：
 
-- 计量器不信任终局 ResultMessage——被中断/被杀的 invocation 带内账全零
-  （P0 实测），逐消息增量自累计为准；``model_usage`` 只做对账，差值落
+- 计量器不信任终局 ResultMessage——被中断/被杀的 invocation 带内账全零，
+  逐消息增量自累计为准；``model_usage`` 只做对账，差值落
   ``reconcile`` 面，不改计量账。
 - fail-open：任何读错只记 ``meter_error``（展示面如实标注「计量失明」），
   不抛、不拦。
@@ -42,7 +42,7 @@ USAGE = "state/token-usage.json"
 INVOCATIONS = "agent-sdk/invocations"
 VERSION = 1
 
-# P0 §2.2 ③：W1 336c/126t≈2.7、W2 224c/97t≈2.3 的折中；真值出现即滚动校准。
+# output 文本估算的缺省字符比；真值出现时滚动校准。
 DEFAULT_OUTPUT_CHARS_PER_TOKEN = 2.6
 
 
@@ -127,7 +127,7 @@ def _session_account(usage: dict, session_id: str) -> dict:
 
 
 def _commit_message(usage: dict, msg: dict) -> None:
-    """消息收口：三件套按 P0 口径落 session 账（§2.2 ③ 双算防护）。"""
+    """消息收口：三件套落 session 账（output 真值已含 thinking，双算防护）。"""
     session_id = msg["session"]
     account = _session_account(usage, session_id)
     if msg.get("invocation_dir") and account.get("invocation_dir") is None:
@@ -137,13 +137,13 @@ def _commit_message(usage: dict, msg: dict) -> None:
     account["cache_read_tokens"] += msg.get("cache_read_input_tokens") or 0
     account["cache_creation_tokens"] += msg.get("cache_creation_input_tokens") or 0
     account["output_chars"] += msg.get("text_chars") or 0
-    # 外推底座 v2:assistant 内容字符也进 context(会话上下文的一部分)
+    # assistant 内容字符也进 context(会话上下文的一部分)
     account["context_chars"] = (account.get("context_chars") or 0) + (msg.get("text_chars") or 0)
     thinking = msg.get("thinking_est") or 0
     output = msg.get("output_tokens") or 0
     if output > 0:
-        # 通道真值链路：output 已含 thinking（P0 W1 实测 126≈95+31）——thinking
-        # 估算不加入账面（只留在通知流与对账面），防双算。
+        # 通道真值链路：output 已含 thinking——估算不加入账面（只留在通知
+        # 流与对账面），防双算。
         account["output_truth_tokens"] += output
         account["output_exact"] = True
         chars = msg.get("text_chars") or 0
@@ -178,7 +178,7 @@ def _scan_assistant(state: dict, value: dict, usage: dict, dirname: str) -> None
     if not session_id or not message_id:
         return
     # 最近活跃 session(UserMessage 无 session_id 时的归属锚——SDK 的 asdict
-    # 不带它,v3:工具结果回传经此归账,见 _scan_user)
+    # 不带它,工具结果回传经此归账,见 _scan_user)
     state["last_session"] = session_id
     msg = state["msg"]
     if msg is None or msg.get("id") != message_id or msg.get("session") != session_id:
@@ -202,23 +202,19 @@ def _scan_assistant(state: dict, value: dict, usage: dict, dirname: str) -> None
     msg["text_chars"] = max(msg.get("text_chars") or 0, _text_chars(value))
 
 
-# 内容字符→token 的折算比(gpqa 实测标定:377,556 字符 ÷ 3.5 ≈ 107,873,
-# 对报出真值 input 112,025,误差 3.7%——工具结果/文本为主的混合内容)。
+# 内容字符→token 的折算比(工具结果/文本为主的混合内容形态)。
 CONTENT_CHARS_PER_TOKEN = 3.5
 
 
 def _scan_user(usage: dict, value: dict, state: dict) -> None:
-    """UserMessage 行入账:工具结果/用户内容的字符量(外推底座 v3 的主料)。
+    """UserMessage 行入账:工具结果/用户内容的字符量(外推底座的主料)。
 
-    会话的 input 大头是逐轮回传的工具结果(trace 实测:工具结果字符 98 万
-    vs assistant 内容 7.6 万)——thinking 估算不含它们(v1 外推保守 12 倍的
-    根因)。累计进 session 账的 ``context_chars``,外推底座用它折 token。
+    会话的 input 大头是逐轮回传的工具结果,thinking 估算不含它们——累计进
+    session 账的 ``context_chars``,外推底座用它折 token。
 
-    **v3 修(12091536 实锤)**:SDK 的 UserMessage asdict 不带 session_id
-    (350 行 98 万字符全被首判空丢弃,账面 context_chars=0——外推追不上
-    实耗 200 倍剪刀差的直接根因)。归属规则:UserMessage 无 session 时,
-    归到本 invocation 的在飞消息 session(工具结果是它的回传;单文件单
-    会话常态);在飞也没有则跳过(会话尚未开张)。
+    归属规则:SDK 的 UserMessage asdict 不带 session_id——UserMessage 无
+    session 时归到本 invocation 的在飞消息 session(工具结果是它的回传;
+    单文件单会话常态);在飞也没有则跳过(会话尚未开张)。
     """
     session_id = str(value.get("session_id") or "")
     if not session_id and isinstance(state, dict):
@@ -253,12 +249,12 @@ def _scan_system(usage: dict, value: dict) -> None:
 
 
 def _reconcile(usage: dict, value: dict, state: dict) -> None:
-    """ResultMessage 的 model_usage 对账 + **真值补账**（P1 §2.1/§2.2）。
+    """ResultMessage 的 model_usage 对账 + **真值补账**。
 
-    部分网关逐消息 usage 全零（1.95 演示链路实测：124 行 input 全 0），真值只
+    部分网关逐消息 usage 全零，真值只
     在终局 ResultMessage——只认逐消息会全程漏 input。补账按差额式：报出值 −
     已计值（含在飞消息），只补缺口；逐消息本来就准的链路差额≈0，不双算。
-    output 真值按 Anthropic 口径**已含 thinking**（P0 W1:126≈95+31）——净补值
+    output 真值**已含 thinking**——净补值
     先扣掉已计的 thinking 估算,再补 output;被真值覆盖的在飞消息各计数面就地
     清零,防它收口时重复入账。
 
@@ -292,7 +288,7 @@ def _reconcile(usage: dict, value: dict, state: dict) -> None:
         account["cache_read_tokens"] = totals["cacheReadInputTokens"]
     if totals["cacheCreationInputTokens"] > account.get("cache_creation_tokens", 0):
         account["cache_creation_tokens"] = totals["cacheCreationInputTokens"]
-    # output 真值已含 thinking(P0 W1 实测口径):同会话的文本估算就地作废
+    # output 真值已含 thinking:同会话的文本估算就地作废
     # (被真值覆盖),净补值再扣已计 thinking 估算。
     if totals["outputTokens"] > 0:
         account["output_estimated_tokens"] = 0
@@ -471,8 +467,8 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
     from tuner import token_budget
 
     metric = (token_budget.read(run_dir) or {}).get("metric") or "total"
-    # 口径(预算账的 metric 字段,缺省 total):全字段 raw 1:1、无折算(2026-12-09
-    # 用户裁定——缓存 token 照算);io = 不计 cache 读(显式配置才生效)。
+    # 口径(预算账的 metric 字段,缺省 total):全字段 raw 1:1、无折算(缓存
+    # token 照算);io = 不计 cache 读(显式配置才生效)。
     # 账面各分量始终照记,预算线按口径取数。
     count_cache_read = metric != "io"
     for account in usage.get("sessions", {}).values():
@@ -517,13 +513,13 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
     usage["accounting_scope"] = (
         "output_exact" if exact_outputs else ("output_estimated" if spent + inflight > 0 else None)
     )
-    # ── 下界外推(P2 补全:零逐消息链路的会话内提前停牌依据)──
+    # ── 下界外推(零逐消息链路的会话内提前停牌依据)──
     # 只对「真值不可得」的会话估计:每轮 input ≥ 当时上下文规模(逐轮全量
     # 重读是下界),上下文规模自举自该会话**外推专用底座**——thinking 估算
     # +输出估算+在飞消息已知量。外推 = Σ_{k=1..n} C(k) 的梯形近似
     # (n×C(n)/2,n≥2;C(n),n=1)。
     #
-    # 底座纪律(12090701 验收对账实锤的 1500 倍高估根因):
+    # 底座纪律:
     # ①绝不混入补账后的真值面(input/cache/output_truth)——真值落地后该
     #   会话的外推本该缺席,若拿真值当上下文再乘轮数就是量级爆炸;
     # ②激活判据看真值面而非「metered 合计」——只有 input/cache 真值全零
@@ -542,10 +538,9 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         )
         if truth_face > 0:
             continue  # 真值已在:判定吃真值,外推缺席(不引入估计误差)
-        # 底座 v2(12090745 实测标定,误差 3.7%):上下文 token 规模 ≈
-        # 内容字符(工具结果+assistant 文本)/3.5 + thinking 估算。v1 只吃
-        # thinking(保守 12 倍)——input 的大头是工具结果回传,字符量在
-        # trace 里现成,UserMessage 扫描累计进 context_chars。
+        # 底座:上下文 token 规模 ≈ 内容字符(工具结果+assistant 文本)/3.5
+        # + thinking 估算。input 的大头是工具结果回传,字符量在 trace 里
+        # 现成,UserMessage 扫描累计进 context_chars。
         content_tokens = round((account.get("context_chars") or 0) / CONTENT_CHARS_PER_TOKEN)
         context_now = content_tokens + (
             account.get("thinking_tokens", 0)
@@ -583,10 +578,10 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         entry["meter_output_tokens"] = (account.get("output_truth_tokens", 0)
                                          + account.get("output_estimated_tokens", 0))
         entry["meter_thinking_tokens"] = account.get("thinking_tokens", 0)
-    # 停牌外推对账(§2.2 补全):interrupt 收口时 ResultMessage 带来该会话
-    # 精确真值——与**停牌快照**(token_stop.json 落盘时的判定值,collect 侧
-    # 写入)比对,误差率落 reconcile 面(extrapolation_error_pct)。
-    # 快照纪律(12090701 实锤的时序 bug):真值落地后再拿当时的外推面比对,
+    # 停牌外推对账:interrupt 收口时 ResultMessage 带来该会话精确真值——与
+    # **停牌快照**(token_stop.json 落盘时的判定值,collect 侧写入)比对,
+    # 误差率落 reconcile 面(extrapolation_error_pct)。
+    # 快照纪律:真值落地后再拿当时的外推面比对,
     # 拿到的是被真值污染后的外推——对账必须在快照与真值之间,不在两个
     # 会变的账面之间。真值信号(metered)触发的停牌快照即 spent 本身,
     # 误差恒 0,不记。
@@ -600,9 +595,8 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         if stopped_at is None or stopped_at <= 0:
             continue
         # metered 信号的快照就是 meter 口径数(含 cache/真值补账),与
-        # reported(网关三字段)不同面——对账无意义(12091436 实锤误记
-        # -6612.8%:29.6M 含 cache 的 spent vs 662k 不含 cache 的 reported)。
-        # 只记 lower_bound 信号的外推误差;metered 只留信号标注。
+        # reported(网关三字段)不同面——对账无意义。只记 lower_bound 信号
+        # 的外推误差;metered 只留信号标注。
         if stop_snapshot.get("signal") == "metered":
             entry["stop_signal"] = "metered"
             continue
@@ -725,7 +719,7 @@ def display_lines(usage: dict | None) -> list[str]:
         return [f"Token 消耗：计量失明（{error}）"]
     effective = budget.get("effective_tokens")
     # 口径标注只留在账面 JSON 的 accounting_scope 字段与设计文档里,不上界面
-    # 文字(2026-12-09 用户裁定:展示行保持干净;估算/真值的切换本质是账面校正,
+    # 文字(展示行保持干净;估算/真值的切换本质是账面校正,
     # 对账细节由 reconcile 面与方案文档承载)。
     lines = []
     if effective is None:

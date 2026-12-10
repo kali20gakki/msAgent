@@ -1,4 +1,4 @@
-"""token 停牌契约(P2,token_budget_design.md §4.4):判定 fail-open、标记锚定、
+"""token 停牌契约(token_budget_design.md):判定 fail-open、标记锚定、
 看门狗读取、宽限窗常量。"""
 
 import json
@@ -95,7 +95,7 @@ def test_domain_machine_token_gate_parks_run():
                      token_budget_set=True, token_spent=2100000)
     decision = decide_next_domain_state(exhausted)
     assert decision is not None
-    # P3 修正:停泊(BLOCKED)而非收口(CLOSE)——改预算 resume 续跑的起跳板
+    # 停泊(BLOCKED)而非收口(CLOSE)——改预算 resume 续跑的起跳板
     assert decision.target == pm.BLOCKED
     assert decision.blocked_reason == "BLOCKED_TOKEN_BUDGET"
     assert decision.gate_results.get("token_budget") is True
@@ -117,8 +117,8 @@ def test_domain_machine_token_gate_parks_run():
 def test_spawn_gate_refuses_when_token_exhausted(tmp_path, monkeypatch):
     """发车闸:token 超限时拒发新车(停牌豁免不等于无限重试)。
 
-    12090420 验收轮实锤的收口缺口:豁免让停牌死不占发车预算,但预算耗尽
-    时重试形成死循环——拒发闸在源头掐断,拒发面 fail-open(判定故障不拦)。
+    豁免让停牌死不占发车预算,但预算耗尽时重试形成死循环——拒发闸在
+    源头掐断,拒发面 fail-open(判定故障不拦)。
     """
     import argparse
 
@@ -152,8 +152,8 @@ def test_spawn_gate_refuses_when_token_exhausted(tmp_path, monkeypatch):
 
 
 def test_control_decision_token_blocked_wins_over_time_budget():
-    """判序修正(12091707 实锤):时间预算门与 token 门同开时,BLOCKED 优先
-    于 CLOSE——时间门先判会把 run CLOSE 收走,改预算后 resume 无活可续。"""
+    """时间预算门与 token 门同开时,BLOCKED 优先于 CLOSE——时间门先判会把
+    run CLOSE 收走,改预算后 resume 无活可续。"""
     from tuner.phases import model as pm
     from tuner.phases.domain_machine import control_decision
 

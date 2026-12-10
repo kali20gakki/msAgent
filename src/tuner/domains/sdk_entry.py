@@ -177,10 +177,10 @@ def _invoke_role(
             watcher = asyncio.create_task(watch(progress_store))
 
         async def _token_stop_watchdog(sdk):
-            """P2 停牌梯的 entry 侧(§4.4 梯2):轮询本工作区的
+            """停牌梯的 entry 侧(梯2):轮询本工作区的
             token_stop.json(reap_mark 锚定),见标记即 interrupt 根会话。
 
-            SDK 控制通道中断(P0 标定:收口 aborted_streaming,平台一致);
+            SDK 控制通道中断(收口 aborted_streaming,平台一致);
             中断后 SDK 正常收尾走既有 finally 链——meter 自累计账封盘,
             豁免由编排器侧 stopped-by.json 承担。轮询 2.5s(编排器侧宽限窗
             60s 的零头,给 interrupt 留足生效余量)。fail-soft:狗挂了不碰

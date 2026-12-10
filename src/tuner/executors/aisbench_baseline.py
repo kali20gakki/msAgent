@@ -519,7 +519,7 @@ async def _run_role(config, root, folder, prompt, task_id, timeout):
     # sha256(invocation_id)[:24],role_map 经 spawn.json 推导不到基线 agent——
     # 它不发车,没有 spawn 记账。握手件写 **invocations 根** 下的独立子文件
     # (不动 trace 目录——InvocationTrace 以 mkdir(exist_ok=False) 独创它,
-    # 抢先建目录会让基线部署直接 File exists 崩,12090416 验收轮实锤)。
+    # 抢先建目录会让基线部署直接 File exists 崩)。
     import hashlib
     import json as _json
     from pathlib import Path as _Path

@@ -104,7 +104,7 @@ def add_tuner_parser(subparsers: Any) -> None:
         help=(
             "本次 run 的 token 预算上限（input+output+thinking 累计口径）；"
             "支持单位后缀 k/m（不区分大小写，如 30k、2M、500K）；缺省不设。"
-            "计量器实时统计消耗并进看板/pane；超限停牌与改预算续跑随 P2/P3 落地"
+            "计量器实时统计消耗并进看板/pane；超限时停牌停泊，可改预算续跑"
         ),
     )
     run_parser.add_argument(
@@ -1498,7 +1498,7 @@ def _resume(args: argparse.Namespace) -> int:
         )
         store.close()
         return 1
-    # P3 修订门:--token-budget 在此落账(探活守卫已过=无活驱动,单写者纪律)。
+    # 修订门:--token-budget 在此落账(探活守卫已过=无活驱动,单写者纪律)。
     # 停泊态校验+amendment 链+effective 翻新;拒发闸读 effective,修订落地
     # 后自动解除。fail-closed:修订失败(无预算账/非法值/在飞 run)即退出,
     # 不带着旧预算静默续跑。
