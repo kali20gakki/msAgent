@@ -38,6 +38,12 @@ from typing import Any
 
 from tuner.state.artifacts import atomic_write_json
 
+
+def _iso(now: float | None = None) -> str:
+    from datetime import UTC, datetime
+    return datetime.fromtimestamp(time.time() if now is None else now, UTC).isoformat()
+
+
 USAGE = "state/token-usage.json"
 INVOCATIONS = "agent-sdk/invocations"
 VERSION = 1
@@ -77,7 +83,7 @@ def _text_chars(value: dict) -> int:
 def _new_usage(now: float) -> dict:
     return {
         "version": VERSION,
-        "updated_epoch": now,
+        "updated_at": _iso(now),
         "sessions": {},
         "files": {},
         "pending_thinking": {},
@@ -118,8 +124,8 @@ def _session_account(usage: dict, session_id: str) -> dict:
     account = sessions.get(session_id)
     if not isinstance(account, dict):
         account = {"turns": 0, "input_tokens": 0, "cache_read_tokens": 0,
-                   "cache_creation_tokens": 0, "output_truth_tokens": 0,
-                   "output_estimated_tokens": 0, "thinking_tokens": 0,
+                   "cache_creation_tokens": 0, "output_reported_tokens": 0,
+                   "output_estimated_tokens": 0, "thinking_estimated_tokens": 0,
                    "output_chars": 0, "output_exact": False, "invocation_dir": None,
                    "context_chars": 0}
         sessions[session_id] = account
@@ -144,7 +150,7 @@ def _commit_message(usage: dict, msg: dict) -> None:
     if output > 0:
         # 通道真值链路：output 已含 thinking——估算不加入账面（只留在通知
         # 流与对账面），防双算。
-        account["output_truth_tokens"] += output
+        account["output_reported_tokens"] += output
         account["output_exact"] = True
         chars = msg.get("text_chars") or 0
         if chars > 0 and not thinking:
@@ -152,7 +158,7 @@ def _commit_message(usage: dict, msg: dict) -> None:
             _calibrate(usage, output, chars)
     else:
         if thinking:
-            account["thinking_tokens"] += thinking
+            account["thinking_estimated_tokens"] += thinking
         ratio = (usage.get("calibration") or {}).get("output_chars_per_token") \
             or DEFAULT_OUTPUT_CHARS_PER_TOKEN
         account["output_estimated_tokens"] += round((msg.get("text_chars") or 0) / ratio)
@@ -292,9 +298,9 @@ def _reconcile(usage: dict, value: dict, state: dict) -> None:
     # (被真值覆盖),净补值再扣已计 thinking 估算。
     if totals["outputTokens"] > 0:
         account["output_estimated_tokens"] = 0
-        net_output = totals["outputTokens"] - account.get("thinking_tokens", 0)
-        if net_output > account.get("output_truth_tokens", 0):
-            account["output_truth_tokens"] = net_output
+        net_output = totals["outputTokens"] - account.get("thinking_estimated_tokens", 0)
+        if net_output > account.get("output_reported_tokens", 0):
+            account["output_reported_tokens"] = net_output
         account["output_exact"] = True
     usage.setdefault("reconcile", {})[session_id] = {
         "reported_input_tokens": round(totals["inputTokens"]),
@@ -478,9 +484,9 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
             account.get("input_tokens", 0)
             + ((account.get("cache_read_tokens", 0)) if count_cache_read else 0)
             + account.get("cache_creation_tokens", 0)
-            + account.get("output_truth_tokens", 0)
+            + account.get("output_reported_tokens", 0)
             + account.get("output_estimated_tokens", 0)
-            + account.get("thinking_tokens", 0)
+            + account.get("thinking_estimated_tokens", 0)
         )
         spent += total
         if account.get("output_exact"):
@@ -534,7 +540,7 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         truth_face = (
             account.get("input_tokens", 0) + account.get("cache_read_tokens", 0)
             + account.get("cache_creation_tokens", 0)
-            + account.get("output_truth_tokens", 0)
+            + account.get("output_reported_tokens", 0)
         )
         if truth_face > 0:
             continue  # 真值已在:判定吃真值,外推缺席(不引入估计误差)
@@ -543,7 +549,7 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         # 现成,UserMessage 扫描累计进 context_chars。
         content_tokens = round((account.get("context_chars") or 0) / CONTENT_CHARS_PER_TOKEN)
         context_now = content_tokens + (
-            account.get("thinking_tokens", 0)
+            account.get("thinking_estimated_tokens", 0)
             + account.get("output_estimated_tokens", 0)
         )
         if context_now == 0:
@@ -575,9 +581,9 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
             continue
         account = usage.get("sessions", {}).get(session_id) or {}
         entry["meter_input_tokens"] = account.get("input_tokens", 0)
-        entry["meter_output_tokens"] = (account.get("output_truth_tokens", 0)
+        entry["meter_output_tokens"] = (account.get("output_reported_tokens", 0)
                                          + account.get("output_estimated_tokens", 0))
-        entry["meter_thinking_tokens"] = account.get("thinking_tokens", 0)
+        entry["meter_thinking_tokens"] = account.get("thinking_estimated_tokens", 0)
     # 停牌外推对账:interrupt 收口时 ResultMessage 带来该会话精确真值——与
     # **停牌快照**(token_stop.json 落盘时的判定值,collect 侧写入)比对,
     # 误差率落 reconcile 面(extrapolation_error_pct)。
@@ -591,7 +597,7 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         stop_snapshot = _stop_snapshot_of(run_dir, session_id, usage)
         if stop_snapshot is None:
             continue
-        stopped_at = stop_snapshot.get("spent_at_stop")
+        stopped_at = stop_snapshot.get("spent_tokens_at_stop")
         if stopped_at is None or stopped_at <= 0:
             continue
         # metered 信号的快照就是 meter 口径数(含 cache/真值补账),与
@@ -606,7 +612,7 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         if reported > 0:
             entry["extrapolation_error_pct"] = round(
                 (reported - stopped_at) / reported * 100, 1)
-            entry["extrapolated_lower_bound"] = round(stopped_at)
+            entry["lower_bound_at_stop"] = round(stopped_at)
             entry["stop_signal"] = stop_snapshot.get("signal")
     reported = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
     for entry in usage.get("reconcile", {}).values():
@@ -621,9 +627,9 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
             meter_total += (
                 account.get("input_tokens", 0) + account.get("cache_read_tokens", 0)
                 + account.get("cache_creation_tokens", 0)
-                + account.get("output_truth_tokens", 0)
+                + account.get("output_reported_tokens", 0)
                 + account.get("output_estimated_tokens", 0)
-                + account.get("thinking_tokens", 0)
+                + account.get("thinking_estimated_tokens", 0)
             )
     usage["final_usage"] = {
         "reported": {k: round(v) for k, v in reported.items()},
@@ -633,7 +639,7 @@ def _summarize(usage: dict, run_dir: Path, now: float) -> dict:
         "sessions_counted": len(usage.get("reconcile", {})),
         "sessions_total": len(usage.get("sessions", {})),
     }
-    usage["updated_epoch"] = now
+    usage["updated_at"] = _iso(now)
     return usage
 
 

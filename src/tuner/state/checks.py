@@ -239,7 +239,7 @@ def _check_token(run_dir: Path) -> dict[str, Any]:
         "exhausted": budget.get("exhausted"),
         "accounting_scope": usage.get("accounting_scope"),
         "meter_error": usage.get("meter_error"),
-        "updated_epoch": usage.get("updated_epoch"),
+        "updated_at": usage.get("updated_at"),
     }
 
 

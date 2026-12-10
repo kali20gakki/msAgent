@@ -70,7 +70,7 @@ def test_chunk_dedup_input_once_and_text_fullest(tmp_path):
     account = usage["sessions"]["s1"]
     assert account["turns"] == 1
     assert account["input_tokens"] == 2232  # chunk 不重复计
-    assert account["thinking_tokens"] == 5  # 累计估算取末值
+    assert account["thinking_estimated_tokens"] == 5  # 累计估算取末值
     assert account["output_chars"] == 6
     # 无通道真值 → 估算:6 字符 / 2.6
     assert account["output_estimated_tokens"] == round(6 / 2.6)
@@ -88,7 +88,7 @@ def test_output_truth_includes_thinking_and_calibrates(tmp_path):
     ])
     usage = token_meter.finalize(tmp_path, now=1000)
     account = usage["sessions"]["s1"]
-    assert account["output_truth_tokens"] == 30
+    assert account["output_reported_tokens"] == 30
     assert account["output_estimated_tokens"] == 0
     assert usage["calibration"]["output_chars_per_token"] == round(80 / 30, 3)
     assert usage["calibration"]["samples"] == 1
@@ -125,7 +125,7 @@ def test_thinking_pending_attributes_to_next_message_across_refresh(tmp_path):
     with path.open("a", encoding="utf-8") as handle:
         handle.write(_row("AssistantMessage", _assistant("s1", "m1", usage={"input_tokens": 5})) + "\n")
     usage = token_meter.finalize(tmp_path, now=2000)
-    assert usage["sessions"]["s1"]["thinking_tokens"] == 12
+    assert usage["sessions"]["s1"]["thinking_estimated_tokens"] == 12
 
 
 def test_finalize_commits_inflight_message(tmp_path):
@@ -254,7 +254,7 @@ def test_real_trace_slice_regression(tmp_path):
     account = usage["sessions"][account_of(usage)]
     assert account["input_tokens"] == 21498
     assert account["turns"] == 1  # 5 行 chunk 去重为 1 轮
-    assert account["thinking_tokens"] == 269  # 累计估算取末值
+    assert account["thinking_estimated_tokens"] == 269  # 累计估算取末值
     # 该轮是纯思考消息(旧版块无 type 键,只有 thinking/signature)——output 为 0
     # 是正确行为:思考走通知估算,文本口径不把思考算进去。
     assert account["output_estimated_tokens"] == 0
@@ -276,8 +276,8 @@ def test_truth_message_with_thinking_no_double_count(tmp_path):
     ])
     usage = token_meter.finalize(tmp_path, now=1000)
     account = usage["sessions"]["s1"]
-    assert account["output_truth_tokens"] == 126
-    assert account["thinking_tokens"] == 0  # 真值内已含,不另计
+    assert account["output_reported_tokens"] == 126
+    assert account["thinking_estimated_tokens"] == 0  # 真值内已含,不另计
     assert usage["budget"]["spent_tokens"] == 226
 
 
@@ -306,7 +306,7 @@ def test_result_trueup_fills_zero_per_message_link(tmp_path):
     assert account["input_tokens"] == 9483
     assert account["cache_read_tokens"] == 512
     # output 真值 97 先扣已计 thinking 估算 60 → 净 37;在飞消息的估算面已清零
-    assert account["output_truth_tokens"] == 37
+    assert account["output_reported_tokens"] == 37
     assert account["output_estimated_tokens"] == 0  # 在飞清零,不再按字符估
     assert account["output_exact"] is True
     # 无预算账 → metric 缺省 total(raw 1:1 不折算):
@@ -334,7 +334,7 @@ def test_result_trueup_no_double_count_on_truth_link(tmp_path):
     for i in range(3):
         account = usage["sessions"][f"s{i}"]
         assert account["input_tokens"] == 100
-        assert account["output_truth_tokens"] == 30
+        assert account["output_reported_tokens"] == 30
     assert usage["budget"]["spent_tokens"] == 3 * 130
 
 
@@ -442,7 +442,7 @@ def test_stop_signal_true_value_wins_over_lower_bound(tmp_path):
 
 
 def test_stop_snapshot_reconciliation_math(tmp_path):
-    """停牌快照对账:快照定格在标记落盘时(spent_at_stop),真值到达后
+    """停牌快照对账:快照定格在标记落盘时(spent_tokens_at_stop),真值到达后
     与快照比对——不是与被真值污染后的外推面比。
     """
     import hashlib
@@ -458,7 +458,7 @@ def test_stop_snapshot_reconciliation_math(tmp_path):
     digest = hashlib.sha256(invocation_id.encode()).hexdigest()[:24]
 
     # 触发停牌时:会话已 5 轮 thinking 估算共 5000(下界外推 ~12.5k),
-    # 停牌快照记录 spent_at_stop=12500(下界信号)
+    # 停牌快照记录 spent_tokens_at_stop=12500(下界信号)
     token_budget.ensure(tmp_path, {"token_budget": {"total_tokens": 12500}}, {}, now=1)
     rows = []
     for i in range(5):
@@ -476,7 +476,7 @@ def test_stop_snapshot_reconciliation_math(tmp_path):
     verdict = {"exhausted": True, "spent_tokens": 12500,
                "effective_tokens": 12500, "signal": "lower_bound"}
     marker = token_stop.mark_stop(tmp_path, folder, "mk", "quant", verdict=verdict)
-    assert marker["spent_at_stop"] == 12500
+    assert marker["spent_tokens_at_stop"] == 12500
     assert marker["signal"] == "lower_bound"
 
     # 真值到达(ResultMessage)+ 更多轮:外推面已缺席(真值在场),
@@ -495,7 +495,7 @@ def test_stop_snapshot_reconciliation_math(tmp_path):
     rec = usage["reconcile"]["s1"]
     # 误差 = (真值 65000 − 快照 12500)/65000 ≈ 80.8%(外推保守,低于真值)
     assert rec["extrapolation_error_pct"] == 80.8
-    assert rec["extrapolated_lower_bound"] == 12500
+    assert rec["lower_bound_at_stop"] == 12500
     assert rec["stop_signal"] == "lower_bound"
     # 真值落地后外推面缺席(真值会话不外推)
     assert usage["extrapolation"]["lower_bound_tokens"].get("s1") is None

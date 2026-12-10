@@ -28,6 +28,11 @@ from pathlib import Path
 
 from tuner.state.artifacts import atomic_write_json
 
+
+def _iso(now: float | None = None) -> str:
+    from datetime import UTC, datetime
+    return datetime.fromtimestamp(time.time() if now is None else now, UTC).isoformat()
+
 # 停牌标记文件名(workspace 级,与 stopped-by.json 同目录同纪律)
 STOP_FILE_NAME = "token_stop.json"
 # 停牌来源(写入 stopped-by.json 豁免链的 source 值;stop_source 同值)
@@ -107,12 +112,12 @@ def mark_stop(run_dir: Path, workspace: Path, reap_mark: str, slot: str,
             "source": STOP_SOURCE,
             "reap_mark": reap_mark,
             "slot": slot,
-            "ts": time.time() if now is None else now,
+            "ts": _iso(now),
         }
         if isinstance(verdict, dict):
             # 对账快照:触发停牌时的判定依据(signal 说明谁点的火)
             marker["signal"] = verdict.get("signal")
-            marker["spent_at_stop"] = verdict.get("spent_tokens")
+            marker["spent_tokens_at_stop"] = verdict.get("spent_tokens")
             marker["effective_tokens"] = verdict.get("effective_tokens")
         atomic_write_json(path, marker)
         return marker

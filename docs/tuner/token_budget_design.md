@@ -41,7 +41,7 @@ resolver 把合并结果写进 `resolved.json` 并记录 `value_source`。
 
 - 真值补账：`ResultMessage` 的 `model_usage` 是 session 累计值。逐消息 usage 全零的链路按差额补账（报出值减已计值，只补缺口）；逐消息本来准的链路差额约为零。被中断或被杀的 invocation 没有终局真值，用逐消息累计值；
 - 下界外推：逐消息 input/cache 全零的会话，会话尾才有真值。会话进行中按每轮 input 至少为当时的上下文规模来估计消耗：上下文规模 ≈ 内容字符（工具结果加 assistant 文本）÷ 3.5 加 thinking 估算；外推值 ≈ 轮数 × 当前上下文 ÷ 2。真值落地后该会话不再外推；
-- 停牌对账：停牌标记落盘时记录当时的判定值（`spent_at_stop`）。真值到达后与之比对，误差率记入 `reconcile` 面。
+- 停牌对账：停牌标记落盘时记录当时的判定值（`spent_tokens_at_stop`）。真值到达后与之比对，误差率记入 `reconcile` 面。
 
 运行规则：
 
@@ -52,9 +52,9 @@ resolver 把合并结果写进 `resolved.json` 并记录 `value_source`。
 
 ## 4. 账面
 
-`state/token-usage.json`：
+`state/token-usage.json`（时间戳均为 ISO 8601 字符串）：
 
-- `sessions`：每会话分项（turns、input、cache 读写、output 真值与估算、thinking、context_chars）；
+- `sessions`：每会话分项（turns、input、cache 读写、`output_reported_tokens` 网关真值、`output_estimated_tokens` 字符折算估算、`thinking_estimated_tokens` CLI 估算、context_chars）；
 - `files`：各 trace 文件的 offset 与在飞消息；
 - `calibration`：output 字符比率的当前值与样本数；
 - `budget`：effective、spent、remaining、exhausted、lower_bound_spent_tokens、metric；

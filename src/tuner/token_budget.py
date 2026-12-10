@@ -16,6 +16,12 @@ from pathlib import Path
 
 from tuner.state.artifacts import atomic_write_json
 
+
+def _iso(now: float | None = None) -> str:
+    from datetime import UTC, datetime
+    return datetime.fromtimestamp(time.time() if now is None else now, UTC).isoformat()
+
+
 BUDGET = "state/token-budget.json"
 VERSION = 1
 
@@ -101,7 +107,7 @@ def ensure(run_dir: Path, resolved: dict, params: dict, *, now: float | None = N
         "total_tokens": total,
         "effective_tokens": total,
         "metric": metric,
-        "created_epoch": time.time() if now is None else now,
+        "created_at": _iso(now),
         "amendments": [],
     }
     atomic_write_json(path, budget)
@@ -155,13 +161,13 @@ def amend(run_dir: Path, new_total, *, actor: str = "user", note: str = "",
             f"token 预算修订值应为正整数(可带 k/m 单位,如 30k、2M),实际为 {new_total!r}")
     budget["amendments"] = list(budget.get("amendments") or [])
     budget["amendments"].append({
-        "epoch": time.time() if now is None else now,
+        "at": _iso(now),
         "actor": actor,
         "old": budget.get("effective_tokens"),
         "new": count,
         "note": note,
     })
     budget["effective_tokens"] = count
-    budget["amended_epoch"] = time.time() if now is None else now
+    budget["amended_at"] = _iso(now)
     atomic_write_json(path, budget)
     return budget

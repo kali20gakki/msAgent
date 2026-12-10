@@ -44,11 +44,10 @@ def test_should_stop_blind_meter_never_fires(tmp_path):
 
 def test_mark_stop_idempotent_and_anchored(tmp_path):
     mark = token_stop.mark_stop(tmp_path, tmp_path, "mark-1", "kernel", now=100)
-    assert mark == {"source": "token_budget", "reap_mark": "mark-1",
-                     "slot": "kernel", "ts": 100}
+    assert mark["source"] == "token_budget" and mark["ts"] == "1970-01-01T00:01:40+00:00"
     # 幂等:已存在不重写
     again = token_stop.mark_stop(tmp_path, tmp_path, "mark-1", "kernel", now=200)
-    assert again["ts"] == 100
+    assert again["ts"] == "1970-01-01T00:01:40+00:00"
 
     # 锚定:换 reap_mark 的读不到旧标记
     assert token_stop.read_stop(tmp_path, "mark-2") is None

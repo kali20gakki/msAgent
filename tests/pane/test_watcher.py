@@ -1857,7 +1857,7 @@ def test_token_budget_is_said_whole_and_only_on_change(tmp_path: Path) -> None:
         "meter_error": None, "per_role": {"kernel": 1234},
         "sessions": {}, "files": {}, "pending_thinking": {},
         "calibration": {"output_chars_per_token": 2.6, "samples": 0},
-        "updated_epoch": 1000,
+        "updated_at": "2026-12-10T00:16:40+00:00",
     }), encoding="utf-8")
     watcher._emit_token_budget()
     rows = [json.loads(line) for line in buffer.getvalue().splitlines() if line.strip()]
