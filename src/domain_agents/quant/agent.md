@@ -179,7 +179,7 @@ python -m domain_agents.quant.mapping result --brief <handoff_brief.json> --roun
 
 评测不再由包内子角色承担：服务由本角色用 `tuner:vllm-model-service` 部署并保持运行，
 评测交给注册为原生子代理的 `aisbench-agent`（只做 `eval_only`）。口径固定为
-**GPQA-Diamond 全量 198 题（`gpqa_gen_0_shot_str`）**，不支持子集与其他数据集。
+**GPQA-Diamond 全量 198 题（`gpqa_gen_0_shot_cot_chat_prompt`）**，不支持子集与其他数据集。
 
 ### 5.1 起服务
 
@@ -208,7 +208,7 @@ python -m domain_agents.quant.mapping result --brief <handoff_brief.json> --roun
 
 ### 5.3 口径
 
-- 精度 case 绑定 `gpqa_gen_0_shot_str`，数据集目录须含 `gpqa_diamond.csv` 且为全量 198 题；
+- 精度 case 绑定 `gpqa_gen_0_shot_cot_chat_prompt`，数据集目录须含 `gpqa_diamond.csv` 且为全量 198 题；
 - 分数用 AISBench 评测器返回的**百分制** `accuracy`，写进 `datasets.gpqa.score`；
   `config_digest` 取该次 case 配置的 sha256；
 - `goal.json` 的 `dataset` 恒为 `gpqa`，`accuracy_requirement.per_dataset` 只有这一个键；

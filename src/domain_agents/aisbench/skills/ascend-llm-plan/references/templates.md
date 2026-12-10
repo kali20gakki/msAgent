@@ -42,7 +42,7 @@
 
 ## 精度 case
 
-当前支持两个原生任务：GPQA-Diamond（`gpqa_gen_0_shot_str`）与 GSM8K（`gsm8k_gen_0_shot_cot_str`）。case 模板：GPQA 全量 `eval-acc-gpqa.case.json`、GPQA mini `eval-acc-gpqa-mini.case.json`、GSM8K mini `eval-acc-gsm8k-mini.case.json`。
+当前支持两个原生任务：GPQA-Diamond（`gpqa_gen_0_shot_cot_chat_prompt`）与 GSM8K（`gsm8k_gen_0_shot_cot_str`）。case 模板：GPQA 全量 `eval-acc-gpqa.case.json`、GPQA mini `eval-acc-gpqa-mini.case.json`、GSM8K mini `eval-acc-gsm8k-mini.case.json`。
 
 | 字段 | 默认 | 可改 | 依据 |
 | --- | --- | --- | --- |
@@ -51,10 +51,10 @@
 | `dataset_id` | `gpqa` / `gsm8k` | **否** | 必须与 tester.datasets 中的键一致，且该条目的 `task` 与数据集匹配 |
 | `num_prompts` | 省略=全量 | 是 | 只取前 N 条（1 到该数据集实际样本数）；CLI 追加 `--num-prompts`。上限不写死在 schema，改为运行时按数据实际条数校验。mini 模板写 30；子集结果不可与全量对比 |
 | `concurrency` | 8 | 是 | 负载形状，按显存与卡数调整（1–1024） |
-| `max_out_len` | 2048 | 是 | 按模型实际输出长度设置；GPQA 虽只要求一行答案，GSM8K 需要思维链，都可能先输出推理过程，512 经常截断。评测后必须核对截断率（16–32768） |
+| `max_out_len` | 8192 | 是 | 按模型实际输出长度设置；GPQA CoT 与 GSM8K 都可能先输出推理过程，512 经常截断。评测后必须核对截断率（16–262144） |
 | `timeout_seconds` | 3600 | 是 | 整轮余量，全量与子集都适用（1–86400） |
 
-除 `num_prompts` 外，不可注入的语义由 CLI 按数据集固定：GPQA 为零样本选项题（`first_option_postprocess('ABCD')`，百分制 accuracy），GSM8K 为零样本 CoT（`gsm8k_gen_0_shot_cot_str`，`gsm8k_postprocess` + `gsm8k_dataset_postprocess`，数值精确匹配）。两者都使用 `temperature=0`、非流式、`request_rate=0`、`retry=1`。这些不在 case 中，也不要试图新增其他字段（`additionalProperties=false` 会拒绝）。
+GPQA-Diamond 使用官方 `gpqa_gen_0_shot_cot_chat_prompt`：`GPQAEvaluator` + `GPQA_Simple_Eval_postprocess`，模型级 `extract_non_reasoning_content`；默认 `temperature=1.0 / top_p=0.95 / retry=2`，可在 case 的 `generation_kwargs` 中覆盖。GSM8K 使用 `gsm8k_gen_0_shot_cot_str`：`gsm8k_postprocess` + `gsm8k_dataset_postprocess`，`temperature=0`、`retry=1`。两者都非流式、`request_rate=0`。除 `generation_kwargs` 外，不要新增其他字段。
 
 ## 性能 case（合成数据）
 
@@ -105,7 +105,7 @@
 ```json
 {
   "type": "aisbench_task",
-  "task": "gpqa_gen_0_shot_str",
+  "task": "gpqa_gen_0_shot_cot_chat_prompt",
   "path": "{{dataset.gpqa.root}}"
 }
 ```

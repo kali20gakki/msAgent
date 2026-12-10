@@ -620,6 +620,10 @@
         "dataset_id": {
           "$ref": "#/$defs/id"
         },
+        "generation_kwargs": {
+          "type": "object",
+          "additionalProperties": true
+        },
         "num_prompts": {
           "type": "integer",
           "minimum": 1
@@ -632,7 +636,7 @@
         "max_out_len": {
           "type": "integer",
           "minimum": 16,
-          "maximum": 32768
+          "maximum": 262144
         },
         "timeout_seconds": {
           "type": "integer",

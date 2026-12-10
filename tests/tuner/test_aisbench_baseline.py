@@ -232,6 +232,18 @@ def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candid
         baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
 
 
+def test_gpqa_dispatch_passes_generation_kwargs(dispatch_inputs):
+    root, resolved, session = dispatch_inputs
+    settings = resolved["aisbench_args"]
+    settings["accuracy_generation_kwargs"] = {"temperature": 1.0, "top_p": 0.95}
+    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+    assert request["evaluation"]["params"]["generation_kwargs"] == {
+        "temperature": 1.0, "top_p": 0.95}
+    settings["accuracy_generation_kwargs"] = "bad"
+    with pytest.raises(ValueError, match="accuracy_generation_kwargs"):
+        baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+
+
 def test_capacity_reads_deployment_argv_not_stale_top_level_serve_args(dispatch_inputs):
     """deployment 模式下 GPQA 容量取 deployment argv 的 max-model-len，不吃顶层 serve_args。
 

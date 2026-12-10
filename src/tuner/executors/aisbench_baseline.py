@@ -344,7 +344,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
                 elif arg.startswith("--max-model-len="):
                     service_capacities.append(int(arg.split("=", 1)[1]))
         capacities = service_capacities or [int(resolved["serve_args"]["max_model_len"])]
-        capacity = min(min(capacities) - 1024, 32768)
+        capacity = min(min(capacities) - 1024, 262144)
         if capacity < 16:
             raise ValueError("Service context is too small for GPQA generation")
         if accuracy_load is not None and "max_out_len" in accuracy_load:
@@ -362,9 +362,14 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
                 raise ValueError("Original service changed after baseline performance; start a fresh baseline")
             timeout = max(3600, math.ceil(198 * max_out / perf["throughput_median"] * 1.5))
             params = {"max_out_len": max_out, "timeout_seconds": timeout, "concurrency": int(spec["concurrency"])}
+            generation_kwargs = ais.get("accuracy_generation_kwargs")
+            if generation_kwargs is not None:
+                if not isinstance(generation_kwargs, dict):
+                    raise ValueError("aisbench.accuracy_generation_kwargs must be an object")
+                params["generation_kwargs"] = generation_kwargs
         else:
             params = {**accuracy_load, "max_out_len": max_out}
-        tester["datasets"] = {"gpqa": {"type": "aisbench_task", "task": "gpqa_gen_0_shot_str", "path": str(gpqa)}}
+        tester["datasets"] = {"gpqa": {"type": "aisbench_task", "task": "gpqa_gen_0_shot_cot_chat_prompt", "path": str(gpqa)}}
         evaluation["dataset"] = {"id": "gpqa", "split": "diamond", "scope": "full"}
     if timeout_seconds is not None:
         params["timeout_seconds"] = timeout_seconds
