@@ -45,14 +45,15 @@ class EvaluateTests(unittest.TestCase):
                         ('validate_native_result',dict(return_value={})),
                         ('metric_evidence.capture',dict(return_value=None)),
                         ('metric_evidence.summarize',dict(return_value=dict(status='UNVERIFIED',
-                             routing_coverage='UNVERIFIED',warmup_route_coverage='UNVERIFIED')))):
+                             routing_coverage='UNVERIFIED',warmup_route_coverage='UNVERIFIED',
+                             limitations=['COMBINED_NATIVE_WINDOW_DOES_NOT_ISOLATE_WARMUP'])))):
                         stack.enter_context(patch('deploy_eval_v2.evaluate.'+target,**options))
                     stack.enter_context(patch('deploy_eval_v2.performance_evidence.summarize',return_value=dict(status=native_status)))
                     result=execute_external_case(plan,bindings,'c',folder,threading.Event(),verified_local_host='h')
                 self.assertEqual(result['performance_validity'],expected)
                 self.assertEqual(result['prefix_metric_status'],'UNVERIFIED')
                 if ratio:
-                    self.assertIn('WARMUP_ROUTE_COVERAGE_UNVERIFIED',result['limitations'])
+                    self.assertIn('COMBINED_NATIVE_WINDOW_DOES_NOT_ISOLATE_WARMUP',result['limitations'])
 
     def test_native_config_preserves_load(self):
         plan, _ = normalize_external_plan(external_plan())

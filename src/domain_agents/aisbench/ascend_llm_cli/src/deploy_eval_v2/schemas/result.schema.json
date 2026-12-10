@@ -115,6 +115,46 @@
         },
         "subset": {
           "type": "boolean"
+        },
+        "evidence_complete": {
+          "type": "boolean"
+        },
+        "missing_artifacts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "truncated_samples": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "max_out_len": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "truncation_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "validity_reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -139,6 +179,78 @@
     "reason": {
       "type": "string",
       "maxLength": 1024
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Advisory validity limitations (for example STEADY_WINDOW_TOO_SHORT); they never block the result."
+    },
+    "performance_evidence": {
+      "type": "object",
+      "required": [
+        "host",
+        "path"
+      ],
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      }
+    },
+    "prefix_evidence": {
+      "type": "object",
+      "required": [
+        "host",
+        "path"
+      ],
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      }
+    },
+    "synthetic_evidence": {
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "MEASURED",
+            "UNVERIFIED"
+          ]
+        },
+        "host": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      }
+    },
+    "ownership": {
+      "enum": [
+        "owned",
+        "external"
+      ]
+    },
+    "external_service_action": {
+      "const": "NONE"
+    },
+    "error_ref": {
+      "type": "string"
+    },
+    "cleanup": {
+      "type": "object"
     },
     "cleanup_status": {
       "enum": [
@@ -182,6 +294,18 @@
               "status"
             ],
             "properties": {
+              "model": {
+                "type": "string"
+              },
+              "dataset": {
+                "type": "string"
+              },
+              "stage": {
+                "enum": [
+                  "stable",
+                  "total"
+                ]
+              },
               "status": {
                 "enum": [
                   "VERIFIED",
@@ -200,12 +324,33 @@
                 "type": "number",
                 "minimum": 0,
                 "description": "requests/second"
+              },
+              "summary_ref": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "limitations": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "input_tokens": {
+                "type": "object"
               }
             }
           }
         },
         "scope": {
           "type": "string"
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },

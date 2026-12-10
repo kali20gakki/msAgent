@@ -4,7 +4,7 @@
 支持：外部服务独立 eval（runtime 在测试机）、或自有服务 deploy → eval → release（测试进程在主节点或显式绑定的远端测试机）。单机与双机 PD 均已有执行路径，双机 PD 已完成 existing 容器的跨机验收；新增拓扑仍建议先单节点跑通再增加节点。
 
 参数必须保留用户原意，不得为上机修改。部署重试已按已确认失败、清理核验及共享期限实现；未知结果不重试。远端独立测试机需配置 tester 发布目标，行为见 [remote-tester.md](../ascend-llm-eval/references/remote-tester.md)。缓存重置仅对 owned 评测可用，必须使用已授权的冻结逐实例目标，行为见 [cache-reset.md](../ascend-llm-eval/references/cache-reset.md)；
-`prepare-inputs(stage=eval)` 生成的 external_eval 固定 `reset_cache=false`，外部服务不承诺清缓存。稳态/性能按实际证据判定；缺失时间戳、未知版本格式或路由/预热覆盖不足时返回 UNVERIFIED。测试同时核验执行、证据和资源生命周期。
+`prepare-inputs(stage=eval)` 生成的 external_eval 固定 `reset_cache=false`，外部服务不承诺清缓存。稳态/性能按实际证据判定；缺失时间戳或未知版本格式时返回 UNVERIFIED，预热/DP 路由覆盖不足只记 `limitations`，不改变 validity。测试同时核验执行、证据和资源生命周期。
 
 ## 1. 安装与无模型检查
 

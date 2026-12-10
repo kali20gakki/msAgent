@@ -80,7 +80,11 @@
         "evaluation": {"type": ["object", "null"]},
         "model_sync": {"type": ["object", "null"]},
         "cleanup": {"type": ["object", "null"]},
-        "limitations": {"type": "array", "items": {"type": "string"}},
+        "limitations": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Panorama derivation issues (missing frozen inputs, unreachable status, non-canonical phase names). Evaluation validity limitations are a different concept and stay under summary.evaluation.limitations and summary.operations[].summary.limitations."
+        },
         "updated_at": {"type": "string"}
       },
       "additionalProperties": true

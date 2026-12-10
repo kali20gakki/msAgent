@@ -15,6 +15,9 @@ For `external_eval` (the service under test is not owned by this task), a stage
 result may also carry `external_service_action`. It currently reports `NONE`,
 meaning no external service was created, started, stopped or released. This is an
 optional explanatory field and does not change the required schema branch.
+Successful evaluations report `cleanup_status=NOT_REQUESTED`: the evaluation
+adapter holds no service-release authority, so deploy, release or failure paths
+carry the actual cleanup evidence.
 Performance metrics come from `performance-evidence.json` and the stage result's
 `performance` object; do not emit an extra `metrics.json`, which is not part of
 the contract.

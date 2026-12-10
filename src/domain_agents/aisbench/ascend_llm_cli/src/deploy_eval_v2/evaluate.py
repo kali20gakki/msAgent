@@ -160,13 +160,12 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
             dataset_verified = tester['datasets'][case['dataset_id']].get('generation_manifest') is not None
         else:
             dataset_verified = matches_prefix_target(synthetic, case)
-        # Synthetic length is a target and warmup routing cannot be isolated by
-        # aggregate counters; both are advisory coverage limits. Only captured
-        # counters and measured query traffic decide validity.
+        # Synthetic length is a target, not a promise; a shortfall is advisory.
+        # Warmup routing limits already arrive from prefix evidence, so they are
+        # not duplicated here. Only captured counters and measured query traffic
+        # decide validity.
         if not dataset_verified:
             limitations.append('PREFIX_DATASET_UNVERIFIED')
-        if prefix['warmup_route_coverage'] not in ('VERIFIED','NOT_REQUESTED'):
-            limitations.append('WARMUP_ROUTE_COVERAGE_UNVERIFIED')
         limitations.extend(prefix.get('limitations') or [])
         verified=verified and prefix['status']=='VERIFIED' and prefix['routing_coverage']=='VERIFIED'
     # Measured input length prefers native details, where AISBench reports the
@@ -182,6 +181,9 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
     result = dict(schema_version='1.0', evaluation_type='perf', service_id=plan['service']['service_id'],
                   case_id=case['case_id'], execution_status='SUCCEEDED', evidence_status='COMPLETE' if verified else 'PARTIAL',
                   performance_validity='VERIFIED' if verified else 'UNVERIFIED',
+                  # The evaluation adapter has no service-release authority; deploy,
+                  # release or failure paths carry the actual cleanup evidence.
+                  cleanup_status='NOT_REQUESTED',
                   performance=performance,
                   performance_evidence=dict(host=verified_local_host,path=str(folder/'performance-evidence.json')),
                   prefix_metric_status=prefix['status'],prefix_evidence=dict(host=verified_local_host,path=str(folder/'prefix-evidence.json')),
@@ -212,8 +214,12 @@ def run_accuracy_case(plan, tester, case, folder, argv, runner, environment,
                 case_id=case['case_id'], execution_status='SUCCEEDED',
                 evidence_status='COMPLETE' if complete else 'PARTIAL',
                 accuracy_validity='VERIFIED' if verified else 'UNVERIFIED',
+                # The evaluation adapter has no service-release authority; deploy,
+                # release or failure paths carry the actual cleanup evidence.
+                cleanup_status='NOT_REQUESTED',
                 accuracy=accuracy,
                 accuracy_evidence=dict(host=verified_local_host,path=str(folder/'accuracy-evidence.json')),
+                limitations=list(accuracy.get('limitations') or []),
                 reason='Native accuracy evidence verified' if verified else
                        'See accuracy evidence for unverified conditions',
                 time=now(), actual_load=dict(case))
