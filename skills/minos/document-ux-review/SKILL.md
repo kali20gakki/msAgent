@@ -174,6 +174,19 @@ description: 当用户希望你像第一次接触项目的人一样，真实按�
 - 克隆或进入目标仓库后，先定位默认分支和当前 README。
 - 建立一份简短的执行计划：你准备按哪些文档走、准备采用什么隔离方式、哪些步骤可能受环境限制。
 
+### 1.1 静态预检
+
+真跑之前，对仓库根目录跑本 skill 自带的四个只读脚本，并把 JSON 摘要写入报告附录。脚本不访问网络，也不执行文档里的命令。预检不能代替后面的逐步执行；没有发现只说明静态检查通过。
+
+```bash
+python "<skill-dir>/scripts/check_doc_links.py" "<repo-root>"
+python "<skill-dir>/scripts/check_doc_images.py" "<repo-root>"
+python "<skill-dir>/scripts/check_doc_commands.py" "<repo-root>"
+python "<skill-dir>/scripts/check_doc_paths.py" "<repo-root>"
+```
+
+`<skill-dir>` 是本 `SKILL.md` 所在目录。有发现时，按「新人复制后会不会直接失败」写入问题列表。链接缺失、锚点不存在、图片缺失、未解释的占位符、`sudo`、把下载内容直接送进 shell，以及命令里指向不存在的本地路径，都要保留脚本给出的文件和行号。
+
 ### 2. 梳理文档执行路径
 
 - 先读 `README`。

@@ -102,7 +102,7 @@ Follow these principles:
 
 | Skill | Purpose | Example Prompt |
 | --- | --- | --- |
-| `document-ux-review` | Run through the README and review document usability | `Run through this repository's documentation and see whether a beginner can complete the process` |
+| `document-ux-review` | Run through the README and review document usability, with an optional offline link, image, path, and command precheck | `Run through this repository's documentation and see whether a beginner can complete the process` |
 | `gitcode-code-reviewer` | Review GitCode PRs | `Review this PR and point out issues` |
 | `github-raw-fetch` | Fetch GitHub files or docs | `Convert this GitHub documentation page into readable content` |
 

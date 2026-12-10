@@ -122,7 +122,7 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 
 | Skill | 作用 | 示例 prompt |
 | --- | --- | --- |
-| `document-ux-review` | 按 README 真跑并审查文档可用性 | `按这个仓库的文档跑一遍，看新手能否走通` |
+| `document-ux-review` | 按 README 真跑并审查文档可用性，真跑前可做离线链接、图片、路径和命令预检 | `按这个仓库的文档跑一遍，看新手能否走通` |
 | `gitcode-code-reviewer` | 审查 GitCode PR | `review 这个 PR 并指出问题` |
 | `github-raw-fetch` | 拉取 GitHub 文件或 docs | `把这个 GitHub 文档页转成可读内容` |
 

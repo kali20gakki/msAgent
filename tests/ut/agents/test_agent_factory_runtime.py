@@ -419,6 +419,62 @@ def test_patch_third_party_prompt_defaults_overrides_filesystem_prompt() -> None
         factory_module._THIRD_PARTY_PROMPTS_PATCHED = original_flag
 
 
+def test_patch_third_party_prompt_defaults_keeps_removed_filesystem_constants() -> None:
+    import deepagents.graph as deepagents_graph
+    import deepagents.middleware.filesystem as deepagents_filesystem
+
+    original_flag = factory_module._THIRD_PARTY_PROMPTS_PATCHED
+    original_filesystem_middleware = deepagents_graph.FilesystemMiddleware
+    had_filesystem = hasattr(deepagents_filesystem, "FILESYSTEM_SYSTEM_PROMPT")
+    had_execution = hasattr(deepagents_filesystem, "EXECUTION_SYSTEM_PROMPT")
+    original_filesystem = getattr(deepagents_filesystem, "FILESYSTEM_SYSTEM_PROMPT", None)
+    original_execution = getattr(deepagents_filesystem, "EXECUTION_SYSTEM_PROMPT", None)
+    sentinel = "sentinel-prompt-constant"
+
+    try:
+        deepagents_filesystem.FILESYSTEM_SYSTEM_PROMPT = sentinel
+        deepagents_filesystem.EXECUTION_SYSTEM_PROMPT = sentinel
+        factory_module._THIRD_PARTY_PROMPTS_PATCHED = False
+
+        factory_module.patch_third_party_prompt_defaults()
+
+        assert deepagents_filesystem.FILESYSTEM_SYSTEM_PROMPT == sentinel
+        assert deepagents_filesystem.EXECUTION_SYSTEM_PROMPT == sentinel
+    finally:
+        if had_filesystem:
+            deepagents_filesystem.FILESYSTEM_SYSTEM_PROMPT = original_filesystem
+        elif hasattr(deepagents_filesystem, "FILESYSTEM_SYSTEM_PROMPT"):
+            del deepagents_filesystem.FILESYSTEM_SYSTEM_PROMPT
+        if had_execution:
+            deepagents_filesystem.EXECUTION_SYSTEM_PROMPT = original_execution
+        elif hasattr(deepagents_filesystem, "EXECUTION_SYSTEM_PROMPT"):
+            del deepagents_filesystem.EXECUTION_SYSTEM_PROMPT
+        deepagents_graph.FilesystemMiddleware = original_filesystem_middleware
+        factory_module._THIRD_PARTY_PROMPTS_PATCHED = original_flag
+
+
+def test_register_compression_middleware_appends_same_instance_on_0_7(monkeypatch) -> None:
+    compression = object()
+    middleware: list[object] = []
+    monkeypatch.setattr(factory_module, "_deepagents_at_least_0_7", lambda: True)
+
+    registered = factory_module._register_compression_middleware(middleware, compression)
+
+    assert registered is True
+    assert middleware == [compression]
+
+
+def test_register_compression_middleware_skips_pre_0_7(monkeypatch) -> None:
+    compression = object()
+    middleware: list[object] = []
+    monkeypatch.setattr(factory_module, "_deepagents_at_least_0_7", lambda: False)
+
+    registered = factory_module._register_compression_middleware(middleware, compression)
+
+    assert registered is False
+    assert middleware == []
+
+
 def test_patch_third_party_prompt_defaults_patches_todo_middleware_as_class() -> None:
     from langchain.agents.middleware.todo import TodoListMiddleware as langchain_todo
 
@@ -1377,6 +1433,7 @@ async def _run_create_with_fake_deepagents(
             return []
 
     monkeypatch.setattr(factory_module, "get_dist_version", lambda _name: dist_version)
+    monkeypatch.setattr(factory_module, "_DEEPAGENTS_VERSION_AT_LEAST_0_7", None)
     monkeypatch.setattr(factory_module, "create_deep_agent", capture)
     await AgentFactory(llm_factory=_DummyLLMFactory()).create(
         config=SimpleNamespace(

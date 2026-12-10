@@ -52,6 +52,10 @@ document-ux-review/
 ├── evals/
 │   └── evals.json
 └── scripts/
+    ├── check_doc_commands.py
+    ├── check_doc_images.py
+    ├── check_doc_links.py
+    ├── check_doc_paths.py
     └── render_report_html.py
 ```
 
@@ -79,6 +83,18 @@ These are useful if you want to:
 - compare prompt behavior across iterations
 - build a larger benchmark set later
 
+### `scripts/check_doc_links.py`
+
+Read-only check for local links and heading anchors in `README.md` and the local Markdown files it links. Remote URLs are counted and left unchecked.
+
+### `scripts/check_doc_commands.py`
+
+Read-only check for fenced shell commands in `README.md`. It flags unexplained placeholders, `sudo`, and commands that pipe a download into a shell. It does not execute those commands.
+
+### `scripts/check_doc_paths.py`
+
+Read-only check for relative paths named inside those shell commands, including paths reached after `cd` on the same line. Output redirections are ignored. It does not execute the commands.
+
 ### `scripts/render_report_html.py`
 
 A helper script that converts generated Markdown review outputs into a more readable HTML report layout.
@@ -89,7 +105,7 @@ This is useful when you want to share results with humans in a cleaner format th
 
 At a high level, the skill asks the agent to:
 
-1. Identify the real documentation entry path from the repository `README`
+1. Run the offline link and command prechecks, then identify the real documentation entry path from the repository `README`
 2. Confirm environment constraints and already-installed prerequisites
 3. Choose the least disruptive execution strategy
 4. Follow the documented steps literally
