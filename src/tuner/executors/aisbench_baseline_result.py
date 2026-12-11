@@ -1,6 +1,7 @@
 """Project AISBench's native BASELINE evidence onto Tuner's existing metrics."""
 
 import json
+import time
 from hashlib import sha256
 from importlib.resources import files
 from math import isfinite
@@ -10,6 +11,9 @@ from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.event_journal impo
 from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.hashes import digest
 from tuner.executors.benchmark import MIN_STABLE_SAMPLES
 from tuner.resources.aisbench_release import _cli, _read
+
+COLLECT_POLL_INTERVAL_SEC = 2.0
+_PENDING_TASK_STATES = {"RUNNING", "EXTERNAL_READY", "READY"}
 
 
 def _path(root, ref):
@@ -110,16 +114,26 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
             or binding.get("allowed_root") != node["allowed_root"]
             or (declared_python is not None and binding.get("python") != declared_python)):
         raise ValueError("AISBench control entry does not match the frozen task")
-    doc = _cli(config, deadline, "task-summary", "--task-ref", task_id)
-    summary = doc["summary"]
-    if doc.get("schema_version") != "task-summary/1" or summary["task"].get("id") != task_id:
-        raise ValueError("AISBench task-summary does not match the frozen task")
-    state = summary["state"]
-    journal = _path(runtime, "task.jsonl")
-    events = Journal(runtime, task_id).events
-    # 真源＝runtime 侧 journal 与原生 results。交付根摘要由 agent 会话写，
-    # 目录形态逐 run 漂移，身份与证据一律不取自它。
-    completed = [event for event in events if event["type"] == "evaluation.completed"]
+    while True:
+        doc = _cli(config, deadline, "task-summary", "--task-ref", task_id)
+        summary = doc["summary"]
+        if doc.get("schema_version") != "task-summary/1" or summary["task"].get("id") != task_id:
+            raise ValueError("AISBench task-summary does not match the frozen task")
+        state = summary["state"]
+        journal = _path(runtime, "task.jsonl")
+        events = Journal(runtime, task_id).events
+        # 真源＝runtime 侧 journal 与原生 results。交付根摘要由 agent 会话写，
+        # 目录形态逐 run 漂移，身份与证据一律不取自它。
+        completed = [event for event in events if event["type"] == "evaluation.completed"]
+        # 非终态＝评测还在跑，不能把「还没有 completed 事件」当成契约违规。
+        if state.get("task_state") not in _PENDING_TASK_STATES:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"AISBench task {task_id} did not reach a terminal state before the deadline"
+            )
+        time.sleep(min(COLLECT_POLL_INTERVAL_SEC, remaining))
     if case_ids is None:
         if len(completed) != 1:
             raise ValueError("AISBench baseline requires one evaluation case")
