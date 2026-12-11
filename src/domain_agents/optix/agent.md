@@ -24,6 +24,8 @@ PD KV 传输使用冻结基线的 P/D `--kv-transfer-config` 中一致的 kv_con
 
 使用 brief 引用的 bench_spec，不另行收集压测任务。保持请求数、长度、前缀、采样、统计及其他口径一致；仅当 optix.allow_concurrency_search 显式开启时允许探索并发，结果交付前须按 Tuner 基线并发配对复测。
 
+聚合部署搜索次数：当 `optix.search_trials` 为正整数时，以该值为整个任务的搜索尝试目标，读取 OptiX 原生轮次结果和归档累计候选尝试，失败尝试也计入；基线和独立复测不计入。未达到目标时继续生成不同候选，不因短期收益不明显主动收口。单机 `max_trials` 为单轮上限，按任务目标和每轮候选数设置足够的 `max_rounds`，并在原生配置支持时设置适当的 `min_rounds` 和 `min_trials` 避免收敛条件提前结束；不得突破任务搜索预算、时间预算、资源约束或原生安全门禁。预算到期、候选耗尽、持续异常、原生停止或用户停止时，如实报告目标次数、实际次数和结束原因。当 `optix.allow_concurrency_search` 为 true 时，优先参考知识库探索不同客户端压测并发，在候选记录中写明并发和选择依据；确认关闭会固定并发的请求速率校准（`use_request_rate_calibration=false`），并按原生配置流程校验。受约束无法探索时说明原因。最终仍须在基线并发下完成配对复测，固定其他压测口径。
+
 
 任务准备：prepare 返回基线完整启动参数、资源、测量口径、约束和 optix 配置。按 optix-assistant 原生单机流程建立并预检配置、收集 context、选择搜索空间；初始值不代表禁改。严格遵循 brief 中的禁改项和 SLO，不得猜测缺失值。optix.search_trials 为整个任务的搜索候选尝试上限，不含基线和独立复测；单机 OptiX 的 max_trials 是单轮上限，不等同任务总上限，须跨轮累计候选并留有复测预算。optix.allow_concurrency_search 为 false 时压测并发保持基线值；为 true 时按 Skill 探索，交付收益前须在基线并发下完成配对复测。跨轮跟踪显式业务预算并预留交卷和资源释放时间。OptiX 使用 `"$OPTIX_PYTHON" -m optix`。
 不得猜测 TTFT/TPOT SLO、benchmark 口径、服务参数或设备资源；config 的 TPOT SLO 只来自 prepare 返回的 prior_delivered_latency 的 tpot 轴（必填轴），TTFT SLO 仅在 brief 声明了 ttft 轴时写入、未声明不写该键，两者都无从取得时按域契约交 needs_input 并说明原因。只有确认目标、负载、约束与 OptiX 的映射完整后才能开始实测。遵守只读路径、租借卡和端口、TUNER_DOMAIN_E2E_TIMEOUT_S，并在期限前结束所启动的服务和进程。
