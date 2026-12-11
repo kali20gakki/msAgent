@@ -162,6 +162,56 @@ uv tool uninstall mindstudio-agent
 
 以上操作不会卸载 uv 或 Python，也不会删除 `~\.msagent` 中的用户配置和运行数据。除非确认该虚拟环境只用于 msagent，否则不要直接删除整个目录。
 
+### 4.3 安装报错 Failed to install xxx.whl 怎么办
+
+**现象**：一键安装时输出如下错误（示例中的 `jsonpatch` 为依赖名，实际报错中的包名与版本以你的输出为准）：
+
+```text
+error: Failed to install: jsonpatch-1.47-py3-none-any.whl (jsonpatch==1.47)
+```
+
+**原因**：这是 uv 在把某个依赖 wheel 安装进隔离工具环境（`uv tool install`）时失败，不是依赖解析失败。常见诱因：
+
+- 镜像或代理返回损坏、截断的 wheel，下载校验不通过；
+- Windows 杀毒软件或另一进程占用/锁定该文件；
+- uv 工具目录无写权限（例如由管理员或 elevated shell 创建）；
+- 磁盘空间不足或网络中断。
+
+**排查与解决**（按顺序尝试，多数情况下重跑即可自愈）：
+
+1. **直接重跑一键安装命令**。安装器会自动重试官方 PyPI、升级 uv 后重试、清理并重装，瞬时问题（网络抖动、镜像同步滞后）可自行恢复。
+2. **清理 uv 缓存后重跑**：
+
+   ```powershell
+   uv cache clean
+   ```
+
+   该命令只清理下载缓存，不影响已安装的工具和 `~\.msagent` 用户数据。
+3. **更换 PyPI 源后重跑**。当前镜像返回损坏或截断的 wheel 时，换一个源重试。安装器默认按「华为云 → 阿里云 → 清华 → 官方 PyPI」顺序探测，也可通过 `MSAGENT_INDEX` 指定单一源；常用国内源如下（一般国内访问较快）：
+
+   | 源 | 地址 |
+   | --- | --- |
+   | 华为云 | `https://mirrors.huaweicloud.com/repository/pypi/simple` |
+   | 阿里云 | `https://mirrors.aliyun.com/pypi/simple` |
+   | 清华大学 | `https://pypi.tuna.tsinghua.edu.cn/simple` |
+   | 腾讯云 | `https://mirrors.cloud.tencent.com/pypi/simple` |
+   | 中国科学技术大学 | `https://pypi.mirrors.ustc.edu.cn/simple` |
+   | 官方 PyPI（兜底） | `https://pypi.org/simple` |
+
+   指定源后重跑（以华为云为例）：
+
+   ```powershell
+   $env:MSAGENT_INDEX = "https://mirrors.huaweicloud.com/repository/pypi/simple"
+   irm https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.ps1 | iex
+   ```
+
+   Linux / macOS / WSL 对应为 `export MSAGENT_INDEX="https://mirrors.huaweicloud.com/repository/pypi/simple"` 后执行一键安装。多个国内源都失败时可改用官方 `https://pypi.org/simple` 兜底（注意：设置了 `MSAGENT_INDEX` 后安装器不会自动回退到官方源）。
+4. **排查代理与证书**。企业代理会重新签发 HTTPS 证书；安装器默认使用系统证书库（`UV_NATIVE_TLS=1`）。若仍报证书或下载失败，请确认 `HTTPS_PROXY` 等代理变量正确、代理未过滤 PyPI 镜像域名，必要时改用步骤 3 的官方 PyPI 源。
+5. **排查杀毒软件与目录权限**。Windows 下可暂时关闭实时扫描，或将 uv 工具目录加入白名单；确认工具目录位于用户可写路径（默认 `%USERPROFILE%\.local\bin`），避免用管理员终端把该目录创建到受保护位置；同时确认磁盘空间充足。
+6. **使用虚拟环境回退**。安装器失败后会询问是否回退到隔离 venv（默认 `%USERPROFILE%\.msagent-venv`）。此前若设置过 `MSAGENT_NO_FALLBACK=1` 会跳过该询问，请先取消该变量再重跑。回退安装的升级、卸载命令见[按安装方式选择升级与卸载命令](#62-按安装方式选择升级与卸载命令)。
+
+> 提示：以上步骤后仍失败时，请保留安装器完整输出，并在 [https://gitcode.com/Ascend/msagent/issues](https://gitcode.com/Ascend/msagent/issues) 提交 Issue（提交前请隐去密钥等敏感信息）。
+
 ## 5. 安装后配置
 
 msAgent安装完成后，须配置LLM API Key来调用模型，详细配置请参见[配置 LLM](../quick_start/msagent_quick_start.md#2-配置-llm)。

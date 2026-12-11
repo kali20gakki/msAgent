@@ -143,6 +143,56 @@ The installer only writes the uv tool directory to the shell startup file and do
 
 > Unless you want to manage PATH yourself, do not set `MSAGENT_NO_MODIFY_PATH=1` (see §3.1 Common Environment Variables).
 
+### 4.2 One-Click Installation Fails with `Failed to install: xxx.whl`
+
+**Symptom**: The one-click installation fails with an error like the following (the package name and version in `jsonpatch` are examples; use the names from your own output):
+
+```text
+error: Failed to install: jsonpatch-1.47-py3-none-any.whl (jsonpatch==1.47)
+```
+
+**Cause**: uv failed to install one dependency wheel into the isolated tool environment (`uv tool install`). This is not a dependency resolution failure. Common causes:
+
+- A mirror or proxy returned a corrupt or truncated wheel, so the download checksum failed;
+- On Windows, antivirus software or another process is locking the file;
+- The uv tool directory is not writable (for example, it was created by an administrator or an elevated shell);
+- Insufficient disk space or a network interruption.
+
+**Troubleshooting** (try in order; a rerun resolves most transient cases):
+
+1. **Rerun the one-click installation command.** The installer retries with official PyPI, upgrades uv and retries, and cleans and reinstalls, so transient issues (network jitter, lagging mirror sync) often recover on their own.
+2. **Clean the uv cache and rerun**:
+
+   ```powershell
+   uv cache clean
+   ```
+
+   This only clears the download cache. It does not affect installed tools or `~\.msagent` user data.
+3. **Switch the PyPI index and rerun.** If the current mirror returns a corrupt or truncated wheel, retry with another index. The installer probes Huawei Cloud → Alibaba Cloud → Tsinghua → official PyPI by default, and you can pin a single index with `MSAGENT_INDEX`. Common domestic mirrors (usually fast in mainland China):
+
+   | Index | URL |
+   | --- | --- |
+   | Huawei Cloud | `https://mirrors.huaweicloud.com/repository/pypi/simple` |
+   | Alibaba Cloud | `https://mirrors.aliyun.com/pypi/simple` |
+   | Tsinghua University | `https://pypi.tuna.tsinghua.edu.cn/simple` |
+   | Tencent Cloud | `https://mirrors.cloud.tencent.com/pypi/simple` |
+   | University of Science and Technology of China | `https://pypi.mirrors.ustc.edu.cn/simple` |
+   | Official PyPI (fallback) | `https://pypi.org/simple` |
+
+   Pin an index and rerun (Huawei Cloud shown):
+
+   ```powershell
+   $env:MSAGENT_INDEX = "https://mirrors.huaweicloud.com/repository/pypi/simple"
+   irm https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.ps1 | iex
+   ```
+
+   On Linux / macOS / WSL, run `export MSAGENT_INDEX="https://mirrors.huaweicloud.com/repository/pypi/simple"` and then the one-click installation command. If several domestic mirrors fail, fall back to official `https://pypi.org/simple` (note: when `MSAGENT_INDEX` is set, the installer does not automatically fall back to the official index).
+4. **Check the proxy and certificates.** A corporate proxy re-signs HTTPS certificates; the installer uses the system certificate store by default (`UV_NATIVE_TLS=1`). If certificate or download errors persist, verify that `HTTPS_PROXY` and other proxy variables are correct, that the proxy does not block PyPI mirror domains, and use the official PyPI index from step 3 if needed.
+5. **Check antivirus software and directory permissions.** On Windows, temporarily disable real-time scanning or add the uv tool directory to the allowlist. Make sure the tool directory is in a user-writable path (default `%USERPROFILE%\.local\bin`), and do not create it in a protected location from an administrator terminal. Also confirm that there is enough free disk space.
+6. **Use the virtual environment fallback.** After a failure, the installer asks whether to fall back to an isolated venv (default `%USERPROFILE%\.msagent-venv`). If you previously set `MSAGENT_NO_FALLBACK=1`, that prompt was skipped; unset the variable and rerun. For the upgrade and uninstall commands of the fallback installation, see [Selecting the Upgrade and Uninstall Command by Installation Method](#52-selecting-the-upgrade-and-uninstall-command-by-installation-method).
+
+> Tip: If the problem persists after these steps, keep the full installer output and open an issue at [https://gitcode.com/Ascend/msagent/issues](https://gitcode.com/Ascend/msagent/issues) (remove any keys or other sensitive information first).
+
 ## 5. Upgrade and Uninstall
 
 `msagent` saves the user configuration and running state in `MSAGENT_HOME` (default: `~/.msagent/`) and does not generate a new `.msagent/` in the working directory.

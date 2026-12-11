@@ -18,6 +18,8 @@ For more installation methods, see [msAgent Installation Guide](../install_guide
 
 > If `msagent: command not found` is prompted after the one-click installation, run the command printed at the end of the installer log (usually `source ~/.bashrc`) or reopen the terminal. For details, see [§4.1](../install_guide/msagent_install_guide.md#41-what-to-do-if-command-not-found-is-prompted-after-installation). To uninstall the tool, use `uv tool uninstall mindstudio-agent`; `pip uninstall` does not work. For details, see [§5.2](../install_guide/msagent_install_guide.md#52-selecting-the-upgrade-and-uninstall-command-by-installation-method).
 
+> If the one-click installation fails with an `error: Failed to install: xxx.whl` message, see [§4.2](../install_guide/msagent_install_guide.md#42-one-click-installation-fails-with-failed-to-install-xxxwhl) to troubleshoot.
+
 ## 2. Configuring the LLM
 
 1. Prepare a valid LLM API key.
