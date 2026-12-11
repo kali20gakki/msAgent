@@ -182,6 +182,99 @@ def test_aisbench_baseline_port_ownership(
     assert world["port"]["held_by_other"] is conflict
 
 
+class _StoppedDeployment:
+    """替身：遗留 deployment registry 已 stopped（服务早退场）。"""
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def read(self):
+        return {"state": "stopped"}
+
+    def status(self):
+        return {"state": "stopped", "receipts": {"model": {"state": "stopped"}}}
+
+
+def test_stopped_deployment_does_not_mask_live_aisbench_service(
+    tmp_path, monkeypatch, cards_unprobed
+):
+    """查1 选"此刻的服务"，不是"先读到的登记"。
+
+    真机实锤：FINAL_BENCH ``on_idle=keep_service`` 留下 AISBench 服务占着
+    18080，而 baseline 遗留的 deployment registry 是 stopped；旧逻辑在
+    deployment 分支早退（alive=False），端口面看不到"本 run 自己的活服务"，
+    把自家端口判成外人占用 → BLOCKED_ENV。这里钉：stopped registry 不得
+    遮住活着的 AISBench 服务，端口面判"自家持有"。
+    """
+    from domain_agents.common import model_service
+    from tuner.resources import aisbench_process
+    from tuner.resources.service import baseline_task_id
+
+    run = _resolved_run(tmp_path)
+    task_id = baseline_task_id(run)
+    _write_json(run / "a" / task_id / "service.json", {
+        "ownership": "owned", "service_id": "svc-live",
+        "endpoint": "http://127.0.0.1:18930", "health_path": "/v1/models",
+    })
+    monkeypatch.setattr(model_service, "DeploymentManager", _StoppedDeployment)
+    monkeypatch.setattr(aisbench_process, "marked_groups", lambda task: {4242})
+    monkeypatch.setattr(checks, "port_bind_available", lambda port: False)
+
+    world = checks.run_world_checks(run, intent_mode="full_loop", monotonic=lambda: 0.0)
+
+    assert world["service"]["aisbench_task_id"] == task_id
+    assert world["service"]["alive"] is True
+    # 诊断面保留：确实还有一个 stopped 的 deployment registry
+    assert world["service"]["deployment_state"] == "stopped"
+    assert world["port"]["bindable"] is False
+    assert world["port"]["held_by_other"] is False
+
+
+def test_stopped_deployment_without_aisbench_service_keeps_old_face(
+    tmp_path, monkeypatch, cards_unprobed
+):
+    """无 AISBench 登记时行为不变：stopped registry 照旧是"服务已停"。"""
+    from domain_agents.common import model_service
+
+    run = _resolved_run(tmp_path)
+    monkeypatch.setattr(model_service, "DeploymentManager", _StoppedDeployment)
+    monkeypatch.setattr(checks, "port_bind_available", lambda port: False)
+
+    world = checks.run_world_checks(run, intent_mode="full_loop", monotonic=lambda: 0.0)
+
+    assert world["service"]["alive"] is False
+    assert world["service"]["deployment_state"] == "stopped"
+    assert "aisbench_task_id" not in world["service"]
+    # 自家没活服务 → 端口被绑仍是他人占（原有语义不变）
+    assert world["port"]["held_by_other"] is True
+
+
+def test_dead_aisbench_service_behind_stopped_registry_is_foreign(
+    tmp_path, monkeypatch, cards_unprobed
+):
+    """登记在、服务已死：不能因为"有登记"就把外人端口认成自己的。"""
+    from domain_agents.common import model_service
+    from tuner.resources import aisbench_process
+    from tuner.resources.service import baseline_task_id
+
+    run = _resolved_run(tmp_path)
+    task_id = baseline_task_id(run)
+    _write_json(run / "a" / task_id / "service.json", {
+        "ownership": "owned", "service_id": "svc-dead",
+        "endpoint": "http://127.0.0.1:18930",
+    })
+    monkeypatch.setattr(model_service, "DeploymentManager", _StoppedDeployment)
+    monkeypatch.setattr(aisbench_process, "marked_groups", lambda task: set())
+    monkeypatch.setattr(checks, "_endpoint_alive", lambda endpoint, path: False)
+    monkeypatch.setattr(checks, "port_bind_available", lambda port: False)
+
+    world = checks.run_world_checks(run, intent_mode="full_loop", monotonic=lambda: 0.0)
+
+    assert world["service"]["alive"] is False
+    assert world["port"]["held_by_other"] is True
+
+
+
 # ---------------------------------------------------------------- 租借让渡时的端口门
 def test_leased_handoff_active_does_not_probe_the_port(
     tmp_path, monkeypatch, cards_unprobed
