@@ -95,31 +95,83 @@ def _guard(check: Callable[[], dict[str, Any]]) -> dict[str, Any]:
 def _check_service(
     run_dir: Path, pid_alive: Callable[[int], bool]
 ) -> dict[str, Any]:
-    """查1：本 run 服务进程的 pid 与活性（判定面＝既有 service_healthy，此处只入快照）。"""
+    """查1：本 run 服务进程的 pid 与活性（判定面＝既有 service_healthy，此处只入快照）。
+
+    活性来源按"谁是此刻的服务"选，而不是按"哪个登记文件先读到"选：
+
+    * 多目标 deployment registry 处于 running/ready → 它；
+    * 否则看 AISBench 起服的登记（``a/<task>/service.json``）——**旧
+      deployment registry 已 stopped 也不能遮住它**（真机实锤：FINAL_BENCH
+      的 ``on_idle=keep_service`` 留下 AISBench 服务占着 18080，而 baseline
+      遗留的 deployment registry 是 stopped；旧逻辑在这里早退，端口面看不到
+      "本 run 自己的活服务"，把自家端口判成外人占用）；
+    * 都没有才回落到旧单机 ``baseline/serve.pid``。
+
+    登记在不在（记录文件）与活不活（marker 进程组／endpoint 健康）是两个
+    事实，调用方各取所需：``alive`` 只回答"此刻它还活着吗"。
+    """
     from domain_agents.common.model_service import DeploymentManager
     from tuner.resources.aisbench_process import marked_groups
     from tuner.resources.service import aisbench_service_record
 
     manager = DeploymentManager(run_dir / "baseline/deployment")
+    deployment_state: str | None = None
+    receipts: dict[str, Any] = {}
     if manager.read():
         state = manager.status()
-        return {"pid": None, "alive": state["state"] in {"running", "ready"},
-                "deployment_state": state["state"], "receipts": state.get("receipts", {})}
+        deployment_state = state["state"]
+        receipts = state.get("receipts", {})
+        if deployment_state in {"running", "ready"}:
+            return {"pid": None, "alive": True,
+                    "deployment_state": deployment_state, "receipts": receipts}
     if (record := aisbench_service_record(run_dir)) is not None:
         runtime, service = record
+        endpoint = str(service.get("endpoint") or "")
+        health_path = str(service.get("health_path") or "/v1/models")
         try:
-            endpoint = urlsplit(service.get("endpoint") or "")
-            port = endpoint.port if endpoint.hostname else None
+            parsed = urlsplit(endpoint)
+            port = parsed.port if parsed.hostname else None
         except (TypeError, ValueError):
             port = None
         groups = marked_groups(runtime.name) if port is not None else set()
-        return {"pid": None, "alive": bool(groups), "aisbench_task_id": runtime.name,
-                "endpoint_port": port}
+        face: dict[str, Any] = {
+            "pid": None,
+            "alive": bool(groups),
+            "aisbench_task_id": runtime.name,
+            "endpoint_port": port,
+            # endpoint 只作诊断与"端口归属复核"的原料：本查不做健康探针
+            # （每 tick 探一次会给死登记白付超时），复核只在查3 绑定失败时做。
+            "endpoint": endpoint,
+            "health_path": health_path,
+        }
+        if deployment_state is not None:
+            face["deployment_state"] = deployment_state
+            face["receipts"] = receipts
+        return face
+    if deployment_state is not None:
+        return {"pid": None, "alive": False,
+                "deployment_state": deployment_state, "receipts": receipts}
     try:
         pid = int((run_dir / "baseline" / "serve.pid").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         pid = None  # 无 PID 文件／读不了＝无持有者（不是「死了」）
     return {"pid": pid, "alive": None if pid is None else bool(pid_alive(pid))}
+
+
+def _endpoint_alive(endpoint: str, health_path: str) -> bool:
+    """入：``service.json`` 的 endpoint／health_path。出：健康探针是否 200。
+
+    AISBench 绑容器 IP 而非 loopback，按登记 endpoint 探；探针故障一律
+    False（调用方只把它当"活性兜底"，探不到不等于服务活）。
+    """
+    if not endpoint.startswith(("http://", "https://")) or not health_path.startswith("/"):
+        return False
+    try:
+        from tuner.resources.http import get_ok
+
+        return bool(get_ok(f"{endpoint.rstrip('/')}{health_path}", timeout_sec=3.0))
+    except Exception:  # noqa: BLE001 — 探针故障≠服务活
+        return False
 
 
 def _check_inflight(reconcile_report: ReconcileReport | None) -> dict[str, Any]:
@@ -196,7 +248,17 @@ def _check_port(
         face["error"] = f"{type(exc).__name__}: {exc}"
         return face
     if face["bindable"] is False:
-        face["held_by_other"] = holder_alive is not True
+        owned = holder_alive is True
+        # AISBench 部署的进程组未必带 CLI execution marker（marker 组为空），
+        # 但登记 endpoint 同端口且健康 → 仍判"本 run 持有"。只在绑定失败时
+        # 做这一次探针（不每 tick 白付超时）。
+        if (not owned and service.get("aisbench_task_id")
+                and service.get("endpoint_port") == port_no):
+            if _endpoint_alive(str(service.get("endpoint") or ""),
+                               str(service.get("health_path") or "/v1/models")):
+                owned = True
+                face["aisbench_owned"] = service["aisbench_task_id"]
+        face["held_by_other"] = not owned
     return face
 
 

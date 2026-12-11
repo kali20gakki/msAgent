@@ -39,6 +39,7 @@ import hashlib
 import json
 import os
 import time
+import traceback
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,6 +65,33 @@ DEFAULT_TIMEOUT_SEC = 1800
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _log_task_failure(run_dir: Path, task: Task, exc: BaseException) -> None:
+    """把执行器异常的完整 traceback 落到 ``logs/task-failures.log``。
+
+    入：``run_dir`` run 根、``task`` 出错任务、``exc`` 异常本体。出：无。
+
+    为什么单独落盘：``TaskResult.error`` 只承载 ``str(exc)``（一行），
+    traceback 在 ``except`` 块结束后不再可达；没有它，一个
+    ``AttributeError: 'function' object has no attribute 'get'`` 在几千行
+    执行器代码里无法定位到帧。这是**诊断面**，不改变任务判定：写失败静默
+    （与 ``_log_runtime`` 同纪律，善后不拦主线）。
+    """
+    try:
+        path = Path(run_dir) / "logs" / "task-failures.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        attempt = getattr(task, "attempt", None)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                f"\n=== {_now()} task={task.task_id} kind={task.kind} "
+                f"round={getattr(task, 'round_no', None)} attempt={attempt}\n"
+            )
+            handle.write("".join(
+                traceback.format_exception(type(exc), exc, exc.__traceback__)
+            ))
+    except Exception:  # noqa: BLE001 — 诊断面自身故障不拦派发
+        return
 
 
 def _params_fingerprint(params: dict | None) -> str | None:
@@ -337,6 +365,7 @@ class Dispatcher:
         except TimeoutError as exc:
             result = TaskResult(status="failed", error=str(exc), error_class="timeout")
         except Exception as exc:  # 执行器内部异常不应中断整个 tick
+            _log_task_failure(self.run_dir, task, exc)
             result = TaskResult(
                 status="failed",
                 error=f"{type(exc).__name__}: {exc}",

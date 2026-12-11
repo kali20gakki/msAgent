@@ -100,9 +100,15 @@ def collect(config, deadline, delivery, runtime, node, mode, task_id, service, p
 
 def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, service, params, *, retain, case_ids=None, pending_cleanup=False):
     binding = _read(config)["tasks"][task_id]
+    # 解释器契约：新派单把 python 收编到顶层 envs（top_input 校验明确禁止
+    # 节点声明 python），旧派单仍在节点上声明。收账只做"声明过才比对"——
+    # 缺省不假设节点带 python（真机实锤：KeyError 'python' 打挂 aisbench-collect，
+    # 派生证据丢了 source_binding，连带把 kernel 的合法交付卡死在封条上）。
+    declared_python = node.get("python")
     if (binding.get("self") is not True or binding.get("root") != str(runtime)
             or binding.get("task_root") != str(delivery) or binding.get("host") != node["host"]
-            or binding.get("allowed_root") != node["allowed_root"] or binding.get("python") != node["python"]):
+            or binding.get("allowed_root") != node["allowed_root"]
+            or (declared_python is not None and binding.get("python") != declared_python)):
         raise ValueError("AISBench control entry does not match the frozen task")
     doc = _cli(config, deadline, "task-summary", "--task-ref", task_id)
     summary = doc["summary"]

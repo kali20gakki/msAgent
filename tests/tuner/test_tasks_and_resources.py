@@ -285,6 +285,38 @@ def test_executor_exception_is_contained(dispatcher, store):
     assert "模拟故障" in (result.error or "")
 
 
+def test_executor_crash_writes_traceback_to_failure_log(dispatcher, store):
+    """执行器崩溃时 traceback 必须落盘——``str(exc)`` 只有一行，钉不住帧。
+
+    真机实锤：``domain.collect`` 抛 ``AttributeError: 'function' object has
+    no attribute 'get'``，事件里只有这一行，几千行执行器代码里无法定位。
+    这里钉两件事：日志在 ``logs/task-failures.log``；内容是完整 traceback
+    （含 "Traceback (most recent call last)" 与任务身份）。
+    """
+
+    def _boom(context):
+        def helper():
+            raise AttributeError("'function' object has no attribute 'get'")
+
+        helper()
+
+    dispatcher.registry.register("boom", _boom)
+    task = Task(task_id="t-crash", kind="boom")
+    dispatcher.submit(task)
+    result = dispatcher.execute(task)
+
+    assert result.error_class == "crash"
+    log = store.run_dir / "logs" / "task-failures.log"
+    assert log.is_file(), "执行器崩溃应写 logs/task-failures.log"
+    text = log.read_text(encoding="utf-8")
+    assert "Traceback (most recent call last)" in text
+    assert "AttributeError: 'function' object has no attribute 'get'" in text
+    assert "task=t-crash" in text and "kind=boom" in text
+    # 诊断面不改变判定：仍是 failed/crash
+    assert result.status == "failed"
+
+
+
 def test_idempotency_reuses_successful_result(dispatcher, store):
     """同幂等键的已成功任务直接复用——恢复后重跑不会重做已完成的工作。"""
     runs: list[str] = []

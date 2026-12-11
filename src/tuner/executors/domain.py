@@ -107,6 +107,7 @@ __all__ = [
     "resolve_invocation",
     "spawn",
     "spawn_env_table",
+    "wait_cards_free",
 ]
 
 # 兼容旧调用方导入，已不用于计算执行时限。
@@ -133,6 +134,11 @@ ENV_COMPONENT = "TUNER_COMPONENT"
 # 「空闲卡判据 HBM ≤8192MB＋npu-smi 探测」）；解析面复用 state.health 的
 # parse_npu_smi（同一份 npu-smi 表格解析器，不另立第二份）
 FREE_CARD_THRESHOLD_MB = 8192
+
+# 卡面交接的有界等待（spawn 三闸②）：上一个服务 release 后 HBM 回落有
+# 几十秒延迟；等待只推迟拒绝、不放宽判据（超时仍忙→照旧拒绝）。
+CARD_HANDOFF_WAIT_S = 60.0
+CARD_HANDOFF_POLL_S = 5.0
 
 # 工作区文件名（brief.result_path/result 自带约定，此处只补 spawn 侧两件）
 BRIEF_FILE_NAME = "handoff_brief.json"
@@ -332,6 +338,34 @@ def check_cards_busy(
             f"npu-smi 返回 {returncode}：{(err or out or '')[-200:]}",
         )
     return busy_cards_from_smi(out, cards), None
+
+
+def wait_cards_free(
+    deps: ExecutorDeps,
+    cards: Sequence[int],
+    *,
+    timeout_s: float = CARD_HANDOFF_WAIT_S,
+    interval_s: float = CARD_HANDOFF_POLL_S,
+    clock: Any = time.monotonic,
+    sleep: Any = time.sleep,
+) -> tuple[dict[int, bool | None], str | None]:
+    """有界等待卡面清零，再判忙闲（spawn 三闸②的交接面）。
+
+    入：``deps``、``cards``、等待上限/步长（可注入 clock/sleep 供测试）。
+    出：``(最终判定表, 探测异常说明)``。
+
+    为什么等：上一个服务刚 release 时 HBM 回落有几十秒延迟，直接判忙会让
+    spawn 在"上一班还没凉"的窗口被拒（真机实锤：kernel 交接
+    ``gpus_busy_at_handoff`` 一撞即 blocked，白等一次人工 resume）。
+    等待**只推迟拒绝、不放宽判据**：超时后仍忙照旧交给调用方拒绝；探针
+    没跑成（判定全 None）不进入等待，保持原 unverified 语义。
+    """
+    verdict, error = check_cards_busy(deps, cards)
+    deadline = clock() + max(0.0, timeout_s)
+    while any(value is True for value in verdict.values()) and clock() < deadline:
+        sleep(min(interval_s, max(0.0, deadline - clock())))
+        verdict, error = check_cards_busy(deps, cards)
+    return verdict, error
 
 
 def _proc_environ(pid: int) -> dict[str, str] | None:
@@ -959,7 +993,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         except (OSError, ValueError) as exc:
             return failed(f"多目标让渡复核失败：{exc}", ERROR_ENVIRONMENT)
     elif grant_cards:
-        verdict, probe_error = check_cards_busy(deps, grant_cards)
+        verdict, probe_error = wait_cards_free(deps, grant_cards)
         if probe_error is not None:
             busy_note = f"卡忙探针没跑成（{probe_error}）——unverified，警告后继续"
         busy = [card for card, is_busy in verdict.items() if is_busy]
@@ -1158,8 +1192,12 @@ def _stop_domain_services(brief, run_dir) -> dict | None:
             from domain_agents.optix.pd_guard import require_native_pd_cleanup
 
             require_native_pd_cleanup(workspace)
-    except (OSError, ValueError) as exc:
-        return {"stopped": False, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 — 收账外设：清理失败降级为回执，不击穿收账
+        # 真机实锤（gpt-oss run）：域末 collect 在"服务还活着"的释放路径上
+        # 抛出非 (OSError, ValueError) 异常（AttributeError），异常穿透到
+        # dispatcher，整轮 collect 判 crash、合法 result.json 随之丢失。
+        # 清理是善后：失败要留下回执让调用方决定，而不是炸掉收账主路径。
+        return {"stopped": False, "error": f"{type(exc).__name__}: {exc}"}
     return {"stopped": True}
 
 
@@ -1362,6 +1400,119 @@ def kernel_failure_text(
 
 
 def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """``domain.collect`` 的入口：执行器自身异常时按盘上结果降级收账。
+
+    入：``context``／``deps``，与 :func:`_collect_impl` 同。出：``TaskResult``。
+
+    为什么需要这一层（真机实锤：gpt-oss run 里 kernel/hyperparam 两次域末
+    collect 抛 ``AttributeError``，两份合法 result.json 都没被读入、轮次被
+    判 ``round_failed``，+27.59%/+7.76% 的收益烟消云散）：
+
+    * collect 是"开箱工具"——域把结果写盘、进程退出，collect 才去读；
+      工具自己在开箱路上崩了，不等于"货不合格"；
+    * 只要 result.json 可解析且过 ``verify_domain_result``，就按 result 的
+      status 收账，metrics 标 ``degraded_collect``（带异常摘要）供审计；
+    * 验不过/读不出/result 不在场，仍按原路径抛给 dispatcher 判 failed——
+      降级只救"工具坏"，不赦免"货坏"。
+    """
+    try:
+        return _collect_impl(context, deps)
+    except Exception as exc:  # noqa: BLE001 — 降级面见函数 docstring
+        # 降级会吞掉异常（任务判 succeeded），traceback 必须留档；复用
+        # dispatcher 的落盘面（同一条 logs/task-failures.log，同一格式），
+        # 局部导入避免 tasks↔executors 的模块级环。
+        try:
+            from tuner.tasks.dispatcher import _log_task_failure
+
+            _log_task_failure(Path(deps.run_dir), context.task, exc)
+        except Exception:  # noqa: BLE001 — 诊断面自身故障不拦降级
+            pass
+        degraded = _degraded_collect(context, deps, exc)
+        if degraded is not None:
+            return degraded
+        raise
+
+
+def _degraded_collect(
+    context: RunnerContext, deps: ExecutorDeps, exc: BaseException
+) -> TaskResult | None:
+    """collect 自身异常时，用盘上合法结果完成收账；救不了返回 None。
+
+    只做三件事：读 brief/spawn 记账 → 读并验 result.json → 生成与正常路径
+    同形的 metrics（status/proposals/degraded_collect）。**不重复执行**
+    提案装载、轮次用量复核等带副作用的步骤——那些要么已经跑过、要么
+    可以在人工处置时补看盘上产物。
+    """
+    try:
+        params = context.task.params
+        slot = str(params.get("slot") or "")
+        if not slot:
+            return None
+        macro_cycle = int(params.get("macro_cycle", 0))
+        round_no = int(params.get("round_no", 0))
+        workspace = (
+            kernel_round_dir(Path(deps.run_dir), macro_cycle, round_no)
+            if slot == pm.KERNEL_SLOT_KEY
+            else domain_round_dir(Path(deps.run_dir), slot, macro_cycle, round_no)
+        )
+        brief = json.loads((workspace / BRIEF_FILE_NAME).read_text(encoding="utf-8"))
+        record = read_spawn_record(workspace)
+        if not isinstance(brief, dict) or record is None:
+            return None
+        result_path = Path(str(record.get("result_path") or ""))
+        if not result_path.is_file():
+            return None
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        if not isinstance(result, dict):
+            return None
+        if verify_domain_result(brief, result):
+            return None
+        try:
+            good, rejected = load_result_proposals(workspace, result)
+        except Exception:  # noqa: BLE001 — 提案面只影响计数，不拦降级收账
+            good, rejected = [], []
+        reason = f"{type(exc).__name__}: {exc}"
+        run_rel = _rel(deps, result_path)
+        # 收账的"返回时世界干净"纪律在降级路径同样成立：清理/收割都做
+        # best-effort（崩溃点很可能就在这里，再来一次失败也不再升级）。
+        try:
+            _cleanup_model_services(brief, deps.run_dir)
+        except Exception:  # noqa: BLE001 — 清理失败降级，不拦降级收账
+            pass
+        try:
+            reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+        except Exception:  # noqa: BLE001 — 收割失败只影响 reaped_pids 读数
+            reaped = []
+        _log_runtime(
+            deps.run_dir,
+            slot,
+            phase="delivered",
+            workspace=_rel(deps, result_path.parent),
+            result_name=result_path.name,
+            attempt=int(record.get("spawn_attempt") or 1),
+            agent_status=result.get("status") if isinstance(result.get("status"), str) else None,
+            detail=f"collect 异常，按盘上结果降级收账（{reason}）",
+            proposals=len(good),
+            proposals_rejected=rejected or None,
+            degraded_collect=reason,
+        )
+        return succeeded(
+            artifacts=[artifact(run_rel, "domain_result")],
+            metrics={
+                "status": result.get("status"),
+                "proposals": len(good),
+                "proposals_rejected": rejected,
+                "reaped_pids": reaped,
+                "pid": record.get("pid"),
+                "degraded_collect": reason,
+            },
+            evidence=[{"path": run_rel, "fields": ["status", "proposals"]}],
+        )
+    except Exception:  # noqa: BLE001 — 降级失败就走原异常
+        return None
+
+
+def _collect_impl(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """收账一个域轮（``domain.collect``）。
 
     入：``context.task.params`` 需含 ``slot``／``macro_cycle``／``round_no``；
