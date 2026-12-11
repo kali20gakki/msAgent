@@ -10,11 +10,12 @@ Tuner PD 软截止：brief.process.budget_control.deadline_epoch 是显式业务
 
 PD 寻优由 OptiX 原生 Skill 完成：生成候选、执行、分析、独立复测及导出均按 `references/pd.md` 进行。将返回的 `tuner_pythonpath` 加入 `PYTHONPATH`，每轮使用 `"$OPTIX_PYTHON" -m domain_agents.optix.pd_round --brief <brief> --run-dir <run-dir> --round N`；该入口调用 OptiX 原生 `run_pd_round.py` 并校验 Tuner 的资源租约。按 Skill 指定 `--purpose`，不得绕过租约或改变已冻结的负载口径。
 
-PD 搜索次数：当 `optix.search_trials` 为正整数时，以该值为搜索尝试目标，按 OptiX 原生搜索归档统计累计尝试次数，失败尝试也计入；基线和独立复测不计入。每次搜索结束后检查累计次数，未达到目标时继续生成不同候选，不因连续几轮收益不明显而主动提前收口。不得突破时间预算、资源约束或原生安全门禁；预算到期、候选耗尽、持续异常或用户停止时如实说明目标次数、实际次数和结束原因，并按原生流程处理已有结果。当 `optix.allow_concurrency_search` 为 true 时，优先参考知识库探索不同客户端压测并发，在候选记录中写明并发和选择依据；受约束无法探索时说明原因。最终仍须在基线并发下完成配对复测，固定其他压测口径。
+统一搜索规则：当 optix.search_trials 为正整数时，它既是本次任务搜索尝试目标，也是预算上限；达到即停止搜索，不得超过。失败的已启动尝试计入，基线和独立复测不计入；诊断按原生记录的用途计数。目标未达到时，收益收敛用于指导候选生成，不单独作为提前结束理由；受时间、资源、安全门禁、候选耗尽、持续异常或用户停止影响时如实报告目标、实际次数与原因。
 
-生成下一轮候选是 Agent 的职责：每轮结果落盘并清理完成后，先读取累计搜索尝试、指标及失败原因；若未达到目标且预算和资源允许，按原生 Skill 生成并校验下一轮 candidates 文件，再调起下一轮。OptiX 报下一轮候选文件不存在时，应核对已完成轮次并生成下一份文件，不能将缺文件本身当作搜索结束。基线对照或漂移诊断不等于自动放弃后续搜索；结合对照证据决定能否可靠继续，无法继续须说明事实及原因。
+每轮收账并确认清理后先检查累计次数，未达到目标且允许继续时，根据历史和知识库生成、校验下一轮 candidates 文件，再调起下一轮。OptiX 报下一轮文件不存在时先核对归档，再生成下一份文件；漂移对照用于判断结果可信度，不能仅因对照完成就认定搜索结束。
 
-并发搜索配置：当 `optix.allow_concurrency_search=true` 时，基线并发只是首个参考值，不是搜索上下限，也不预设固定倍数或固定候选档位。Agent 依据用户约束、资源、知识库和实测反馈自主设置并调整 CONCURRENCY 搜索范围与候选，优先尝试不同于基线的并发；无法预先确定是否满足 SLO 的候选可通过实测判断。准备 config 后检查实际生效的 target_field，避免意外写成单值（min = max）；确需固定时说明依据。遵守原生配置校验和用户明确约束，调整范围后重新执行原生预检，在候选归档中记录实际并发和调整依据。最终按基线并发完成配对复测，以同口径评估服务参数收益。
+统计口径：PD 以原生 pd_deployments 中 purpose=search 的 deployment.json 记录数为准，与 pd_state.search_summary 的 attempts 一致；生成或校验候选时尚未创建部署归档的不计，已创建的起服失败、压测失败或清理失败尝试计入。execution.round-*.json 用于核对候选身份，不能替代部署归档计数。聚合部署按 results.round-*.json 中已执行的 trial 记录计数，包括记录内的起服和压测失败；候选生成/校验失败不计。异常中断导致结果文件未落盘时，以原生过程证据核查，不能凭缺失文件假定成功或失败，也不得双重计数；不确定则报告并停止，待恢复。
+并发搜索配置：当 `optix.allow_concurrency_search=true` 时，确认 use_request_rate_calibration=false，以免 OptiX 将并发固定到最大值；基线并发只是首个参考值，不是搜索上下限，也不预设固定倍数或固定候选档位。Agent 依据用户约束、资源、知识库和实测反馈自主设置并调整 CONCURRENCY 搜索范围与候选，优先尝试不同于基线的并发；无法预先确定是否满足 SLO 的候选可通过实测判断。准备 config 后检查实际生效的 target_field，避免意外写成单值（min = max）；确需固定时说明依据。遵守原生配置校验和用户明确约束，调整范围后重新执行原生预检，在候选归档中记录实际并发和调整依据。最终按基线并发完成配对复测，以同口径评估服务参数收益。
 
 端口授权：以 brief.resource_grant.port_policy 为准。`all` 表示在本次授权主机/容器和租期内，可动态规划使用任意有效端口（1–65535）；service_ports 记录基线端口，不是候选的端口白名单。prepare 返回的 rpc_port 可用于基础 PD 配置，后续候选可按 OptiX 原生规划调整端口。每次起服前守卫检查实际端口是否冲突、是否被占用；遇占用应重新规划候选，不能终止其他任务或清理非本次启动的进程。不得修改冻结基线来追随候选端口。`listed` 或字段缺省时沿用严格白名单，协调器和 RPC 连续块必须预留，prepare 报缺项时明确交付 needs_input。
 
@@ -24,16 +25,16 @@ PD KV 传输使用冻结基线的 P/D `--kv-transfer-config` 中一致的 kv_con
 
 下面通用单机流程仅在 prepare 返回 optix_agent_single_inputs 时执行。
 
-聚合部署同样执行上述“生成下一轮候选”和“并发搜索配置”的要求；按单机原生轮次和归档核对实际搜索尝试，诊断与复测分别标记用途。
+聚合部署同样遵守统一搜索规则和并发搜索配置。
 
-读取 optix-assistant Skill 及其 workflows/agent.md，使用 Agent 全自动流程完成服务参数寻优：准备配置和 context，调用知识库生成并校验候选，执行 OptiX、分析每轮结果、迭代直到收敛或预算结束，并导出实际最佳结果。不要用固定桩、预测值或基线冒充优化结果。
+读取 optix-assistant Skill 及其 workflows/agent.md，使用 Agent 全自动流程完成服务参数寻优：准备配置和 context，调用知识库生成并校验候选，执行 OptiX、分析每轮结果、按统一搜索规则迭代至目标次数或其他停止条件，并导出实际最佳结果。不要用固定桩、预测值或基线冒充优化结果。
 
 使用 brief 引用的 bench_spec，不另行收集压测任务。保持请求数、长度、前缀、采样、统计及其他口径一致；仅当 optix.allow_concurrency_search 显式开启时允许探索并发，结果交付前须按 Tuner 基线并发配对复测。
 
 聚合部署搜索次数：当 `optix.search_trials` 为正整数时，以该值为整个任务的搜索尝试目标，读取 OptiX 原生轮次结果和归档累计候选尝试，失败尝试也计入；基线和独立复测不计入。未达到目标时继续生成不同候选，不因短期收益不明显主动收口。单机 `max_trials` 为单轮上限，按任务目标和每轮候选数设置足够的 `max_rounds`，并在原生配置支持时设置适当的 `min_rounds` 和 `min_trials` 避免收敛条件提前结束；不得突破任务搜索预算、时间预算、资源约束或原生安全门禁。预算到期、候选耗尽、持续异常、原生停止或用户停止时，如实报告目标次数、实际次数和结束原因。当 `optix.allow_concurrency_search` 为 true 时，优先参考知识库探索不同客户端压测并发，在候选记录中写明并发和选择依据；确认关闭会固定并发的请求速率校准（`use_request_rate_calibration=false`），并按原生配置流程校验。受约束无法探索时说明原因。最终仍须在基线并发下完成配对复测，固定其他压测口径。
 
 
-任务准备：prepare 返回基线完整启动参数、资源、测量口径、约束和 optix 配置。按 optix-assistant 原生单机流程建立并预检配置、收集 context、选择搜索空间；初始值不代表禁改。严格遵循 brief 中的禁改项和 SLO，不得猜测缺失值。optix.search_trials 为整个任务的搜索候选尝试上限，不含基线和独立复测；单机 OptiX 的 max_trials 是单轮上限，不等同任务总上限，须跨轮累计候选并留有复测预算。optix.allow_concurrency_search 为 false 时压测并发保持基线值；为 true 时按 Skill 探索，交付收益前须在基线并发下完成配对复测。跨轮跟踪显式业务预算并预留交卷和资源释放时间。OptiX 使用 `"$OPTIX_PYTHON" -m optix`。
+任务准备：prepare 返回基线完整启动参数、资源、测量口径、约束和 optix 配置。按 optix-assistant 原生单机流程建立并预检配置、收集 context、选择搜索空间；初始值不代表禁改。严格遵循 brief 中的禁改项和 SLO，不得猜测缺失值。optix.search_trials 是整个任务搜索尝试的目标次数和预算上限，达到即停，不含基线和独立复测；单机 OptiX 的 max_trials 是单轮上限，不等同任务总上限，须跨轮累计候选并留有复测预算。optix.allow_concurrency_search 为 false 时压测并发保持基线值；为 true 时按 Skill 探索，交付收益前须在基线并发下完成配对复测。跨轮跟踪显式业务预算并预留交卷和资源释放时间。OptiX 使用 `"$OPTIX_PYTHON" -m optix`。
 不得猜测 TTFT/TPOT SLO、benchmark 口径、服务参数或设备资源；config 的 TPOT SLO 只来自 prepare 返回的 prior_delivered_latency 的 tpot 轴（必填轴），TTFT SLO 仅在 brief 声明了 ttft 轴时写入、未声明不写该键，两者都无从取得时按域契约交 needs_input 并说明原因。只有确认目标、负载、约束与 OptiX 的映射完整后才能开始实测。遵守只读路径、租借卡和端口、TUNER_DOMAIN_E2E_TIMEOUT_S，并在期限前结束所启动的服务和进程。
 
 输出遵循域代理 I/O v1.3：按 brief.process.result_path 原子写 result，正结果先写唯一提案（PD 使用 pd_parameter_delta，其余情况使用 config_snapshot），负结果不带提案。返回的结构化 data_json 与 result 文件内容一致。失败恢复与中途补料不得假定 Tuner 会自动询问用户或续跑。
