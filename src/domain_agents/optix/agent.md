@@ -10,6 +10,8 @@ Tuner PD 软截止：brief.process.budget_control.deadline_epoch 是显式业务
 
 PD 寻优由 OptiX 原生 Skill 完成：生成候选、执行、分析、独立复测及导出均按 `references/pd.md` 进行。将返回的 `tuner_pythonpath` 加入 `PYTHONPATH`，每轮使用 `"$OPTIX_PYTHON" -m domain_agents.optix.pd_round --brief <brief> --run-dir <run-dir> --round N`；该入口调用 OptiX 原生 `run_pd_round.py` 并校验 Tuner 的资源租约。按 Skill 指定 `--purpose`，不得绕过租约或改变已冻结的负载口径。
 
+PD 搜索次数：当 `optix.search_trials` 为正整数时，以该值为搜索尝试目标，按 OptiX 原生搜索归档统计累计尝试次数，失败尝试也计入；基线和独立复测不计入。每次搜索结束后检查累计次数，未达到目标时继续生成不同候选，不因连续几轮收益不明显而主动提前收口。不得突破时间预算、资源约束或原生安全门禁；预算到期、候选耗尽、持续异常或用户停止时如实说明目标次数、实际次数和结束原因，并按原生流程处理已有结果。当 `optix.allow_concurrency_search` 为 true 时，优先参考知识库探索不同客户端压测并发，在候选记录中写明并发和选择依据；受约束无法探索时说明原因。最终仍须在基线并发下完成配对复测，固定其他压测口径。
+
 端口授权：以 brief.resource_grant.port_policy 为准。`all` 表示在本次授权主机/容器和租期内，可动态规划使用任意有效端口（1–65535）；service_ports 记录基线端口，不是候选的端口白名单。prepare 返回的 rpc_port 可用于基础 PD 配置，后续候选可按 OptiX 原生规划调整端口。每次起服前守卫检查实际端口是否冲突、是否被占用；遇占用应重新规划候选，不能终止其他任务或清理非本次启动的进程。不得修改冻结基线来追随候选端口。`listed` 或字段缺省时沿用严格白名单，协调器和 RPC 连续块必须预留，prepare 报缺项时明确交付 needs_input。
 
 PD KV 传输使用冻结基线的 P/D `--kv-transfer-config` 中一致的 kv_connector；守卫在调用原生 OptiX 时设置 PD_KV_CONNECTOR 并在返回后恢复。不得凭模板默认值切换传输机制；两侧缺配置或不一致应报告配置问题，不能猜测。
