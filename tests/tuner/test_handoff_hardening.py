@@ -92,6 +92,40 @@ def test_collect_crash_without_result_still_raises(tmp_path, monkeypatch):
         _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
 
 
+def test_collect_result_does_not_shadow_spawn_record(tmp_path, monkeypatch):
+    """根因回归：``record`` 参数不得被 ``from tuner.budget import record`` 覆盖。
+
+    gpt-oss run 两次域末 collect 崩在 ``record.get("spawn_attempt")``，
+    原因就是同一函数里裸导入同名 ``record`` 函数，把 spawn 记账参数
+    （dict）覆盖了；只在 ``budget_control`` 在场的交付路径触发。这里钉
+    住：带 budget_control 的合法交付必须正常收账。
+    """
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    brief["process"]["budget_control"] = {"deadline_epoch": None}
+    result_doc = _result_from_brief(brief)
+    result_path = workspace / "result.json"
+    result_path.write_text(json.dumps(result_doc, ensure_ascii=False), encoding="utf-8")
+    spawn_record = json.loads((workspace / "spawn.json").read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(domain_exec, "_cleanup_model_services", lambda *a, **k: None)
+    monkeypatch.setattr(domain_exec, "reap_by_mark", lambda mark: [])
+    # 测试 run 没有 run 级预算计划：把记账函数替成 no-op（仍走同一条
+    # `from tuner.budget import record as record_budget` 导入路径）。
+    import tuner.budget
+
+    monkeypatch.setattr(tuner.budget, "record", lambda *a, **k: None)
+
+    result = domain_exec._collect_result(
+        brief, result_path, pid=spawn_record.get("pid"),
+        record=spawn_record, deps=deps,
+    )
+
+    assert result.ok, result.error
+    assert result.metrics["status"] == result_doc.get("status")
+
+
 def test_collect_crash_with_invalid_result_still_raises(tmp_path, monkeypatch):
     """result 在场但验账不过：不降级（不赦免"货坏"）。"""
     deps, run_dir, _ = _spawn_for_collect(tmp_path)

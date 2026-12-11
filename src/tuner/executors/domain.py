@@ -1945,8 +1945,13 @@ def _collect_result(
         return failed(f"round budget verification failed: {exc}——核对原配额、检查点和引用证据，修复 round_usage 后重提，勿重置计数", ERROR_CONTRACT,
                       metrics={"validation_errors": [str(exc)]})
     if brief.get("process", {}).get("budget_control"):
-        from tuner.budget import record
-        record(deps.run_dir, brief["domain"], ended=True, reason=(usage or {}).get("shortfall_reason") or result.get("status"))
+        # 别名导入：``record`` 是 spawn 记账参数（dict），裸导入同名函数会把
+        # 局部名覆盖成函数，本函数后段 ``record.get("spawn_attempt")`` 就会
+        # 抛 ``AttributeError: 'function' object has no attribute 'get'``
+        # （gpt-oss run 两次域末 collect 崩溃的根因）。
+        from tuner.budget import record as record_budget
+
+        record_budget(deps.run_dir, brief["domain"], ended=True, reason=(usage or {}).get("shortfall_reason") or result.get("status"))
     claimed = result.get("claimed_summary") or {}
     # 五裁② 路径制装载：proposals 是产物件路径——好支计数与坏支拒收账
     # 经装载器单源取（verify 只报整份级 fatal，逐支拒收在这里记 metrics，
