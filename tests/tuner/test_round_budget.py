@@ -175,3 +175,31 @@ def test_future_role_validator_is_called_and_must_confirm_persisted_usage(tmp_pa
     with pytest.raises(ValueError, match="persisted"):
         verify_usage(tmp_path, brief, {"brief_id": "quant-call", "round_usage": {
             **value, "completed_rounds": 0, "quota_status": "finished", "shortfall_reason": "candidates_exhausted"}})
+
+
+def test_role_without_a_validator_records_the_claim_instead_of_rejecting_it(tmp_path):
+    import json
+    from tuner.round_budget import verify_usage
+    registry = DomainRegistry({
+        "kernel": builtin_registry().entry_for("kernel"),
+        "hyperparam": replace(builtin_registry().entry_for("kernel"), slot="hyperparam",
+                              round_unit="hyperparam/unverified", round_validator=None),
+    })
+    ensure_plan(tmp_path, {"total_rounds": 2}, registry)
+    allocation = read_plan(tmp_path)["allocations"]["hyperparam"]
+    assert allocation["validator"] is None and not allocation["skipped"]
+    claimed = {"allocation_id": allocation["allocation_id"], "assigned_rounds": allocation["assigned_rounds"],
+               "completed_rounds": 1, "quota_status": "finished", "shortfall_reason": "no_gain",
+               "state_ref": "evidence/optix_state.json"}
+    brief = {"domain": "hyperparam", "brief_id": "hyperparam-call", "process": {}}
+    assert verify_usage(tmp_path, brief, {"brief_id": "hyperparam-call", "round_usage": claimed}) is None
+    usage = json.loads((tmp_path / "state/budget-usage.json").read_text(encoding="utf-8"))
+    assert usage["domains"]["hyperparam"]["completed_rounds"] is None
+    assert usage["domains"]["hyperparam"]["verified"] is False
+    with pytest.raises(ValueError, match="allocation mismatch"):
+        verify_usage(tmp_path, brief, {"brief_id": "hyperparam-call",
+                                       "round_usage": {**claimed, "allocation_id": "budget-other:hyperparam"}})
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    with pytest.raises(ValueError, match="without a frozen plan"):
+        verify_usage(bare, brief, {"brief_id": "hyperparam-call", "round_usage": claimed})

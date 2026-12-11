@@ -82,6 +82,17 @@ def grant(run_dir, slot):
 def verify_usage(run_dir, brief, result):
     expected = grant(run_dir, brief["domain"])
     if expected is None:
+        plan = read_plan(run_dir)
+        allocation = (plan.get("allocations") or {}).get(brief["domain"]) if plan is not None else None
+        if allocation is not None and plan.get("version") == 2 and not allocation.get("skipped"):
+            claimed = result.get("round_usage")
+            if claimed is not None:
+                value = validate_usage(claimed)
+                if (value["allocation_id"], value["assigned_rounds"]) != (
+                        allocation["allocation_id"], allocation["assigned_rounds"]):
+                    raise ValueError("result allocation mismatch")
+            record_usage(run_dir, brief["domain"], {"completed_rounds": None, "verified": False})
+            return None
         if "round_usage" in result or "round_budget" in brief["process"]:
             raise ValueError("round usage without a frozen plan")
         return None
