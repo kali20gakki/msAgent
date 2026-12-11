@@ -2357,7 +2357,11 @@ describe('the run’s slot ledger on the pane', () => {
 
   test('the 运行态 section shows only problems: needs_input and failed, not a normal delivery', () => {
     const text = stringsOf(paneWithLedger([
-      quantSlot({ agentStatus: 'needs_input', detail: 'agfsm 开工门不过（command not found）', proposals: null, agentProgress: { done: 0, total: 8, stage: 'goal', status: 'running', message: '' } }),
+      quantSlot({
+        agentStatus: 'needs_input', detail: 'agfsm 开工门不过（command not found）', proposals: null,
+        error: 'needs_input：量化流程引擎 agfsm 不可用，model_quantization 流无法启动',
+        agentProgress: { done: 0, total: 8, stage: 'goal', status: 'running', message: '' },
+      }),
     ]))
 
     expect(text.some(line => line.includes('运行态'))).toBe(true)
@@ -2365,6 +2369,8 @@ describe('the run’s slot ledger on the pane', () => {
     // what the ledger says -- `quantagent` reads as one mangled token.
     expect(text.some(line => line.includes('quant agfsm 开工门不过'))).toBe(true)
     expect(text.some(line => line.includes('进度 0/8'))).toBe(true)
+    // The concrete why rides the ⎿ row: which dependency, what is occupied.
+    expect(text.some(line => line.includes('agfsm 不可用，model_quantization 流无法启动'))).toBe(true)
   })
 
   test('a normal delivery stays off the 运行态 block: the spine already said it', () => {

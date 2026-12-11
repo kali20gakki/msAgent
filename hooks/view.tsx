@@ -1739,12 +1739,15 @@ export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): Rend
       )
     }
 
-    if (isFailed && slot.error !== '') {
+    // The why rides the row for every problem slot: failed carries the death
+    // words, needs_input carries the agent's own structured reason (which
+    // dependency is missing, what is occupied -- whatever it stopped to ask).
+    if (slot.error !== '') {
       for (const line of wrapLine({ text: `⎿ ${slot.error}`, dim: true, bold: false }, width)) {
         rows.push(
           <Box key={`ledger-${slot.slot}-err-${rows.length}`} {...fill(skin)}>
             <Text {...paint(skin)}>{'  '}</Text>
-            <Text {...paint(skin, skin.bad)} dimColor={line.dim}>{line.text}</Text>
+            <Text {...paint(skin, isFailed ? skin.bad : skin.warn)} dimColor={line.dim}>{line.text}</Text>
           </Box>,
         )
       }

@@ -1887,6 +1887,11 @@ def _collect_result(
         detail_bits.append(f"提案 {len(good)} 支")
     if claimed_delta is not None:
         detail_bits.append(f"声明增量 {claimed_delta:+.2f}%")
+    # needs_input 是 agent 停下来向人提问——具体因（缺什么依赖/卡占用…）在
+    # result 的 status_detail 里，入账 error 字段：pane 的运行态小节按问题
+    # 行渲染时一并显示，用户不用开文件。
+    status_detail = result.get("status_detail")
+    status_detail = status_detail if isinstance(status_detail, str) else None
     _log_runtime(
         deps.run_dir,
         slot,
@@ -1900,6 +1905,7 @@ def _collect_result(
         proposals_rejected=rejected or None,
         claimed_e2e_delta_pct=claimed_delta,
         claimed_vs=claimed.get("claimed_vs"),
+        **({"error": status_detail} if status_detail else {}),
     )
     return succeeded(
         artifacts=[artifact(run_rel, "domain_result")],
