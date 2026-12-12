@@ -654,69 +654,15 @@ print('role OK', role.get('skills'))"
 
 ## 7. 准备 e2e config
 
-这是 run 的「服务怎么起、拿什么压」的描述。**唯一必填的键是 `model_path`**，其余都有缺省值；
-但缺省值是按通用场景定的，真机上通常要显式给 `npu_devices`／`port`／`envs`／`soc`。
-范本（插件自带 `conf/e2e_config.yaml`，仓库里另有
-`msagent/src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.example.yaml`）：
+这份配置指定模型部署和评测口径。正式运行需填写容器内可见的模型权重路径、AISBench 环境入口和 GPQA-Diamond 目录，并按现场调整卡号、端口和部署参数。
 
-```yaml
-# 一份能跑的最小配置（示例：Qwen3-0.6B / 6,7 卡 / 端口 8008）
-model_path: /models/Qwen3-0.6B          # 【必填】容器内可见的权重目录
-served_model_name: Qwen3-0.6B           # vllm 起的服务名；空 = 从 model_path 派生
-vllm_ascend_root: /vllm-workspace/vllm-ascend   # 镜像里 vllm-ascend 源码位置（算子编译/注入用）
-npu_devices: "6,7"                      # 空闲卡，逗号分隔；"auto"=自动挑 HBM 占用<8GB 的卡
-port: 8008                              # 每台机器同一时刻只允许一个 run 占（缺省 8000）
-tensor_parallel_size: 2                 # 必须等于 npu_devices 的卡数
-soc: a2                                 # 芯片代际 a2/a3/a5；结果落账要用，别留空
+在 CC 中可以使用 `/msagent-setup` 生成配置。手工配置时，可复制对应场景的模板为自己的 `e2e_config.yaml`。
 
-with_profiler_config: false             # true = 起 serve 时带 --profiler-config（要采 serve 侧画像时开）
-profiler_output_dir: /workspace/work/model_profiler/e2e_pf
+- [全字段 YAML 样例](../../conf/e2e_config.full.example.yaml)，包含单机配置和 PD 服务图，按场景选取字段。
+- [单机混部 YAML 模板](../../src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.example.yaml)
+- [PD 分离 YAML 模板](../../src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.multi-node.example.yaml)
 
-# 两个环境入口：cli_runtime 复用 msagent；aisbench_env 部署与评测共用。
-envs:
-  cli_runtime:
-    python: /workspace/envs/msagent/bin/python     # §5.1
-  aisbench_env:
-    python: /opt/aisbench-env/bin/python           # §5.2（手工建时可用 /workspace/envs/aisbench/bin/python）
-    # environment:                                 # 可选；作用于 preflight/eval/postflight
-    #   PATH: /opt/aisbench-env/bin:/usr/local/bin:/usr/bin:/bin
-
-aisbench:
-  work_dir: /workspace/work/aisbench_out               # 需可写、会被反复覆写
-  gpqa_dataset_dir: /workspace/datasets/gpqa   # PF-8：目录内须有 gpqa_diamond.csv
-  perf:
-    num_prompts: 240
-    input_len: 128
-    output_len: 128
-    batch_size: 16
-    num_warmups: 16      # 固定跳过第一波并发再计稳态（小模型必需的稳定化）
-    request_rate: 0
-    seed: 0
-    temperature: 0
-
-# Kernel 内部循环口径；外层 run 目标与调用次数独立配置。
-kernel:
-  goal_throughput_pct: null  # null 沿用 brief 目标；填百分比只覆盖 Kernel 内部目标
-  max_rounds: null           # 本次 Kernel 算子任务上限；同一任务多次复测只计一次
-  no_gain_rounds: 3          # 连续 N 个算子任务无可靠整网净提升则停止；null 禁用
-  no_gain_pct: 2.0           # 净提升须超过 max(此值, 冻结噪声)，才清零无收益计数
-  cann_auto_clone: true      # 允许检查版本后获取 CANN 源码；false 禁止自动获取
-
-# D/E/Q 阶段 bench 口径（缺省值如下，改任何一项前后两轮都要一致）
-bench:
-  num_prompts: 64
-  input_len: 128
-  output_len: 128
-  seed: 0
-  max_concurrency: 8
-  perf_rounds: 3
-  num_warmups: 3
-
-# 整网采集口径（profile-agent 用）
-profiling:
-  window_seconds: 30         # 采集窗口；推荐 30–120，>300 直接报错
-  warmup_rounds: 1
-```
+插件和 CLI 默认读取工程根目录下的 `e2e_config.yaml`。文件放在其他位置时，用 `--config` 传入实际路径。
 
 **各段归谁用**（改了要知道影响谁）：
 
@@ -724,10 +670,8 @@ profiling:
 |---|---|---|
 | 顶层 `model_path`/`port`/`npu_devices`/`tensor_parallel_size` | 起 serve、预检 PF-2/PF-4/PF-5 | `extra_serve_args` 可透传任意 vllm serve 参数 |
 | `tuning` | 意图登记与轮次判定（E2E 循环） | 目标、轮数上限、无进展收口阈值 |
-| `bench` | D/E/Q 阶段压测 | 精度与性能口径，前后两轮必须一致 |
 | `envs` | 全部阶段的环境解析 | `cli_runtime` 复用 msagent；`aisbench_env` 同时承担部署与评测（§5.2） |
-| `aisbench` | AISBench 性能和 GPQA 评测 | `gpqa_dataset_dir` 见 §8；解释器不再在此声明 |
-| `profiling` | kernel 内的 profile-agent | 采集窗口与负载形状 |
+| `aisbench` | AISBench 性能和 GPQA 评测 | `perf` 定义压测负载，`gpqa_dataset_dir` 见 §8 |
 
 几个**真机上踩过**的要点：
 
@@ -989,7 +933,7 @@ msagent/                         插件与工程是同一棵树（本分支模�
 ├─ hooks/commands.ts            命令行的解析（参数原样透传给 tuner run）
 ├─ bridge/                      Python 读取侧（纯标准库）：--start / --run-dir / --replay
 ├─ src/                         msagent 本体（run.py、tuner/、domain_agents/…），独立可跑
-├─ conf/e2e_config.yaml         e2e config 样例（§7）
+├─ conf/e2e_config.full.example.yaml  全字段 YAML 样例（§7）
 ├─ tests/                       bridge 与 pane 读取侧测试 + fixtures（一份真实 run 的脱敏切片）
 ├─ README.md                    使用手册（插件与原生工程两种用法）
 └─ docs/claude-plugin/setup.md  本文

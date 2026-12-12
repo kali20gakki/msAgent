@@ -2,6 +2,7 @@
 
 `e2e_config.yaml` 是 msAgent Tuner 编排器的唯一用户配置入口，在 `PREFLIGHT` 阶段的 `env.resolve`（由 [`resolve_e2e_config.py`](../../src/domain_agents/common/skills/tuner/vllm-model-service/scripts/resolve_e2e_config.py) 执行）解析并冻结为 `baseline/resolved.json`。
 
+- 全字段样例：[e2e_config.full.example.yaml](../../conf/e2e_config.full.example.yaml)
 - 单机混部模板：[`e2e_config.example.yaml`](../../src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.example.yaml)
 - PD 分离 / 多机模板：[`e2e_config.multi-node.example.yaml`](../../src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.multi-node.example.yaml)
 
