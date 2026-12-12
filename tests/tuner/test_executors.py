@@ -1618,12 +1618,11 @@ def test_round_summary_combines_band_and_comparison_basis(tmp_path):
     assert "comparison_basis" not in payload["e2e"]
 
 
-def test_baseline_summary_writes_the_declared_latency_section(tmp_path):
-    """基线摘要落 ``latency_slo`` 声明段（声明链的写入端）。
+def test_baseline_summary_does_not_write_a_latency_slo_section(tmp_path):
+    """延迟 SLO 只属于 hyperparam 的 optix 配置，不再随 baseline.json 落盘。
 
-    11-25 D3/D5：段名由 ``user_goal`` 改为 ``latency_slo``，吞吐目标随
-    ``--goal`` 下线。声明只抄不测：数字来自 run 级参数，与同件里那些实测
-    读数分属两种性质。未声明＝空段。
+    旧实现把 run 级 ``latency_slo`` 写进基线摘要，kernel/quant/hyperparam 共享；
+    新实现删除该声明链，摘要件里没有这个键（旧 run 的存量键仍可读）。
     """
     from tuner.executors import report
 
@@ -1649,11 +1648,10 @@ def test_baseline_summary_writes_the_declared_latency_section(tmp_path):
         deps,
         {"throughput_median": 100.0},
     )
-    declared = {"ttft_limit_ms": 2500.0}
     result = report.baseline_summary(
         make_context(
             "report.baseline_summary",
-            {"resolved": resolved, "latency_slo": declared},
+            {"resolved": resolved, "latency_slo": {"ttft_limit_ms": 2500.0}},
         ),
         deps,
     )
@@ -1661,24 +1659,8 @@ def test_baseline_summary_writes_the_declared_latency_section(tmp_path):
     payload = json.loads(
         (deps.run_dir / "baseline" / "baseline.json").read_text(encoding="utf-8")
     )
-    assert payload["latency_slo"] == declared
+    assert "latency_slo" not in payload
     assert "user_goal" not in payload
-
-    # 未声明＝空段（键常驻，读侧「空＝未声明」）
-    (tmp_path / "bare").mkdir()
-    deps2 = make_deps(tmp_path / "bare")
-    write_aisbench_baseline(
-        deps2,
-        {"throughput_median": 100.0},
-    )
-    result2 = report.baseline_summary(
-        make_context("report.baseline_summary", {"resolved": resolved}), deps2
-    )
-    assert result2.ok
-    payload2 = json.loads(
-        (deps2.run_dir / "baseline" / "baseline.json").read_text(encoding="utf-8")
-    )
-    assert payload2["latency_slo"] == {}
 
 
 def test_baseline_summary_plumbs_latency_and_notes(tmp_path):

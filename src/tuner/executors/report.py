@@ -105,12 +105,8 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "throughput_median": throughput,
         "bench_lock": bench_lock,
         "metric": "output_throughput",
-        # run 级延迟 SLO 声明（``ttft_limit_ms`` / ``tpot_limit_ms`` 上限，毫秒）。
-        # 声明面随基线读数同件落盘：brief 的判式与判卷都只认本段，缺段＝未声明。
-        # 只声明不实测——数字从 run 级参数抄来，不是量出来的。
-        # 派发方只给已声明键，故空字典＝本 run 未声明任何 SLO。
-        # （吞吐目标 ``goal_throughput_pct`` 随 --goal 下线，11-25 D5。）
-        "latency_slo": params.get("latency_slo") or {},
+        # 延迟 SLO 已收归 hyperparam 的 e2e_config.optix 段，不再随基线摘要落盘：
+        # baseline.json 不是 run 级延迟声明面，kernel/quant 也不读它。
         # 多指标聚合面（刀② (f)）：TTFT/TPOT/ITL 中位（跨轮取中位）随基线摘要
         # 落档——后续轮次与终报的延迟面参照；稳健带一并带出（判读注记的口径面）。
         # 三注记位常驻键、无事写 null（离群轮处置 / 布局口径桥 / 延迟锚降级理由）

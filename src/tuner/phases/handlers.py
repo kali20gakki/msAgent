@@ -361,8 +361,7 @@ def _run_baseline_eval(
         return [context.task("baseline.aisbench_gpqa", params, resources=["service"],
                              side_effects=["evaluation"], timeout_sec=86400)]
     if not context.done("report.baseline_summary"):
-        return [context.task("report.baseline_summary", {**params,
-                             "latency_slo": _declared_latency_slo(context.params)})]
+        return [context.task("report.baseline_summary", params)]
     return []
 
 
@@ -379,19 +378,25 @@ def _final_bench(context: PlanContext) -> list[Task]:
     return _run_baseline_eval(context, scope="final_bench", snapshot_phase="after")
 
 
-def _declared_latency_slo(params: dict[str, Any]) -> dict[str, Any]:
-    """入：run 级参数。出：``baseline.json`` 的 ``latency_slo`` 段（只含已声明键）。
+def _latency_slo_for(slot: str, resolved: dict[str, Any]) -> dict[str, float]:
+    """入：域槽位、resolved 配置。出：该槽位 brief 的延迟 SLO（``{轴: 毫秒}``）。
 
-    键名对齐 :func:`...state.decision.declared_latency_slo` 的读法
-    （``ttft_limit_ms`` / ``tpot_limit_ms``），未声明的键不写——「段在场但键
-    缺席」与「没声明」在读侧同义，不塞 null 污染声明面。
+    延迟 SLO 只属于 hyperparam（OptiX 服务参数寻优）：声明面是 e2e_config 的
+    ``optix.ttft_limit_ms`` / ``optix.tpot_limit_ms``。kernel/quant 的 brief
+    不携带这两项（空字典），因此 kernel 评估器不会因 TPOT/TTFT 上限回退候选。
     """
-    declared: dict[str, Any] = {}
-    for key in ("ttft_limit_ms", "tpot_limit_ms"):
-        value = params.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            declared[key] = float(value)
-    return declared
+    if slot != "hyperparam":
+        return {}
+    optix = resolved.get("optix") or {}
+    if not isinstance(optix, dict):
+        return {}
+    slo: dict[str, float] = {}
+    for axis, key in (("ttft", "ttft_limit_ms"), ("tpot", "tpot_limit_ms")):
+        value = optix.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            slo[axis] = float(value)
+    return slo
+
 
 
 def _close(context: PlanContext) -> list[Task]:
@@ -610,7 +615,6 @@ def _domain_brief(
     dataset_ref＝负载数据集指针（custom_dataset_path 有则透传）。
     """
     from tuner.domains import brief as dbrief
-    from tuner.state.decision import declared_latency_slo
 
     inputs = context.inputs
     run_dir = context.store.run_dir
@@ -643,9 +647,11 @@ def _domain_brief(
         npu_type = str(devices[0]["name"])
     # 吞吐目标折算已随 --goal 下线（11-25 D5）：brief 的 objective.user_goal
     # 恒写 ``{"declared": false}``，判式回落「打过基线读数」（maximize 轴）。
-    baseline_decl = _json_or_none(run_dir / "baseline" / "baseline.json")
     user_goal = None
-    latency_slo = declared_latency_slo(baseline_decl)
+    # 延迟 SLO 只作用于 hyperparam（OptiX）：声明面在 e2e_config 的 optix 段；
+    # kernel/quant 不感知这两项，brief 的 constraints.latency_slo 为空。
+    slot_name = str(inputs.get("slot") or "")
+    latency_slo = _latency_slo_for(slot_name, resolved)
     # 上一槧位产物面（跨槧位续链——prior_artifacts 进 shared_evidence、
     # prior_state 进 process 段；首个槧位调起为空/None）：history 回溯单源
     # 于 coordinator（Coordinator._prior_slot_artifacts），不再按轮号跨树
@@ -667,7 +673,6 @@ def _domain_brief(
     grant = dbrief.lease_from_resolved(resolved, lease_window_s)
     # 量化底座（11-25 R2）：quant 自己不吃底座（它就是产底座的那一环），
     # 其余槽位读 run 级记账件——缺席＝沿用 resolved 的原始模型。
-    slot_name = str(inputs.get("slot") or "")
     model_base = None if slot_name == "quant" else _model_base(run_dir)
     from tuner.execution import freeze_recipe
     _, recipe = freeze_recipe(run_dir, resolved, model_base)

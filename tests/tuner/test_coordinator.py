@@ -463,11 +463,12 @@ def _bump(progress: list[tuple[str, int]], kind: str) -> None:
     progress.append((kind, 1))
 
 
-def test_baseline_summary_carries_the_run_level_latency_declaration(tmp_path):
-    """run 级延迟 SLO 声明随基线摘要落盘（声明链的落盘端）。
+def test_baseline_summary_has_no_run_level_latency_declaration(tmp_path):
+    """延迟 SLO 不再随基线摘要落盘：它只属于 hyperparam 的 optix 配置。
 
-    11-25 D3/D5：段名由 ``user_goal`` 改为 ``latency_slo``，吞吐目标随
-    ``--goal`` 下线——只写已声明的延迟轴，未声明的键不写。
+    旧实现把 ``--ttft-limit-ms/--tpot-limit-ms`` 写进 baseline.json 的
+    ``latency_slo``，再由 kernel/quant/hyperparam 共享；新实现删掉了这条
+    声明链，baseline 摘要任务不再携带 ``latency_slo``。
     """
     context = make_plan_context(
         tmp_path,
@@ -479,17 +480,16 @@ def test_baseline_summary_carries_the_run_level_latency_declaration(tmp_path):
         ],
         params={
             "ttft_limit_ms": 2500.0,
-            "tpot_limit_ms": None,  # 未声明＝不写键
+            "tpot_limit_ms": None,
         },
     )
     task = handlers.plan_tasks(context)[0]
     context.store.close()
     assert task.kind == "report.baseline_summary"
-    assert task.params["latency_slo"] == {"ttft_limit_ms": 2500.0}
+    assert "latency_slo" not in task.params
 
 
-def test_baseline_summary_latency_declaration_is_empty_without_run_params(tmp_path):
-    """零声明＝空段（不塞 null 污染声明面；读侧 fail-closed 同义于未声明）。"""
+def test_baseline_summary_has_no_latency_declaration_without_params(tmp_path):
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
@@ -501,7 +501,7 @@ def test_baseline_summary_latency_declaration_is_empty_without_run_params(tmp_pa
     )
     task = handlers.plan_tasks(context)[0]
     context.store.close()
-    assert task.params["latency_slo"] == {}
+    assert "latency_slo" not in task.params
 
 
 def test_baseline_service_task_declares_resources(tmp_path):

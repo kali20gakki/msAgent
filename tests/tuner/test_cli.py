@@ -96,8 +96,6 @@ def test_parser_registers_all_actions():
             "run",
             "--model",
             "Qwen3-8B",
-            "--ttft-limit-ms",
-            "2500",
             "--mode",
             "full_loop",
         ]
@@ -105,6 +103,9 @@ def test_parser_registers_all_actions():
     assert (run_args.tuner_action, run_args.model) == ("run", "Qwen3-8B")
     # --goal 已随 D5 删除（11-25）：解析器不再注册该旗标
     assert not hasattr(run_args, "goal")
+    # --ttft-limit-ms/--tpot-limit-ms 收归 e2e_config 的 optix 段（只作用于 hyperparam）
+    assert not hasattr(run_args, "ttft_limit_ms")
+    assert not hasattr(run_args, "tpot_limit_ms")
     assert run_args.mode == "full_loop"
 
     status_args = parser.parse_args(["tuner", "status", "/tmp/r", "--json"])
@@ -201,10 +202,7 @@ def test_run_builds_intent_from_arguments(tmp_path):
     assert params["intent"]["mode"] == "full_loop"
     # 吞吐目标段（原 intent.goal）已随 D5 删除
     assert "goal" not in params["intent"]
-    assert params["intent"]["latency_slo"] == {
-        "ttft_limit_ms": None,
-        "tpot_limit_ms": None,
-    }
+    assert "latency_slo" not in params["intent"]
     assert params["intent"]["budget_minutes"] == 480.0
     assert params["custom_dataset_path"] == "qa.jsonl"
     assert params["max_rounds"] == 20
@@ -1163,7 +1161,7 @@ def test_run_detach_spawns_the_foreground_path(tmp_path, capsys, monkeypatch):
     rc = dispatch(
         [
             "tuner", "run", "--model", "Qwen", "--run-dir", str(run_dir),
-            "--detach", "--ttft-limit-ms", "2500",
+            "--detach",
         ]
     )
     assert rc == 0
@@ -1172,7 +1170,7 @@ def test_run_detach_spawns_the_foreground_path(tmp_path, capsys, monkeypatch):
     assert "--detach" not in argv and "--runs-root" not in argv
     injected = Path(argv[argv.index("--run-dir") + 1])
     assert injected.is_absolute() and injected == run_dir.resolve()
-    assert "2500.0" in argv
+    assert "--ttft-limit-ms" not in argv and "--tpot-limit-ms" not in argv
     assert "--goal" not in argv
     assert spawned_dir == run_dir
     # 父侧 fail-fast 面：目录已备、监控壳已物化（幂等装载）
@@ -1270,46 +1268,29 @@ def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
     assert payload["run_dir"] == str(run_dir)
 
 
-def test_latency_flags_flow_into_the_intent_and_survive_detach(monkeypatch) -> None:
-    """延迟两旗标（TTFT/TPOT 毫秒上限）进 intent 的 latency_slo 段并随
-    detach 子进程 argv 透传——intent 是 resume 重臂的唯一来源。
-    吞吐目标（--goal）已随 D5 删除（11-25）。"""
+def test_latency_limits_are_not_run_flags(monkeypatch) -> None:
+    """延迟上限只属于 hyperparam：不再有 run 级旗标，声明面在 e2e_config.optix。
+
+    kernel/quant 的 brief 不感知这两项（由 handlers._latency_slo_for 单测钉）；
+    run 的 intent 也不再落 latency_slo，旧旗标必须被 argparse 拒绝，避免
+    “以为设了却只落进 intent”的旧行为回流。
+    """
     parser = argparse.ArgumentParser()
     tuner_cli.add_tuner_parser(parser.add_subparsers())
-    args = parser.parse_args(
-        [
-            "tuner", "run", "--model", "demo",
-            "--ttft-limit-ms", "2500", "--tpot-limit-ms", "50",
-        ]
-    )
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["tuner", "run", "--model", "demo", "--ttft-limit-ms", "2500"])
+    assert excinfo.value.code == 2
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["tuner", "run", "--model", "demo", "--tpot-limit-ms", "50"])
+    assert excinfo.value.code == 2
+
+    args = parser.parse_args(["tuner", "run", "--model", "demo"])
     params = tuner_cli._build_params(args)  # noqa: SLF001
-    assert params["intent"]["latency_slo"] == {
-        "ttft_limit_ms": 2500.0,
-        "tpot_limit_ms": 50.0,
-    }
+    assert "latency_slo" not in params["intent"]
     assert "goal" not in params["intent"]
-    # 展开面：阶段处理器只认顶层键
     assert "target_gain_pct" not in params
-    assert params["ttft_limit_ms"] == 2500.0
-    assert params["tpot_limit_ms"] == 50.0
-    # 人话一行（落 intent.user_goal，供报告/交接直读）——只剩延迟口径
-    assert params["intent"]["user_goal"] == "TTFT ≤ 2500ms，TPOT ≤ 50ms"
-    # resume 重臂：intent 回灌出同一份顶层参数
-    assert tuner_cli._expand_intent(params["intent"])["ttft_limit_ms"] == 2500.0  # noqa: SLF001
-
     argv = tuner_cli._run_child_argv(args, Path.cwd() / "r")  # noqa: SLF001
-    assert argv[argv.index("--ttft-limit-ms") + 1] == "2500.0"
-    assert argv[argv.index("--tpot-limit-ms") + 1] == "50.0"
-    assert "--goal" not in argv
-
-    # 未声明＝键在而值 None，子进程 argv 不带旗标（缺省不设）
-    bare = parser.parse_args(["tuner", "run", "--model", "demo"])
-    bare_params = tuner_cli._build_params(bare)  # noqa: SLF001
-    assert bare_params["ttft_limit_ms"] is None
-    assert bare_params["intent"]["user_goal"] is None
-    assert "--ttft-limit-ms" not in tuner_cli._run_child_argv(  # noqa: SLF001
-        bare, Path.cwd() / "r"
-    )
+    assert "--ttft-limit-ms" not in argv and "--tpot-limit-ms" not in argv
 
 
 def test_skip_domains_rejections_exit_two_with_a_named_reason(capsys) -> None:
