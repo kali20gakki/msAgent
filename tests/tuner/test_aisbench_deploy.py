@@ -116,11 +116,9 @@ def test_bad_site_facts_are_refused(key, bad):
 # ---------------------------------------------------------------- 参数翻译
 
 
-def test_profiler_dir_is_passed_through_verbatim():
-    """profiler 输出目录原样透传：目标是 Linux 容器，控制面在 Windows 上不得翻分隔符。"""
-    resolved = {**RESOLVED, "with_profiler_config": True, "profiler_output_dir": "/run/prof"}
-    args = deploy.translate(resolved, task_id="bd", site=SITE)["deployment"]["instances"][0]["args"]
-    assert args["profiler-config"]["torch_profiler_dir"] == "/run/prof"
+def test_baseline_has_no_profiler_switch_dependency():
+    args = deploy.translate(RESOLVED, task_id="bd", site=SITE)["deployment"]["instances"][0]["args"]
+    assert "profiler-config" not in args
 
 
 @pytest.mark.parametrize("extra,expected", [

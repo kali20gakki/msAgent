@@ -31,7 +31,7 @@
 
 **只有一条路径：照 §1 → §9 手动做。** 每一步都有可复制命令和 ✅ 验证点，验证不过不要往下走。
 
-插件只有三条命令：`/msagent-tuner`（起 run）、`/msagent-resume`（续跑已有 run）与
+新增 `/msagent-setup` 可交互生成并确认保存 YAML，详见[配置向导设计](../tuner/msagent_setup_design.md)。它不启动调优。原有运行命令包括：`/msagent-tuner`（起 run）、`/msagent-resume`（续跑已有 run）与
 `/msagent-watch`（挂看已有 run）；收起与重开窗口用引擎自己的关闭与底栏上方那行的 `show tuner`，不需要命令。
 
 > 插件根＝工程根：`src/` 就在插件目录下，工程本体随时可以直接用 `python src/run.py tuner run ...`

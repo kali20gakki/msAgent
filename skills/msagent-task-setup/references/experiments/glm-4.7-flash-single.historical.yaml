@@ -1,0 +1,66 @@
+# GLM-4.7-Flash 单服务调优配置
+# 稳态口径（2026-11-25 AISBench 实测）：320 请求 / 64 并发 / 3000 in / 1000 out / warmups 8，
+# 稳态窗口 224.8s、256 请求、输出吞吐 1138.9 tok/s、TPOT 54.4ms。并发不要降到 32。
+
+envs:
+  cli_runtime:
+    # 复用旧 venv（不重建、零下载）：只把悬空的 bin/python 修回现存解释器，
+    # 并改成真拷贝——PF-7 要求 cli_runtime 与 aisbench_env 解析后不是同一个二进制。
+    python: /data1/envs/msagent-glm47-1201/bin/python
+  aisbench_env:
+    python: /usr/local/python3.12.16/bin/python3
+
+model_path: /data1/models/GLM-4.7-Flash
+served_model_name: GLM-4.7-Flash
+port: 18080
+npu_devices: "2,3,4,5"
+tensor_parallel_size: 4
+vllm_ascend_root: /vllm-workspace/vllm-ascend
+vllm_root: /vllm-workspace/vllm
+soc: a2
+torch_npu_python: /usr/local/python3.12.16/bin/python3
+
+with_profiler_config: true
+profiler_output_dir: /data1/GLM47-1201/profiling
+
+serve_args:
+  dtype: bfloat16
+  gpu_memory_utilization: 0.90
+  max_model_len: 12288
+  max_num_batched_tokens: 8192
+  max_num_seqs: 64
+  block_size: 16
+
+extra_serve_args:
+  - --trust-remote-code
+  - --no-enable-prefix-caching
+  - --additional-config
+  - '{"enable_mlapo": false}'
+
+aisbench:
+  gpqa_dataset_dir: /data1/GLM47-1201/datasets/gpqa
+  accuracy_max_out_len: 8192
+  perf:
+    num_prompts: 640
+    batch_size: 64
+    input_len: 3000
+    output_len: 1000
+    request_rate: 0
+    seed: 0
+    temperature: 0
+    num_warmups: 8
+
+kernel:
+  max_rounds: 5
+  no_gain_rounds: 3
+  no_gain_pct: 0.1
+  goal_throughput_pct: 8
+  cann_auto_clone: true
+  # GLM 4 卡 TP4 冷加载实测约 3.5 分钟；给足就绪窗口
+  health_timeout_sec: 1800
+
+round_budget: null
+
+optix:
+  search_trials: 12
+  allow_concurrency_search: true

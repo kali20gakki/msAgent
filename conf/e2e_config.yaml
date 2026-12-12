@@ -7,9 +7,6 @@ port: 8007
 tensor_parallel_size: 2
 soc: a2
 
-# full_loop 要跑 PROFILE，serve 必须带 --profiler-config（PF-6）
-with_profiler_config: true
-profiler_output_dir: /workspace/work/model_profiler/e2e_pf
 
 # 带 torch_npu 的解释器（离线解析 profiling 交付件，PF-9）
 torch_npu_python: /usr/local/python3.12.13/bin/python3
@@ -24,7 +21,6 @@ envs:
     python: /opt/aisbench-env/bin/python
 
 aisbench:
-  work_dir: /workspace/work/aisbench_out
   # PF-8：按实际挂载路径修改；目录内须有全量 GPQA-Diamond 的 gpqa_diamond.csv。
   gpqa_dataset_dir: /workspace/datasets/gpqa
   # 0.6B 单请求极快，负载太短会让 stable_stage 判不出稳态平台（实测 200×out32
@@ -48,7 +44,3 @@ kernel:
   no_gain_rounds: 3
   no_gain_pct: 2.0
   cann_auto_clone: true
-
-profiling:
-  window_seconds: 30
-  warmup_rounds: 1
