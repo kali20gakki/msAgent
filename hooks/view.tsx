@@ -1739,11 +1739,17 @@ export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): Rend
       )
     }
 
-    // The why rides the row for every problem slot: failed carries the death
-    // words, needs_input carries the agent's own structured reason (which
-    // dependency is missing, what is occupied -- whatever it stopped to ask).
+    // The why rides the row for every problem slot -- but as its first
+    // sentence only. A status_detail can run hundreds of characters (the
+    // whole recovery matrix); the full text lives in agent_runtime.md, and
+    // the pane pointing there keeps the block to a screen.
     if (slot.error !== '') {
-      for (const line of wrapLine({ text: `⎿ ${slot.error}`, dim: true, bold: false }, width)) {
+      const firstSentence = slot.error.split(/(?<=[。！？！])|(?=\n)/)[0] ?? slot.error
+      const why = firstSentence.length > 120 ? `${firstSentence.slice(0, 117)}…` : firstSentence
+      const pointing = slot.error.length > firstSentence.length
+        ? `${why}（详见 agent_runtime.md）`
+        : why
+      for (const line of wrapLine({ text: `⎿ ${pointing}`, dim: true, bold: false }, width)) {
         rows.push(
           <Box key={`ledger-${slot.slot}-err-${rows.length}`} {...fill(skin)}>
             <Text {...paint(skin)}>{'  '}</Text>

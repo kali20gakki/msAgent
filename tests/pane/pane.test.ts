@@ -2369,8 +2369,10 @@ describe('the run’s slot ledger on the pane', () => {
     // what the ledger says -- `quantagent` reads as one mangled token.
     expect(text.some(line => line.includes('quant agfsm 开工门不过'))).toBe(true)
     expect(text.some(line => line.includes('进度 0/8'))).toBe(true)
-    // The concrete why rides the ⎿ row: which dependency, what is occupied.
-    expect(text.some(line => line.includes('agfsm 不可用，model_quantization 流无法启动'))).toBe(true)
+    // The concrete why rides the ⎿ row as its first sentence: which
+    // dependency is missing. The full matrix stays in agent_runtime.md.
+    expect(text.some(line => line.includes('agfsm 不可用，model_quantization 流无法启动。') && line.includes('详见 agent_runtime.md'))).toBe(true)
+    expect(text.some(line => line.includes('三个 Python 解释器'))).toBe(false)
   })
 
   test('a normal delivery stays off the 运行态 block: the spine already said it', () => {
