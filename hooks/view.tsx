@@ -1703,11 +1703,13 @@ export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): Rend
 
   for (const slot of state.ledger.filter(item => item.isProblem)) {
     const isFailed = slot.phase === 'failed'
-    // A needs_input slot delivered a question, not a failure: the mark says
-    // "stopped to ask" (?), the words stay the agent's own.
+    // Every problem row reads in the error colour -- failed and needs_input
+    // alike. "Stopped to ask" still gets its own mark (?) so the two stay
+    // tellable, but a question to a person is an alarm the same way a crash
+    // is; a dim/warn row disappears against the transcript it sits in.
     const isAsking = slot.agentStatus === 'needs_input'
     const mark = isFailed ? '✗' : isAsking ? '?' : '●'
-    const markColor = isFailed ? skin.bad : isAsking ? skin.warn : skin.head
+    const markColor = skin.bad
     const bits: string[] = []
 
     if (slot.attempt !== null && slot.attempt > 1) {
@@ -1730,7 +1732,7 @@ export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): Rend
     const head = bits.length > 0 ? ` · ${bits.join(' · ')}` : ''
     const say = slot.detail !== '' ? `${slot.detail}${head}` : `${slot.phase}${head}`
 
-    for (const line of wrapLine({ text: `${mark} ${slot.slot} ${say}`, color: isFailed ? skin.bad : undefined, dim: false, bold: false }, width)) {
+    for (const line of wrapLine({ text: `${mark} ${slot.slot} ${say}`, color: skin.bad, dim: false, bold: false }, width)) {
       rows.push(
         <Box key={`ledger-${slot.slot}-${rows.length}`} {...fill(skin)}>
           <Text {...paint(skin)}>{'  '}</Text>
@@ -1749,11 +1751,11 @@ export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): Rend
       const pointing = slot.error.length > firstSentence.length
         ? `${why}（详见 agent_runtime.md）`
         : why
-      for (const line of wrapLine({ text: `⎿ ${pointing}`, dim: true, bold: false }, width)) {
+      for (const line of wrapLine({ text: `⎿ ${pointing}`, dim: false, bold: false }, width)) {
         rows.push(
           <Box key={`ledger-${slot.slot}-err-${rows.length}`} {...fill(skin)}>
             <Text {...paint(skin)}>{'  '}</Text>
-            <Text {...paint(skin, isFailed ? skin.bad : skin.warn)} dimColor={line.dim}>{line.text}</Text>
+            <Text {...paint(skin, skin.bad)} dimColor={line.dim}>{line.text}</Text>
           </Box>,
         )
       }
