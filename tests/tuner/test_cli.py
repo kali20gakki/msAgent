@@ -308,6 +308,7 @@ def test_run_with_budget_minutes_arms_deadline_window(tmp_path, monkeypatch):
             str(tmp_path / "r2"),
             "--budget-minutes",
             "60",
+            "--foreground",
         ]
     )
     t1 = time_mod.monotonic()
@@ -441,7 +442,7 @@ def test_resume_wires_the_registered_budget_into_the_run_deadline(
 
     monkeypatch.setattr(Coordinator, "run", fake_run)
     t0 = time_mod.monotonic()
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
+    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1", "--foreground"])
     t1 = time_mod.monotonic()
     deadline = captured.get("deadline")
     assert deadline is not None
@@ -473,9 +474,12 @@ def test_resume_without_a_registered_budget_keeps_deadline_none(tmp_path, monkey
 
 
 def test_resume_refuses_blocked_run_without_flag(tmp_path, capsys):
-    """阻塞态下未加 ``--unblock`` 时拒绝继续：须先排除阻塞原因。"""
+    """阻塞态下未加 ``--unblock`` 时拒绝继续：须先排除阻塞原因。
+
+    显式 --foreground 走真前台路径——缺省 detached 会转投子进程（阻塞
+    门在子进程内才判，父侧只报「已转投」），测不到本拒绝面。"""
     run_dir = seed_run(tmp_path, phase=pm.BLOCKED)
-    assert dispatch(["tuner", "resume", str(run_dir)]) == 1
+    assert dispatch(["tuner", "resume", str(run_dir), "--foreground"]) == 1
     out = capsys.readouterr().out
     assert "--unblock" in out
 
@@ -504,7 +508,7 @@ def test_resume_unblocks_back_to_blocked_phase(tmp_path, capsys):
     finally:
         coordinator.close()
 
-    dispatch(["tuner", "resume", str(run_dir), "--unblock", "--max-ticks", "1"])
+    dispatch(["tuner", "resume", str(run_dir), "--unblock", "--max-ticks", "1", "--foreground"])
     out = capsys.readouterr().out
     assert "已解除阻塞" in out
     assert pm.PREFLIGHT in out
@@ -586,9 +590,9 @@ def test_resume_ignores_own_pid_and_stale_pid(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Coordinator, "run", fake_run)
     (run_dir / "run.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
+    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1", "--foreground"])
     (run_dir / "run.pid").write_text("999999999\n", encoding="utf-8")
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
+    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1", "--foreground"])
     assert len(reached) == 2, "两种陈账形态都必须到达驱动循环"
 
 
@@ -1145,13 +1149,17 @@ class _FakeSpawn:
         )
 
 
-def test_run_detach_and_dry_run_are_mutually_exclusive():
-    """--detach 与 --dry-run 互斥＝用法错误 exit 2（预览是前台语义，
-    detach 后日志落文件没人看）。"""
+def test_run_dry_run_is_independent_of_default_detach():
+    """dry-run 是预览语义：缺省 detached 下它**不转投**、直接前台打印规划
+    （detach 后日志落文件没人看——v2 §5 同款理由，只是现在以分支排除而非
+    互斥组实现）。旧脚本兼容面：显式 --detach 旗标仍可解析（隐藏兼容）。"""
     parser = create_legacy_parser()
-    with pytest.raises(SystemExit) as excinfo:
-        parser.parse_args(["tuner", "run", "--model", "x", "--detach", "--dry-run"])
-    assert excinfo.value.code == 2
+    args = parser.parse_args(["tuner", "run", "--model", "x", "--dry-run"])
+    assert args.dry_run is True
+    args = parser.parse_args(["tuner", "run", "--model", "x", "--detach"])
+    assert args.detach is True
+    args = parser.parse_args(["tuner", "run", "--model", "x", "--foreground"])
+    assert args.foreground is True and args.detach is False
 
 
 def test_run_detach_spawns_the_foreground_path(tmp_path, capsys, monkeypatch):
@@ -1259,7 +1267,7 @@ def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
     rc = dispatch(
         [
             "tuner", "run", "--model", "Qwen", "--run-dir", str(run_dir),
-            "--json", "--max-ticks", "3",
+            "--json", "--max-ticks", "3", "--foreground",
         ]
     )
     assert rc == 1
@@ -1486,7 +1494,7 @@ def test_follow_observe_existing_run_does_not_spawn(tmp_path, monkeypatch) -> No
 
 
 @pytest.mark.parametrize("extra", [
-    ["--run-dir", "some-other-run"], ["--detach"], ["--dry-run"],
+    ["--run-dir", "some-other-run"], ["--foreground"], ["--dry-run"],
 ])
 def test_follow_rejects_conflicting_child_mode(tmp_path, monkeypatch, extra) -> None:
     import subprocess
