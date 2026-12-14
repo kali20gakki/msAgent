@@ -217,6 +217,8 @@ def _operation(path, root, data):
     for key in keys:
         if data.get(key) is not None:
             summary[key] = data[key]
+    if data.get('limitations'):
+        summary['limitations'] = data['limitations']
     warning = _truncation_warning(data)
     if warning is not None:
         summary['accuracy_validity'] = 'VERIFIED'
@@ -352,6 +354,7 @@ def summarize(binding, task, *, status=None, status_error=None):
                                        evidence_status=last['summary'].get('evidence_status'),
                                        performance_validity=last['summary'].get('performance_validity'),
                                        accuracy_validity=last['summary'].get('accuracy_validity'),
+                                       limitations=last['summary'].get('limitations'),
                                        evidence_ref=last['evidence_ref']))
     cleanup_source = (releases or deploys or evals)
     if cleanup_source:

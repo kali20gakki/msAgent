@@ -2,15 +2,17 @@
 
 - 适用分支：`feat/ascend-llm-skills`
 - 目标组件：`.agents/ascend_llm_cli`（协议 1.0）+ `.agents/skills/ascend-llm-eval`
-- 文档状态：已实现
+- 文档状态：已实现（历史设计记录）
 - 读者：第一次接手该功能的开发 Agent
+
+> 历史设计记录：本文描述 acc 模式最初落地时的 GPQA `gpqa_gen_0_shot_str` 口径。当前默认已切换为 `gpqa_gen_0_shot_cot_chat_prompt`，任务定义以 `deploy_eval_v2/tasks/` 和当前 SKILL/模板为准；旧任务仍保留兼容。
 
 ---
 
 ## 0. 先读这一页（给新 Agent 的行动摘要）
 
 1. 起点（实现前）：`ascend-llm-eval` 只有性能评测，`case.mode` 只允许 `perf`，精度是预留项；本设计落地后 `mode=acc` 已可用，现状以 SKILL 与 CLI 为准。
-2. 本期的唯一交付：在同一个 eval 能力里增加 `mode=acc`，支持原生任务目录 **GPQA-Diamond（`gpqa_gen_0_shot_str`）+ GSM8K（`gsm8k_gen_0_shot_cot_str`）**，缺省全量、可选 `num_prompts` 子集，只输出 accuracy。
+2. 本期的唯一交付：在同一个 eval 能力里增加 `mode=acc`，支持原生任务目录 **GPQA-Diamond（当前默认 `gpqa_gen_0_shot_cot_chat_prompt`；本文最初为 `gpqa_gen_0_shot_str`）+ GSM8K（`gsm8k_gen_0_shot_cot_str`）**，缺省全量、可选 `num_prompts` 子集，只输出 accuracy。
 3. 不允许：新增独立 skill、改动 AISBench 安装目录、增加门禁/基线。数据集扩展只能通过任务目录新增原生条目（数据文件与原生语义随任务固定），子集只能通过 case 的 `num_prompts` 开启，不得改题。
 4. 代码入口：`src/deploy_eval_v2/aisbench_cli.py`、`plan_model.py`、`evaluate.py`、`benchmark_preflight.py`、`result_contract.py`、`external_executor.py`、`owned_executor.py`。
 5. 实现顺序、逐文件改法、测试与验收见第 8、9、10、12 节，照做即可。
@@ -69,8 +71,8 @@
 ### 2.2 非目标（本期明确不做）
 
 - 不新增 skill（不做 `acc-eval`）；不新增命令；不新增协议版本。
-- 不支持 GPQA 的 `main` / `extended`，不支持 `test_range` / 子集 / 采样。
-- 不支持 `gpqa_gen_0_shot_cot_chat_prompt`、`gpqa_ppl_0_shot_str`。
+- 不支持 GPQA 的 `main` / `extended`，不支持 `test_range`；子集仍通过 `num_prompts`，采样通过 `generation_kwargs`（Phase 1 新增）。
+- 不支持 `gpqa_ppl_0_shot_str`；GPQA 官方任务已切换为 `gpqa_gen_0_shot_cot_chat_prompt`。
 - 不支持 lm-eval-harness、LLM-as-judge、多轮、主观题。
 - 不做 baseline 对比、阈值判定、通过/失败门禁、趋势报表。
 - 不自动把 AISBench 产物回传协调器；保留在 tester 的节点运行根。
@@ -162,7 +164,7 @@ health 重检 → prepare_case（写配置 + native-expectations）→ preflight
 - 必填：`case_id`、`mode`、`dataset_id`、`concurrency`、`max_out_len`、`timeout_seconds`
 - 禁止出现：`input_tokens`、`output_tokens`、`steady_state`、`num_warmups`、`formal_requests`、`request_rate`、`shared_prefix_ratio`、`reset_cache`
 - `mode` 取 `const "acc"`；perf 分支保留原有必填集，`mode` 可选且 `const "perf"`
-- 建议范围：`concurrency` 1–1024、`max_out_len` 16–32768、`timeout_seconds` 1–86400
+- 建议范围：`concurrency` 1–1024、`max_out_len` 16–262144、`timeout_seconds` 1–86400
 
 ### 5.2 输入 bindings（精度数据集）
 

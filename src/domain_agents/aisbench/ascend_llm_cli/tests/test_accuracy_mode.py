@@ -126,8 +126,7 @@ class AccuracyContractTests(unittest.TestCase):
         gsm8k['testers']['tester']['datasets']['gpqa'] = dict(
             type='aisbench_task', task='gsm8k_gen_0_shot_cot_str', path='/data/gsm8k')
         validate_eval_bindings(plan, gsm8k)
-        for task in ('gpqa_gen_0_shot_cot_chat_prompt', 'gpqa_ppl_0_shot_str',
-                     'gsm8k_gen_0_shot_cot_chat_prompt'):
+        for task in ('gpqa_ppl_0_shot_str', 'gsm8k_gen_0_shot_cot_chat_prompt'):
             broken = accuracy_bindings()
             broken['testers']['tester']['datasets']['gpqa']['task'] = task
             with self.subTest(task=task), self.assertRaises(ProtocolError):
@@ -177,6 +176,42 @@ class AccuracyContractTests(unittest.TestCase):
             self.assertEqual(mini_argv[-2:], ['--num-prompts', '30'])
             mini_text = (root/'mini'/'aisbench-config.py').read_text(encoding='utf-8')
             self.assertNotIn('test_range', mini_text)
+
+    def test_official_gpqa_cot_chat_config(self):
+        plan = accuracy_plan()
+        plan['cases'][0].update(
+            max_out_len=262144,
+            generation_kwargs={'temperature': 1.0, 'top_p': 0.95,
+                               'reasoning_effort': 'max'})
+        bindings = accuracy_bindings()
+        bindings['testers']['tester']['datasets']['gpqa']['task'] = \
+            'gpqa_gen_0_shot_cot_chat_prompt'
+        normalized = normalize_external_plan(plan)[0]
+        self.assertEqual(normalized['cases'][0]['generation_kwargs']['temperature'], 1.0)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prepare_case(plan, bindings, 'acc', root/'case', check_files=False)
+            path = root/'case'/'aisbench-config.py'
+            text = path.read_text(encoding='utf-8')
+            py_compile.compile(str(path), doraise=True)
+            self.assertIn("abbr='gpqa_diamond_0_shot_cot_chat_prompt'", text)
+            self.assertIn('Think step by step before answering', text)
+            self.assertIn("'role': 'HUMAN'", text)
+            self.assertIn('GPQA_Simple_Eval_postprocess', text)
+            self.assertIn('extract_non_reasoning_content', text)
+            self.assertIn("'temperature': 1.0", text)
+            self.assertIn("'top_p': 0.95", text)
+            self.assertIn("'reasoning_effort': 'max'", text)
+            self.assertIn('retry=2', text)
+            self.assertIn('max_out_len=262144', text)
+            self.assertIn('batch_size=8', text)
+            defaults = accuracy_plan()
+            defaults['cases'][0]['max_out_len'] = 262144
+            prepare_case(defaults, bindings, 'acc', root/'default', check_files=False)
+            default_text = (root/'default'/'aisbench-config.py').read_text(encoding='utf-8')
+            self.assertIn("'temperature': 1.0", default_text)
+            self.assertIn("'top_p': 0.95", default_text)
+            self.assertIn('retry=2', default_text)
 
     def test_gsm8k_native_config_and_command(self):
         plan = accuracy_plan()

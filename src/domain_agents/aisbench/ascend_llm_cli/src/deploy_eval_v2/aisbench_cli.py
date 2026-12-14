@@ -11,53 +11,15 @@ import hashlib
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from .tasks import SUPPORTED_TASKS
+from .tasks._shared import DATASETS_MODULE, POSTPROCESS_MODULE
+from .tasks.gpqa_gen_0_shot_cot_chat_prompt import GPQA_COT_CHAT_PROMPT
+from .tasks.gpqa_gen_0_shot_str import GPQA_PROMPT
+from .tasks.gsm8k_gen_0_shot_cot_str import GSM8K_PROMPT
+
 PERF_MODE = 'perf'
 ACC_MODE = 'acc'
 MODEL_ABBR = 'service'
-GPQA_PROMPT = ('What is the correct answer to this question: {question}\nChoices:\n'
-               '(A){A}\n(B){B}\n(C){C}\n(D){D}\n'
-               'Format your response as follows: "The correct answer is (insert answer here)"')
-GSM8K_PROMPT = "Question: {question}\nLet's think step by step\nAnswer:"
-DATASETS_MODULE = 'ais_bench.benchmark.datasets'
-POSTPROCESS_MODULE = 'ais_bench.benchmark.utils.postprocess.text_postprocessors'
-# Native accuracy tasks are selected by name; AISBench owns their semantics.
-# Entries describe the native task only: sample counts come from the bound data
-# at runtime, so adding or resizing a dataset never edits this table.
-SUPPORTED_TASKS = {
-    'gpqa_gen_0_shot_str': dict(
-        layout='single_csv',
-        file='gpqa_diamond.csv',
-        dataset_class='GPQADataset',
-        evaluator='GPQAEvaluator',
-        imports=((DATASETS_MODULE, ('GPQADataset', 'GPQAEvaluator')),
-                 (POSTPROCESS_MODULE, ('first_option_postprocess',))),
-        dataset_abbr='gpqa_diamond_0_shot_str',
-        dataset_name='gpqa_diamond',
-        label='GPQA-Diamond',
-        reader_columns=('question', 'A', 'B', 'C', 'D'),
-        output_column='answer',
-        prompt=GPQA_PROMPT,
-        pred_postprocessor="dict(type=first_option_postprocess, options='ABCD')",
-    ),
-    'gsm8k_gen_0_shot_cot_str': dict(
-        layout='split_jsonl',
-        split_files=dict(train='train.jsonl', test='test.jsonl'),
-        evaluated_split='test',
-        dataset_class='GSM8KDataset',
-        evaluator='Gsm8kEvaluator',
-        imports=((DATASETS_MODULE, ('GSM8KDataset', 'gsm8k_postprocess',
-                                    'gsm8k_dataset_postprocess', 'Gsm8kEvaluator')),),
-        dataset_abbr='gsm8k',
-        dataset_name='gsm8k',
-        label='GSM8K',
-        reader_columns=('question',),
-        output_column='answer',
-        prompt=GSM8K_PROMPT,
-        pred_role='BOT',
-        pred_postprocessor='dict(type=gsm8k_postprocess)',
-        dataset_postprocessor='dict(type=gsm8k_dataset_postprocess)',
-    ),
-}
 
 
 def task_mode(case):
@@ -293,14 +255,20 @@ def write_accuracy_config(spec, case, dataset, service, folder):
     endpoint = urlsplit(service['endpoint'])
     if endpoint.scheme not in ('http', 'https') or not endpoint.hostname:
         raise ValueError('Invalid service endpoint')
+    generation_kwargs = dict(task_spec.get('default_generation_kwargs') or
+                             {'temperature': 0, 'ignore_eos': False})
+    generation_kwargs.update(case.get('generation_kwargs') or {})
     fields = dict(attr=MODEL_ABBR, abbr=MODEL_ABBR, path=spec['model']['path'],
-                  model=spec['model']['served_name'], stream=False, request_rate=0, retry=1,
+                  model=spec['model']['served_name'], stream=False, request_rate=0,
+                  retry=task_spec.get('retry', 1),
                   host_ip=endpoint.hostname, host_port=endpoint.port or (443 if endpoint.scheme == 'https' else 80),
                   url=service['endpoint'].rstrip('/')+'/', max_out_len=case['max_out_len'],
                   batch_size=case['concurrency'], trust_remote_code=False,
-                  generation_kwargs={'temperature': 0, 'ignore_eos': False})
+                  generation_kwargs=generation_kwargs)
     imports = '\n'.join('from '+module+' import '+', '.join(names)
                         for module, names in task_spec['imports'])
+    model_imports = '\n'.join('from '+module+' import '+', '.join(names)
+                              for module, names in task_spec.get('model_imports', ()))
     dataset_args = f'path={dataset["directory"]!r}'
     if task_spec.get('file'):
         dataset_args += f', name={task_spec["file"]!r}'
@@ -311,11 +279,16 @@ def write_accuracy_config(spec, case, dataset, service, folder):
         eval_parts.append('pred_postprocessor='+task_spec['pred_postprocessor'])
     if task_spec.get('dataset_postprocessor'):
         eval_parts.append('dataset_postprocessor='+task_spec['dataset_postprocessor'])
+    template = task_spec.get('prompt_template', task_spec['prompt'])
+    model_extra = ''
+    if task_spec.get('model_pred_postprocessor'):
+        model_extra = ', pred_postprocessor=' + task_spec['model_pred_postprocessor']
     config = folder/'aisbench-config.py'
     text = (
         'from mmengine.config import read_base\n'
         'with read_base():\n    from ais_bench.benchmark.configs.summarizers.example import summarizer\n'
         'from ais_bench.benchmark.models import VLLMCustomAPIChat\n'
+        f'{model_imports}\n'
         f'{imports}\n'
         'from ais_bench.benchmark.openicl.icl_prompt_template import PromptTemplate\n'
         'from ais_bench.benchmark.openicl.icl_retriever import ZeroRetriever\n'
@@ -328,10 +301,10 @@ def write_accuracy_config(spec, case, dataset, service, folder):
         f'    reader_cfg=dict(input_columns={list(task_spec["reader_columns"])!r}, '
         f'output_column={task_spec["output_column"]!r}),\n'
         '    infer_cfg=dict(\n'
-        f'        prompt_template=dict(type=PromptTemplate, template={task_spec["prompt"]!r}),\n'
+        f'        prompt_template=dict(type=PromptTemplate, template={template!r}),\n'
         '        retriever=dict(type=ZeroRetriever), inferencer=dict(type=GenInferencer)),\n'
         '    eval_cfg=dict('+', '.join(eval_parts)+'))]\n'
-        'models = [dict(type=VLLMCustomAPIChat, '+', '.join(f'{k}={v!r}' for k, v in fields.items())+')]\n'
+        'models = [dict(type=VLLMCustomAPIChat, '+', '.join(f'{k}={v!r}' for k, v in fields.items())+model_extra+')]\n'
         'infer = dict(partitioner=dict(type=NaivePartitioner), runner=dict(type=LocalRunner, '
         'max_num_workers=1, task=dict(type=OpenICLApiInferTask)))\n'
     )

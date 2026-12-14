@@ -49,7 +49,7 @@ serving 与 preflight，但不得装 `deploy-eval-v2`。`envs.cli_runtime.python
 是定位 `ais_bench` 的必需项。
 
 For `mode=acc`, the data check binds the supported native task catalog
-(`gpqa_gen_0_shot_str`, `gsm8k_gen_0_shot_cot_str`), imports the task's native
+(`gpqa_gen_0_shot_cot_chat_prompt`, `gsm8k_gen_0_shot_cot_str`), imports the task's native
 dataset class, evaluator and postprocessors, and counts the evaluated split.
 GPQA counts `gpqa_diamond.csv` with `csv.reader`, where quoted newlines make
 physical line counts meaningless; GSM8K requires both `train.jsonl` and

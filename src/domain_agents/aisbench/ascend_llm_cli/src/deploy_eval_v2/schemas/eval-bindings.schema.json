@@ -178,6 +178,7 @@
             "task": {
               "enum": [
                 "gpqa_gen_0_shot_str",
+                "gpqa_gen_0_shot_cot_chat_prompt",
                 "gsm8k_gen_0_shot_cot_str"
               ]
             },

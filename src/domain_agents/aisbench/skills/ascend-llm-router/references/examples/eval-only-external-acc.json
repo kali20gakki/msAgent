@@ -47,7 +47,7 @@
       "datasets": {
         "gpqa": {
           "type": "aisbench_task",
-          "task": "gpqa_gen_0_shot_str",
+          "task": "gpqa_gen_0_shot_cot_chat_prompt",
           "path": "/datasets/gpqa"
         }
       }

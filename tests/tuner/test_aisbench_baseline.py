@@ -124,7 +124,7 @@ def dispatch_inputs(tmp_path, monkeypatch):
     executable = python.with_name("ais_bench.exe" if os.name == "nt" else "ais_bench")
     resolved = {
         "aisbench_args": settings,
-        "serve_args": {"max_model_len": 4096},
+        "serve_args": {"max_model_len": 40960},
         "environment": {
             "schema_version": "environment/2",
             "source": "test",
@@ -223,13 +223,48 @@ def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candid
     assert override["evaluation"]["params"]["max_out_len"] == 1024
     candidate = baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
     assert candidate["evaluation"]["params"]["max_out_len"] == 512
-    for invalid in (True, 15, 3073):
+    for invalid in (True, 15, 39937):
         settings["accuracy_max_out_len"] = invalid
         with pytest.raises(ValueError, match="aisbench.accuracy_max_out_len"):
             baseline._request(root, "acc", resolved, session, spec=spec)
     resolved["serve_args"]["max_model_len"] = 1400
     with pytest.raises(ValueError, match="frozen GPQA output limit"):
         baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
+
+
+def test_gpqa_dispatch_rejects_missing_context_source(dispatch_inputs):
+    root, resolved, session = dispatch_inputs
+    resolved.pop("deployment", None)
+    resolved["serve_args"].pop("max_model_len", None)
+    with pytest.raises(ValueError, match="max-model-len or serve_args.max_model_len"):
+        baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+
+
+def test_gpqa_dispatch_defaults_to_greedy_and_merges_overrides(dispatch_inputs):
+    """精度门默认 greedy（求稳定不摸高）；显式配置只覆盖同名键。"""
+    root, resolved, session = dispatch_inputs
+    settings = resolved["aisbench_args"]
+    spec = {"concurrency": 4}
+
+    default = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert default["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0}
+
+    settings["accuracy_generation_kwargs"] = {"temperature": 0.7}
+    override = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert override["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0.7}
+
+    settings["accuracy_generation_kwargs"] = {"top_p": 0.8}
+    merged = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert merged["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0, "top_p": 0.8}
+
+    settings["accuracy_generation_kwargs"] = {"temperature": 1.0, "top_p": 0.95}
+    explicit = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert explicit["evaluation"]["params"]["generation_kwargs"] == {
+        "temperature": 1.0, "top_p": 0.95}
+
+    settings["accuracy_generation_kwargs"] = "bad"
+    with pytest.raises(ValueError, match="accuracy_generation_kwargs"):
+        baseline._request(root, "acc", resolved, session, spec=spec)
 
 
 def test_capacity_reads_deployment_argv_not_stale_top_level_serve_args(dispatch_inputs):

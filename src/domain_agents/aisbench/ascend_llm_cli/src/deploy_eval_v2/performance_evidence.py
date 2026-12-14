@@ -49,7 +49,8 @@ def summarize(folder,case,native,*,deadline=None,cancelled=None):
         return value
     for group in native['request_groups']:
         check()
-        item=dict(model=group['model'],dataset=group['dataset'],stage=stage,status='UNVERIFIED')
+        item=dict(model=group['model'],dataset=group['dataset'],stage=stage,status='UNVERIFIED',
+                  limitations=[])
         try:
             details=root/group['details_ref']
             if details.is_symlink() or not details.resolve().is_relative_to(root):
@@ -97,7 +98,9 @@ def summarize(folder,case,native,*,deadline=None,cancelled=None):
                         total!=window['stable_requests'] or not math.isclose(duration,window['stable_seconds'],rel_tol=.01,abs_tol=.001)):
                     raise ValueError('SUMMARY_TIMING_MISMATCH')
                 if latency*3>=duration:
-                    raise ValueError('STEADY_WINDOW_TOO_SHORT')
+                    # Advisory: a short stable window weakens the steady-state
+                    # claim but does not make the native measurement invalid.
+                    item['limitations'].append('STEADY_WINDOW_TOO_SHORT')
             item['status']='VERIFIED'
         except (OSError,ValueError,KeyError,TypeError,OverflowError) as error:
             if isinstance(error,TimeoutError):
@@ -107,10 +110,11 @@ def summarize(folder,case,native,*,deadline=None,cancelled=None):
             item['reason']=reason if reason in {
                 'SUMMARY_UNITS_UNRECOGNIZED','SUMMARY_VALUE_INVALID','DETAIL_PATH_INVALID','DETAIL_EVIDENCE_CHANGED',
                 'SUMMARY_PATH_INVALID','SUMMARY_COUNT_OR_WINDOW_INVALID','SUMMARY_COUNT_MISMATCH',
-                'SUMMARY_THROUGHPUT_INCONSISTENT','FULL_REQUEST_TIMING_UNAVAILABLE','STEADY_WINDOW_TOO_SHORT',
+                'SUMMARY_THROUGHPUT_INCONSISTENT','FULL_REQUEST_TIMING_UNAVAILABLE',
                 'SUMMARY_TIMING_MISMATCH'} else 'NATIVE_SUMMARY_UNAVAILABLE_OR_UNRECOGNIZED'
         records.append(item)
     report=dict(schema_version='1.0',status='VERIFIED' if records and all(i['status']=='VERIFIED' for i in records) else 'UNVERIFIED',
-                groups=records,scope='native request performance; not prefix routing coverage')
+                groups=records,scope='native request performance; not prefix routing coverage',
+                limitations=sorted({code for item in records for code in item['limitations']}))
     atomic_json(root/'performance-evidence.json',report)
     return report

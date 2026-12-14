@@ -56,9 +56,9 @@ python -m deploy_eval_v2 --config control.json task-summary --task-ref task-1
 - `task`：action、topology、runtime_mode、`model`/`model_id`、endpoint、connector、节点（container、npu、ports、`device_map`）。`model` 是生效的 served 名（可含点号），`model_id` 恒为 `^[A-Za-z0-9][A-Za-z0-9_-]*$` 的技术 id；外部已有服务只给 `service.model` 时，`model_id` 取其规范化结果（如 `granite-4.2-3b` → `granite-4-2-3b`）。
 - `state`：`source=get-status|unavailable|none`；取不到状态时仍返回成功，并在 `limitations` 留痕。
 - `phases`：固定 11 个阶段名；有 `progress.log` 心跳时以心跳 rc 为准，否则取 `results/<op>/stage-result.json` 的产物状态，两者都没有记 `unknown`；动作本身不经过的阶段记 `not_applicable`（如 `eval_only` 的 `deploy`/`release`、`deploy_only` 的 `eval`、`deploy_and_eval` 的 `prepare-inputs`），`detail.source=action`。`progress.log` 里的非枚举名字（`init`、`*-submit`、`*-pending` 等）不扩充 `phases`，只在 `limitations` 留痕。
-- `operations`：deploy / eval / release 的摘要与证据引用；`service`、`evaluation`、`cleanup` 是从中提取的投影。
+- `operations`：deploy / eval / release 的摘要与证据引用；每条 `summary` 保留该 operation `stage-result.json` 的顶层状态字段，评测限制码在 `summary.limitations`；`service`、`evaluation`、`cleanup` 是从中提取的投影。
 - `model_sync`：existing 双机 PD 默认同步时，从 `task_root/evidence/model-sync/` 读取最近一次证据，给出状态、源/目标与 `evidence_ref`；未运行时为 `NOT_RUN`。单机 / owned / 非双机 PD 为 `null`。
-- `limitations`：冻结缺失、状态不可达、心跳缺失等。
+- `limitations`（顶层）：全景派生问题，如冻结缺失、状态不可达、心跳缺失、非规范阶段名。评测证据的限制码属于评测阶段内部概念，不在顶层：见 `evaluation.limitations` 与 `operations[].summary.limitations`（stage-result 顶层 `limitations` 的逐字投影）。
 
 该命令只读，不写状态、不触碰服务、claims 或日志；`task_root` 必须是交付根，普通响应仍受 8 KiB 预算约束。业务成败以事件和证据为准，summary 不替代 `get-status`、`service.json` 与原始证据。
 

@@ -310,7 +310,8 @@ def test_resolves_relative_router_script_against_cwd(pd_recipe):
 
 def test_baseline_dispatches_pd_and_gpqa_uses_registered_endpoint(tmp_path, pd_recipe, monkeypatch):
     resolved, site = pd_recipe
-    resolved.update(aisbench_args={'port': 8200, 'host': 'compute-prefill', 'model_name': 'model'},
+    resolved.update(aisbench_args={'port': 8200, 'host': 'compute-prefill', 'model_name': 'model',
+                                   'accuracy_max_out_len': 1024},
                     serve_args={'max_model_len': 4096})
     monkeypatch.setattr(baseline, '_site', lambda *_, **__: site)
     real_request = baseline._request

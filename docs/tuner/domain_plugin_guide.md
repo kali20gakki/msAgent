@@ -76,4 +76,4 @@ kernel 进程在工作区另写两份状态件：`kernel_exit.json`（每次尝�
 
 `aisbench.performance_metric_stage` 默认 `stable`。如果目标环境有 `SUMMARY_TIMING_MISMATCH`，联调时可将它设为 `total` 后新建 run。编排层会用 `steady_state=false` 重新派发原始基线和候选后置性能，仍校验原生报告、请求覆盖与统计口径。已有 run 不切换口径，`stable` 和 `total` 不混算收益。该选项不改域 agent 内部自测的 `bench_spec.json`。
 
-新 run 的 GPQA 输出上限默认是 512 token，可在 `e2e_config.yaml` 中通过 `aisbench.accuracy_max_out_len` 覆盖。取值为整数，至少 16，且不超过 `min(服务上下文长度 - 1024, 32768)`。候选复测沿用已建立的精度基线值；要用不同的输出上限，请新建 run。
+新 run 的 GPQA 输出上限默认是 512 token，可在 `e2e_config.yaml` 中通过 `aisbench.accuracy_max_out_len` 覆盖。取值为整数，至少 16，且不超过 `min(服务上下文长度 - 1024, 262144)`。长上下文 CoT 场景建议显式抬高（如 8K 上下文用 4096、40K 上下文用 32768）；候选复测沿用已建立的精度基线值；要用不同的输出上限，请新建 run。
