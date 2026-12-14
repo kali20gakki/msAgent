@@ -29,8 +29,8 @@ from domain_agents.kernel.contracts import ContractError, atomic_json, read_json
 from domain_agents.kernel.lifecycle import REPORT_NAME, KernelBusy, exclusive_lock, observe_exit
 from tuner.executors.domain import (
     BRIEF_FILE_NAME, ENV_REAP_MARK, SPAWN_FILE_NAME, STOP_MARKER_NAME, _final_kill_spawned,
-    _proc_environ, _reap_candidate_pids, _taskkill_tree, _terminate_spawned,
-    read_spawn_record, reap_by_mark,
+    _proc_environ, _reap_direct_child, _reap_candidate_pids, _taskkill_tree,
+    _terminate_spawned, read_spawn_record, reap_by_mark,
 )
 from tuner.state.reconcile import _pid_alive
 
@@ -265,6 +265,11 @@ def _stop_attempt(workspace, run_dir, source, grace, release_services):
             time.sleep(0.05)
         if _pid_alive(pid):
             raise RuntimeError(f"could not stop kernel pid {pid} in {workspace}")
+        # 收尸刀（域面同款）：亲生的在登记表里，wait 掉退出状态并把它喂给
+        # observe_exit 的 returncode 面（负值＝POSIX 信号，lifecycle 按
+        # _signal_failure 归因）；接管的子进程＝None（收尸权在 PID 1），
+        # observe_exit 退回自己的 /proc Z 态读数，不报错。
+        reaped_code = _reap_direct_child(pid)
         services = release_services()
         if services is None or services["stopped"]:
             reap_by_mark(mark)
@@ -275,7 +280,8 @@ def _stop_attempt(workspace, run_dir, source, grace, release_services):
                 latest = {}
             if latest and latest != status and (latest.get("pid"), latest.get("attempt_id")) != (pid, mark):
                 return None
-            report = observe_exit(workspace / BRIEF_FILE_NAME, run_dir, pid=pid, attempt_id=mark)
+            report = observe_exit(workspace / BRIEF_FILE_NAME, run_dir, pid=pid,
+                                  attempt_id=mark, returncode=reaped_code)
             if report["state"] == "failed":
                 report["stop_source"] = source
                 if report["reason"] in {"signal", "process_exit", "process_lost"}:
@@ -391,6 +397,12 @@ def stop_domain_attempts(run_dir: Path, *, source: str, grace: float = 5.0) -> l
                 entry["state"] = "terminated"
             except ProcessLookupError:
                 entry["state"] = "terminated"  # 收队途中已死——遗留面已清
+            # 收尸刀：本进程亲生的（登记表里有 Popen）在这里 wait 掉——杀只
+            # 终止执行，退出状态要 wait 才清。无句柄（resume 接管的/别的进程
+            # 起的）＝收尸权不在手，返回 None，不报错：那些孩子归 PID 1。
+            reaped_code = _reap_direct_child(pid)
+            if reaped_code is not None:
+                entry["exit_code"] = reaped_code
         elif alive:
             # 归属不符＝PID 被无关进程复用——拒杀主 pid；标记清扫照跑
             # （带着本 run REAP 标记的 daemonize 孙进程无论主 pid 死活都是遗留）
