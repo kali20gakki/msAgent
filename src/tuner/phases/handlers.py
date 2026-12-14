@@ -347,10 +347,14 @@ def _preflight(context: PlanContext) -> list[Task]:
 
 
 def _run_baseline_eval(
-    context: PlanContext, *, scope: str, snapshot_phase: str
+    context: PlanContext,
+    *,
+    scope: str,
+    snapshot_phase: str,
+    resolved: dict[str, Any] | None = None,
 ) -> list[Task]:
     """AISBench 起服并测性能 → 环境快照 → GPQA → 基线摘要（BASELINE / FINAL_BENCH 共用）。"""
-    resolved = context.resolved
+    resolved = resolved if isinstance(resolved, dict) else context.resolved
     params = {"resolved": resolved, "scope": scope}
     if not context.done("baseline.aisbench_perf"):
         return [context.task("baseline.aisbench_perf", params, resources=["service", "port"],
@@ -374,8 +378,40 @@ def _baseline(context: PlanContext) -> list[Task]:
 
 
 def _final_bench(context: PlanContext) -> list[Task]:
-    """FINAL_BENCH：优化后复测（流程与 BASELINE 同构，产出落 final_bench/）。"""
-    return _run_baseline_eval(context, scope="final_bench", snapshot_phase="after")
+    """FINAL_BENCH: compose quant/kernel/hyperparam delivery, then re-measure."""
+    run_dir = context.store.run_dir
+    composed_path = run_dir / "final_bench" / "resolved.json"
+    if not context.done("final.compose"):
+        # Legacy runs that already produced final_bench before composition existed
+        # must keep their historical result; never retrofit a different config.
+        legacy_done = any(
+            path.is_file()
+            for path in (
+                run_dir / "final_bench" / "e2e" / "perf_summary.json",
+                run_dir / "final_bench" / "e2e" / "accuracy" / "gpqa.json",
+                run_dir / "final_bench" / "baseline.json",
+            )
+        )
+        if legacy_done and not composed_path.is_file():
+            return _run_baseline_eval(
+                context, scope="final_bench", snapshot_phase="after"
+            )
+        return [
+            context.task(
+                "final.compose",
+                {"resolved": context.resolved},
+                timeout_sec=300,
+            )
+        ]
+    resolved = _json_or_none(composed_path)
+    if not isinstance(resolved, dict):
+        raise ValueError(
+            "final.compose completed but final_bench/resolved.json is missing "
+            "or unreadable; refusing to fall back to the baseline config"
+        )
+    return _run_baseline_eval(
+        context, scope="final_bench", snapshot_phase="after", resolved=resolved
+    )
 
 
 def _latency_slo_for(slot: str, resolved: dict[str, Any]) -> dict[str, float]:
