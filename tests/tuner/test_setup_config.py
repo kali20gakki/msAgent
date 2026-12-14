@@ -2,6 +2,10 @@
 import copy
 import importlib.util
 import json
+import re
+import shutil
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -11,6 +15,89 @@ import yaml
 from tuner.setup.config import build
 from tuner.setup.cli import build_files, confirm, read
 from tuner.setup.contract import field_issues, migrate
+
+SKILL = Path(__file__).resolve().parents[2] / "skills/msagent-task-setup"
+
+
+def test_skill_static_checks_match_runtime():
+    from scripts.sync_setup_skill import bundle
+
+    for name, expected in bundle():
+        assert (SKILL / "scripts/msagent_setup" / name).read_text(encoding="utf-8") == expected, (
+            "Run python scripts/sync_setup_skill.py after changing shared validation rules"
+        )
+
+
+def test_skill_references_resolve_inside_bundle():
+    for doc in SKILL.rglob("*.md"):
+        for ref in re.findall(r"\]\(([^)]+)\)", doc.read_text(encoding="utf-8")):
+            if ref.startswith(("https://", "http://", "#")):
+                continue
+            path = (doc.parent / ref.partition("#")[0]).resolve()
+            assert path.is_relative_to(SKILL) and path.is_file(), (doc, ref)
+    for recipe in read_recipes():
+        path = (SKILL / "references" / recipe["reference"]).resolve()
+        assert path.is_relative_to(SKILL) and path.is_file()
+
+
+def read_recipes():
+    return json.loads((SKILL / "references/recipes.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("pd", [False, True])
+def test_standalone_skill_without_checkout(tmp_path, pd):
+    skill = shutil.copytree(SKILL, tmp_path / "isolated plugin", ignore=shutil.ignore_patterns("__pycache__"))
+    work = tmp_path / "user workspace"
+    work.mkdir()
+    script = skill / "scripts/setup_config.py"
+    data = pd_intent() if pd else intent()
+    data["benchmark_scenario"] = "long_cot"
+    data["config"]["aisbench"]["perf"] = {"input_len": 257}
+    data["config"]["time_budget"] = {"total_minutes": 60}
+    data["config"]["token_budget"] = {"total_tokens": "2M"}
+    (work / "input.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def run(*args):
+        # Reject even an editable installation and ignore PYTHONPATH and cwd.
+        driver = (
+            "import sys,runpy; sys.modules['tuner']=sys.modules['domain_agents']=None; "
+            "sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')"
+        )
+        process = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", "-c", driver, str(script), *args],
+            cwd=work, capture_output=True, encoding="utf-8", timeout=30,
+        )
+        assert process.returncode == 0, (process.stdout, process.stderr)
+        return json.loads(process.stdout)
+
+    assert run("inspect", "--input", "input.json")["status"] == "complete"
+    result = run("build", "--input", "input.json", "--output-dir", "review")
+    assert result["status"] == "ready_for_review"
+    folder = work / "review"
+    assert not (folder / "e2e_config.yaml").exists()
+    assert run("confirm", "--directory", "review", "--sha256", result["draft_sha256"])["status"] == "saved"
+    assert (folder / "draft.yaml").read_bytes() == (folder / "e2e_config.yaml").read_bytes()
+    cfg = read(folder / "e2e_config.yaml")
+    assert ("deployment" in cfg) == pd
+    assert cfg["aisbench"]["perf"]["input_len"] == 257
+    assert cfg["aisbench"]["perf"]["output_len"] == 512
+    (work / "old.yaml").write_text("bench: {}\n", encoding="utf-8")
+    assert run("migrate", "--input", "old.yaml", "--output-dir", "migration")["changes"] == 1
+    assert not (work / "migration/e2e_config.yaml").exists()
+
+
+@pytest.mark.parametrize("key", ["runtime_verified", "resource_verified", "weights_complete", "model_readable"])
+def test_text_is_not_verified_evidence(key):
+    data = intent()
+    data["facts"]["control"][key] = "false"
+    assert build(data)["status"] == "needs_input"
+
+
+def test_unverified_service_port_cannot_be_omitted():
+    data = intent()
+    del data["detected"]["port"]
+    del data["facts"]["control"]["selected_port"]
+    assert build(data)["status"] == "needs_input"
 
 
 def intent():
@@ -97,6 +184,27 @@ def test_duplicate_yaml_keys_rejected(tmp_path):
     path.write_text("aisbench: {}\naisbench: {}\n")
     with pytest.raises(ValueError, match="duplicate"):
         read(path)
+
+
+def test_probe_uses_effective_tokenizer_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    spec = importlib.util.spec_from_file_location("setup_probe", SKILL / "scripts/probe_environment.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    monkeypatch.setattr(probe, "run", lambda *_: {"stdout": ""})
+    monkeypatch.setattr(probe, "candidates", lambda _: [])
+    tokenizer = tmp_path / "separate"
+    tokenizer.mkdir()
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "tokenizer.json").write_text("original")
+    (tokenizer / "tokenizer.json").write_text("separate")
+    args = SimpleNamespace(model_path=tmp_path, tokenizer_path=tokenizer, gpqa_dir=None,
+                           port=[], peer_ip=None, python_candidate=[])
+    first = probe.probe(args)
+    (tokenizer / "tokenizer.json").write_text("changed")
+    assert first["tokenizer_readable"]
+    assert first["tokenizer_fingerprint"] != probe.probe(args)["tokenizer_fingerprint"]
 
 
 def test_probe_hbm_parser_does_not_assume_64gb():

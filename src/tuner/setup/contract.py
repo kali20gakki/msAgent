@@ -89,8 +89,13 @@ def field_issues(config: dict) -> list[str]:
                     for entry in item:
                         walk(entry, name + "[]")
             elif name in KEYS:
-                if name != "token_budget" or item is not None:
+                if name not in {"round_budget", "time_budget", "token_budget"} or item is not None:
                     walk(item, name)
+            elif name == "envs.aisbench_env.environment":
+                if not isinstance(item, dict) or any(
+                    not isinstance(k, str) or not isinstance(v, str) for k, v in item.items()
+                ):
+                    issues.append(f"{name}: expected string mapping")
             elif name in {"extra_serve_args", "optix.forbidden_changes"}:
                 if item is not None and (not isinstance(item, list) or any(not isinstance(v, str) for v in item)):
                     issues.append(f"{name}: expected a list of strings")

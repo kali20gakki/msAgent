@@ -1,4 +1,4 @@
-"""CLI helpers for the CC configuration skill. No service lifecycle operations."""
+"""CLI helpers for configuration preparation only."""
 from __future__ import annotations
 
 import argparse
@@ -79,7 +79,9 @@ def review(result, yaml_hash, intent):
             continue
         group = "AISBench" if key.startswith("aisbench.") else "调优控制" if key.startswith(("kernel.", "optix.", "knowledge.", "round_budget.", "time_budget.", "token_budget.")) else "模型部署" if key.startswith(("serve_args.", "deployment.", "extra_serve_args", "npu_devices", "tensor_parallel_size", "port")) else "模型与环境"
         # JSON strings rendered as text; pipes/newlines cannot corrupt the table.
-        if key in {"deployment.nodes", "deployment.services"}:
+        if key in {"deployment.nodes", "deployment.services"} and isinstance(value, list) and all(
+            isinstance(item, dict) and "id" in item for item in value
+        ):
             for item in value:
                 for field, v in item.items():
                     if key == "deployment.nodes" and field not in {"host", "container", "model_path", "cards", "runtime_device_ids", "ports"}:
@@ -88,7 +90,11 @@ def review(result, yaml_hash, intent):
         else:
             groups[group].append(f"| `{key}` | {cell(value)} | {source.get('source', 'derived')} | {cell(source.get('basis', ''))} |")
     lines = ["# YAML 配置确认", "", f"状态：{result['status']}", f"草稿 SHA256：`{yaml_hash}`", "", "仅生成 YAML，没有启动模型、验证精度或测量稳态。", ""]
-    lines += ["## 用户选定目标", "", "| 拓扑 | 控制端 | 节点、容器与权重 |", "|---|---|---|", f"| {cell(intent.get('topology'))} | {cell(intent.get('control_node') or (intent.get('targets') or [{}])[0].get('id'))} | {cell(intent.get('targets', []))} |", ""]
+    targets = intent.get("targets")
+    first = targets[0] if isinstance(targets, list) and targets and isinstance(targets[0], dict) else {}
+    control = intent.get("control_node") or first.get("id")
+    lines += ["## 用户选定目标", "", "| 拓扑 | 控制端 | 节点、容器与权重 |", "|---|---|---|",
+              f"| {cell(intent.get('topology'))} | {cell(control)} | {cell(targets)} |", ""]
     for name, rows in groups.items():
         lines += [f"## {name}", "", "| 字段 | 值 | 来源 | 依据 |", "|---|---|---|---|", *rows, ""]
     lines += ["预算未提供时不设全局上限；其余普通默认项请查看完整 YAML 和 config_sources.json。", ""]

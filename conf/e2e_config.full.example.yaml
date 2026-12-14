@@ -60,11 +60,11 @@ aisbench:
 # 三类预算可按需整段省略。以下为字段示例，保留注释时不限制预算。
 # round_budget:
 #   total_rounds: 12
-#   weights: {kernel: 1, quant: 1, hyperparam: 1}
+#   weights: {quant: 1, hyperparam: 1}               # kernel 已指定固定轮数
 #   exact_rounds: {kernel: 3}
 # time_budget:
 #   total_minutes: 240
-#   weights: {kernel: 1, quant: 1, hyperparam: 1}
+#   weights: {quant: 1, hyperparam: 1}               # kernel 已指定固定时长
 #   exact_minutes: {kernel: 60}
 # token_budget:
 #   total_tokens: "2m"                               # 正整数，或使用 k / m 后缀

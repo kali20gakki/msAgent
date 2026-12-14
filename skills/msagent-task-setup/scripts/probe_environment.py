@@ -138,18 +138,24 @@ def probe(args):
         # Structural equality is useful evidence, but does not prove weight bytes
         # match. The caller must verify a trusted digest manifest/shared mount.
         info["weight_identity_verified"] = False
-        info["tokenizer_assets"] = [p.name for p in model.glob("tokenizer*") if p.is_file()]
-        assets = sorted(p for pattern in ("tokenizer*", "vocab.*", "merges.txt", "special_tokens_map.json", "chat_template*") for p in model.glob(pattern) if p.is_file())
-        info["tokenizer_fingerprint"] = hashlib.sha256(json.dumps({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in assets}, sort_keys=True).encode()).hexdigest() if assets else None
     except (OSError, ValueError) as exc:
         info["errors"].append("model: " + str(exc))
     tokenizer = Path(args.tokenizer_path) if args.tokenizer_path else model
     info["tokenizer_path"] = str(tokenizer)
-    info["tokenizer_readable"] = tokenizer.is_dir() and any(
-        candidate.is_file() and os.access(candidate, os.R_OK)
-        for pattern in ("tokenizer.json", "tokenizer.model", "vocab.json", "vocab.txt", "*.tiktoken")
-        for candidate in tokenizer.glob(pattern)
-    )
+    info.update(tokenizer_readable=False, tokenizer_fingerprint=None, tokenizer_assets=[])
+    try:
+        patterns = ("tokenizer*", "vocab.*", "merges.txt", "special_tokens_map.json", "chat_template*", "*.tiktoken")
+        assets = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                  for pattern in patterns for p in tokenizer.glob(pattern) if p.is_file()}
+        info["tokenizer_assets"] = sorted(assets)
+        if assets:
+            info["tokenizer_readable"] = any(
+                name in {"tokenizer.json", "tokenizer.model", "vocab.json", "vocab.txt"} or name.endswith(".tiktoken")
+                for name in assets
+            )
+            info["tokenizer_fingerprint"] = hashlib.sha256(json.dumps(assets, sort_keys=True).encode()).hexdigest()
+    except OSError as exc:
+        info["errors"].append("tokenizer: " + str(exc))
     if gpqa:
         try:
             with gpqa.open(encoding="utf-8-sig", newline="") as stream:

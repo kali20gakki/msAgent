@@ -249,6 +249,8 @@ Setup 用只读轻量探测获取生成所需的事实，使用字段关系和 A
 
 ## 12. YAML 配置项逐项清单（处理规则填写区）
 
+本节供维护者记录设计依据。Claude Code 执行时读取 Skill 内的[配置字段与处理规则](../../skills/msagent-task-setup/references/yaml-fields.md)。修改字段含义、默认值或适用范围时同步更新该参考页。
+
 本节补回原配置清单中的参数表，作为逐项维护设计决策的主表。默认值和实现边界按此前核对的 `7892abd112e492abc90df6d344a5621906cbb214` 整理，表中保留原字段说明与用户处理规则；本次默认值与退役项按实现同步。
 
 “必需”指执行所需信息，不等于必须由用户手工填写；“可省”表示解析器或下游有缺省处理，不保证该默认适合任意模型和硬件。“处理方式／补充说明”列用于补充用户提供、自动探测、使用默认、Skill 生成、推荐值/计算公式、确认页展示等规则；已确定删除项预填“本次删除”，不再作为待决定事项。末尾“实现方案”列保留用户已有填写，未填写处继续留空供用户维护。这两列内容是设计规则，不写入执行 YAML。
@@ -521,7 +523,7 @@ resolver 默认值与 Kernel 独立加载器在缺少冻结字段时的 fallback
 - 经验库索引：[`references/index.md`](../../skills/msagent-task-setup/references/index.md)，说明旧名/新名和每个实验的适用条件，文档互链使用相对路径。
 - 工具入口：`python skills/msagent-task-setup/scripts/setup_config.py --help`；提供 `inspect/build/migrate/confirm`。自然语言由 CC Agent 解释为结构化意图，脚本负责确定性合并与校验。
 - 环境探测：`scripts/probe_environment.py` 在用户指定的目标容器运行。原始探测不自动宣称资源授权或两环境隔离已通过，须按 Skill 对照核验后绑定事实。
-- 后端契约：`src/tuner/setup/contract.py` 定义有效键和退役键，正式 resolver 同样拒绝旧键。迁移工具只输出新草稿/删除报告，不把无效 bench/profiling 自动转换为现役测量口径。
+- 向导实现和离线校验随 `skills/msagent-task-setup/scripts/msagent_setup/` 分发，运行只需 Python 3.11+ 和 PyYAML。维护者更新 `src/tuner/setup/contract.py` 或运行端共享校验后，在仓库根执行 `python scripts/sync_setup_skill.py` 同步。向导测试会核对同步结果并在仓库外验证单机和 PD 流程。
 - 确认保存：草稿、意图及版本 hash 联动校验；修改后必须重新build并展示。用户确认只保存 YAML，不启动 `/msagent-tuner`。
 
 本功能没有删除内部仍被 AISBench 适配器引用的 `model_service.plan` 数据契约、资源与清理工具；`model-service-v1` 是保留的服务图格式名。本次配置生成只校验 AISBench 可接受的混部或PD服务图，不以旧共享起停脚本作为生成或验证手段。

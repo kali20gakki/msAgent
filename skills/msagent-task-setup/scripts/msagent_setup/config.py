@@ -6,15 +6,14 @@ import hashlib
 import json
 import math
 import re
-import runpy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 from .contract import field_issues
+from . import budget, checks
+from .checks import GENERATED_ARGS, TRUSTED_MODEL_ID, _parse_extra_args
 
-ROOT = Path(__file__).resolve().parents[3]
-SKILL = ROOT / "skills/msagent-task-setup"
-RESOLVER = ROOT / "src/domain_agents/common/skills/tuner/vllm-model-service/scripts/resolve_e2e_config.py"
+SKILL = Path(__file__).resolve().parents[2]
 MIN_ACC = 8192
 PROBE_MAX_AGE = timedelta(hours=24)
 
@@ -71,8 +70,10 @@ def inspect(intent):
     if errors:
         return {"errors": errors, "missing": missing, "status": "needs_input"}
     topology = intent.get("topology")
-    if topology not in {"colocated", "pd"}:
+    if topology not in ("colocated", "pd"):
         missing.append("topology: colocated or pd (one/two nodes)")
+    if intent.get("benchmark_scenario") not in (None, "general_decode", "long_cot", "prefill_long_context"):
+        errors.append("benchmark_scenario: expected general_decode, long_cot or prefill_long_context")
     targets = intent.get("targets") or []
     if not isinstance(targets, list) or any(not isinstance(n, dict) for n in targets):
         return {"errors": ["targets must be a list of objects"], "missing": [], "status": "needs_input"}
@@ -81,9 +82,12 @@ def inspect(intent):
     ids = set()
     for node in targets:
         name = node.get("id", "?")
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", str(name)) or name in ids:
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in ids:
             errors.append("targets require unique safe id")
+            continue
         ids.add(name)
+        if type(node.get("self", False)) is not bool:
+            errors.append(f"targets.{name}.self: expected boolean")
         if not isinstance(node.get("container", {}), dict):
             errors.append(f"targets.{name}.container: expected mapping")
             continue
@@ -99,8 +103,10 @@ def inspect(intent):
         missing.append("placement.prefill/decode: user must assign nodes")
     if topology == "pd" and not intent.get("control_node"):
         missing.append("control_node: user must identify the PD control node")
-    if intent.get("control_node") and intent["control_node"] not in ids:
+    if intent.get("control_node") and (not isinstance(intent["control_node"], str) or intent["control_node"] not in ids):
         errors.append("control_node must identify a user-selected target")
+    if any(not isinstance(v, str) or v not in ids for v in intent.get("placement", {}).values()):
+        errors.append("placement must reference user-selected nodes")
     if topology == "pd" and intent.get("control_node"):
         local = [n.get("id") for n in targets if n.get("self") is True]
         if local != [intent["control_node"]]:
@@ -156,15 +162,12 @@ def validate(config, *, prompt_tokens=None, model_limit=None):
         errors.append("aisbench.model_sync must contain only mode: auto or off")
     capacities = []
     if config.get("deployment"):
-        from domain_agents.common.model_service.plan import validate_plan
-        from tuner.executors.aisbench_pd import validate_recipe, _parse_extra_args
-
         internal = copy.deepcopy(config["deployment"])
         for node in internal.get("nodes", []):
             node["python"] = (envs.get("aisbench_env") or {}).get("python", "")
             node["serving_python"] = node["python"]
         try:
-            plan, models, _ = validate_recipe({"deployment": validate_plan(internal)})
+            plan, models, _ = checks.validate_recipe({"deployment": internal})
             widths = set()
             connectors = set()
             for service in models:
@@ -202,7 +205,6 @@ def validate(config, *, prompt_tokens=None, model_limit=None):
             if not positive(args.get(key)):
                 errors.append(f"serve_args.{key} must be a positive integer")
         try:
-            from tuner.executors.aisbench_deploy import _parse_extra_args, GENERATED_ARGS
             extra = _parse_extra_args(config.get("extra_serve_args") or [], reject_duplicates=True)
             if set(extra) & (GENERATED_ARGS | {k.replace("_", "-") for k in args} | {"model"}):
                 errors.append("extra_serve_args duplicates AISBench-managed flags")
@@ -210,23 +212,17 @@ def validate(config, *, prompt_tokens=None, model_limit=None):
                 errors.append("BASELINE profiler config is internal to Kernel, remove it from user extra args")
         except ValueError as exc:
             errors.append(str(exc))
-        from tuner.executors.aisbench_deploy import DEFAULT_HCCL_BASE_PORT
-
-        if config.get("port") == DEFAULT_HCCL_BASE_PORT:
-            errors.append(f"HTTP port {DEFAULT_HCCL_BASE_PORT} conflicts with the AISBench HCCL base port")
-    from domain_agents.common.round_budget import config as round_options
-    from domain_agents.common.budget import options as time_options
+        if config.get("port") == checks.DEFAULT_HCCL_BASE_PORT:
+            errors.append(f"HTTP port {checks.DEFAULT_HCCL_BASE_PORT} conflicts with the AISBench HCCL base port")
     try:
         if config.get("round_budget"):
-            round_options(config["round_budget"])
+            budget.options(config["round_budget"])
             if (config.get("kernel") or {}).get("max_rounds") is not None:
                 errors.append("round_budget conflicts with kernel.max_rounds")
         if config.get("time_budget"):
-            time_options(config["time_budget"], time=True)
+            budget.options(config["time_budget"], time=True)
         if config.get("token_budget") is not None:
-            from tuner.token_budget import effective_total
-
-            if effective_total(config, {}) is None:
+            if checks.effective_total(config, {}) is None:
                 errors.append("token_budget.total_tokens is required when token_budget is set")
     except (ValueError, TypeError) as exc:
         errors.append(f"budget: {exc}")
@@ -237,11 +233,16 @@ def validate(config, *, prompt_tokens=None, model_limit=None):
     optix = config.get("optix") or {}
     if optix.get("search_trials") is not None and not positive(optix["search_trials"]):
         errors.append("optix.search_trials must be positive or null")
+    if not isinstance(optix.get("forbidden_changes", []), list) or any(
+        not k.strip() for k in optix.get("forbidden_changes", [])
+    ):
+        errors.append("optix.forbidden_changes must be a list of nonempty names")
     if type(optix.get("allow_concurrency_search", True)) is not bool:
         errors.append("optix.allow_concurrency_search must be boolean")
-    resolver = runpy.run_path(str(RESOLVER))
+    checks.WARNINGS.clear()
     try:
-        resolver["_validate_kernel"](merge(resolver["DEFAULT_KERNEL_ARGS"], kernel))
+        checks._validate_kernel(merge(checks.DEFAULT_KERNEL_ARGS, kernel))
+        warnings.extend(checks.WARNINGS)
     except SystemExit:
         errors.append("kernel values fail the runtime resolver contract")
     for key in ("pd_guard_root", "model_path"):
@@ -288,8 +289,7 @@ def build(intent):
         for key, value in leaves(values):
             sources[key] = {"source": source, "basis": basis, "value": copy.deepcopy(value)}
 
-    defaults = runpy.run_path(str(RESOLVER))
-    apply({"serve_args": defaults["DEFAULT_SERVE_ARGS"], "aisbench": {"perf": defaults["DEFAULT_AISBENCH"]["perf"], "accuracy_max_out_len": 8192, "performance_metric_stage": "stable"}, "optix": {"search_trials": 12, "allow_concurrency_search": True}}, "default", "runtime defaults + setup policy v1")
+    apply({"serve_args": checks.DEFAULT_SERVE_ARGS, "aisbench": {**checks.DEFAULT_AISBENCH, "performance_metric_stage": "stable"}, "optix": {"search_trials": 12, "allow_concurrency_search": True}}, "default", "runtime defaults + setup policy v1")
     recipe_id = intent.get("recipe_id")
     recipe = None
     if recipe_id:
@@ -309,9 +309,19 @@ def build(intent):
         if not intent.get("recommendation_basis"):
             missing.append("recommendation_basis: official URL/version or local experience and applicability evidence")
         errors.extend(field_issues(recommendation))
-        if set(recommendation) - {"serve_args", "extra_serve_args", "aisbench"}:
+        if set(recommendation) - {"serve_args", "extra_serve_args", "aisbench"} or (
+            set(recommendation.get("aisbench", {})) - {"perf", "accuracy_max_out_len", "performance_metric_stage"}
+        ):
             errors.append("recommendation may only set serving/perf strategy; cannot change user target/path/runtime")
         apply(recommendation, "recipe", intent.get("recommendation_basis"))
+    scenario = intent.get("benchmark_scenario")
+    if scenario:
+        reference = f"references/bench/references/perf/scenarios/{scenario}.json"
+        workload = json.loads((SKILL / reference).read_text(encoding="utf-8"))
+        apply({"aisbench": {"perf": {
+            "input_len": workload["input_tokens"], "output_len": workload["output_tokens"],
+            "request_rate": workload["request_rate"],
+        }}}, "recipe", reference)
     detected = intent.get("detected", {})
     if set(detected) - {"envs", "npu_devices", "port", "soc", "tensor_parallel_size", "torch_npu_python", "vllm_root", "vllm_ascend_root", "tokenizer"}:
         errors.append("detected contains unsupported target overrides")
@@ -358,13 +368,15 @@ def build(intent):
             errors.append("model_path conflicts with the explicit target weights path")
         if fact.get("host") != target.get("host") or fact.get("container") != (target.get("container") or {"self": target.get("self", False)}):
             missing.append(f"facts.{name}: evidence must bind the explicit host/container")
-        if fact.get("model_path") != expected_path or not (fact.get("model_readable") and fact.get("weights_complete")):
+        if fact.get("model_path") != expected_path or not (
+            fact.get("model_readable") is True and fact.get("weights_complete") is True
+        ):
             if sync_enabled and name != control_target.get("id") and fact.get("model_path") == expected_path and fact.get("model_path_missing") is True:
                 pending_sync.add(name)
                 limitations.append(f"{name}: AISBench will prepare {expected_path} from the control node at deployment time (auto sync).")
             else:
                 missing.append(f"facts.{name}: verify target model directory and all weight shards")
-        if not fact.get("runtime_verified"):
+        if fact.get("runtime_verified") is not True:
             missing.append(f"facts.{name}: record lightweight Python/CLI observations from the target")
         if fact.get("aisbench_python") != (cfg.get("envs", {}).get("aisbench_env") or {}).get("python"):
             missing.append(f"facts.{name}.aisbench_python must bind the verified runtime to the generated path")
@@ -373,7 +385,7 @@ def build(intent):
             limits.append(limit)
         elif name not in pending_sync:
             missing.append(f"facts.{name}.model_context_limit")
-        if not fact.get("resource_verified"):
+        if fact.get("resource_verified") is not True:
             missing.append(f"facts.{name}: verify granted/free cards, device mapping and all reserved ports")
         issue = evidence_issue(fact.get("captured_at"), now)
         if issue:
@@ -383,7 +395,7 @@ def build(intent):
         if name not in pending_sync and intent.get("model_id") and fact.get("model_id") != intent["model_id"]:
             errors.append(f"facts.{name}: verified model identity differs from the requested model")
         if recipe_id and recipe:
-            installed = fact.get("vllm_ascend_version", "")
+            installed = str(fact.get("vllm_ascend_version") or "")
             if not re.match(re.escape(recipe["vllm_ascend_prefix"]) + r"(?:\.|$|[a-z+-])", installed) or fact.get("soc") != recipe["soc"]:
                 errors.append(f"facts.{name}: recipe hardware/version scope mismatch; use explicit sourced recommendation")
             if fact.get("model_id") not in recipe["models"] or fact.get("weight_precision") != recipe["weight_precision"]:
@@ -432,13 +444,11 @@ def build(intent):
             # starting a service. A graph accepted by generic schema alone is
             # insufficient (KV ports, router bindings, TP all matter).
             try:
-                from tuner.executors import aisbench_pd
-                from tuner.executors.aisbench_deploy import TRUSTED_MODEL_ID
                 internal = copy.deepcopy(cfg["deployment"])
                 for node in internal["nodes"]:
                     node["python"] = cfg["envs"]["aisbench_env"]["python"]
                     node["serving_python"] = node["python"]
-                plan, models, router = aisbench_pd.validate_recipe({"deployment": internal})
+                plan, models, router = checks.validate_recipe({"deployment": internal})
                 bound = {}
                 target_map = {n["id"]: n for n in plan["nodes"]}
                 peers = []
@@ -447,7 +457,7 @@ def build(intent):
                     key = service["node"]
                     fact = facts[key]
                     node = {"model_paths": {TRUSTED_MODEL_ID: target_map[key]["model_path"]}, "network": fact["network_binding"]}
-                    args, devices, ports, launch, checks, connector = aisbench_pd._model_instance(service, node, target_map[key], plan["endpoint"]["model"])
+                    args, devices, ports, launch, _, connector = checks._model_instance(service, node, target_map[key], plan["endpoint"]["model"])
                     widths.add(len(devices))
                     connectors.add(connector)
                     if "profiler-config" in args:
@@ -460,7 +470,7 @@ def build(intent):
                     bound[key] = node
                 key = router["node"]
                 node = bound.get(key, {"network": facts[key]["network_binding"]})
-                aisbench_pd._proxy_instance(router, node, target_map[key], peers, plan["endpoint"])
+                checks._proxy_instance(router, node, target_map[key], peers, plan["endpoint"])
                 if node["paths"]["proxy_program"] not in facts[key].get("verified_files", []):
                     missing.append(f"facts.{key}.verified_files must include the effective PD proxy path")
                 if len(widths) != 1 or len(connectors) != 1:
@@ -474,7 +484,7 @@ def build(intent):
         expected = control_fact.get("selected_cards")
         if not expected or cfg.get("npu_devices") != ",".join(map(str, expected)):
             errors.append("npu_devices differs from verified selected_cards")
-        if control_fact.get("selected_port") != cfg.get("port"):
+        if not positive(control_fact.get("selected_port")) or control_fact["selected_port"] != cfg.get("port"):
             missing.append("control facts.selected_port must match generated service port")
     valid_service_limits = {role: value for role, value in service_limits.items() if positive(value)}
     if sources.get("aisbench.perf.batch_size", {}).get("source") == "default" and valid_service_limits:
@@ -552,8 +562,6 @@ def bind_pd(cfg, intent):
 
 def generate_pd(cfg, intent):
     """Instantiate a sourced PD recipe; no network/port/device guesses."""
-    from tuner.executors.aisbench_deploy import _parse_extra_args, GENERATED_ARGS
-
     extra = _parse_extra_args(cfg.get("extra_serve_args") or [], reject_duplicates=True)
     if set(extra) & (GENERATED_ARGS | {k.replace("_", "-") for k in cfg["serve_args"]} | {"model"}):
         raise ValueError("extra_serve_args duplicates structured deployment flags")

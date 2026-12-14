@@ -4,7 +4,13 @@
 
 ## 执行脚本
 
-`python scripts/probe_environment.py --model-path /user/model --gpqa-dir /user/gpqa --python-candidate /opt/env/bin/python --port 18080`
+当目标容器能直接访问 Skill 时，将 `SKILL_DIR` 设为容器内的 Skill 绝对路径，按实际环境替换示例参数。控制端提供 GPQA 目录，其他节点可省略。通过 `--tokenizer-path` 指定独立分词器，PD 可用 `--peer-ip` 核对路由。
+
+```bash
+python3 "$SKILL_DIR/scripts/probe_environment.py" --model-path /user/model --gpqa-dir /user/gpqa --python-candidate /opt/env/bin/python --port 18080 --port 64023
+```
+
+当脚本只在 Claude Code 所在机器可见时，用已有连接把本地脚本通过标准输入交给目标容器的 `python3 -`。传递目标容器内的模型和数据路径，不能假定容器挂载了插件目录。
 
 在目标容器内运行这个只读脚本；远端由主Agent用已授权SSH/docker执行，目标值作为独立argv，代码通过stdin或已授权工作根传送。控制端文件存在不能替代远端证据。脚本默认不导入自定义模型代码，权重只读取config.json、tokenizer配置和分片索引，不加载tensor。
 

@@ -31,6 +31,8 @@
 
 用户显式字段放config；环境探测输出映射到detected。`recipe_id`只适用已登记精确模型、精度、A2与v0.30范围；其他版本用`sourced recommendation`：`recommendation`对象承载serve_args/extra_serve_args/aisbench策略，并在`recommendation_basis`中给官网URL/版本、经验相对路径和适用性核验。它不能改用户目标和路径。用户config覆盖推荐值，但硬约束仍执行，不会偷偷“修正”用户错误输入。
 
+脚本的相对文件参数按调用时的工作目录解析。建议传入绝对路径。配方 ID 和适用条件见 [recipes.json](recipes.json)，字段取舍见[配置字段与处理规则](yaml-fields.md)。`benchmark_scenario` 可选 `general_decode`、`long_cot`、`prefill_long_context`。显式选择场景会覆盖配方的输入、输出长度和请求速率，`config` 中的用户设置优先。
+
 PD 额外输入：
 
 - `placement={"prefill":"node-a","decode":"node-b","router":"node-a"}`、`control_node`，由用户明确。
