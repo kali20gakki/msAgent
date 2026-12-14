@@ -49,6 +49,116 @@ class ModelLoopTests(unittest.TestCase):
         atomic_json(self.directory / "candidates.json", self.ledger)
         atomic_json(self.directory / "model-history.json", self.history)
 
+    def test_fusion_assessment_checked_before_operator_attempt_is_started(self):
+        from domain_agents.kernel.model_loop import FUSION_EVALUATOR
+
+        candidate = self.ledger["candidates"][0]
+        candidate["pre_edit_analysis"] = {
+            "route": "fusion",
+            "implementation": self.ledger["implementation"],
+            "source_evidence": "workflow/profile.md",
+            "development_brief": "workflow/brief.md",
+            "chain": "workflow/chain.json",
+            "assessment": "workflow/candidate.json",
+        }
+        (self.directory / "brief.md").write_text("source and replacement plan", encoding="utf-8")
+        evaluator = runpy.run_path(str(FUSION_EVALUATOR))
+        chain = {"operators": [{"name": "producer"}, {"name": "consumer"}]}
+        atomic_json(self.directory / "chain.json", chain)
+        assessment = evaluator["analyze"](chain)
+        assessment["evidence_files"] = {}
+        self.save()
+        with self.assertRaisesRegex(ContractError, "missing or empty"):
+            start_operator(self.context, "H1")
+        atomic_json(self.directory / "candidate.json", {**assessment, "decision": "high-priority"})
+        with self.assertRaisesRegex(ContractError, "does not match"):
+            start_operator(self.context, "H1")
+        atomic_json(self.directory / "candidate.json", assessment)
+        with self.assertRaisesRegex(ContractError, "assessment is needs-evidence"):
+            start_operator(self.context, "H1")
+        self.assertFalse((self.directory / "operator-attempts.json").exists())
+
+    def test_verified_fusion_assessment_is_recorded_at_operator_start(self):
+        self._start_verified_fusion(omit_measurements=False)
+
+    def test_feasible_fusion_without_benefit_measurements_can_start_prototype(self):
+        self._start_verified_fusion(omit_measurements=True)
+
+    def test_non_fusion_candidate_does_not_require_fusion_analysis(self):
+        self.ledger["candidates"][0]["pre_edit_analysis"] = {"route": "cache"}
+        self.save()
+        entry = start_operator(self.context, "H1")
+        self.assertNotIn("pre_edit_analysis", entry)
+
+    def test_fusion_no_gain_requires_paired_measurement(self):
+        self._start_verified_fusion(omit_measurements=True)
+        trial=self.trial("H1")
+        self.save()
+        with self.assertRaisesRegex(ContractError,"evidence path"):
+            finish_operator(self.context,trial["evidence"][0],[])
+
+    def test_fusion_completion_and_replay_reject_cross_protocol_measurement(self):
+        self._start_verified_fusion(omit_measurements=True)
+        trial_ref = self.trial("H1")["evidence"][0]
+        trial = read_json(self.context.evidence / trial_ref)
+        protocol = {"hardware":"910B4/device0", "software":"CANN9.1",
+                    "shape":[8,5120], "dtype":"bf16", "stride":[8192,1],
+                    "graph_mode":"graph", "timing_method":"npu_event",
+                    "scope":"full chain", "warmup":10, "repeats":100,
+                    "allocation":"capture", "synchronization":"same stream events"}
+        spec = {"schema_version":1,"candidate_id":"H1"}
+        for name in ("baseline", "candidate"):
+            spec[name] = {"implementation":name,"protocol":dict(protocol),
+                          "samples_us":[10,11],"evidence_refs":["workflow/H1.log"]}
+        trial["paired_performance"]="workflow/paired.json"
+        trial["artifacts"].append("workflow/paired.json")
+        atomic_json(self.directory / "H1.json",trial)
+        spec["candidate"]["protocol"]["timing_method"]="msprof_op"
+        atomic_json(self.directory / "paired.json",spec)
+        with self.assertRaisesRegex(ContractError,"protocols differ"):
+            finish_operator(self.context,trial_ref,[])
+        spec["candidate"]["protocol"]["timing_method"]="npu_event"
+        atomic_json(self.directory / "paired.json",spec)
+        finish_operator(self.context,trial_ref,[])
+        evaluate_model_loop(self.context)
+        spec["candidate"]["protocol"]["timing_method"]="msprof_op"
+        atomic_json(self.directory / "paired.json",spec)
+        with self.assertRaisesRegex(ContractError,"protocols differ"):
+            evaluate_model_loop(self.context)
+
+    def _start_verified_fusion(self, *, omit_measurements):
+        from domain_agents.kernel.model_loop import FUSION_EVALUATOR
+
+        chain = read_json(FUSION_EVALUATOR.parents[1] / "assets/chain.example.json")
+        if omit_measurements:
+            chain.pop("baseline")
+            chain.pop("estimate")
+        for name in ("baseline.json", "cost-model.md", "source-and-tiling-review.md"):
+            path = self.context.evidence / "example-only" / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("fixture evidence", encoding="utf-8")
+        evaluator = runpy.run_path(str(FUSION_EVALUATOR))
+        assessment = evaluator["analyze"](chain)
+        assessment["evidence_files"] = evaluator["check_evidence_files"](chain, self.context.evidence)
+        atomic_json(self.directory / "chain.json", chain)
+        atomic_json(self.directory / "candidate.json", assessment)
+        (self.directory / "brief.md").write_text("source and replacement plan", encoding="utf-8")
+        self.ledger["candidates"][0]["pre_edit_analysis"] = {
+            "route": "fusion",
+            "implementation": self.ledger["implementation"],
+            "source_evidence": "example-only/source-and-tiling-review.md",
+            "development_brief": "workflow/brief.md",
+            "chain": "workflow/chain.json",
+            "assessment": "workflow/candidate.json",
+        }
+        self.save()
+        entry = start_operator(self.context, "H1")
+        self.assertEqual(entry["pre_edit_analysis"]["decision"],
+                         "measure-first" if omit_measurements else "high-priority")
+        if omit_measurements:
+            self.assertIsNone(assessment["score"])
+        self.assertIn("workflow/candidate.json", entry["pre_edit_analysis"]["evidence_sha256"])
+
     def trial(self, candidate_id):
         (self.directory / f"{candidate_id}.log").write_text("raw measurement", encoding="utf-8")
         atomic_json(self.directory / f"{candidate_id}.json", {
