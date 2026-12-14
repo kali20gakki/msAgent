@@ -550,7 +550,18 @@ def test_final_bench_isolates_task_id_delivery_and_service_record(dispatch_input
         "read_text",
         lambda self, *a, **kw: ("0::/docker/" + "a" * 64 + "\n") if str(self) == "/proc/self/cgroup" else orig_read_text(self, *a, **kw),
     )
-    site = baseline._site(root, resolved, deliverables_dir=str(root / "final_bench/aisbench/delivery"))
+    # Model the container paths even when running the test on Windows.
+    from copy import deepcopy
+
+    container = deepcopy(resolved)
+    profiles = container["environment"]["profiles"]
+    profiles["cli_runtime"]["python"] = "/venv/bin/python"
+    profiles["aisbench_env"]["python"] = "/aisbench/bin/python"
+    monkeypatch.setattr(baseline, "_require_control_runtime", lambda _: None)
+    container["serving_env_delta"] = {"HCCL_OP_EXPANSION_MODE": "AIV"}
+    site = baseline._site(root, container, deliverables_dir=str(root / "final_bench/aisbench/delivery"))
+    assert site["serving_env_delta"] == container["serving_env_delta"]
+    assert "HCCL_OP_EXPANSION_MODE" not in site["aisbench_environment"]
     assert site["deliverables_dir"] == str(root / "final_bench/aisbench/delivery")
 
     # _request for final-bench GPQA reuses the deployed FINAL_BENCH service_id.

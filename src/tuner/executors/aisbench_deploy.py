@@ -368,6 +368,8 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
         if isinstance(key, str) and isinstance(value, str):
             launch_env[key] = value
 
+    # Role changes belong to vLLM only. Keep the tester's profile frozen.
+    launch_env.update(site.get("serving_env_delta") or {})
     instances = []
     for item in deployment["instances"]:
         role = item.get("role", "mixed")

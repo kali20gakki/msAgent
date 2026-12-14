@@ -8,7 +8,7 @@ from tuner.phases.handlers import _final_bench
 
 class _Ctx:
     def __init__(self, run_dir, resolved, done=()):
-        self.store = SimpleNamespace(run_dir=run_dir)
+        self.store = SimpleNamespace(run_dir=run_dir, all_artifacts=lambda: [], tasks_by_state=lambda _: [])
         self.resolved = resolved
         self._done = set(done)
 
@@ -23,6 +23,27 @@ def test_final_bench_requests_composition_first(tmp_path):
     ctx = _Ctx(tmp_path, {"serve_command": ["vllm", "serve", "/m"]})
     tasks = _final_bench(ctx)
     assert [task["kind"] for task in tasks] == ["final.compose"]
+
+
+def test_final_bench_only_hands_off_collected_deliveries(tmp_path):
+    ctx = _Ctx(tmp_path, {})
+    ctx.store.all_artifacts = lambda: [
+        dict(type="domain_result", produced_by_task=task, path=f"{task}/result.json", sha256=task)
+        for task in ("first", "winner", "rejected")
+    ]
+    ctx.store.tasks_by_state = lambda _: [
+        dict(task_id=task, kind="domain.collect", params_json={"slot": "hyperparam"})
+        for task in ("first", "winner", "rejected", "poll")
+    ]
+    ctx.store.task_metrics = lambda task: {
+        "first": {"status": "completed", "proposals": 1},
+        "winner": {"status": "partial", "proposals": 1},
+        "rejected": {"status": "completed", "proposals": 0},
+        "poll": {"still_running": True},
+    }[task]
+    assert _final_bench(ctx)[0]["params"]["accepted"] == {
+        "hyperparam": {"path": "winner/result.json", "sha256": "winner"}
+    }
 
 
 def test_final_bench_uses_composed_resolved(tmp_path):

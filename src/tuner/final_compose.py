@@ -24,6 +24,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from domain_agents.common.model_service.inputs import bind_model
 from tuner import delivery
 from tuner.domains.result import load_result_proposals
 
@@ -40,6 +41,10 @@ _PROTECTED_FLAGS = frozenset(
         "tensor-parallel-size",
         "tp_degree",
         "tokenizer",
+        "tokenizer-path",
+        "quantization",
+        "kv-transfer-config",
+        "config",
     }
 )
 _PROTECTED_ENV = frozenset(
@@ -47,6 +52,11 @@ _PROTECTED_ENV = frozenset(
         "ASCEND_RT_VISIBLE_DEVICES",
         "NPU_VISIBLE_DEVICES",
         "VLLM_HOST_IP",
+        "HCCL_IF_BASE_PORT",
+        "HCCL_IF_IP",
+        "HCCL_SOCKET_IFNAME",
+        "GLOO_SOCKET_IFNAME",
+        "TP_SOCKET_IFNAME",
     }
 )
 _SERVE_ARG_FIELDS = {
@@ -88,11 +98,21 @@ def _rel(run_dir: Path, path: Path) -> str:
         return str(path)
 
 
-def _latest(run_dir: Path, pattern: str) -> Path | None:
-    paths = [p for p in run_dir.glob(pattern) if p.is_file()]
-    if not paths:
+def _result_path(run_dir: Path, slot: str, accepted: dict | None) -> Path | None:
+    if accepted is None:
+        # Standalone inspection of an unambiguous single-round workspace.
+        pattern = "kernel/*/kernel_result.json" if slot == "kernel" else f"domains/{slot}/*/result.json"
+        paths = list(run_dir.glob(pattern))
+        if len(paths) > 1:
+            raise FinalComposeError(f"multiple {slot} results require a collect record")
+        return paths[0] if paths else None
+    entry = accepted.get(slot)
+    if not entry:
         return None
-    return max(paths, key=lambda p: (p.stat().st_mtime, p.as_posix()))
+    path = run_dir / entry["path"]
+    if not path.is_file() or _sha(path) != entry["sha256"]:
+        raise FinalComposeError(f"accepted {slot} result missing or changed: {path}")
+    return path
 
 
 def _render(value: Any) -> str:
@@ -103,17 +123,6 @@ def _render(value: Any) -> str:
     return str(value)
 
 
-def _flag_present(command: list[Any], key: str) -> tuple[bool, Any]:
-    prefix = f"--{key}"
-    for i, token in enumerate(command):
-        text = str(token)
-        if text == prefix:
-            return True, command[i + 1] if i + 1 < len(command) else None
-        if text.startswith(prefix + "="):
-            return True, text.split("=", 1)[1]
-    return False, None
-
-
 def _set_flag(command: list[Any], key: str, value: Any) -> None:
     """Remove all existing occurrences, then append the new value."""
     prefix = f"--{key}"
@@ -122,7 +131,9 @@ def _set_flag(command: list[Any], key: str, value: Any) -> None:
     while i < len(command):
         text = str(command[i])
         if text == prefix:
-            i += 2
+            i += 1
+            if i < len(command) and not str(command[i]).startswith("--"):
+                i += 1
             continue
         if text.startswith(prefix + "="):
             i += 1
@@ -166,7 +177,7 @@ def _same(left: Any, right: Any) -> bool:
 
 
 def _apply_delta(
-    command: list[Any],
+    resolved: dict,
     flags: dict[str, Any],
     baseline_flags: dict[str, Any],
     *,
@@ -174,21 +185,28 @@ def _apply_delta(
     changed_keys: list[str] | None = None,
 ) -> list[str]:
     """Apply only flags that differ from the baseline; keep earlier additions."""
-    keys = changed_keys or [
+    keys = changed_keys if changed_keys is not None else [
         key for key, value in flags.items() if not _same(value, baseline_flags.get(key))
     ]
+    commands = [resolved["serve_command"]]
+    if resolved.get("deployment") is not None:
+        commands = [service["argv"] for service in resolved["deployment"]["services"]
+                    if service["role"] in {"prefill", "decode"}]
     applied: list[str] = []
     for key in keys:
-        if key not in flags:
-            continue
-        value = flags[key]
+        # OptiX includes removed flags in changed_keys only.
+        value = flags.get(key)
         if _same(value, baseline_flags.get(key)):
             continue
-        if key in _PROTECTED_FLAGS:
+        if key.replace("_", "-") in _PROTECTED_FLAGS or key == "tp_degree":
             raise FinalComposeError(
                 f"{source} attempted to change frozen launch flag --{key}"
             )
-        _set_flag(command, key, value)
+        for command in commands:
+            if value is not None:
+                opposite = key[3:] if key.startswith("no-") else f"no-{key}"
+                _set_flag(command, opposite, None)
+            _set_flag(command, key, value)
         applied.append(key)
     return applied
 
@@ -201,10 +219,6 @@ def _merge_env(
     source: str,
 ) -> list[str]:
     applied: list[str] = []
-    target = resolved.setdefault("environment", {})
-    if not isinstance(target, dict):
-        target = {}
-        resolved["environment"] = target
     for key, value in env.items():
         if _same(value, baseline_env.get(key)):
             continue
@@ -212,44 +226,21 @@ def _merge_env(
             raise FinalComposeError(
                 f"{source} attempted to change protected env {key}"
             )
-        target[key] = value
+        if not isinstance(value, str):
+            raise FinalComposeError(f"{source} requires a string value for env {key}")
+        resolved.setdefault("env", {})[key] = value
+        if resolved.get("deployment") is None:
+            resolved.setdefault("serving_env_delta", {})[key] = value
+        else:
+            for service in resolved["deployment"]["services"]:
+                if service["role"] in {"prefill", "decode"}:
+                    service.setdefault("env", {})[key] = value
         applied.append(key)
-    alias = resolved.get("env")
-    if isinstance(alias, dict):
-        for key in applied:
-            alias[key] = target[key]
     return applied
 
 
-def _positional_model(command: list[Any]) -> int:
-    try:
-        serve = command.index("serve")
-    except ValueError as exc:
-        raise FinalComposeError("resolved.serve_command has no 'serve'") from exc
-    for i in range(serve + 1, len(command)):
-        if not str(command[i]).startswith("--"):
-            return i
-    raise FinalComposeError("resolved.serve_command has no model positional")
-
-
-def _set_model_path(resolved: dict[str, Any], model_path: str) -> None:
-    command = resolved.get("serve_command")
-    if not isinstance(command, list):
-        raise FinalComposeError("resolved.serve_command is not a list")
-    present, _ = _flag_present(command, "model")
-    if present:
-        _set_flag(command, "model", model_path)
-    else:
-        command[_positional_model(command)] = model_path
-    resolved["model_path"] = model_path
-    ais = resolved.get("aisbench_args")
-    if isinstance(ais, dict):
-        ais["model_path"] = model_path
-
-
-def _quant(resolved: dict[str, Any], run_dir: Path, composition: dict[str, Any]) -> None:
+def _quant(resolved: dict, run_dir: Path, composition: dict, result_path: Path | None) -> None:
     record = delivery.load_base(run_dir)
-    result_path = _latest(run_dir, "domains/quant/*/result.json")
     if record is None:
         if result_path is not None:
             result = _read_json(result_path) or {}
@@ -270,24 +261,15 @@ def _quant(resolved: dict[str, Any], run_dir: Path, composition: dict[str, Any])
     model_path = str(Path(raw_model_path).resolve())
     if not Path(model_path).is_dir():
         raise FinalComposeError(f"quant model path does not exist: {model_path!r}")
-    _set_model_path(resolved, model_path)
-
+    # AISBench's tester model_path is the frozen tokenizer directory.
+    resolved.update(bind_model(resolved, {**record, "model_path": model_path}))
     quantization = record.get("quantization")
-    if quantization:
-        _set_flag(resolved["serve_command"], "quantization", quantization)
-
-    if not record.get("tokenizer_included"):
-        tokenizer = resolved.get("tokenizer")
-        if tokenizer:
-            _set_flag(resolved["serve_command"], "tokenizer", tokenizer)
-        else:
-            composition["warnings"].append(
-                "quant model has no tokenizer and resolved has no baseline tokenizer; "
-                "final launch may fail"
-            )
 
     if result_path is not None:
         result = _read_json(result_path) or {}
+        origin_id = (record.get("origin") or {}).get("brief_id")
+        if origin_id and origin_id != result.get("brief_id"):
+            raise FinalComposeError("quant model and accepted result reference different briefs")
         workspace = result_path.parent
         good, rejected = load_result_proposals(workspace, result)
         if rejected:
@@ -297,27 +279,15 @@ def _quant(resolved: dict[str, Any], run_dir: Path, composition: dict[str, Any])
         proposal = next(
             (item for item in good if item.get("kind") == "config_snapshot"), None
         )
-        if proposal:
-            change = proposal.get("change") or {}
-            base_flags = _flags_from_command(resolved["serve_command"])
-            base_env = resolved.get("environment") or {}
-            flags = change.get("serving_flags") or {}
-            flags = {
-                key: value
-                for key, value in flags.items()
-                if key not in {"model", "served-model-name", "quantization", "tokenizer"}
-            }
-            _apply_delta(
-                resolved["serve_command"],
-                flags,
-                base_flags,
-                source="quant",
-                changed_keys=[
-                    key for key in (change.get("changed_keys") or []) if key in flags
-                ]
-                or None,
-            )
-            _merge_env(resolved, change.get("env") or {}, base_env, source="quant")
+        if not proposal:
+            raise FinalComposeError("quant delivery has no usable config_snapshot")
+        change = proposal["change"]
+        bound = {"model", "served-model-name", "quantization", "tokenizer", "tokenizer-path"}
+        flags = {k: v for k, v in change["serving_flags"].items() if k not in bound}
+        keys = [k for k in change.get("changed_keys", flags) if k not in bound]
+        _apply_delta(resolved, flags, _flags_from_command(resolved["serve_command"]),
+                     source="quant", changed_keys=keys)
+        _merge_env(resolved, change["env"], resolved.get("env") or {}, source="quant")
 
     composition["roles"]["quant"] = {
         "status": "applied",
@@ -327,25 +297,29 @@ def _quant(resolved: dict[str, Any], run_dir: Path, composition: dict[str, Any])
     }
 
 
-def _kernel(resolved: dict[str, Any], run_dir: Path, composition: dict[str, Any]) -> None:
-    receipt_path = _latest(
-        run_dir, "kernel/*/evidence/workflow/runtime-install.json"
-    )
-    if receipt_path is None:
-        result_path = _latest(run_dir, "kernel/*/kernel_result.json")
-        if result_path is not None:
-            result = _read_json(result_path) or {}
-            if result.get("proposals"):
-                raise FinalComposeError(
-                    "kernel has proposals but no runtime installation receipt: "
-                    f"{_rel(run_dir, result_path)}"
-                )
+def _kernel(run_dir: Path, composition: dict, result_path: Path | None) -> None:
+    if result_path is None:
         composition["roles"]["kernel"] = {
             "status": "skipped",
             "reason": "no runtime-install",
         }
         return
 
+    from domain_agents.kernel.context import KernelContext
+    from tuner.executors.post_run_target import _verify_installed_delivery
+
+    workspace = result_path.parent
+    result = _read_json(result_path) or {}
+    proposals, rejected = load_result_proposals(workspace, result)
+    if rejected or len(proposals) != 1:
+        raise FinalComposeError("kernel requires one verified delivery")
+    proposal = proposals[0]
+    if not proposal["change"]["files"]:
+        composition["roles"]["kernel"] = {"status": "skipped", "reason": "no runtime files"}
+        return
+    context = KernelContext.load(workspace / "handoff_brief.json", run_dir)
+    receipt_path = context.evidence / "workflow/runtime-install.json"
+    _verify_installed_delivery(context, result, proposal)
     receipt = _read_json(receipt_path) or {}
     if receipt.get("state") != "installed":
         raise FinalComposeError(
@@ -354,36 +328,42 @@ def _kernel(resolved: dict[str, Any], run_dir: Path, composition: dict[str, Any]
     nodes = receipt.get("nodes")
     if not isinstance(nodes, dict) or not nodes:
         raise FinalComposeError("kernel runtime receipt has no nodes")
-    checked: dict[str, str] = {}
-    for node, data in nodes.items():
-        if not isinstance(data, dict):
-            raise FinalComposeError(f"kernel runtime receipt node is invalid: {node}")
-        root = Path(str(data.get("root") or ""))
-        files = data.get("files") or {}
-        if not root.is_dir() or not isinstance(files, dict):
-            raise FinalComposeError(f"kernel runtime receipt node is unavailable: {node}")
-        for name, expected in files.items():
-            target = root / name
-            if not target.is_file():
-                # Accept both receipt coordinate systems: root is vllm_ascend,
-                # or root is its parent.
-                target = root.parent / name
-            if not target.is_file() or _sha(target) != expected:
-                raise FinalComposeError(
-                    f"kernel installed file hash mismatch: {target}"
-                )
-            checked[name] = expected
     composition["roles"]["kernel"] = {
         "status": "applied",
         "receipt": _rel(run_dir, receipt_path),
-        "files": checked,
+        "files": next(iter(nodes.values()))["files"],
+        "nodes": sorted(nodes),
     }
 
 
+def _pd_delta(resolved: dict, changes: dict) -> None:
+    """Only apply explicit per-role vLLM flags on the frozen PD topology."""
+    plan = resolved.get("deployment") or {}
+    if plan.get("mechanism") != "pd_disaggregated":
+        raise FinalComposeError("PD delivery requires a frozen PD deployment")
+    for name, pair in changes.items():
+        param, _, role = name.rpartition("_")
+        flag = param.lower().replace("_", "-")
+        if role not in {"prefill", "decode"} or flag not in {
+            "max-num-seqs", "max-num-batched-tokens", "gpu-memory-utilization",
+            "block-size", "max-model-len", "async-scheduling", "enable-chunked-prefill",
+        }:
+            raise FinalComposeError(f"unsupported PD delivery parameter: {name}")
+        targets = [s for s in plan["services"] if s["role"] == role]
+        if len(targets) != 1:
+            raise FinalComposeError(f"ambiguous PD service for {name}")
+        argv = targets[0]["argv"]
+        current = _flags_from_command(argv)
+        if flag in current and not _same(current[flag], pair.get("baseline")):
+            raise FinalComposeError(f"PD delivery baseline differs for {name}")
+        value = pair.get("winner")
+        _set_flag(argv, f"no-{flag}", True if value is False else None)
+        _set_flag(argv, flag, value)
+
+
 def _hyperparam(
-    resolved: dict[str, Any], run_dir: Path, composition: dict[str, Any]
+    resolved: dict, run_dir: Path, composition: dict, result_path: Path | None
 ) -> None:
-    result_path = _latest(run_dir, "domains/hyperparam/*/result.json")
     if result_path is None:
         composition["roles"]["hyperparam"] = {
             "status": "skipped",
@@ -401,19 +381,27 @@ def _hyperparam(
         return
     workspace = result_path.parent
     good, rejected = load_result_proposals(workspace, result)
-    proposal = next(
-        (item for item in good if item.get("kind") == "config_snapshot"), None
-    )
-    if proposal is None:
+    if len(good) != 1 or good[0]["kind"] not in {"config_snapshot", "pd_parameter_delta"}:
         raise FinalComposeError(
-            f"hyperparam status {status} has no usable config_snapshot: "
+            f"hyperparam status {status} requires one usable config_snapshot or PD delta: "
             f"{_rel(run_dir, result_path)}"
         )
+    proposal = good[0]
     if rejected:
         composition["warnings"].append(
             f"hyperparam: {len(rejected)} proposal(s) rejected by validation"
         )
 
+    role = composition["roles"]["hyperparam"] = {
+        "status": "applied" if status == "completed" else "partial",
+        "result": _rel(run_dir, result_path),
+        "proposal": proposal["id"],
+    }
+    if proposal["kind"] == "pd_parameter_delta":
+        changes = proposal["change"]["pd_parameter_delta"]
+        _pd_delta(resolved, changes)
+        role.update(changed_keys=list(changes), env_keys=[])
+        return
     brief = _read_json(workspace / "handoff_brief.json") or {}
     base_config = (brief.get("baseline_reference") or {}).get("effective_config") or {}
     baseline_flags = base_config.get("serving_flags")
@@ -421,13 +409,13 @@ def _hyperparam(
         baseline_flags = _flags_from_command(resolved["serve_command"])
     baseline_env = base_config.get("env")
     if not isinstance(baseline_env, dict):
-        baseline_env = resolved.get("environment") or {}
+        baseline_env = resolved.get("env") or {}
 
     change = proposal.get("change") or {}
     flags = change.get("serving_flags") or {}
     changed_keys = change.get("changed_keys")
     applied_flags = _apply_delta(
-        resolved["serve_command"],
+        resolved,
         flags,
         baseline_flags,
         source="hyperparam",
@@ -436,46 +424,60 @@ def _hyperparam(
     applied_env = _merge_env(
         resolved, change.get("env") or {}, baseline_env, source="hyperparam"
     )
-    proposal_file = workspace / "proposals" / "optix-best.json"
-    composition["roles"]["hyperparam"] = {
-        "status": "applied" if status == "completed" else "partial",
-        "result": _rel(run_dir, result_path),
-        "proposal": _rel(run_dir, proposal_file)
-        if proposal_file.is_file()
-        else str(proposal.get("id") or ""),
-        "changed_keys": applied_flags,
-        "env_keys": applied_env,
-    }
+    role.update(changed_keys=applied_flags, env_keys=applied_env)
 
 
-def _sync_serve_args(resolved: dict[str, Any]) -> None:
+def _sync_serve_args(resolved: dict[str, Any], original: dict[str, Any]) -> None:
+    """Project the final argv into the two inputs used by AISBench translate()."""
+    if resolved.get("deployment") is not None:
+        services = [s for s in resolved["deployment"]["services"] if s["role"] in {"prefill", "decode"}]
+        if not services:
+            raise FinalComposeError("missing PD compute services")
+        resolved["serve_command"] = list(services[0]["argv"])
+        caps = [_flags_from_command(s["argv"]).get("max-model-len") for s in services]
+        if all(caps):
+            resolved.setdefault("serve_args", {})["max_model_len"] = min(map(int, caps))
+        return
     command = resolved.get("serve_command")
     if not isinstance(command, list):
         raise FinalComposeError("resolved.serve_command is not a list")
-    args = resolved.get("serve_args")
-    if not isinstance(args, dict):
-        args = {}
-        resolved["serve_args"] = args
+    if command == original["serve_command"] and isinstance(resolved.get("serve_args"), dict):
+        return
+    flags = _flags_from_command(command)
+    args = resolved.setdefault("serve_args", {})
     for flag, (field, cast) in _SERVE_ARG_FIELDS.items():
-        present, value = _flag_present(command, flag)
-        if not present or value is None:
+        if flag not in flags:
+            args.pop(field, None)
             continue
+        value = flags[flag]
         try:
             args[field] = cast(value)
         except (TypeError, ValueError) as exc:
             raise FinalComposeError(
                 f"cannot parse launch flag --{flag}: {value!r}"
             ) from exc
+    if "max_model_len" not in args:
+        raise FinalComposeError("final launch requires --max-model-len")
     if "max_model_len" in resolved:
         resolved["max_model_len"] = args["max_model_len"]
+    # Rebuild extras so old values cannot override a new flag or restore
+    # a switch removed by the winning snapshot.
+    extra = []
+    for name, value in flags.items():
+        if name in _SERVE_ARG_FIELDS or name in {"served-model-name", "model", "host", "port"}:
+            continue
+        extra.append(f"--{name}")
+        if value is not True:
+            extra.append(_render(value))
+    resolved["extra_serve_args"] = extra
 
 
 def compose_final_resolved(
-    run_dir: Path | str, baseline_resolved: dict[str, Any]
+    run_dir: Path | str, baseline_resolved: dict[str, Any], *, accepted: dict | None = None
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Compose the final delivery resolved config.
 
-    Pure read-only filesystem work; the caller writes and executes the result.
+    Verify installed files on their serving nodes. The caller persists the result.
     """
     run_dir = Path(run_dir)
     if not isinstance(baseline_resolved, dict):
@@ -487,10 +489,14 @@ def compose_final_resolved(
         "roles": {},
         "warnings": [],
     }
-    _quant(resolved, run_dir, composition)
-    _kernel(resolved, run_dir, composition)
-    _hyperparam(resolved, run_dir, composition)
-    _sync_serve_args(resolved)
+    quant = _result_path(run_dir, "quant", accepted)
+    if accepted is not None and quant is None:
+        composition["roles"]["quant"] = {"status": "skipped", "reason": "no accepted delivery"}
+    else:
+        _quant(resolved, run_dir, composition, quant)
+    _kernel(run_dir, composition, _result_path(run_dir, "kernel", accepted))
+    _hyperparam(resolved, run_dir, composition, _result_path(run_dir, "hyperparam", accepted))
+    _sync_serve_args(resolved, baseline_resolved)
 
     command = resolved.get("serve_command")
     if not isinstance(command, list) or not command:

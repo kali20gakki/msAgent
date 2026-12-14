@@ -26,7 +26,9 @@ def run(context: Any, deps: ExecutorDeps) -> Any:
     params = context.task.params
     baseline = params.get("resolved")
     try:
-        resolved, composition = compose_final_resolved(deps.run_dir, baseline)
+        resolved, composition = compose_final_resolved(
+            deps.run_dir, baseline, accepted=params.get("accepted")
+        )
     except (FinalComposeError, OSError, ValueError, TypeError, KeyError) as exc:
         return failed(
             f"FINAL_BENCH delivery-stack composition failed: {exc}",

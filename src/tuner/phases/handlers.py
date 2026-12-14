@@ -261,7 +261,9 @@ class PlanContext:
                     "baseline.aisbench_perf", "baseline.aisbench_gpqa"}:
             # Model selection belongs to planning, never to a service executor.
             from domain_agents.common.model_service.inputs import bind_model
-            base = None if self.phase in {pm.INIT, pm.PREFLIGHT, pm.BASELINE} else _model_base(self.store.run_dir)
+            # FINAL_BENCH already froze the model and all launch parameters.
+            frozen = self.phase == pm.FINAL_BENCH and self.done("final.compose")
+            base = None if frozen or self.phase in {pm.INIT, pm.PREFLIGHT, pm.BASELINE} else _model_base(self.store.run_dir)
             params["resolved"] = bind_model(params.get("resolved") or self.resolved, base)
         return Task(
             task_id=make_task_id(self.round_no, kind, self.next_seq()),
@@ -377,6 +379,29 @@ def _baseline(context: PlanContext) -> list[Task]:
     return _run_baseline_eval(context, scope="baseline", snapshot_phase="before")
 
 
+def _accepted_deliveries(store: StateStore) -> dict[str, dict[str, str]]:
+    """Use collect order and the registered result digest, never workspace mtimes."""
+    results = {
+        item["produced_by_task"]: item for item in store.all_artifacts()
+        if item["type"] == "domain_result"
+    }
+    accepted = {}
+    for row in store.tasks_by_state("succeeded"):
+        if row["kind"] != "domain.collect":
+            continue
+        metrics = store.task_metrics(row["task_id"])
+        if metrics.get("status") not in {"completed", "partial"} or not metrics.get("proposals"):
+            continue
+        slot = Task.from_row(row).params["slot"]
+        if slot == "quant" and (metrics.get("model_delivery") or {}).get("ok") is False:
+            continue
+        item = results.get(row["task_id"])
+        if item is None:
+            raise ValueError(f"missing registered {slot} delivery for {row['task_id']}")
+        accepted[slot] = {"path": item["path"], "sha256": item["sha256"]}
+    return accepted
+
+
 def _final_bench(context: PlanContext) -> list[Task]:
     """FINAL_BENCH: compose quant/kernel/hyperparam delivery, then re-measure."""
     run_dir = context.store.run_dir
@@ -399,7 +424,7 @@ def _final_bench(context: PlanContext) -> list[Task]:
         return [
             context.task(
                 "final.compose",
-                {"resolved": context.resolved},
+                {"resolved": context.resolved, "accepted": _accepted_deliveries(context.store)},
                 timeout_sec=300,
             )
         ]

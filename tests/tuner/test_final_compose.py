@@ -176,7 +176,7 @@ def test_quant_applies_model_and_keeps_tokenizer(tmp_path: Path) -> None:
     model = _quant(run, tmp_path)
     resolved, composition = compose_final_resolved(run, baseline)
     assert resolved["model_path"] == str(model)
-    assert resolved["aisbench_args"]["model_path"] == str(model)
+    assert resolved["aisbench_args"]["model_path"] == baseline["tokenizer"]
     flags = _flags_from_command(resolved["serve_command"])
     assert flags["quantization"] == "ascend"
     assert flags["tokenizer"] == str(tmp_path / "base-model")
@@ -223,6 +223,73 @@ def test_hyperparam_protected_key_rejected(tmp_path: Path) -> None:
         compose_final_resolved(run, baseline)
 
 
+@pytest.mark.parametrize("quant", [False, True])
+def test_final_delivery_reaches_compiled_aisbench_launch(tmp_path, quant):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.deployment_compiler import (
+        compile_bound_deployment,
+    )
+    from tuner.executors import aisbench_deploy
+
+    run = tmp_path / "run"
+    base = _baseline(tmp_path)
+    base.update(
+        port=18080, served_model_name="gpt-oss-120b-bf16",
+        tensor_parallel_size=8, npu_devices="0,1,2,3,4,5,6,7",
+        extra_serve_args=base["serve_command"][-2:],
+    )
+    base["serve_command"] += ["--trust-remote-code", "--reasoning-parser", "openai_gptoss"]
+    model = _quant(run, tmp_path) if quant else Path(base["model_path"])
+    _hyper(run, base)
+    workspace = run / "domains/hyperparam/c0-r1"
+    brief = json.loads((workspace / "handoff_brief.json").read_text())
+    brief["baseline_reference"]["effective_config"]["env"] = {}
+    _write(workspace / "handoff_brief.json", brief)
+    result = json.loads((workspace / "result.json").read_text())
+    _write(workspace / "result.json", {**result, "status": "partial"})
+
+    resolved, _ = compose_final_resolved(run, base)
+    site = dict(ip="192.0.2.10", interface="eth0", cli_runtime_python="/bin/python3",
+                aisbench_python="/bin/python3", work_root="/work", guard_root="/guard",
+                machine_id="a" * 32, deliverables_dir="/delivery",
+                serving_env_delta=resolved["serving_env_delta"])
+    # The compiler expects POSIX paths even on a Windows test host.
+    resolved["model_path"] = "/models/" + model.name
+    request = aisbench_deploy.translate(resolved, task_id="fb", site=site)
+    plan, bindings = aisbench_deploy.to_plan(request, site)
+    compiled = compile_bound_deployment(plan, bindings)
+    command = compiled["groups"]["control/model"]["commands"][0]
+    flags = _flags_from_command(command["argv"])
+    assert command["argv"][2] == resolved["model_path"]
+    assert flags["max-num-batched-tokens"] == "4096"
+    assert flags["async-scheduling"] is True
+    assert json.loads(flags["compilation-config"])["cudagraph_mode"] == "FULL_DECODE_ONLY"
+    assert flags["trust-remote-code"] is True
+    assert flags["reasoning-parser"] == "openai_gptoss"
+    assert command["env"]["HCCL_OP_EXPANSION_MODE"] == "AIV"
+    if quant:
+        assert flags["quantization"] == "ascend"
+        assert flags["tokenizer"] == base["tokenizer"]
+
+
+def test_remove_switch_preserves_following_flag_and_drops_stale_extra(tmp_path):
+    base = _baseline(tmp_path)
+    base["extra_serve_args"] = ["--async-scheduling", "--reasoning-parser", "openai_gptoss"]
+    base["serve_command"].extend(base["extra_serve_args"])
+    proposal = _proposal()
+    del proposal["change"]["serving_flags"]["async-scheduling"]
+    run = tmp_path / "run"
+    _hyper(run, base, proposal)
+    path = run / "domains/hyperparam/c0-r1/handoff_brief.json"
+    brief = json.loads(path.read_text())
+    brief["baseline_reference"]["effective_config"]["serving_flags"]["async-scheduling"] = True
+    _write(path, brief)
+    resolved, _ = compose_final_resolved(run, base)
+    for field in ("serve_command", "extra_serve_args"):
+        flags = _flags_from_command(resolved[field])
+        assert "async-scheduling" not in flags
+        assert flags["reasoning-parser"] == "openai_gptoss"
+
+
 def test_hyperparam_partial_is_applied(tmp_path: Path) -> None:
     run = tmp_path / "run"
     baseline = _baseline(tmp_path)
@@ -264,43 +331,54 @@ def test_quant_result_without_delivery_fails_closed(tmp_path: Path) -> None:
         compose_final_resolved(run, baseline)
 
 
-def test_kernel_receipt_hash_mismatch_fails_closed(tmp_path: Path) -> None:
+def test_kernel_receipt_verified_on_each_serving_node(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from domain_agents.kernel import runtime_install
+    from domain_agents.kernel.context import KernelContext, digest
+
     run = tmp_path / "run"
     baseline = _baseline(tmp_path)
-    root = tmp_path / "vllm-ascend" / "vllm_ascend"
-    target = root / "attention" / "attention_v1.py"
-    target.parent.mkdir(parents=True)
-    target.write_text("x", encoding="utf-8")
-    _write(
-        run / "kernel" / "c0-r1" / "evidence" / "workflow" / "runtime-install.json",
-        {
-            "state": "installed",
-            "nodes": {
-                "local": {
-                    "root": str(root),
-                    "files": {
-                        "vllm_ascend/attention/attention_v1.py": _sha(target),
-                    },
-                }
-            },
-        },
-    )
-    _, composition = compose_final_resolved(run, baseline)
-    assert composition["roles"]["kernel"]["status"] == "applied"
+    workspace = run / "kernel/c0-r1"
+    ctx = SimpleNamespace(brief={}, evidence=workspace / "evidence")
+    result = {"status": "partial", "proposals": ["proposal.json"]}
+    proposal = _proposal()
+    files = {"vllm_ascend/op.py": "a" * 64}
+    proposal["change"]["files"] = [{"path": name, "sha256": sha} for name, sha in files.items()]
+    _write(workspace / "proposal.json", proposal)
+    _write(workspace / "kernel_result.json", result)
+    node = {"root": "/runtime/vllm_ascend", "files": files, "backup": "/backup"}
+    _write(ctx.evidence / "workflow/runtime-install.json", {
+        "state": "installed", "nodes": {"first": node, "second": node},
+        "brief_sha256": digest(ctx.brief), "result_sha256": digest(result),
+        "proposal_sha256": digest(proposal),
+    })
+    monkeypatch.setattr(KernelContext, "load", lambda *_: ctx)
+    monkeypatch.setattr(runtime_install, "_plan", lambda _: [{"id": "first"}, {"id": "second"}])
+    observed = {"first": node, "second": node}
 
-    _write(
-        run / "kernel" / "c0-r1" / "evidence" / "workflow" / "runtime-install.json",
-        {
-            "state": "installed",
-            "nodes": {
-                "local": {
-                    "root": str(root),
-                    "files": {
-                        "vllm_ascend/attention/attention_v1.py": "0" * 64,
-                    },
-                }
-            },
-        },
-    )
-    with pytest.raises(FinalComposeError, match="hash mismatch"):
+    def capture(_, target, request):
+        assert request["action"] == "capture"
+        return observed[target["id"]]
+
+    monkeypatch.setattr(runtime_install, "_rpc", capture)
+    _, composition = compose_final_resolved(run, baseline)
+    assert composition["roles"]["kernel"]["nodes"] == ["first", "second"]
+    observed["second"] = {**node, "files": {}}
+    with pytest.raises(ValueError, match="fingerprint changed"):
         compose_final_resolved(run, baseline)
+
+
+def test_only_collected_result_can_change_final_launch(tmp_path):
+    run = tmp_path / "run"
+    base = _baseline(tmp_path)
+    _hyper(run, base)
+    path = run / "domains/hyperparam/c0-r1/result.json"
+    accepted = {"hyperparam": {"path": str(path.relative_to(run)), "sha256": _sha(path)}}
+    _write(run / "domains/hyperparam/c1-r2/result.json", {"status": "failed"})
+    resolved, _ = compose_final_resolved(run, base, accepted=accepted)
+    assert resolved["serve_args"]["max_num_batched_tokens"] == 4096
+    assert compose_final_resolved(run, base, accepted={})[0] == base
+    _write(path, {"status": "failed"})
+    with pytest.raises(FinalComposeError, match="missing or changed"):
+        compose_final_resolved(run, base, accepted=accepted)
