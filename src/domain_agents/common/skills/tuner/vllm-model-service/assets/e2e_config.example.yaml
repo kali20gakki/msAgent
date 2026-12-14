@@ -72,7 +72,7 @@ aisbench:
   # 解释器统一取 envs.aisbench_env；aisbench 段不再声明 python / env_cmd。
   # AISBench 输出根目录
   # work_dir: ./aisbench_out
-  # accuracy_max_out_len: 16384
+  # accuracy_max_out_len: 16384  # optional; default 512
   # performance_metric_stage: stable   # 可选：stable（默认）或 total
   # post_run_accuracy_timeout_seconds: 7200
   # post_run_performance_timeout_seconds: 1800

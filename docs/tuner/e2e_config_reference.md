@@ -65,7 +65,7 @@
 | `aisbench.gpqa_dataset_dir` | `str` | 无（**正式 run 必填**） | 包含 `gpqa_diamond.csv` 的目录，预检 `PF-8` 强制校验 |
 | `aisbench.work_dir` | `str` | `"./aisbench_out"` | AISBench 结果输出根目录 |
 | `aisbench.model_path` | `str` | 继承顶层 `model_path` | 控制端压测使用的模型/Tokenizer 路径 |
-| `aisbench.accuracy_max_out_len` | `int` | `16384` | GPQA 精度评测最大输出长度；需满足 `max_model_len >= accuracy_max_out_len + prompt + 1024` |
+| `aisbench.accuracy_max_out_len` | `int` | `512` | GPQA 精度评测最大输出长度；需满足 `max_model_len >= accuracy_max_out_len + prompt + 1024`；长上下文 CoT 可显式抬高 |
 | `aisbench.performance_metric_stage` | `str` | `"stable"` | 性能提取阶段：`stable`（稳态）或 `total` |
 | `aisbench.post_run_accuracy_timeout_seconds` | `int` | `7200` | 收尾精度评测超时（秒） |
 | `aisbench.post_run_performance_timeout_seconds` | `int` | `1800` | 收尾性能评测超时（秒） |

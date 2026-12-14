@@ -216,13 +216,13 @@ def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candid
     default = baseline._request(root, "acc", resolved, session, spec=spec)
     assert default["evaluation"]["dataset"]["scope"] == "full"
     frozen = default["evaluation"]["params"]
-    assert frozen["max_out_len"] == 16384
+    assert frozen["max_out_len"] == 512
 
     settings["accuracy_max_out_len"] = 1024
     override = baseline._request(root, "acc", resolved, session, spec=spec)
     assert override["evaluation"]["params"]["max_out_len"] == 1024
     candidate = baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
-    assert candidate["evaluation"]["params"]["max_out_len"] == 16384
+    assert candidate["evaluation"]["params"]["max_out_len"] == 512
     for invalid in (True, 15, 39937):
         settings["accuracy_max_out_len"] = invalid
         with pytest.raises(ValueError, match="aisbench.accuracy_max_out_len"):
@@ -230,6 +230,14 @@ def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candid
     resolved["serve_args"]["max_model_len"] = 1400
     with pytest.raises(ValueError, match="frozen GPQA output limit"):
         baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
+
+
+def test_gpqa_dispatch_rejects_missing_context_source(dispatch_inputs):
+    root, resolved, session = dispatch_inputs
+    resolved.pop("deployment", None)
+    resolved["serve_args"].pop("max_model_len", None)
+    with pytest.raises(ValueError, match="max-model-len or serve_args.max_model_len"):
+        baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
 
 
 def test_gpqa_dispatch_passes_generation_kwargs(dispatch_inputs):

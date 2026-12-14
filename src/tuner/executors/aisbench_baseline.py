@@ -28,7 +28,7 @@ PERF = "baseline.aisbench_perf"
 GPQA = "baseline.aisbench_gpqa"
 ACCURACY_PATH = "baseline/e2e/accuracy/gpqa.json"
 PERF_PATH = "baseline/e2e/perf_summary.json"
-DEFAULT_ACCURACY_MAX_OUT_LEN = 16384
+DEFAULT_ACCURACY_MAX_OUT_LEN = 512
 # 原始服务「起服 + 性能基线」的派单身份；service.json 落在 <run>/a/<此值>/。
 DEPLOY_TASK_ID = AISBENCH_DEPLOY_TASK
 # deploy_and_eval 派单比 eval_only 多一条准备链 + 模型冷加载（27B 级实测 931s），
@@ -343,18 +343,29 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
                     service_capacities.append(int(argv[i + 1]))
                 elif arg.startswith("--max-model-len="):
                     service_capacities.append(int(arg.split("=", 1)[1]))
-        capacities = service_capacities or [int(resolved["serve_args"]["max_model_len"])]
-        capacity = min(min(capacities) - 1024, 262144)
+        if service_capacities:
+            capacities = service_capacities
+        else:
+            fallback = (resolved.get("serve_args") or {}).get("max_model_len")
+            if fallback is None:
+                raise ValueError("deployment must declare --max-model-len or serve_args.max_model_len")
+            capacities = [int(fallback)]
+        context = min(capacities)
+        capacity = min(context - 1024, 262144)
         if capacity < 16:
-            raise ValueError("Service context is too small for GPQA generation")
+            raise ValueError(f"Service context is too small for GPQA generation (max_model_len={context})")
         if accuracy_load is not None and "max_out_len" in accuracy_load:
             max_out = accuracy_load["max_out_len"]
             if type(max_out) is not int or not 16 <= max_out <= capacity:
-                raise ValueError("Candidate cannot serve the frozen GPQA output limit")
+                raise ValueError(
+                    f"Candidate cannot serve the frozen GPQA output limit {max_out} "
+                    f"(max_model_len={context} allows 16..{capacity})")
         else:
             max_out = ais.get("accuracy_max_out_len", DEFAULT_ACCURACY_MAX_OUT_LEN)
             if type(max_out) is not int or not 16 <= max_out <= capacity:
-                raise ValueError(f"aisbench.accuracy_max_out_len must be an integer in 16..{capacity}")
+                raise ValueError(
+                    f"aisbench.accuracy_max_out_len={max_out} is outside 16..{capacity} "
+                    f"(max_model_len={context}); lower it or raise the deployment --max-model-len")
         if accuracy_load is None:
             perf = read(root / perf_path)
             if (perf["service_session"] != session
