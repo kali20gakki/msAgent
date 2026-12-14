@@ -44,7 +44,7 @@ SWITCH_TO_AUTO = "Switch to Auto Mode"
 ALWAYS_ALLOW_PROJECT_SCRIPT = "always_allow_project_script"
 PROJECT_APPROVAL_FILE_NAME = "config.approval.json"
 DANGEROUS_PATTERNS = (
-    r"(?:^|[;&|]\s*)rm(?:\s+|$).*",
+    r"(?:^|[;&|\r\n]\s*)(?:\S*[\\/])?rm(?:\.exe)?(?:\s+|$).*",
     r"(?:^|[;&|]\s*)del(?:\s+|$).*",
     r"(?:^|[;&|]\s*)remove-item(?:\s+|$).*",
     r"(?:^|[;&|]\s*)rmdir(?:\s+|$).*",
@@ -76,7 +76,7 @@ READONLY_PATTERNS = (
     r"^\s*git\s+status(?:\s+.*)?\s*$",
 )
 FORBIDDEN_PATTERNS = (
-    r"^\s*rm\s+(?:-[^\s]+\s+)*(?:/|~)\s*$",
+    r"^\s*(?:\S*[\\/])?rm(?:\.exe)?\s+(?:-[^\s]+\s+)*(?:/|~)\s*$",
     r"^\s*remove-item\s+.*(?:-recurse\s+.*)?(?:[a-z]:\\|/)\s*$",
 )
 
@@ -821,6 +821,7 @@ class InterruptHandler:
                 candidates.append(self._resolve_path(value, base=base, directory=True))
 
         if tool_name == "execute":
+            command_base = base
             for segment in self._split_command_segments(self._extract_execute_command(tool_args)):
                 try:
                     lexer = shlex.shlex(segment, posix=True)
@@ -833,13 +834,17 @@ class InterruptHandler:
                 except ValueError:
                     continue
                 if len(tokens) >= 2 and tokens[0].lower() == "cd":
-                    candidates.append(self._resolve_path(tokens[1], base=base, directory=True))
+                    command_base = self._resolve_path(tokens[1], base=command_base, directory=True)
+                    candidates.append(command_base)
                     continue
                 if inspect_command_paths:
                     for token in tokens[1:]:
-                        windows_path = sys.platform == "win32" and PureWindowsPath(token).anchor
-                        if windows_path or token.startswith(("/", "~/", "../", "..\\")):
-                            candidates.append(self._resolve_path(token, base=base, directory=False))
+                        path_value = token.partition("=")[2] if "=" in token else token
+                        if not self._looks_like_path(path_value):
+                            path_value = token
+                        windows_path = sys.platform == "win32" and PureWindowsPath(path_value).anchor
+                        if windows_path or self._looks_like_path(path_value):
+                            candidates.append(self._resolve_path(path_value, base=command_base, directory=False))
         else:
             for key in ("path", "file_path", "directory", "root"):
                 value = tool_args.get(key)
@@ -879,6 +884,15 @@ class InterruptHandler:
         if not directory and (resolved.is_file() or resolved.suffix):
             return resolved.parent
         return resolved
+
+    @staticmethod
+    def _looks_like_path(value: str) -> bool:
+        """Recognize explicit absolute or relative path syntax in shell arguments."""
+        if re.fullmatch(r"\d*[<>]{1,2}(?:&\d+)?", value):
+            return False
+        if value.startswith(("/", "~/", "../", "./", "~\\", "..\\", ".\\")):
+            return True
+        return "/" in value or "\\" in value
 
     @staticmethod
     def _project_roots(working_dir: Path) -> list[Path]:
@@ -944,7 +958,7 @@ class InterruptHandler:
                 idx += 1
                 continue
 
-            if char in {";", "|", "&"}:
+            if char in {";", "|", "&", "\n", "\r"}:
                 if char == "&" and current and current[-1] == ">":
                     current.append(char)
                     idx += 1
@@ -953,7 +967,12 @@ class InterruptHandler:
                 if segment:
                     segments.append(segment)
                 current = []
-                idx += 2 if char in {"&", "|"} and next_char == char else 1
+                if char in {"&", "|"} and next_char == char:
+                    idx += 2
+                elif char == "\r" and next_char == "\n":
+                    idx += 2
+                else:
+                    idx += 1
                 continue
 
             current.append(char)

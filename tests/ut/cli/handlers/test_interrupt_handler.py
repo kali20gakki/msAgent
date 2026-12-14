@@ -99,6 +99,8 @@ async def test_execute_mode_default_decisions(
         "Remove-Item -Recurse .\\build",
         "rmdir build",
         "echo ok && rm file.txt",
+        "/bin/rm -rf /tmp/demo",
+        "./tools/rm -rf /tmp/demo",
     ],
 )
 def test_delete_commands_are_dangerous(tmp_path: Path, command: str) -> None:
@@ -293,6 +295,33 @@ def test_catastrophic_delete_is_forbidden(tmp_path: Path) -> None:
     assert profile["category"] == "forbidden"
     assert profile["default_decision"] == "always_reject"
     assert profile["persistence_scope"] == "none"
+
+
+@pytest.mark.parametrize("command", ["/bin/rm -rf /", "./tools/rm -rf ~"])
+def test_catastrophic_delete_with_executable_path_is_forbidden(tmp_path: Path, command: str) -> None:
+    session = _build_session(tmp_path)
+    session.execute_approval_mode = "auto"
+    handler = InterruptHandler(session)
+
+    profile = handler._classify_command(tool_name="execute", tool_args={"command": command})
+
+    assert profile["category"] == "forbidden"
+    assert profile["default_decision"] == "always_reject"
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n"])
+def test_newline_separates_shell_commands_for_risk_classification(tmp_path: Path, separator: str) -> None:
+    session = _build_session(tmp_path)
+    session.execute_approval_mode = "auto"
+    handler = InterruptHandler(session)
+
+    profile = handler._classify_command(
+        tool_name="execute",
+        tool_args={"command": f"ls{separator}\trm -rf /tmp/demo"},
+    )
+
+    assert profile["category"] == "dangerous"
+    assert profile["default_decision"] == "ask"
 
 
 def test_dangerous_compound_segment_overrides_opaque_family(tmp_path: Path) -> None:
@@ -679,6 +708,65 @@ async def test_escaping_relative_command_argument_triggers_external_directory_pr
     assert result == {"decisions": [{"type": "reject", "message": "External directory access was rejected."}]}
     assert interacted is True
     assert prompted == [external.resolve()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat ./../outside/file.txt",
+        "cat nested/../../outside/file.txt",
+        "cat --file=./../outside/file.txt",
+        "cd nested && cat ./../../outside/file.txt",
+    ],
+)
+async def test_dot_segment_command_path_triggers_external_directory_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    project = tmp_path / "project"
+    external = tmp_path / "outside"
+    project.mkdir()
+    (project / ".git").mkdir()
+    external.mkdir()
+    session = _build_session(tmp_path)
+    session.context.working_dir = project
+    session.execute_approval_mode = "auto"
+    handler = InterruptHandler(session)
+    prompted: list[Path] = []
+
+    async def _reject_external(*, directory: Path):
+        prompted.append(directory)
+        return "reject"
+
+    monkeypatch.setattr(handler, "_prompt_external_directory", _reject_external)
+    result, interacted = await handler._get_hitl_decisions(_execute_payload(command))
+
+    assert result == {"decisions": [{"type": "reject", "message": "External directory access was rejected."}]}
+    assert interacted is True
+    assert prompted == [external.resolve()]
+
+
+@pytest.mark.asyncio
+async def test_internal_relative_command_path_does_not_trigger_external_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".git").mkdir()
+    (project / "nested").mkdir()
+    session = _build_session(tmp_path)
+    session.context.working_dir = project
+    session.execute_approval_mode = "auto"
+    handler = InterruptHandler(session)
+
+    async def _unexpected_prompt(*, directory: Path):
+        raise AssertionError(f"workspace path should not prompt: {directory}")
+
+    monkeypatch.setattr(handler, "_prompt_external_directory", _unexpected_prompt)
+    result, interacted = await handler._get_hitl_decisions(_execute_payload("cat ./nested/file.txt"))
+
+    assert result == {"decisions": [{"type": "approve"}]}
+    assert interacted is False
 
 
 @pytest.mark.asyncio
