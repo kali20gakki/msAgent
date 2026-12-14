@@ -318,3 +318,23 @@ def test_collect_waits_for_a_running_task_instead_of_contract_error(tmp_path, mo
     args = (config, time.monotonic() - 1, delivery, runtime, node, "acc", task, {}, {})
     with pytest.raises(TimeoutError, match="did not reach a terminal state"):
         aisbench_baseline_result.collect_cases(*args, retain=False)
+
+
+def test_collect_waits_for_a_new_task_instead_of_contract_error(tmp_path, monkeypatch):
+    """NEW 且还没有 completed 事件＝任务刚创建、尚未 accept 命令，不是“没有 case”。"""
+    task = "base"
+    runtime, delivery = tmp_path / "a" / task, tmp_path / "delivery" / task
+    config = delivery / "control.json"
+    node = {"host": "worker", "python": "/usr/bin/python3", "allowed_root": str(runtime.parent)}
+    binding = {**node, "self": True, "root": str(runtime), "task_root": str(delivery)}
+    atomic_json(config, {"tasks": {task: binding}})
+    runtime.mkdir(parents=True)
+    (runtime / "task.jsonl").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(
+        aisbench_baseline_result, "_cli",
+        lambda *_args, **_kwargs: summarize(binding, task, status={"task_state": "NEW"}),
+    )
+    args = (config, time.monotonic() - 1, delivery, runtime, node, "acc", task, {}, {})
+    with pytest.raises(TimeoutError, match="did not reach a terminal state"):
+        aisbench_baseline_result.collect_cases(*args, retain=False)

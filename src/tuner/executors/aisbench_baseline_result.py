@@ -13,7 +13,7 @@ from tuner.executors.benchmark import MIN_STABLE_SAMPLES
 from tuner.resources.aisbench_release import _cli, _read
 
 COLLECT_POLL_INTERVAL_SEC = 2.0
-_PENDING_TASK_STATES = {"RUNNING", "EXTERNAL_READY", "READY"}
+_PENDING_TASK_STATES = {"NEW", "RUNNING", "EXTERNAL_READY", "READY"}
 
 
 def _path(root, ref):
