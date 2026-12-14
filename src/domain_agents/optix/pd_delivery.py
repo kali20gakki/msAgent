@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import re
@@ -316,7 +317,32 @@ def build_proposal(brief, workspace, run_dir):
     return proposal
 
 
+def _side_medians(group, keys):
+    """Median of each performance field across one verified side's measurements."""
+    records = group.get("measurements") if isinstance(group, dict) else None
+    if not isinstance(records, list) or not records:
+        return {}
+    medians = {}
+    for key in keys:
+        values = []
+        for record in records:
+            performance = record.get("performance") if isinstance(record, dict) else None
+            value = performance.get(key) if isinstance(performance, dict) else None
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                values = []
+                break
+            values.append(float(value))
+        if values:
+            medians[key] = median(values)
+    return medians
+
+
 def main(argv=None):
+    import hashlib
+    from domain_agents.optix.recipe_export import (
+        build_pd_effective_resolved, build_selection_receipt, write_decision, write_effective,
+    )
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--brief", required=True, type=Path)
     parser.add_argument("--run-dir", required=True, type=Path)
@@ -333,6 +359,39 @@ def main(argv=None):
     if target.is_symlink() or not target.resolve().is_relative_to(workspace):
         raise ValueError("proposal path escapes workspace")
     atomic_write_json(target, proposal)
+
+    verification = json.loads((run_dir / "pd_search_summary.json").read_text(encoding="utf-8"))["verification"]
+    keys = ("generate_speed", "time_to_first_token", "time_per_output_token", "success_rate")
+    baseline_medians = _side_medians(verification["sides"]["baseline"], keys)
+    winner_medians = _side_medians(verification["sides"]["winner"], keys)
+    judge_brief = copy.deepcopy(brief)
+    metrics = {"throughput_qps": baseline_medians.get("generate_speed")}
+    if "time_to_first_token" in baseline_medians:
+        metrics["ttft_ms"] = baseline_medians["time_to_first_token"] * 1000.0
+    if "time_per_output_token" in baseline_medians:
+        metrics["tpot_ms"] = baseline_medians["time_per_output_token"] * 1000.0
+    judge_brief.setdefault("baseline_reference", {})["metrics"] = {
+        key: value for key, value in metrics.items() if value is not None
+    }
+    judge_proposal = copy.deepcopy(proposal)
+    observed = dict(winner_medians)
+    observed["baseline"] = baseline_medians.get("generate_speed")
+    observed["winner"] = winner_medians.get("generate_speed")
+    judge_proposal["internal_validation"] = {
+        **(judge_proposal.get("internal_validation") or {}), "observed": observed,
+    }
+    receipt = build_selection_receipt(
+        judge_brief, judge_proposal, proposal_ref=str(target.relative_to(workspace)),
+        proposal_sha256=hashlib.sha256(target.read_bytes()).hexdigest())
+    write_decision(workspace, receipt)
+    effective = None
+    if receipt["selected"]:
+        try:
+            effective = build_pd_effective_resolved(brief, proposal, workspace)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            receipt["effective_error"] = f"{type(exc).__name__}: {exc}"
+            write_decision(workspace, receipt)
+    write_effective(workspace, effective)
     print(json.dumps({"proposal": str(target.relative_to(workspace)), "candidate": proposal["id"]}, ensure_ascii=False))
 
 

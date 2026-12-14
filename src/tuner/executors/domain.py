@@ -2027,6 +2027,9 @@ def _collect_result(
         delivery_metrics["model_delivery"] = _quant_model_delivery(
             brief, good, deps
         )
+    # 域交付的生效配方（<workspace>/hyperparam-resolved.json）存在则拷进
+    # state/hyperparam-resolved.json 供 FINAL_BENCH 使用；缺席只记账，不拦收账。
+    delivery_metrics["effective_recipe"] = _promote_effective_recipe(workspace, deps.run_dir)
     # 运行态账（用户实时查看面）：正常交卷——agent 自申报终态＋提案面＋
     # **申报**收益（claimed_summary 是 agent 自报，非脊柱判定；脊柱实测列
     # 由渲染面实时读 post-run-verification/ 回执，不在此混记）
@@ -2074,6 +2077,24 @@ def _collect_result(
             {"path": run_rel, "fields": ["status", "proposals"]}
         ],
     )
+
+
+def _promote_effective_recipe(workspace: Path, run_dir: Path, slot: str = "hyperparam") -> dict[str, Any]:
+    """域交付了 ``<slot>-resolved.json`` 就登记到 ``state/``；否则什么都不做。"""
+    name = f"{slot}-resolved.json"
+    source = Path(workspace) / name
+    if not source.is_file():
+        return {"promoted": False, "reason": "no_effective_recipe"}
+    try:
+        doc = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or not doc:
+            raise ValueError("not a non-empty JSON object")
+        from tuner.state.artifacts import atomic_write_json
+
+        atomic_write_json(Path(run_dir) / "state" / name, doc)
+    except (OSError, ValueError) as exc:
+        return {"promoted": False, "reason": f"invalid_effective_recipe: {exc}"}
+    return {"promoted": True}
 
 
 def _quant_model_delivery(

@@ -347,10 +347,11 @@ def _preflight(context: PlanContext) -> list[Task]:
 
 
 def _run_baseline_eval(
-    context: PlanContext, *, scope: str, snapshot_phase: str
+    context: PlanContext, *, scope: str, snapshot_phase: str,
+    resolved: dict[str, Any] | None = None,
 ) -> list[Task]:
     """AISBench 起服并测性能 → 环境快照 → GPQA → 基线摘要（BASELINE / FINAL_BENCH 共用）。"""
-    resolved = context.resolved
+    resolved = context.resolved if resolved is None else resolved
     params = {"resolved": resolved, "scope": scope}
     if not context.done("baseline.aisbench_perf"):
         return [context.task("baseline.aisbench_perf", params, resources=["service", "port"],
@@ -374,9 +375,32 @@ def _baseline(context: PlanContext) -> list[Task]:
     return _run_baseline_eval(context, scope="baseline", snapshot_phase="before")
 
 
+def _effective_resolved(run_dir: Path) -> dict[str, Any] | None:
+    """读 ``state/hyperparam-resolved.json``；结构化部署器吃不了的计划形不启用。"""
+    doc = _json_or_none(run_dir / "state" / "hyperparam-resolved.json")
+    if not doc:
+        return None
+    deployment = doc.get("deployment")
+    if isinstance(deployment, dict):
+        for service in deployment.get("services") or []:
+            argv = service.get("argv") if isinstance(service, dict) else None
+            if isinstance(argv, list) and argv and str(argv[0]) in {"bash", "sh"}:
+                # Archived-script PD plan：只有 CandidateDeployment 能编译，
+                # FINAL_BENCH 现役 PD 部署器（aisbench_pd.prepare）只吃结构化 argv。
+                return None
+    return doc
+
+
 def _final_bench(context: PlanContext) -> list[Task]:
-    """FINAL_BENCH：优化后复测（流程与 BASELINE 同构，产出落 final_bench/）。"""
-    return _run_baseline_eval(context, scope="final_bench", snapshot_phase="after")
+    """FINAL_BENCH：优化后复测（流程与 BASELINE 同构，产出落 final_bench/）。
+
+    存在超参域交付的 ``state/hyperparam-resolved.json`` 时按它起服；否则用冻结基线配方。
+    """
+    resolved = _effective_resolved(context.store.run_dir)
+    return _run_baseline_eval(
+        context, scope="final_bench", snapshot_phase="after",
+        resolved=resolved or context.resolved,
+    )
 
 
 def _declared_latency_slo(params: dict[str, Any]) -> dict[str, Any]:
