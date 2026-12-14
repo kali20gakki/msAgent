@@ -6,7 +6,7 @@
 
 | 动词 | 用途 | 程序化读取 |
 |---|---|---|
-| `run` / `resume` | 启动新任务／恢复停泊任务 | `--json`、可 `--detach` |
+| `run` / `resume` | 启动新任务／恢复停泊任务 | `--json`（缺省已后台 detached；`--foreground` 转前台） |
 | `status` / `events` | 查询状态／按序号读事件 | `--json`；events 为逐行 JSON |
 | `follow` | 人看的实时终端画面 | 无 JSON |
 | `report` | 读取终报或轮报告 | `--json` |
@@ -27,7 +27,7 @@
 
 ## 外部调用纪律
 
-1. 小时级任务建议 `run`／`resume --detach --json`，再用 `status` 和 `events --since` 轮询。程序不要调用 `events --follow` 或终端看板 `follow` 等待结束。
+1. `run`／`resume --json` 已缺省后台 detached（独立会话起跑，会话拆线不连带杀驱动），再用 `status` 和 `events --since` 轮询。程序不要调用 `events --follow` 或终端看板 `follow` 等待结束。
 2. 给 `--run-dir` 或 `--runs-root` 显式路径，避免调用方工作目录决定记录位置。新 run 目录须为空；已有 run 用 `resume`，活进程不能双驱动。
 3. 装机、`code-id --expect <标志文本>` 验装、发车分三步；运行中的 NPU run 不更新安装体。
 4. `--unblock` 前先排除阻塞原因；`--accept-artifact` 必须由人工核实后才用。不要手动清理老 run。
@@ -35,7 +35,7 @@
 
 ```bash
 python src/run.py tuner code-id --expect DOMAIN_KERNEL --json
-python src/run.py tuner run --model Qwen3-30B-A3B --runs-root /data1/xm/orch-smoke --detach --json
+python src/run.py tuner run --model Qwen3-30B-A3B --runs-root /data1/xm/orch-smoke --json
 python src/run.py tuner status <run_dir> --json
 python src/run.py tuner events <run_dir> --since 0 --limit 50 --json
 python src/run.py tuner report <run_dir> --json

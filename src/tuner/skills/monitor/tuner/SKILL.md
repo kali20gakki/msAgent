@@ -20,15 +20,15 @@ keywords: [tuner, monitor, 起跑, 状态查询, 收工报告, orchestration, ru
 
 ## 启动（得到明确授权后）
 
-先确定 run 所在机器、代码路径、安装体、工作目录、模型、配置与 run 区；不要按旧 run 的命令原样套用。通常采用编排器自己的后台模式，不用 `nohup` 拼接多个 shell 命令：
+先确定 run 所在机器、代码路径、安装体、工作目录、模型、配置与 run 区；不要按旧 run 的命令原样套用。编排器缺省即后台模式（独立会话起跑，会话拆线不连带杀驱动），不用 `nohup` 拼接多个 shell 命令：
 
 ```bash
 python src/run.py tuner code-id --expect DOMAIN_KERNEL --json
 python src/run.py tuner run --model <模型名> --config <e2e_config.yaml> \
-  --runs-root <run区> --detach --json
+  --runs-root <run区> --json
 ```
 
-`--budget-minutes` 与 `--max-rounds` 默认不设；仅在任务明确要求时传入。`--skip-domains` 可跳过**可选**域，不能跳过 kernel。kernel 的角色配置随包分发，缺省零配置即可启动（要换 profile 才设 `TUNER_KERNEL_AGENT_CONFIG`）。`--detach` 的返回值只表示子进程已启动，不代表任务完成；随后用状态和事件核验。不要在这份技能里硬编码远端地址、容器名、端口或凭证。
+`--budget-minutes` 与 `--max-rounds` 默认不设；仅在任务明确要求时传入。`--skip-domains` 可跳过**可选**域，不能跳过 kernel。kernel 的角色配置随包分发，缺省零配置即可启动（要换 profile 才设 `TUNER_KERNEL_AGENT_CONFIG`）。run 的返回值只表示子进程已启动，不代表任务完成；随后用状态和事件核验。不要在这份技能里硬编码远端地址、容器名、端口或凭证。
 
 ## 观察与取证
 
