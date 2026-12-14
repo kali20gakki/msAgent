@@ -68,8 +68,8 @@ roles:
       - write_file
       - edit_file
       - shell
-      application:
-      - report_progress
+      # report_progress 已退役：进度面由状态机 engine 在迁移时被动刷新 state.json
+      application: []
       mcp:
       - msprof-mcp/get_flow_data
       - msprof-mcp/find_slices

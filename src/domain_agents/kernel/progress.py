@@ -1,4 +1,9 @@
-"""Kernel Role progress snapshots; observational, never a checkpoint or verdict."""
+"""Kernel Role progress snapshots; observational, never a checkpoint or verdict.
+
+状态机架构下本件为被动投影器：stage/iteration 面由 state_machine.engine 在每次
+状态迁移时刷新 state.json，本件只负责尝试级生命周期（initialize/heartbeat/
+finalizing）与 model_service 工具链的小型观察钩子。
+"""
 
 from __future__ import annotations
 
@@ -36,84 +41,6 @@ class RoleStateStore(SharedRoleStateStore):
         super().__init__(context, execution_id, reader=read_json, writer=atomic_json,
                          locker=exclusive_lock, busy_error=KernelBusy, error_type=ContractError)
 
-    def model_account(self, entry=None, verdict=None):
-        """Observe validated accounting; model rounds are distinct from local tests."""
-        def apply(state):
-            row = next(r for r in state["stages"] if r["id"] == "optimization")
-            if entry:
-                if row["status"] != "running" or state["current_stage"] != "optimization":
-                    row.update(visit=row["visit"] + 1, started_at=now(), finished_at=None)
-                row.update(status="running", source="runtime", verification="observed")
-                state.update(current_stage="optimization",
-                             current_step="plan" if entry["state"] == "running" else "evaluate",
-                             iteration=entry["attempt"], candidate_id=entry["candidate_id"], step_progress=None)
-                refs = [(self.context.evidence / "workflow/operator-attempts.json").relative_to(self.context.workspace).as_posix()]
-                if entry.get("trial"):
-                    refs.append((self.context.evidence / entry["trial"]).relative_to(self.context.workspace).as_posix())
-                row["evidence_refs"] = list(dict.fromkeys(row.get("evidence_refs", []) + refs))
-                state["message"] = f"Operator attempt {entry['attempt']}: {entry['state']}"
-            if verdict and verdict.get("action") != "blocked":
-                number = verdict["best_round"]
-                state["best_candidate_id"] = f"model-round-{number:03d}" if number else "baseline"
-                row["evidence_refs"] = list(dict.fromkeys(row.get("evidence_refs", []) + [
-                    (self.context.evidence / f"workflow/{name}").relative_to(self.context.workspace).as_posix()
-                    for name in ("decision.json", "decision-receipt.json")]))
-        return self.mutate(apply)
-
-    def tested(self, summary, evidence_ref):
-        """Publish only the measured selection, not a model-proposed best."""
-        def apply(state):
-            stage = "baseline" if summary["label"] == "baseline" else "optimization"
-            row = next(r for r in state["stages"] if r["id"] == stage)
-            status = ("completed" if summary["ok"] else "failed") if stage == "baseline" else "running"
-            row.update(status=status, source="runtime", verification="observed")
-            state.update(current_stage=stage, candidate_id=summary["label"], current_step="evaluate")
-            if stage == "baseline":
-                row["finished_at"] = now()
-            row["evidence_refs"] = list(dict.fromkeys(row.get("evidence_refs", []) + [evidence_ref]))
-            selection = summary.get("selection", {})
-            if selection.get("best_label"):
-                state["best_candidate_id"] = selection["best_label"]
-            if stage == "optimization":
-                state.update(iteration=int(summary["label"].split("-")[-1]), current_step="evaluate")
-            state["message"] = summary.get("error") or "Local test completed; see validation evidence"
-        return self.mutate(apply)
-
-    def resumed(self, checkpoint):
-        """Describe restored evidence without copying the previous attempt's progress."""
-        if checkpoint["round"] < 0:
-            return
-        selection_path = self.context.evidence / "selection.json"
-        selection = read_json(selection_path) if checkpoint["plan_ref"] and selection_path.is_file() else None
-        account_path = self.context.evidence / "workflow/operator-attempts.json"
-        attempts = read_json(account_path)["attempts"] if account_path.is_file() else []
-        decision_path = self.context.evidence / "workflow/decision-receipt.json"
-        verdict = read_json(decision_path)["verdict"] if decision_path.is_file() else None
-        if verdict is not None and verdict != read_json(decision_path.with_name("decision.json")):
-            raise ContractError("restored model verdict differs from its receipt")
-        def apply(state):
-            row = next(r for r in state["stages"] if r["id"] == "optimization")
-            row.update(status="running", visit=1, started_at=now(), finished_at=None,
-                       source="runtime", verification="observed",
-                       evidence_refs=[".kernel-checkpoints/latest.json", checkpoint["evidence"]])
-            state.update(current_stage="optimization", current_step="restore",
-                         message="Checkpoint restored; confirm the loaded implementation before continuing")
-            if selection:
-                label = selection["last_label"]
-                state.update(candidate_id=label, best_candidate_id=selection["best_label"],
-                             iteration=0 if label == "baseline" else int(label.split("-")[-1]))
-                row["evidence_refs"].append(selection_path.relative_to(self.context.workspace).as_posix())
-            else:
-                if verdict and verdict["action"] != "blocked":
-                    number = verdict["best_round"]
-                    state["best_candidate_id"] = f"model-round-{number:03d}" if number else "baseline"
-                    row["evidence_refs"].append(decision_path.relative_to(self.context.workspace).as_posix())
-                if attempts:
-                    state.update(iteration=attempts[-1]["attempt"], candidate_id=attempts[-1]["candidate_id"])
-                    row["evidence_refs"].append(account_path.relative_to(self.context.workspace).as_posix())
-        return self.mutate(apply)
-
-
 
 async def _heartbeat(store):
     while True:
@@ -122,9 +49,14 @@ async def _heartbeat(store):
 
 
 def _delivered(store):
-    receipt = read_json(store.context.evidence / "invocation_receipt.json")
+    # 状态机 deliver 提交时 engine 已写 invocation_receipt.json（无 sdk_status）；
+    # max_turns 兜底路径由 launcher 写（带 sdk_status）。两者都宽松读取。
+    try:
+        receipt = read_json(store.context.evidence / "invocation_receipt.json")
+    except ContractError:
+        receipt = {}
     def apply(state):
-        state["domain_status"] = receipt["domain_status"]
+        state["domain_status"] = receipt.get("domain_status")
         state["finalization"]["delivery_check"] = "completed"
         if state["current_stage"] == "delivery":
             row = next(row for row in state["stages"] if row["id"] == "delivery")
@@ -132,7 +64,7 @@ def _delivered(store):
                 row.update(status="completed", source="runtime", verification="observed", finished_at=now())
     store.safe(lambda: store.mutate(apply))
     status = {"completed": "completed", "timed_out": "timed_out", "cancelled": "cancelled"}
-    store.safe(lambda: store.lifecycle(status.get(receipt["sdk_status"], "interrupted")))
+    store.safe(lambda: store.lifecycle(status.get(receipt.get("sdk_status", "completed"), "interrupted")))
 
 
 @asynccontextmanager
@@ -204,22 +136,6 @@ def current_store(context):
     return store
 
 
-def runtime_step(context, stage, step, *, message="", evidence_refs=None, candidate_id=None):
-    store = current_store(context)
-    if store:
-        args = {"action": "enter", "stage": stage, "step": step, "message": message,
-                "evidence_refs": evidence_refs or []}
-        if candidate_id:
-            args["candidate_id"] = candidate_id
-        store.safe(lambda: store.report(args, source="runtime"))
-
-
-def runtime_account(context, *, entry=None, verdict=None):
-    store = current_store(context)
-    if store:
-        store.safe(lambda: store.model_account(entry, verdict))
-
-
 def model_service_operation(context, action):
     return model_operation(context, f"Model service {action}")
 
@@ -256,35 +172,3 @@ def model_operation(context, message, *, mode=None):
             store.safe(lambda: store.report({**args, "action": "complete" if outcome["ok"] else "issue",
                                             "message": f"{message} " + ("completed" if outcome["ok"] else "failed")},
                                            source="runtime"))
-
-
-def tool_registry(store):
-    from domain_agents.common.agent_sdk.models import ToolRegistry
-
-    async def handler(args):
-        state = store.report(args)
-        output = {"revision": state["revision"], "current_stage": state["current_stage"],
-                  "current_step": state["current_step"]}
-        if store.context.brief["process"].get("budget_control"):
-            from .round_budget import state as budget_state
-            progress = budget_state(store.context)
-            remaining = store.context.remaining(allow_expired=True)
-            output["budget"] = {"completed_rounds": progress["completed_rounds"],
-                                "max_rounds": progress["assigned_rounds"],
-                                "remaining_s": remaining if remaining != float("inf") else None,
-                                "instruction": "Run workflow-evaluate before starting another hotspot; stop optimization and summarize when either cap is reached."}
-        return output
-
-    registry = ToolRegistry()
-    registry.register_tool("report_progress", "Report Kernel semantic progress; never adjudicates results.", {
-        "type": "object", "additionalProperties": False, "required": ["action", "stage"],
-        "properties": {"action": {"enum": ["enter", "update", "complete", "skip", "issue"]},
-                       "stage": {"enum": list(STAGES)}, "step": {"enum": list(STEPS)},
-                       "iteration": {"type": "integer", "minimum": 0}, "candidate_id": {"type": "string"},
-                       "message": {"type": "string"},
-                       "step_progress": {"type": "object", "additionalProperties": False,
-                           "required": ["completed", "total", "unit"], "properties": {
-                               "completed": {"type": "integer", "minimum": 0},
-                               "total": {"type": "integer", "minimum": 1}, "unit": {"type": "string", "minLength": 1}}},
-                       "evidence_refs": {"type": "array", "items": {"type": "string"}}}}, handler)
-    return registry

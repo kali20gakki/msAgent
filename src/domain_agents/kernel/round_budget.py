@@ -1,321 +1,81 @@
-"""Verified Kernel business rounds using the existing task account and checkpoint."""
+"""Kernel 轮次验账：以 states/ 状态链为唯一真源（取代 .kernel-checkpoints 台账）。
+
+外层契约（tuner/domains/registry.py 注册的 round_validator）：
+    verify_usage(brief, run_root, claimed=None) -> 恰 6 键 round_usage 结构
+进度面（tuner/round_budget.py::refresh_usage）：
+    state(context) -> {allocation_id, assigned_rounds, completed_rounds,
+                       attempts_started, active_attempt, turns_used}
+轮次口径与状态机一致：defer_e2e 轮 + 紧随同轮 ready_for_verify 的 verify 轮。
+"""
 
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-import shutil
-import tempfile
-from dataclasses import replace
+import time
 from pathlib import Path
 
-from .context import KernelContext, contained, digest
-from .contracts import ContractError, atomic_json, read_json
+from domain_agents.common.round_budget import validate_usage
+
+from .contracts import ContractError
+from .state_machine.engine import Engine
+
+STATE_REF = "states/"
+# 与 Engine 默认 e2e_reserve_s 一致：进入收尾窗口才允许申报 time_exhausted
+RESERVE_SECONDS = 900.0
 
 
-def allocation(context):
-    return context.brief["process"].get("round_budget")
+def _chain(workspace, brief):
+    try:
+        return Engine(Path(workspace), brief).load_chain()
+    except ContractError as exc:
+        raise ContractError(f"round accounting requires a valid state chain: {exc}") from exc
 
 
-def initial(context):
-    grant = allocation(context)
-    control = context.brief["process"].get("budget_control")
-    return {"allocation_id": grant["allocation_id"], "assigned_rounds": grant["assigned_rounds"],
-            **({"time_budget": control} if control else {}),
-            "completed_rounds": 0, "attempts_started": 0, "active_attempt": None, "turns_used": 0}
+def _progress(workspace, brief):
+    grant = (brief.get("process") or {}).get("round_budget") or {}
+    ledger = _chain(workspace, brief).ledger
+    return {"allocation_id": grant.get("allocation_id"),
+            "assigned_rounds": grant.get("assigned_rounds"),
+            "completed_rounds": ledger.completed_rounds,
+            "attempts_started": ledger.attempts_started,
+            "active_attempt": None,
+            "turns_used": 0}
 
 
 def state(context):
-    from .checkpoints import _read
-    saved = _read(context)
-    if saved is None or "round_budget" not in saved:
-        raise ContractError("round allocation requires an initialized checkpoint")
-    value = saved["round_budget"]
-    grant = allocation(context)
-    if (value["allocation_id"], value["assigned_rounds"]) != (grant["allocation_id"], grant["assigned_rounds"]):
-        raise ContractError("checkpoint round allocation mismatch")
-    if type(value["completed_rounds"]) is not int or not 0 <= value["completed_rounds"] <= (grant["assigned_rounds"] if grant["assigned_rounds"] is not None else float("inf")):
-        raise ContractError("invalid completed business rounds")
-    if type(value.get("attempts_started")) is not int or not value["completed_rounds"] <= value["attempts_started"] <= (grant["attempt_limit"] if grant["attempt_limit"] is not None else float("inf")):
-        raise ContractError("invalid cumulative operator attempts")
-    max_turns = context.brief["process"]["budget"]["max_turns"]
-    if type(value.get("turns_used")) is not int or not 0 <= value["turns_used"] <= (float("inf") if (context.brief["process"].get("budget_control") or max_turns is None) else max_turns):
-        raise ContractError("invalid shared turn usage")
-    active = value.get("active_attempt")
-    if active is not None and (not isinstance(active, dict) or active.get("attempt") != value["attempts_started"]
-                               or not isinstance(active.get("candidate_id"), str) or not isinstance(active.get("identity"), str)):
-        raise ContractError("invalid active operator attempt")
-    return value
-
-
-def update_metadata(context, update):
-    from .checkpoints import _read, _store, LATEST_NAME
-    from .lifecycle import exclusive_lock
-    with exclusive_lock(_store(context) / "write.lock"):
-        saved = _read(context)
-        value = dict(state(context))
-        update(value)
-        saved["round_budget"] = value
-        atomic_json(_store(context) / LATEST_NAME, {**saved, "checksum": digest(saved)})
-        return value
-
-
-def start_attempt(context, candidate_id, identity):
-    def update(value):
-        active = value.get("active_attempt")
-        if active is not None:
-            if active["candidate_id"] != candidate_id or active["identity"] != identity:
-                raise ContractError("finish or recover the active operator before selecting another")
-            return
-        if value["assigned_rounds"] is not None and value["completed_rounds"] >= value["assigned_rounds"]:
-            raise ContractError("business round allocation already fulfilled")
-        if allocation(context)["attempt_limit"] is not None and value["attempts_started"] >= allocation(context)["attempt_limit"]:
-            raise ContractError("operator attempt limit reached")
-        value["attempts_started"] += 1
-        value["active_attempt"] = {"attempt": value["attempts_started"],
-                                   "candidate_id": candidate_id, "identity": identity}
-    return update_metadata(context, update)["active_attempt"]
-
-
-def operator_identity(candidate):
-    identity = candidate.get("operator_identity")
-    if not isinstance(identity, dict) or set(identity) != {"entrypoint", "implementation_scope"}:
-        raise ContractError("round candidates require operator_identity: entrypoint, implementation_scope")
-    if any(not isinstance(v, str) or not v.strip() for v in identity.values()):
-        raise ContractError("operator identity fields must be nonempty")
-    return digest({k: v.strip().replace("\\", "/") for k, v in identity.items()})
-
-
-def validate_completed(context, attempt, trial, history):
-    """A local failed attempt is not a round; integration requires explicit evidence."""
-    numbers = attempt["model_rounds"]
-    if (not isinstance(numbers, list) or any(type(n) is not int or not 1 <= n <= len(history) for n in numbers)
-            or numbers != sorted(set(numbers))):
-        raise ContractError("invalid business round model measurement references")
-    if not numbers:
-        return False
-    from .model_loop import _evidence
-    integration = trial.get("integration")
-    if not isinstance(integration, dict):
-        raise ContractError("business round requires trial.integration verification")
-    for flag in ("load_verified", "comparable", "final_state_verified"):
-        if integration.get(flag) is not True:
-            raise ContractError(f"business round integration.{flag} must be true")
-    if integration.get("decision") not in {"keep", "rollback"}:
-        raise ContractError("business round requires keep or verified rollback")
-    if not isinstance(integration.get("effective_implementation"), str) or not integration["effective_implementation"].strip():
-        raise ContractError("business round requires effective implementation fingerprint")
-    _evidence(context, integration.get("artifacts"), {})
-    for number in numbers:
-        record = history[number - 1]
-        if record.get("load_verified") is not True or record.get("comparable") is not True or record.get("service_stable") is not True:
-            raise ContractError("invalid integration measurement cannot consume a round")
-    from .model_loop import _evaluator
-    from .config import load_config
-    verdict = _evaluator()(load_config(context)["brief"], history[:numbers[-1]],
-                           policy={"continue_after_goal": True},
-                           checkpoint={"candidates_remaining": 1, "budget_exhausted": False})
-    if verdict["action"] == "blocked":
-        raise ContractError("invalid integration adoption evidence")
-    expected = "keep" if verdict["rounds"][-1]["directive"] == "keep" else "rollback"
-    if integration["decision"] != expected:
-        raise ContractError("integration decision differs from measured adoption rule")
-    if trial["outcome"] == "execution_failed":
-        raise ContractError("execution failure cannot consume a business round")
-    return True
-
-
-def validate_aborted(context, attempt, history):
-    """An interrupted operator is saved with verified rollback, without a round."""
-    from .model_loop import _evidence
-    trial = read_json(_evidence(context, [attempt.get("trial")], {})[0])
-    integration = trial.get("integration", {})
-    if (trial.get("candidate_id") != attempt["candidate_id"] or trial.get("outcome") == "gain"
-            or integration.get("decision") != "rollback" or integration.get("final_state_verified") is not True
-            or not attempt.get("starting_implementation")
-            or integration.get("effective_implementation") != attempt["starting_implementation"]
-            or attempt.get("business_round_no") is not None):
-        raise ContractError("aborted operator requires verified rollback to its starting implementation")
-    _evidence(context, trial.get("artifacts"), {})
-    _evidence(context, integration.get("artifacts"), {})
-    numbers = attempt.get("model_rounds")
-    if numbers != []:
-        raise ContractError("aborted operator must not contain completed model measurements")
-
-
-def tally(context, attempts, history):
-    from .model_loop import _evidence
-    seen, completed, measurements = set(), 0, []
-    for attempt in attempts:
-        if attempt.get("state") == "aborted":
-            validate_aborted(context, attempt, history)
-        if attempt.get("state") in {"completed", "aborted"}:
-            numbers = attempt.get("model_rounds")
-            if not isinstance(numbers, list) or any(type(n) is not int for n in numbers):
-                raise ContractError("invalid completed operator measurement references")
-            measurements.extend(numbers)
-            if measurements != list(range(1, len(measurements) + 1)) or len(measurements) > len(history):
-                raise ContractError("operator measurements must be assigned once in order")
-        number = attempt.get("business_round_no")
-        if number is None:
-            continue
-        if attempt.get("state") != "completed" or type(number) is not int or number != completed + 1:
-            raise ContractError("business round numbers must be contiguous and completed")
-        trial = read_json(_evidence(context, [attempt.get("trial")], {})[0])
-        if trial.get("candidate_id") != attempt.get("candidate_id"):
-            raise ContractError("trial identity differs from completed operator")
-        if not validate_completed(context, attempt, trial, history):
-            raise ContractError("local attempt cannot be counted as an integrated business round")
-        identity = attempt.get("operator_identity")
-        if not isinstance(identity, str) or identity in seen:
-            raise ContractError("duplicate or missing business operator identity")
-        seen.add(identity)
-        completed += 1
-    return completed
-
-
-def publish_attempt(context, account):
-    """Commit task account, code and count through one existing checkpoint publication."""
-    from .checkpoints import _read, _store, _publish
-    from .lifecycle import exclusive_lock
-    with exclusive_lock(_store(context) / "write.lock"):
-        saved = _read(context)
-        value = dict(state(context))
-        history = json.loads((context.evidence / "workflow/model-history.json").read_text(encoding="utf-8"))
-        completed = tally(context, account["attempts"], history)
-        if not value["completed_rounds"] <= completed <= min(value["assigned_rounds"] if value["assigned_rounds"] is not None else float("inf"), value["completed_rounds"] + 1):
-            raise ContractError("invalid business round increment")
-        value.update(completed_rounds=completed, active_attempt=None)
-        atomic_json(context.evidence / "workflow/operator-attempts.json", account)
-        _publish(context, saved["round"] + 1, saved["decision"], "Operator attempt committed",
-                 saved["evidence"], saved["plan_ref"], saved["plan_sha256"], saved["source_dirs"],
-                 saved["best_round"], model_best_round=saved.get("model_best_round"), round_budget=value)
+    """进度投影：attempts_started 计局部失败回退次数，无活跃 operator 概念。"""
+    return _progress(context.workspace, context.brief)
 
 
 def usage(context, *, reason=None):
-    value = state(context)
-    if allocation(context).get("semantics") == "cap":
-        return {"allocation_id": value["allocation_id"], "assigned_rounds": value["assigned_rounds"],
-                "completed_rounds": value["completed_rounds"], "quota_status": "finished" if reason else "running",
-                "shortfall_reason": reason, "state_ref": ".kernel-checkpoints/latest.json"}
-    fulfilled = value["completed_rounds"] == value["assigned_rounds"]
-    return {"allocation_id": value["allocation_id"], "assigned_rounds": value["assigned_rounds"],
-            "completed_rounds": value["completed_rounds"],
-            "quota_status": "fulfilled" if fulfilled else "unfulfilled",
-            "shortfall_reason": None if fulfilled else reason or "execution_failed",
-            "state_ref": ".kernel-checkpoints/latest.json"}
-
-
-def validate_snapshot_progress(context, previous, new):
-    """Later local checkpoints cannot erase committed business work."""
-    from .checkpoints import _store
-    account_path = context.evidence / "workflow/operator-attempts.json"
-    account = read_json(account_path) if account_path.exists() else {"attempts": []}
-    history_path = context.evidence / "workflow/model-history.json"
-    history = json.loads(history_path.read_text(encoding="utf-8")) if history_path.exists() else []
-    if tally(context, account["attempts"], history) != new["round_budget"]["completed_rounds"]:
-        raise ContractError("checkpoint completed_rounds differs from validated operator account")
-    if previous is None:
-        return
-    old = previous["round_budget"]
-    if (new["round_budget"]["completed_rounds"] < old["completed_rounds"]
-            or new["round_budget"]["attempts_started"] < old["attempts_started"]):
-        raise ContractError("checkpoint cannot decrease cumulative round usage")
-    relative = account_path.relative_to(context.workspace).as_posix()
-    entry = previous["entries"].get(relative)
-    if entry is None:
-        return
-    old_data = json.loads((_store(context) / "objects" / entry["sha256"]).read_text(encoding="utf-8"))
-    history_key = history_path.relative_to(context.workspace).as_posix()
-    history_entry = previous["entries"].get(history_key)
-    if history_entry:
-        old_history = json.loads((_store(context) / "objects" / history_entry["sha256"]).read_text(encoding="utf-8"))
-        committed_end = max((n for a in old_data["attempts"] if a.get("business_round_no") is not None
-                             for n in a["model_rounds"]), default=0)
-        if history[:committed_end] != old_history[:committed_end]:
-            raise ContractError("checkpoint cannot change committed model measurements")
-    by_number = {a.get("business_round_no"): a for a in account["attempts"] if a.get("business_round_no") is not None}
-    for attempt in old_data["attempts"]:
-        number = attempt.get("business_round_no")
-        if number is None:
-            continue
-        if by_number.get(number) != attempt:
-            raise ContractError("checkpoint cannot change a committed business round")
-        trial_path = context.evidence / attempt["trial"]
-        trial = read_json(trial_path)
-        refs = [attempt["trial"], *trial["artifacts"], *trial["integration"]["artifacts"]]
-        for ref in refs:
-            key = (context.evidence / ref).relative_to(context.workspace).as_posix()
-            if previous["entries"].get(key) != new["entries"].get(key):
-                raise ContractError("checkpoint cannot replace committed trial evidence")
+    grant = (context.brief.get("process") or {}).get("round_budget") or {}
+    progress = state(context)
+    base = {k: progress[k] for k in ("allocation_id", "assigned_rounds", "completed_rounds")}
+    if grant.get("semantics") == "cap":
+        return validate_usage({**base, "quota_status": "finished" if reason else "running",
+                               "shortfall_reason": reason, "state_ref": STATE_REF})
+    fulfilled = progress["completed_rounds"] == progress["assigned_rounds"]
+    return validate_usage({**base, "quota_status": "fulfilled" if fulfilled else "unfulfilled",
+                           "shortfall_reason": None if fulfilled else reason or "execution_failed",
+                           "state_ref": STATE_REF})
 
 
 def verify_usage(brief, run_root, claimed=None):
-    """Read evidence versions from the published snapshot, never the dirty workspace."""
-    from .checkpoints import _read, _store
-    from .model_loop import _inputs, RESERVE_SECONDS
-    context = KernelContext.from_brief(brief, Path(run_root))
-    workspace = context.workspace
-    if claimed is not None and claimed["state_ref"] != ".kernel-checkpoints/latest.json":
+    """重放 states/ 状态链独立验账；返回值与 claimed 不符即被外层判伪。"""
+    if claimed is not None and claimed["state_ref"] != STATE_REF:
         raise ContractError("unexpected Kernel round state reference")
-    saved = _read(context)
-    if saved is None:
-        raise ContractError("missing published checkpoint")
+    workspace = Path(brief["process"]["workspace_dir"]).resolve()
+    if not (workspace / "states").is_dir():
+        raise ContractError("missing state chain (states/)")
     reason = claimed["shortfall_reason"] if claimed else None
-    if reason == "partial_delivery":
-        result = read_json(context.result_path)
-        receipt = read_json(context.evidence / "invocation_receipt.json")
-        if (result.get("status") != "partial" or result.get("round_usage") != claimed
-                or receipt.get("result_sha256") != digest(result)
-                or receipt.get("sdk_status") != "completed"
-                or not receipt.get("process_check", {}).get("patch")):
-            raise ContractError("partial delivery requires a matching validated final receipt")
     if reason == "time_exhausted":
-        if not (workspace / ".kernel-local-session.json").is_file():
-            raise ContractError("time exhaustion requires the original session record")
-        if context.remaining(allow_expired=True) > RESERVE_SECONDS:
+        control = (brief.get("process") or {}).get("budget_control") or {}
+        deadline = control.get("deadline_epoch")
+        if not isinstance(deadline, (int, float)) or deadline - time.time() > RESERVE_SECONDS:
             raise ContractError("time exhaustion differs from the original deadline")
-    with tempfile.TemporaryDirectory(prefix="kernel-round-verify-") as directory:
-        staging = Path(directory).resolve()
-        evidence_rel = context.evidence.relative_to(workspace)
-        for name, entry in saved["entries"].items():
-            path = Path(name)
-            if path.is_absolute() or ".." in path.parts:
-                raise ContractError("invalid checkpoint entry")
-            if "sha256" not in entry:
-                continue
-            blob = _store(context) / "objects" / entry["sha256"]
-            with blob.open("rb") as stream:
-                actual = hashlib.file_digest(stream, "sha256").hexdigest()
-            if actual != entry["sha256"]:
-                raise ContractError("checkpoint evidence corrupted")
-            if not path.is_relative_to(evidence_rel):
-                continue
-            dest = contained(staging, path)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.link(blob, dest)
-            except OSError:
-                shutil.copyfile(blob, dest)
-        atomic_json(staging / ".kernel-checkpoints/latest.json", {**saved, "checksum": digest(saved)})
-        view = replace(context, workspace=staging, evidence=staging / evidence_rel, scratch=staging / "scratch")
-        account_path = view.evidence / "workflow/operator-attempts.json"
-        account = read_json(account_path) if account_path.exists() else {"attempts": []}
-        count = state(view)["completed_rounds"]
-        if (view.evidence / "workflow/candidates.json").exists():
-            _, history, remaining, fingerprints = _inputs(view)
-            if tally(view, account["attempts"], history) != count:
-                raise ContractError("checkpoint count differs from operator account")
-            if reason == "candidates_exhausted" and (remaining != 0 or state(view).get("active_attempt")):
-                raise ContractError("candidate exhaustion is not evidenced")
-        elif count or reason == "candidates_exhausted" or any(a.get("business_round_no") is not None for a in account["attempts"]):
-            raise ContractError("checkpoint omitted completed operator rounds")
-        progress = state(view)
-        if reason == "attempt_limit" and (progress["attempts_started"] < allocation(context)["attempt_limit"] or progress.get("active_attempt")):
-            raise ContractError("attempt limit has not been reached")
-        verified = usage(view, reason=reason)
-        if allocation(context).get("semantics") == "cap" and reason not in {None, "execution_failed", "needs_input", "cancelled", "partial_delivery"}:
-            from .model_loop import validate_model_stop
-            validate_model_stop(view, {"status": "exhausted", "round_usage": verified})
-    return verified
+
+    class _Context:  # 仅承载 usage() 需要的两个属性，避免装配完整 KernelContext
+        def __init__(self):
+            self.workspace = workspace
+            self.brief = brief
+
+    return usage(_Context(), reason=reason)

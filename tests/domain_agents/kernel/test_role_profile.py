@@ -54,28 +54,27 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertNotIn('tuner:*', yaml)
         self.assertNotIn("KERNEL_AGENT_MODEL", yaml)
 
-        for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
-                      "operator-accuracy-suite-generator", "operator-performance-suite-generator",
-                      "vllm-model-service", "aisbench-agent", "deploy-eval-v2", "eval_only",
-                      "aisbench-prepare", "双机 PD", "aisbench-collect", "deploy-bindings.json", "control.json",
-                      "deploy_and_eval", "release_only", "on_idle=keep_service",
-                      "resource_grant.nodes[0].cards", "launch.bootstrap",
-                      "aisbench/perf/top_input.json", "aisbench-model-benchmark",
-                      "profile-agent", "op-mfu-profiler", "<run>/a", "task-summary", "软链接", "metric_stage", "shared_prefix_ratio"):
+        # 状态机版角色规范（设计文档 §7）：五态闭环、4+1 命令、四段式纪律、
+        # 中间 E2E 可选/末轮强制、子代理与技能入口、硬红线、断点续跑。
+        self.assertLessEqual(len(prompt.splitlines()), 100)
+        for name in ("setup", "plan", "implement", "verify", "deliver", "aborted",
+                      "state status", "state check", "state next", "state abort",
+                      "local_accepted_defer_e2e", "ready_for_verify", "defer_e2e",
+                      "verified_best", "working", "states/", "kernel_result.json",
+                      "Resume Digest", "role-skills:<id>",
+                      "profile-agent", "aisbench-agent", "deploy_and_eval",
+                      "hotspot-op-attribution", "aisbench-model-benchmark",
+                      "cannbot", "msprof-mcp", "resource_grant"):
             self.assertIn(name, prompt)
-        # Kernel instruction and loaded skill must not route PD to the old CLI.
-        for name in ("model-profiling-analysis", "baseline/anchor.json", "anchor_sha256",
-                     "accuracy_max_drop_pp", "accuracy_max_truncated_pct", "GPQA-Diamond",
-                     "launch_overrides", "env_prepend", "deployment-migration.md", "measurement.repeats", "aisbench-report",
-                     "model_service start", "--candidate-resolved", "暂不走本路径"):
+        # 旧黑盒流程命令与台账概念一律不得回流到新角色规范。
+        for name in ("workflow-evaluate", "workflow-eval", "report_progress",
+                     ".kernel-checkpoints", "operator-attempts", "decision-receipt",
+                     "model_loop", "checkpoint", "candidates.json", "selection.json"):
             self.assertNotIn(name, prompt)
-        for phrase in ("源码定位", "编译", "生效", "精度", "性能", "E2E", "回退", "data_json"):
-            self.assertIn(phrase, prompt)
         self.assertIn("application: []", yaml)
         # 子代理注册在配置里显式声明（原生子代理，非隐藏配置）。
         self.assertIn("- profile-agent", yaml)
         self.assertIn("- aisbench-agent", yaml)
-        self.assertIn("role-skills:<id>", prompt)
 
     def test_cannbot_server_uses_packaged_python_module(self):
         document = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
@@ -152,10 +151,11 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertEqual(child["tools"]["mcp"], [])
 
     def test_prompt_consumers_use_canonical_source(self):
-        file = ROOT / "src/domain_agents/kernel/cli.py"
-        text = file.read_text(encoding="utf-8")
-        self.assertIn('files("domain_agents.kernel").joinpath("agent.md")', text)
-        self.assertNotIn('files("resources")', text)
+        # 唯一提示词真源是 kernel/agent.md，由 agent-sdk.yaml 的角色声明引用；
+        # 任何代码不得再从 resources/ 等旁路装载提示词。
+        document = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+        self.assertEqual(document["roles"]["kernel"]["system_prompt"], {"files": ["agent.md"]})
+        self.assertTrue(PROMPT.is_file())
 
 
 @unittest.skipIf(AgentConfig is None, "SDK branch and its dependencies are not installed")
@@ -174,14 +174,9 @@ class KernelRoleSDKTests(unittest.TestCase):
         self.assertTrue(AISBENCH_SKILLS.issubset({s.id for s in role.skills}))
         self.assertIn("tuner-workflow-controller", {s.id for s in role.skills})
         self.assertEqual(set(role.tool_policy.builtin), {"read_file", "search", "write_file", "edit_file", "shell"})
-        from test_support import create_fixture
-        from domain_agents.kernel.context import KernelContext
-        from domain_agents.kernel.progress import RoleStateStore, tool_registry
-        with tempfile.TemporaryDirectory() as tmp:
-            brief, _ = create_fixture(Path(tmp))
-            progress = RoleStateStore(KernelContext.load(brief, Path(tmp)), "profile-test")
-            progress.initialize()
-            bound = role.bind({"kernel": tool_registry(progress)})
+        # 状态机架构下不再有 report_progress 应用工具：进度面由 engine 在
+        # 状态迁移时被动刷新 state.json。
+        bound = role.bind({})
         # 画像和评测分别委托给 profile-agent 和 aisbench-agent。
         self.assertEqual(set(bound.subagents), {PROFILE_AGENT_ROLE, AISBENCH_AGENT_ROLE})
         aisbench = bound.subagents[AISBENCH_AGENT_ROLE]
@@ -195,7 +190,7 @@ class KernelRoleSDKTests(unittest.TestCase):
         self.assertEqual({s.id for s in child.skills}, PROFILE_AGENT_SKILLS)
         self.assertEqual(child.tool_policy.builtin, ("read_file", "search", "shell"))
         self.assertEqual(child.subagents, {})
-        self.assertEqual(bound.tool_policy.application, ("report_progress",))
+        self.assertEqual(bound.tool_policy.application, ())
         self.assertIsNone(bound.timeout_sec)
 
     def test_all_skill_resources_materialize(self):
@@ -292,20 +287,12 @@ class KernelRoleSDKTests(unittest.TestCase):
             return "fixture only", {"fixture": True}
 
         async def scenario(workspace):
-            from test_support import create_fixture
-            from domain_agents.kernel.context import KernelContext
-            from domain_agents.kernel.progress import RoleStateStore
-            from domain_agents.kernel.progress import tool_registry
-            brief, _ = create_fixture(workspace)
-            progress = RoleStateStore(KernelContext.load(brief, workspace), "sdk-profile-test")
-            progress.initialize()
             # 与 launcher 同口径：max_depth=1 才装配原生子代理（max_depth=0
             # 时配置里的 subagents 声明被静默跳过——sdk._run 的深度门）。
             async with AgentSDK(config_path=CONFIG, max_depth=1, max_concurrency=1, max_calls=1) as sdk:
                 explicit = await sdk.run_role(
                     "kernel", prompt="No model invocation", workspace=workspace,
                     run_dir=workspace / "run", run_id="profile-check", timeout_sec=5,
-                    tool_registry=tool_registry(progress),
                 )
             return explicit
 
@@ -324,7 +311,7 @@ class KernelRoleSDKTests(unittest.TestCase):
             self.assertEqual({s.path for s in call.skills}, {s.path for s in self.load().skills})
             self.assertEqual(call.backend.model, "validation-only-no-model-request")
             self.assertIn("shell", call.tool_policy.builtin)
-            self.assertEqual(call.tool_policy.application, ("report_progress",))
+            self.assertEqual(call.tool_policy.application, ())
             self.assertEqual({s.id for s in call.mcp_servers}, {"msprof-mcp", "cannbot-skills"})
             self.assertIn("cannbot-skills/cannbot_search", call.tool_policy.mcp)
             self.assertEqual(set(call.subagents), {PROFILE_AGENT_ROLE, AISBENCH_AGENT_ROLE})

@@ -20,6 +20,28 @@ def observe_kernel_best(run_dir, brief, result, proposals):
         evidence = contained(workspace, contained(root, brief["process"]["evidence_dir"]))
         def read(path):
             return json.loads(path.read_text(encoding="utf-8"))
+        # 新架构：优先读 states/deliver.json（已提交）+ 其指向的末轮 keep verify
+        deliver_path = workspace / "states" / "deliver.json"
+        if deliver_path.is_file():
+            deliver = read(deliver_path)
+            if deliver.get("meta", {}).get("status") == "committed":
+                verify_ref = deliver.get("results", {}).get("final_e2e_verify_ref")
+                throughput = None
+                verify_path = None
+                if verify_ref:
+                    verify_path = contained(workspace, verify_ref)
+                    throughput = (read(verify_path).get("results", {}).get("metrics", {})
+                                  .get("throughput_qps_median"))
+                if throughput is None or len(proposals) != 1 or proposals[0]["kind"] != "config_snapshot":
+                    return None
+                change = proposals[0]["change"]
+                launch = launch_from_resolved({"serve_args": change["serving_flags"], "env": change["env"],
+                                               "deployment": {"nodes": brief["identity"]["hardware"]["nodes"]}})
+                refs = [deliver_path, *([verify_path] if verify_path else [])]
+                return {"throughput": throughput, "accuracy": None, "launch": launch,
+                        "proposal_ref": contained(workspace, result["proposals"][0]).relative_to(root).as_posix(),
+                        "evidence_refs": [p.relative_to(root).as_posix() for p in refs]}
+            return None
         decision_path = evidence / "workflow/decision-receipt.json"
         if not decision_path.exists():
             return None
