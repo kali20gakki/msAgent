@@ -1,0 +1,290 @@
+{
+  "schema_version": 1,
+  "output_file": "summary.json",
+  "native_sources": {
+    "summary/summary.csv": "支持汇总的版本在有至少两条有效上板算子记录时生成。设备编号列置于开头，记录按设备编号和采集时的执行起始时间排序。起始时间参与排序，当前 CSV 表头未存该时间。",
+    "OpBasicInfo*.csv": "算子结果目录中的任务级 CSV。任务耗时在 Kernel 模式对应采集的设备任务，在 range 模式对应所采集区间。",
+    "visualize_data.bin": "区段 5 可提供算子名、类型、设备、PID、Block 数、频率和耗时。字段按实际区段写入。",
+    "dump/op_basic_info.txt": "可用于保留没有基础 CSV 或基础区段的采集标识和基础数据。"
+  },
+  "format": {
+    "native_summaries": "按原始 summary.csv 分组。每组含路径与原顺序记录，line 指向 CSV 行号。",
+    "operator_records": "各结果目录的基础记录。优先采用 OpBasicInfo CSV 的各行，再使用基础信息区段或 dump 元数据。每项保留目录、来源路径、来源类型、platform_info 及可用的行号或区段偏移。",
+    "platform_info": "来自同一算子结果目录的机型证据。A3 与 A5 使用相同的基础 CSV 表头，原生汇总行可缺少机型。",
+    "unavailable": "没有原生汇总时 native_summaries 为空。基础记录中缺失或无效的字段省略。",
+    "record_types": "按特性索引基础摘要、逐核 CSV、可视化区段和流水。summary_path 指向 summary.json 中的基础记录，其他数据按 sources 读取对应产物。区段字段以 inspect_visualization.py --include-payloads 输出中的 payload 为起点。",
+    "inspection": {
+      "metric_csv": "scripts/inspect_csv.py <CSV> --max-rows 10",
+      "visualization_section": "scripts/inspect_visualization.py <visualize_data.bin> --include-payloads",
+      "timeline": "scripts/inspect_visualization.py <visualize_data.bin> --section 2 --include-payloads"
+    }
+  },
+  "fields": {
+    "device_id": {"column": "Device Id", "type": "integer", "meaning": "采集算子的逻辑设备编号。"},
+    "op_name": {"column": "Op Name", "type": "string", "meaning": "工具记录的算子名。"},
+    "op_type": {"column": "Op Type", "type": "string", "meaning": "工具记录的算子核类型，例如 cube、vector 或 mix。"},
+    "task_duration_us": {"column": "Task Duration(us)", "type": "number", "unit": "μs", "meaning": "工具报告的设备任务耗时或区间跨度。"},
+    "block_dim": {"column": "Block Dim", "type": "integer", "meaning": "算子逻辑 Block 数。"},
+    "mix_block_dim": {"column": "Mix Block Dim", "type": "integer", "meaning": "MIX 算子的已记录 Vector Block 数。"},
+    "pid": {"column": "Pid", "type": "integer", "meaning": "采集算子所属的进程 ID。"},
+    "current_frequency_mhz": {"column": "Current Freq", "type": "number", "unit": "MHz", "meaning": "采集时记录的 AI Core 当前频率。"},
+    "rated_frequency_mhz": {"column": "Rated Freq", "type": "number", "unit": "MHz", "meaning": "采集记录的 AI Core 额定频率。"}
+  },
+  "record_types": {
+    "OpBasicInfo": {
+      "kind": "operator-summary",
+      "collection_feature": "BasicInfo",
+      "data_level": "一次算子执行或采集区间",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "算子标识、核类型、设备任务耗时、逻辑启动规模和 AI Core 频率。",
+      "sources": [
+        {"file": "summary/summary.csv", "scope": "多记录汇总"},
+        {"file": "OpBasicInfo*.csv", "scope": "单算子基础记录"},
+        {"file": "visualize_data.bin", "section_id": 5, "scope": "可补充基础信息"},
+        {"file": "dump/op_basic_info.txt", "scope": "基础元数据"}
+      ],
+      "summary_path": ["native_summaries[].records[]", "operator_records[].fields"],
+      "fields_ref": "#/fields",
+      "visualization_fields": {
+        "block_detail": {"type": "object", "meaning": "区段 5 的逐 Block 耗时表，head_name 给出列名，row 保存读数。"},
+        "mix_block_detail": {"type": "object", "meaning": "MIX 算子的逐 Block 耗时表，按实际表头区分 Cube0、Vector0 和 Vector1。"},
+        "advice": {"type": "array", "meaning": "区段 5 记录的频率提示，出现时可结合当前与额定频率判断采集频率。"}
+      },
+      "analysis": "核对算子、设备、结果目录和重放范围后再比较耗时。MIX 的 Cube 与 Vector 耗时可以重叠。"
+    },
+    "Default": {
+      "kind": "metric-set",
+      "data_level": "Block 与子核",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "上板默认的七组逐核指标，同时生成有有效数据的计算负载和存储访问图表。",
+      "includes": ["ArithmeticUtilization", "L2Cache", "Memory", "MemoryL0", "MemoryUB", "PipeUtilization", "ResourceConflictRatio"],
+      "sources": [
+        {"file": "visualize_data.bin", "section_id": 6, "field": "subblock_detail", "meaning": "子核计算负载图"},
+        {"file": "visualize_data.bin", "section_id": 7, "field": "subblock_detail", "meaning": "子核计算负载表"},
+        {"file": "visualize_data.bin", "section_id": 8, "field": "core_memory_map", "meaning": "存储访问热力图"},
+        {"file": "visualize_data.bin", "section_id": 9, "field": "table_per_block", "meaning": "逐 Block 的存储访问表"}
+      ],
+      "analysis": "按同一算子结果目录、block_id 和 sub_block_id 关联逐核 CSV。"
+    },
+    "PipeUtilization": {
+      "kind": "metric-csv",
+      "data_level": "Block 与子核",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "各 Pipe 的耗时、执行占比及可用的等待或活跃带宽。",
+      "sources": [{"file": "PipeUtilization*.csv"}],
+      "metric_fields": {"catalog": "metric-catalog.json", "section": "PipeUtilization"},
+      "analysis": "同看子核实际耗时和 Pipe 占比。A2/A3 的部分 MTE 活跃带宽依赖 MemoryDetail 的有效搬运记录。"
+    },
+    "ArithmeticUtilization": {
+      "kind": "metric-csv",
+      "data_level": "Block 与子核",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "Cube、Vector 的活跃占比、指令数量及适用的算量指标。",
+      "sources": [{"file": "ArithmeticUtilization*.csv"}],
+      "metric_fields": {"catalog": "metric-catalog.json", "section": "ArithmeticUtilization"},
+      "analysis": "按平台表头读取精度或指令类别，结合实际计算量与子核耗时解读计算占比。"
+    },
+    "Memory": {
+      "kind": "metric-csv",
+      "data_level": "Block、子核与搬运方向",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "GM、L1 等通路的读写带宽、搬运量和搬运指令。",
+      "sources": [{"file": "Memory.csv"}, {"file": "Memory_<时间戳>.csv"}],
+      "metric_fields": {"catalog": "metric-catalog.json", "section": "Memory"},
+      "analysis": "按读写方向核对数据量和带宽。对照 PipeUtilization 的活跃带宽时，先核对各指标采用的时间范围。"
+    },
+    "MemoryL0": {
+      "kind": "metric-csv",
+      "data_level": "Block、子核与搬运方向",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "L0A、L0B 和 L0C 的读写带宽。",
+      "sources": [{"file": "MemoryL0*.csv"}],
+      "metric_fields": {"catalog": "metric-catalog.json", "section": "MemoryL0"},
+      "analysis": "按 L0A/L0B 的输入搬运及 L0C 的读写方向定位通路，结合 Cube 活跃时间分析供数和回写。"
+    },
+    "MemoryUB": {
+      "kind": "metric-csv",
+      "data_level": "Block、AIV 子核与搬运方向",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "Vector、Scalar 或 GM 通路的 UB 读写带宽。",
+      "sources": [{"file": "MemoryUB*.csv"}],
+      "metric_fields": {"catalog": "metric-catalog.json", "section": "MemoryUB"},
+      "analysis": "A2/A3 可查 Vector 和 Scalar 相关列，A5 可查 Vector 和 GM 相关列。"
+    },
+    "L2Cache": {
+      "kind": "metric-csv",
+      "data_level": "Block、子核与访问类别",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "L2 命中、未命中、命中率和平台提供的替换相关计数。",
+      "sources": [{"file": "L2Cache*.csv"}],
+      "metric_fields": {"catalog": "metric-catalog.json", "section": "L2Cache"},
+      "analysis": "A2/A3 按读写和请求通道区分，A5 按 close/far 等访问类别区分。比较命中率时同时检查请求量。"
+    },
+    "ResourceConflictRatio": {
+      "kind": "metric-csv",
+      "data_level": "Block 与子核",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "计算和搬运等待占比，以及不同平台的 Vector 资源冲突。",
+      "sources": [{"file": "ResourceConflictRatio*.csv"}],
+      "metric_fields": {"catalog": "metric-catalog.json", "section": "ResourceConflictRatio"},
+      "analysis": "A2/A3 可见 Bank、Bank Group 和搬运等相关冲突。A5 按 STU、LDU、SFU 等资源解释。"
+    },
+    "Occupancy": {
+      "kind": "visualization-section",
+      "data_level": "图中的核及其子核",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "核间负载比较，展示周期、访存量及缓存命中率。",
+      "sources": [{"file": "visualize_data.bin", "section_id": 12}],
+      "fields": {
+        "op_detail[].core_id": {"type": "integer", "meaning": "核间负载图中的分组编号。"},
+        "op_detail[].core_detail[].subcore_type": {"type": "string", "meaning": "子核类型。"},
+        "op_detail[].core_detail[].subcore_id": {"type": "string", "meaning": "分组内的子核编号。"},
+        "op_detail[].core_detail[].cycles": {"type": "string", "unit": "周期", "meaning": "子核记录的总周期数。"},
+        "op_detail[].core_detail[].throughput": {"type": "string", "unit": "字节", "meaning": "子核统计的 GM 读写数据量。"},
+        "op_detail[].core_detail[].L2cache_hit_rate": {"type": "string", "unit": "%", "meaning": "工具计算的 L2 命中率。"},
+        "op_detail[].core_detail[].simt_vf_instructions": {"type": "object", "meaning": "有有效 SIMT VF 数据时记录 instructions 和 instruction_per_cycle。"},
+        "advice": {"type": "string", "meaning": "工具生成的核间负载判断。"}
+      },
+      "analysis": "比较同类子核的周期，结合 GM 读写量和 L2 命中率分析长尾。空的 op_detail 表示该区段没有可比较的核记录。"
+    },
+    "Roofline": {
+      "kind": "visualization-section",
+      "data_level": "算子的计算类型与存储通路",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "用算术强度、实测吞吐、理论算力和带宽展示计算与搬运限制。",
+      "sources": [{"file": "visualize_data.bin", "section_id": 13, "field": "multiple_rooflines"}],
+      "fields": {
+        "multiple_rooflines[].title": {"type": "string", "meaning": "Roofline 图分组名称，例如 GM/Cache、存储单元或 Pipe。"},
+        "multiple_rooflines[].rooflines[].computility_name": {"type": "string", "meaning": "计算类型或精度组的原生名称。"},
+        "multiple_rooflines[].rooflines[].computility": {"type": "number", "unit": "TOPS", "meaning": "计算组的理论算力上限。"},
+        "multiple_rooflines[].rooflines[].bw_name": {"type": "string", "meaning": "屋顶线对应的存储层级或搬运通路。"},
+        "multiple_rooflines[].rooflines[].bw": {"type": "number", "unit": "TB/s", "meaning": "通路理论带宽，即屋顶线斜率。"},
+        "multiple_rooflines[].rooflines[].point": {"type": "number[]", "unit": ["OP/Byte", "TOPS"], "meaning": "依次为算术强度和实测吞吐。横坐标是运算量除以通路数据量，纵坐标是运算量除以算子耗时后换算的吞吐。"},
+        "multiple_rooflines[].rooflines[].ratio": {"type": "string", "unit": "比值", "meaning": "实测吞吐占该点屋顶上限的比值。工具无法计算时为 NA。"},
+        "advice": {"type": "string", "meaning": "工具生成的计算、带宽或流水相关判断。"}
+      },
+      "availability": "Roofline 同时使能 Default。通路数据量为零时跳过对应数据点。",
+      "analysis": "按计算类型和通路匹配实测点与屋顶线，结合 PipeUtilization 的实际占比解释两者差距。"
+    },
+    "MemoryDetail": {
+      "kind": "visualization-and-metric",
+      "data_level": "存储通路、Cache Line 或指令",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "补充访存通路统计、Cache 热力图和可用的 GM 搬运细节。",
+      "sources": [
+        {"file": "visualize_data.bin", "section_id": 8, "field": "core_memory_map"},
+        {"file": "visualize_data.bin", "section_id": 9, "field": "table_per_block"},
+        {"file": "visualize_data.bin", "section_id": 14, "field": "Cacheline Records"},
+        {"file": "PipeUtilization*.csv", "fields": ["aic_mte1_active_bw(GB/s)", "aic_mte2_active_bw(GB/s)"]},
+        {"file": "dump/MemoryChart.bin", "scope": "有保留的动态插桩访存记录时"}
+      ],
+      "fields": {
+        "Cacheline Records[].Cacheline Id": {"type": "integer", "meaning": "热力图中的 Cache Line 记录编号。"},
+        "Cacheline Records[].Hit.Value": {"type": "number[]", "meaning": "依次为命中次数和命中占比。"},
+        "Cacheline Records[].Miss.Value": {"type": "number[]", "meaning": "依次为未命中次数和未命中占比。"},
+        "Cacheline Records[].Hit.Address Range": {"meaning": "对应命中的指令 PC 范围。"},
+        "Cacheline Records[].Miss.Address Range": {"meaning": "对应未命中的指令 PC 范围。"}
+      },
+      "availability": "有效缓存数据和起始 PC 可用时生成区段 14。A2/A3 的 MTE1/MTE2 活跃带宽需对应插桩记录，A5 同名字段可随常规 PipeUtilization 采集。",
+      "analysis": "把高频未命中的 PC 对应到实际指令，同时核对访问次数与搬运通路的活跃带宽。"
+    },
+    "Source": {
+      "kind": "visualization-section",
+      "data_level": "源码行或指令 PC",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "把热点计数、Pipe 和反汇编指令关联到可用的源码位置。",
+      "sources": [
+        {"file": "visualize_data.bin", "section_id": 1, "scope": "写入容器的源码内容"},
+        {"file": "visualize_data.bin", "section_id": 3, "field": "Files[].Lines[]"},
+        {"file": "visualize_data.bin", "section_id": 4, "field": "Instructions[]"}
+      ],
+      "fields": {
+        "Files[].Source": {"type": "string", "meaning": "源码文件路径。"},
+        "Files[].Lines[].Line": {"meaning": "源码行标识。"},
+        "Files[].Lines[].Address Range": {"meaning": "与该源码行关联的指令地址范围。"},
+        "Instructions[].Address": {"type": "string", "meaning": "指令 PC。"},
+        "Instructions[].AscendC Inner Code": {"meaning": "与指令关联的源码信息。"},
+        "Instructions[].Source": {"type": "string", "meaning": "指令文本。"},
+        "Instructions[].Pipe": {"type": "string", "meaning": "指令所属 Pipe。"},
+        "Instructions[].Instructions Executed": {"meaning": "采集数据中该指令的执行次数。"},
+        "Instructions[].L2Cache Hit Rate": {"meaning": "A2/A3 对应访问指令的 L2 命中率。"},
+        "Instructions[].Process Bytes": {"unit": "字节", "meaning": "有效 MemoryDetail 数据提供的搬运量。原生值 -1 表示该条没有可用搬运量。"}
+      },
+      "availability": "源码行和调用栈取决于匹配算子目标文件的调试信息。上板 Cores 为 ALL 时按聚合范围看待指标。"
+    },
+    "PcSampling": {
+      "kind": "visualization-section",
+      "data_level": "SIMT 指令 PC、源码行及 Stall 原因汇总",
+      "platforms": ["A5"],
+      "description": "用上板 SIMT 样本定位活跃或等待样本集中的指令。",
+      "sources": [
+        {"file": "visualize_data.bin", "section_id": 3, "field": "Files[].Lines[]"},
+        {"file": "visualize_data.bin", "section_id": 4, "field": "Instructions[]"},
+        {"file": "visualize_data.bin", "section_id": 15, "field": "top_stall_reason_table"},
+        {"file": "dump/pcSampling.bin.*", "scope": "保留原始样本时"}
+      ],
+      "fields": {
+        "Stall Sampling(Not Issue).Percent": {"type": "number", "unit": "比值", "meaning": "该源码行或 PC 的未发射样本占本次解析的全部未发射样本的比值。"},
+        "Stall Sampling(All Samples).Percent": {"type": "number", "unit": "比值", "meaning": "该源码行或 PC 的全部样本占本次解析的全部样本的比值。"},
+        "Stall Sampling(Not Issue).Details": {"type": "object", "unit": "样本数", "meaning": "该源码行或 PC 按原因统计的未发射样本。"},
+        "Stall Sampling(All Samples).Details": {"type": "object", "unit": "样本数", "meaning": "在未发射原因之外还记录 Active 样本数。"},
+        "top_stall_reason_table": {"type": "object", "unit": "样本数", "meaning": "按原因汇总能够匹配到指令的未发射样本。"}
+      },
+      "stall_reasons": ["IBuf_Empty", "Nop_Cycles", "Scoreboard_Not_Ready", "Register_bank_conflict", "Resource_conflict", "Warp_Level_Sync", "Divergence_Stack_Spill", "Others"],
+      "availability": "区段 15 仅在有有效未发射样本时写出。",
+      "analysis": "先用 Percent 定位样本集中的 PC，再用 Details 确认该位置的主要等待原因。"
+    },
+    "PipeTimeline": {
+      "kind": "timeline",
+      "data_level": "采样核、Pipe 与忙碌区间",
+      "platforms": ["A5"],
+      "description": "上板 Pipe 忙碌区间及相关打点。",
+      "sources": [{"file": "trace.json"}, {"file": "visualize_data.bin", "section_id": 2}],
+      "timeline_fields": {"catalog": "timeline-catalog.json", "timeline": "PipeTimeline"},
+      "analysis": "按 pid 和 tid 对应同一采样核的各个 Pipe，比较区间空档与重叠，通过 MarkStamp 或 Region 对应代码阶段。"
+    },
+    "InstrTimeline": {
+      "kind": "timeline",
+      "data_level": "采样核、Pipe 与指令事件",
+      "platforms": ["A5"],
+      "description": "受支持通路的上板指令时序。",
+      "sources": [{"file": "trace.json"}, {"file": "visualize_data.bin", "section_id": 2}],
+      "timeline_fields": {"catalog": "timeline-catalog.json", "timeline": "InstrTimeline"},
+      "analysis": "指令时长读 dur，PC 和源码读事件中实际存在的 args.pc_addr 和 args.code。只有打点编号时可见 Instr<N>。"
+    },
+    "WarpTimeline": {
+      "kind": "timeline",
+      "data_level": "Block、核与 Warp",
+      "platforms": ["A5"],
+      "description": "通过独立插桩重放获取 Warp 起止和耗时。",
+      "sources": [{"file": "trace.json"}, {"file": "visualize_data.bin", "section_id": 2}, {"file": "dump/WarpTimeline.bin"}],
+      "timeline_fields": {"catalog": "timeline-catalog.json", "timeline": "WarpTimeline"},
+      "analysis": "按 args 中的 block_id、core_id、warp_id 比较同次重放的 Warp 长尾。不同重放的轨道对齐用于展示。"
+    },
+    "CommunicationTimeline": {
+      "kind": "timeline",
+      "data_level": "设备与计算、通信轨道",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "通算算子的计算、通信、等待和自定义打点流水。",
+      "sources": [
+        {"file": "trace.json"},
+        {"file": "visualize_data.bin", "section_id": 2},
+        {"file": "summary/<group>/<execution>/trace.json"},
+        {"file": "summary/<group>/<execution>/visualize_data.bin", "section_id": 2}
+      ],
+      "timeline_fields": {"catalog": "timeline-catalog.json", "timeline": "CommunicationTimeline"},
+      "availability": "轨道随 AI CPU 通信型 MC²、LCCL 或自定义打点场景变化。当前 LCCL 打点流水解析使用 A2/A3 布局。",
+      "analysis": "按设备和通信轮次对齐轨道，确认合图使用的时间基准后再分析计算、通信区间和等待。"
+    },
+    "KernelScale": {
+      "kind": "collection-scope",
+      "data_level": "Kernel 内标记区间、Block 与子核",
+      "platforms": ["A2", "A3", "A5"],
+      "description": "使用 MetricsProfStart/Stop 限定所选逐核指标的采集范围。",
+      "sources": [{"file": "OpBasicInfo*.csv"}, {"file": "<所选指标组>*.csv"}],
+      "related_record_types": ["OpBasicInfo", "Default"],
+      "analysis": "按字段的平台定义和实际标记范围解释指标。比较时对齐标记区间，并单独核对 Task Duration(us) 的口径。"
+    }
+  },
+  "related_catalog": "metric-catalog.json"
+}

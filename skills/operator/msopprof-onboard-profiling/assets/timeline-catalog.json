@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "index_file": "timelines.json",
+  "output_files": "timelines/trace-*.json",
+  "native_sources": {
+    "device": ["<算子结果目录>/trace.json", "<算子结果目录>/visualize_data.bin 的区段 2"],
+    "merged": ["summary/<group>/<execution>/trace.json", "summary/<group>/<execution>/visualize_data.bin 的区段 2"]
+  },
+  "format": {
+    "container": "Trace Event JSON",
+    "root_fields": {
+      "traceEvents": "原生事件数组，保留事件顺序和各生成器的扩展字段。",
+      "displayTimeUnit": "查看器的显示选项，当前生成器常写 ns。",
+      "profilingType": "工具写入时通常为 op。",
+      "schemaVersion": "工具写入的原生流水版本，当前常见为 1。"
+    },
+    "event_fields": {
+      "name": "事件或元数据名称。",
+      "ph": "阶段类型。X 为完整区间，M 为轨道等元数据，C 为计数器采样，s/f 可表达依赖连线。",
+      "pid": "轨道分组。实际值可为核名、通信分组或设备合并前缀。",
+      "tid": "分组内的子轨道，例如 Pipe、Warp 或通信轮次。",
+      "ts": "原生事件起点或采样横轴值。区间事件使用生成器换算的微秒。",
+      "dur": "X 事件的持续时间。原生区间允许跨轨道重叠，分析同轨道忙碌时间时可按区间求并集。",
+      "args": "由生成器提供的附加参数，仅部分事件含该字段。"
+    },
+    "index_fields": {
+      "file": "可直接用流水查看器打开的文件相对于输出目录的路径。",
+      "sources": "原始文件路径，或可视化文件及区段字节偏移。只合并同目录中内容一致的来源。",
+      "scope": "根据落盘目录标记为 capture 或 merged。",
+      "platform_info": "记录同次采集的机型、平台和判断来源。没有证据的跨设备合图或独立流水可为 null 平台。导出保留原生事件与时间单位。",
+      "event_count": "原生事件总数，含 M 元数据。",
+      "track_count": "从非 M 事件实际出现的 (pid, tid) 组合计算。",
+      "phases": "原生事件按 ph 计数。"
+    }
+  },
+  "timelines": {
+    "PipeTimeline": {
+      "mode": "device",
+      "platforms": ["A5"],
+      "tracks": "pid 为 core<N>.cubecore 或 core<N>.veccore<K>，tid 为 SCALAR、VECTOR、CUBE、MTE1、MTE2、MTE3 或 FIXP。",
+      "events": "使用 Pipe 名表示忙碌区间。MarkStamp<N> 是打点。Region<N> 对应实际配对的区间打点。"
+    },
+    "InstrTimeline": {
+      "mode": "device",
+      "platforms": ["A5"],
+      "tracks": "按采样核和受支持的 Pipe 展示。",
+      "events": "可解析时使用指令名，并在 args 中写入 pc_addr 和 code。只有打点编号时可见 Instr<N>。"
+    },
+    "WarpTimeline": {
+      "mode": "device",
+      "platforms": ["A5"],
+      "tracks": "pid 为 warp.core<N>.<子核>，tid 按 Warp 分轨。",
+      "events": "Warp_<N> 记录一个起止区间，args 含 block_id、core_id、core_type 和 warp_id。",
+      "boundary": "独立插桩重放的 Warp 轨道可在查看器中对齐到其他轨道。对齐区间无法证明同次执行中的真实重叠。"
+    },
+    "CommunicationTimeline": {
+      "mode": "device",
+      "platforms": ["A2", "A3", "A5"],
+      "tracks": "计算、AI CPU、HCCL 或 LCCL 轨道随场景变化。AI CPU 通信型 MC² 可出现 AI CPU/TURN<N> 和 HCCL TASK/PLANE<N>。当前 LCCL 打点流水解析器使用 A2/A3 布局。",
+      "merged": "合图可见 Device <N> | 前缀。通算合图按工具记录的时间基准对齐，BIU 多卡合图保留通道相对时间。"
+    }
+  },
+  "boundary": "导出使用已有的 trace.json 与原生可视化区段。原始 BIU、Warp 二进制用离线记录解析入口查看。PcSampling 的 Stall 热点、Roofline 和源码映射属于其他可视化区段。"
+}

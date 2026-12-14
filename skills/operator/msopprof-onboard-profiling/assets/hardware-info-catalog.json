@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "output_file": "hardware-info.json",
+  "native_sources": {
+    "dump/op_basic_info.txt": "上板算子基础信息，每行一个 key=value。记录机型、设备编号、频率和逻辑启动规模。",
+    "OpBasicInfo*.csv": "每条算子执行的基础信息，可补充设备、频率和 Block 数。",
+    "visualize_data.bin": "区段 5 保存实际写入的 OpBasicInfo 字段，可按区段偏移追溯。",
+    "metric CSV": "按 block_id 和 sub_block_id 统计当前结果目录中的逻辑 Block 与 AIC/AIV 子核记录覆盖。"
+  },
+  "format": {
+    "records": "每项对应一个结果目录，包括 directory、op_name、hardware、platform_info、block_dim、mix_block_dim、observed、sources 和 warnings。",
+    "platform_info": "记录平台、机型及判断来源。Ascend910_93xx 识别为 A3，Ascend950DT/PR 识别为 A5。platform_source 为 metadata、argument、conflict 或 null。",
+    "sources": "原始文件路径及适用的行号或二进制区段偏移，并保留各来源实际提供的字段。",
+    "unavailable": "缺失、无效或来源冲突的合并值为 null。没有硬件或覆盖信息的输入可得到空 records。"
+  },
+  "fields": {
+    "soc_version": {"type": "string", "source": ["Run Soc Version", "Soc Version", "soc"], "meaning": "该次采集的运行机型。"},
+    "device_id": {"type": "integer", "source": ["Device Id", "device_id"], "meaning": "运行算子的逻辑设备编号。"},
+    "current_frequency_mhz": {"type": "number", "unit": "MHz", "source": ["Current Freq", "cur_freq"], "meaning": "采集时记录的 AI Core 当前频率，用于判断频率状态。"},
+    "rated_frequency_mhz": {"type": "number", "unit": "MHz", "source": ["Rated Freq", "rated_freq"], "meaning": "用于对照的 AI Core 额定频率。"},
+    "frequency_percent": {"type": "number", "unit": "%", "formula": "100 × current_frequency_mhz / rated_frequency_mhz", "meaning": "两项频率均有效时计算当前频率占额定频率的百分比。"},
+    "device_ai_core_count": {"type": "integer", "unit": "个", "source": ["AI Core Num", "AI Core Count", "ai_core_num"], "meaning": "只有源文件明确记录设备 AI Core 数量时才填入。"},
+    "block_dim": {"type": "integer", "unit": "个", "source": ["Block Dim", "block_dim"], "meaning": "该次算子执行的逻辑 Block 数。"},
+    "mix_block_dim": {"type": "integer", "unit": "个", "source": ["Mix Block Dim", "mix_block_dim"], "meaning": "上板工具根据有效逐核记录统计的 MIX Vector Block 数。"},
+    "observed.logical_blocks": {"type": "integer", "unit": "个", "meaning": "指标 CSV 中不同 block_id 的数量。"},
+    "observed.aic_subblocks": {"type": "integer", "unit": "个", "meaning": "指标 CSV 中可识别为 Cube 的不同 (block_id, sub_block_id) 组合数。"},
+    "observed.aiv_subblocks": {"type": "integer", "unit": "个", "meaning": "指标 CSV 中可识别为 Vector 的不同 (block_id, sub_block_id) 组合数。"}
+  }
+}
