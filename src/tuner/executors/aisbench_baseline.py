@@ -29,6 +29,10 @@ GPQA = "baseline.aisbench_gpqa"
 ACCURACY_PATH = "baseline/e2e/accuracy/gpqa.json"
 PERF_PATH = "baseline/e2e/perf_summary.json"
 DEFAULT_ACCURACY_MAX_OUT_LEN = 512
+# 精度门用于判定"稳不稳"而非"摸多高"：未显式配置时按贪心解码，避免采样抖动
+# 淹没调优增量。AISBench 任务自身的默认仍是官方 GPQA 配方
+# （temperature=1.0 / top_p=0.95），这里只覆盖 tuner 自己的派单口径。
+DEFAULT_ACCURACY_GENERATION_KWARGS = {"temperature": 0}
 # 原始服务「起服 + 性能基线」的派单身份；service.json 落在 <run>/a/<此值>/。
 DEPLOY_TASK_ID = AISBENCH_DEPLOY_TASK
 # deploy_and_eval 派单比 eval_only 多一条准备链 + 模型冷加载（27B 级实测 931s），
@@ -374,10 +378,12 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
             timeout = max(3600, math.ceil(198 * max_out / perf["throughput_median"] * 1.5))
             params = {"max_out_len": max_out, "timeout_seconds": timeout, "concurrency": int(spec["concurrency"])}
             generation_kwargs = ais.get("accuracy_generation_kwargs")
-            if generation_kwargs is not None:
-                if not isinstance(generation_kwargs, dict):
-                    raise ValueError("aisbench.accuracy_generation_kwargs must be an object")
-                params["generation_kwargs"] = generation_kwargs
+            if generation_kwargs is not None and not isinstance(generation_kwargs, dict):
+                raise ValueError("aisbench.accuracy_generation_kwargs must be an object")
+            # 默认 greedy，显式配置按键覆盖；未写的键（top_p/ignore_eos/retry）
+            # 仍由 AISBench 任务默认补齐。
+            params["generation_kwargs"] = {**DEFAULT_ACCURACY_GENERATION_KWARGS,
+                                           **(generation_kwargs or {})}
         else:
             params = {**accuracy_load, "max_out_len": max_out}
         tester["datasets"] = {"gpqa": {"type": "aisbench_task", "task": "gpqa_gen_0_shot_cot_chat_prompt", "path": str(gpqa)}}

@@ -240,16 +240,31 @@ def test_gpqa_dispatch_rejects_missing_context_source(dispatch_inputs):
         baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
 
 
-def test_gpqa_dispatch_passes_generation_kwargs(dispatch_inputs):
+def test_gpqa_dispatch_defaults_to_greedy_and_merges_overrides(dispatch_inputs):
+    """精度门默认 greedy（求稳定不摸高）；显式配置只覆盖同名键。"""
     root, resolved, session = dispatch_inputs
     settings = resolved["aisbench_args"]
+    spec = {"concurrency": 4}
+
+    default = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert default["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0}
+
+    settings["accuracy_generation_kwargs"] = {"temperature": 0.7}
+    override = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert override["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0.7}
+
+    settings["accuracy_generation_kwargs"] = {"top_p": 0.8}
+    merged = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert merged["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0, "top_p": 0.8}
+
     settings["accuracy_generation_kwargs"] = {"temperature": 1.0, "top_p": 0.95}
-    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
-    assert request["evaluation"]["params"]["generation_kwargs"] == {
+    explicit = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert explicit["evaluation"]["params"]["generation_kwargs"] == {
         "temperature": 1.0, "top_p": 0.95}
+
     settings["accuracy_generation_kwargs"] = "bad"
     with pytest.raises(ValueError, match="accuracy_generation_kwargs"):
-        baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+        baseline._request(root, "acc", resolved, session, spec=spec)
 
 
 def test_capacity_reads_deployment_argv_not_stale_top_level_serve_args(dispatch_inputs):
