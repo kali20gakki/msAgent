@@ -44,6 +44,15 @@ def read_recipes():
     return json.loads((SKILL / "references/recipes.json").read_text(encoding="utf-8"))
 
 
+def test_bench_references_pin_temperature():
+    cases = list((SKILL / "references/bench/references/acc").glob("*/gpqa_diamond.json"))
+    assert cases
+    for path in cases:
+        assert read(path)["generation_kwargs"]["temperature"] == 0, path
+    for recipe in read_recipes():
+        assert recipe["config"]["aisbench"]["perf"]["temperature"] == 0, recipe["id"]
+
+
 @pytest.mark.parametrize("pd", [False, True])
 def test_standalone_skill_without_checkout(tmp_path, pd):
     skill = shutil.copytree(SKILL, tmp_path / "isolated plugin", ignore=shutil.ignore_patterns("__pycache__"))
@@ -81,8 +90,10 @@ def test_standalone_skill_without_checkout(tmp_path, pd):
     assert ("deployment" in cfg) == pd
     assert cfg["aisbench"]["perf"]["input_len"] == 257
     assert cfg["aisbench"]["perf"]["output_len"] == 512
-    (work / "old.yaml").write_text("bench: {}\n", encoding="utf-8")
-    assert run("migrate", "--input", "old.yaml", "--output-dir", "migration")["changes"] == 1
+    assert cfg["aisbench"]["perf"]["temperature"] == 0
+    (work / "old.yaml").write_text("bench: {}\naisbench: {perf: {temperature: 1}}\n", encoding="utf-8")
+    assert run("migrate", "--input", "old.yaml", "--output-dir", "migration")["changes"] == 2
+    assert read(work / "migration/migrated.draft.yaml")["aisbench"]["perf"]["temperature"] == 0
     assert not (work / "migration/e2e_config.yaml").exists()
 
 
@@ -110,6 +121,29 @@ def intent():
         "prompt_budget": {"kind": "measured", "tokenizer_path": "/models/glm", "tokens": 3000, "basis": "GPQA/chat-template tokenizer maximum"},
         "facts": {"control": {"host": "selected", "container": {"self": True}, "model_path": "/models/glm", "model_id": "GLM-4.7-Flash", "weight_precision": "bfloat16", "model_context_limit": 131072, "model_readable": True, "weights_complete": True, "gpqa_dir": "/data/gpqa", "gpqa_rows": 198, "runtime_verified": True, "cli_runtime_python": "/control/bin/python", "tokenizer_path": "/models/glm", "tokenizer_readable": True, "aisbench_python": "/serve/bin/python", "resource_verified": True, "selected_cards": [0, 1, 2, 3], "selected_port": 18080, "vllm_ascend_version": "0.30.0", "soc": "a2", "captured_at": datetime.now(timezone.utc).isoformat()}}
     }
+
+
+def test_temperature_recommendation_cannot_override_setup_policy(tmp_path):
+    data = intent()
+    data["recommendation"] = {"aisbench": {"perf": {"temperature": 1.0, "input_len": 256}}}
+    data["recommendation_basis"] = "model example"
+    result = build_files(data, tmp_path)
+    confirm(tmp_path, result["draft_sha256"])
+    perf = read(tmp_path / "e2e_config.yaml")["aisbench"]["perf"]
+    assert perf["temperature"] == 0 and perf["input_len"] == 256
+    assert read(tmp_path / "config_sources.json")["aisbench.perf.temperature"]["value"] == 0
+
+
+def test_explicit_nonzero_temperature_blocks_confirmation_and_preserves_intent(tmp_path):
+    data = intent()
+    data["config"]["aisbench"]["perf"] = {"temperature": 1}
+    result = build_files(data, tmp_path)
+    assert result["status"] == "needs_input"
+    assert read(tmp_path / "draft.yaml")["aisbench"]["perf"]["temperature"] == 0
+    assert read(tmp_path / "intent.json")["config"]["aisbench"]["perf"]["temperature"] == 1
+    with pytest.raises(ValueError, match="aisbench.perf.temperature"):
+        confirm(tmp_path, result["draft_sha256"])
+    assert not (tmp_path / "e2e_config.yaml").exists()
 
 
 def test_accuracy_first_and_fifteen_batches():

@@ -116,6 +116,19 @@ def field_issues(config: dict) -> list[str]:
     return issues
 
 
+def fix_setup_temperature(config: dict) -> dict | None:
+    """Pin an existing performance section in a draft, leaving malformed sections for validation."""
+    aisbench = config.get("aisbench")
+    perf = aisbench.get("perf") if isinstance(aisbench, dict) else None
+    if not isinstance(perf, dict):
+        return None
+    old = perf.get("temperature")
+    if type(old) is int and old == 0:
+        return None
+    perf["temperature"] = 0
+    return {"field": "aisbench.perf.temperature", "value": old, "action": "MSAgent fixes temperature at 0"}
+
+
 def migrate(config: dict) -> tuple[dict, list[dict]]:
     """Remove obsolete inputs in a new copy; never infer workload from dead fields."""
     result = copy.deepcopy(config)
@@ -134,4 +147,6 @@ def migrate(config: dict) -> tuple[dict, list[dict]]:
             elif name in KEYS:
                 walk(value[key], name)
     walk(result)
+    if change := fix_setup_temperature(result):
+        report.append(change)
     return result, report

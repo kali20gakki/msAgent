@@ -9,7 +9,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
-from .contract import field_issues
+from .contract import field_issues, fix_setup_temperature
 from . import budget, checks
 from .checks import GENERATED_ARGS, TRUSTED_MODEL_ID, _parse_extra_args
 
@@ -69,6 +69,8 @@ def inspect(intent):
             errors.extend(field_issues(intent[key]))
     if errors:
         return {"errors": errors, "missing": missing, "status": "needs_input"}
+    if intent.get("config", {}).get("aisbench", {}).get("perf", {}).get("temperature", 0) != 0:
+        errors.append("aisbench.perf.temperature must be 0; remove the override or set it to 0")
     topology = intent.get("topology")
     if topology not in ("colocated", "pd"):
         missing.append("topology: colocated or pd (one/two nodes)")
@@ -279,7 +281,9 @@ def build(intent):
     errors, missing = check["errors"], check["missing"]
     limitations = ["Tuner will run the full preflight at startup. Setup uses static checks and recorded observations; NPU and port availability are point-in-time observations."]
     if errors:
-        return {"config": intent.get("config", {}) if isinstance(intent.get("config"), dict) else {}, "sources": {}, "errors": errors, "missing": missing, "limitations": limitations, "status": "needs_input", "context": {}, "intent_sha256": digest(intent)}
+        draft = copy.deepcopy(intent["config"]) if isinstance(intent.get("config"), dict) else {}
+        fix_setup_temperature(draft)
+        return {"config": draft, "sources": {}, "errors": errors, "missing": missing, "limitations": limitations, "status": "needs_input", "context": {}, "intent_sha256": digest(intent)}
     cfg = {}
     sources = {}
 
@@ -328,6 +332,8 @@ def build(intent):
     errors.extend(field_issues(detected))
     apply(detected, "detected", "environment evidence supplied in intent.facts")
     apply(intent.get("config", {}), "user", "explicit user configuration")
+    if change := fix_setup_temperature(cfg):
+        sources[change["field"]] = {"source": "calculated", "basis": change["action"], "value": 0}
     targets = intent.get("targets") or []
     control_target = next((t for t in targets if t.get("id") == intent.get("control_node")), targets[0] if targets else {})
     if not cfg.get("model_path") and control_target.get("model_path"):

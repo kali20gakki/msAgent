@@ -27,6 +27,7 @@ description: 在 Claude Code 中为 MSAgent 单机混部、单机 PD 或双机 P
 2. 按[经验索引](references/index.md)选择匹配的模型、精度、拓扑、芯片和版本。用[部署指引](references/deployment-policy.md)核对 TP、显存余量与专用参数。历史路径、卡号、端口和补丁只用于理解当时条件。
 3. 没有匹配配方时，可采用有来源的推荐值或用户已验证的完整配置。需要查证时优先查安装版本对应的 [vLLM-Ascend 模型教程](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/index.html)。记录实际查阅的 URL、版本、日期和适用条件。无法访问时说明限制。
 4. 按[评测规则](references/benchmark-policy.md)先确定 GPQA 输出预算及含模板的最大提示词长度，再推导上下文、批处理容量和性能负载。需要场景或分模型参数时查[评测参考](references/bench/guide.md)。向用户区分业务要求和推荐场景。
+5. AISBench 精度和性能评测的 `temperature` 固定为 `0`。外部推荐值不能覆盖此约束。用户明确指定非零温度时说明冲突，待用户接受固定值后更新意图并重新生成。
 
 ## 3. 生成、复核和保存
 

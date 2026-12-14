@@ -3,7 +3,7 @@
   "model_type": "vllm_api_general_chat",
   "task": "gpqa_gen_0_shot_cot_chat_prompt",
   "generation_kwargs": {
-    "temperature": 1.0,
+    "temperature": 0,
     "top_p": 0.95,
     "reasoning_effort": "max"
   }
