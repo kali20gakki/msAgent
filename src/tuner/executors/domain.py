@@ -219,6 +219,32 @@ def _tuner_import_root() -> str:
     return str(Path(locations[0]).resolve().parent)
 
 
+# 服务调优环境变量命名域：编排机 shell 常导出的服务变量（如 env.sh 的
+# OMP_NUM_THREADS=10 / HCCL_BUFFSIZE=1024）不属于 baseline resolved 的起服
+# 环境。hyperparam 子进程若原样继承，这些值会被 OptiX trial 带进服务进程，
+# 使 trial 环境与 tuner 基线/终测起服脚本不一致，产生伪增益或反向结论。
+# 因此按命名域自动剔除，再用 brief 的 baseline env 覆盖回填；网络联通必需
+# 变量走白名单保留。新增 VLLM_*/HCCL_*/OMP_* 等无需人工维护名单。
+_SERVING_ENV_PREFIXES = ("OMP_", "HCCL_", "PYTORCH_", "VLLM_", "MKL_", "OPENBLAS_")
+_SERVING_ENV_EXACT = frozenset({"TASK_QUEUE_ENABLE"})
+_SERVING_ENV_KEEP = frozenset({
+    "HCCL_SOCKET_IFNAME",
+    "HCCL_IF_IP",
+    "HCCL_IF_BASE_PORT",
+    "GLOO_SOCKET_IFNAME",
+    "TP_SOCKET_IFNAME",
+    "HCCL_CONNECT_TIMEOUT",
+    "HCCL_HOST_SOCKET_PORT_RANGE",
+    "HCCL_NPU_SOCKET_PORT_RANGE",
+})
+
+
+def _is_serving_env(name: str) -> bool:
+    if name in _SERVING_ENV_KEEP:
+        return False
+    return name in _SERVING_ENV_EXACT or name.startswith(_SERVING_ENV_PREFIXES)
+
+
 def spawn_env_table(
     *,
     self_stop_s: int | None,
@@ -226,12 +252,18 @@ def spawn_env_table(
     component: str,
     cards: Sequence[int] | None = None,
     base: dict[str, str] | None = None,
+    drop_env: Sequence[str] = (),
+    drop_serving_env: bool = False,
+    serving_env_overlay: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """装配 spawn 的完整环境表。
 
     入：``self_stop_s`` 旧接口兼容参数（忽略，不注入执行时限）、
     ``reap_mark`` 收割标记、``component`` 归因标记、``cards`` 租借卡集
-    （解析不出卡面＝None，不钉设备面）、``base`` 底表（缺省继承当前进程环境）。
+    （解析不出卡面＝None，不钉设备面）、``base`` 底表（缺省继承当前进程环境）、
+    ``drop_env`` 要从继承表剔除的键、``drop_serving_env`` 是否按命名域剔除
+    继承表里的服务调优变量、``serving_env_overlay`` 剔除后覆盖写入的基线
+    serving 环境（通常取自 brief.baseline_reference.launch.env）。
     出：完整环境表。
 
     **返回完整表而非增量**：``env=`` 是整体替换——只回增量会让 agent 在只剩
@@ -251,6 +283,14 @@ def spawn_env_table(
     table = dict(os.environ if base is None else base)
     table.pop(ENV_SELF_STOP_S, None)
     table.pop("TUNER_OPTIX_DEADLINE_EPOCH", None)
+    for key in drop_env:
+        table.pop(key, None)
+    if drop_serving_env:
+        for key in [key for key in table if _is_serving_env(key)]:
+            del table[key]
+        for key, value in (serving_env_overlay or {}).items():
+            if isinstance(key, str) and isinstance(value, str):
+                table[key] = value
     if cards:
         pin = ",".join(str(c) for c in cards)
         table["NPU_VISIBLE_DEVICES"] = pin
@@ -1062,11 +1102,18 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(f"无法读取后置验证开关：{exc}。请核对注册角色和 agent-sdk.yaml 后重试", ERROR_CONTRACT)
     component = f"domain:{slot}:c{macro_cycle}-r{round_no}"
     self_stop_s = None
+    hyperparam = slot == "hyperparam"
+    baseline_env = (
+        ((brief.get("baseline_reference") or {}).get("launch") or {}).get("env")
+        if hyperparam else None
+    )
     env = spawn_env_table(
         self_stop_s=self_stop_s,
         reap_mark=reap_mark,
         component=component,
         cards=None if deployment is not None else grant_cards or None,
+        drop_serving_env=hyperparam,
+        serving_env_overlay=baseline_env if isinstance(baseline_env, dict) else None,
     )
 
     started_epoch = time.time()
