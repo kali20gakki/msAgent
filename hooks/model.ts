@@ -432,6 +432,8 @@ export type PaneState = {
   /** The run's slot ledger (state/agent-runtime.json), said whole on every change:
    * one row per slot, the coarse phase it stands in and the agent's own progress. */
   ledger: LedgerRow[]
+  quantFallback: string
+  skippedDomains: string[]
   stopped: string
   /** The tasks the run says are running, with the live count a bench round carries. */
   running: { taskId: string; taskKind: string; requests: number | null; total: number | null }[]
@@ -799,6 +801,8 @@ export function initialState(): PaneState {
     quant: null,
     tokenBudget: null,
     ledger: [],
+    quantFallback: '',
+    skippedDomains: [],
     stopped: '',
     running: [],
     done: { succeeded: 0, failed: 0, other: 0 },
@@ -849,6 +853,8 @@ export function resetRun(state: PaneState): void {
   state.quant = null
   state.tokenBudget = null
   state.ledger = []
+  state.quantFallback = ''
+  state.skippedDomains = []
   state.stopped = ''
   state.running = []
   state.done = { succeeded: 0, failed: 0, other: 0 }
@@ -886,6 +892,7 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
 
   switch (row.kind) {
     case 'run_started':
+      if (state.runId && text(row.runId) && state.runId !== row.runId) resetRun(state)
       state.runId = text(row.runId) || state.runId
       state.runDir = text(row.runDir) || state.runDir
       state.attached = text(row.source) === 'attached'
@@ -903,6 +910,9 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
       return state
 
     case 'run_state':
+      if (typeof row.quantFallback === 'string') state.quantFallback = row.quantFallback
+      if (Array.isArray(row.skippedDomains)) state.skippedDomains = row.skippedDomains.map(name => text(name))
+      if (row.phase === 'BLOCKED') state.spine = spineIndexOf(text(row.blockedFrom)) ?? state.spine
       state.phase = text(row.phase)
       state.stopped = text(row.stopped)
       state.reason = text(row.reason) || state.reason
@@ -1063,20 +1073,17 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
           updatedAt: text(entry.updatedAt),
           progress: progress !== null && progress.total > 0 ? progress : null,
           isProblem:
-            text(entry.phase) === 'failed' || text(entry.agentStatus) === 'needs_input',
+            text(entry.phase) === 'failed' || ['failed', 'needs_input'].includes(text(entry.agentStatus)),
         })
       }
 
-      if (rows.length === 0) {
-        return state
-      }
-
-      state.ledger = rows
+      state.ledger = [...new Map(rows.map(slot => [slot.slot, slot])).values()]
 
       return state
     }
 
     case 'run_phase': {
+      if (row.phase === 'DOMAIN_QUANT' || row.quantFallback) state.quantFallback = text(row.quantFallback)
       state.phase = text(row.phase) || state.phase
       state.reason = text(row.reason)
       state.outer = text(row.outer) || state.outer

@@ -2045,3 +2045,23 @@ def test_an_unchanged_ledger_is_not_said_twice(tmp_path: Path) -> None:
     events, _ = _watch_progress(tmp_path, polls=2)
 
     assert len(_of(events, "runtime_ledger")) == 1
+
+
+def test_runtime_decisions_survive_attach_and_reset_on_quant_reentry(tmp_path: Path) -> None:
+    from bridge.projection import control_event
+
+    watcher = Watcher(tmp_path, Emitter(io.StringIO()), fresh=False)
+
+    def apply(kind: str, **payload: object) -> None:
+        for row in control_event({'type': kind, 'payload': payload}):
+            watcher._absorb(row)
+
+    apply('domain_agent_skipped', slot='hyperparam', reason='user_specified')
+    decision = {'from': 'DOMAIN_QUANT', 'to': 'DOMAIN_KERNEL', 'reason': 'switch_domain'}
+    apply('phase_decision', **decision)
+    assert not watcher.state.as_event().get('quantFallback')
+    apply('phase_decision', **decision, predicate_inputs={'result_status': 'needs_input'})
+    assert watcher.state.as_event()['quantFallback'] == 'DOMAIN_KERNEL'
+    assert watcher.state.as_event()['skippedDomains'] == ['hyperparam']
+    apply('phase_decision', to='DOMAIN_QUANT')
+    assert not watcher.state.as_event().get('quantFallback')

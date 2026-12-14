@@ -738,6 +738,23 @@ function spineSubOf(state: PaneState): string {
   return ''
 }
 
+function problemOf(state: PaneState, slot: PaneState['ledger'][number]) {
+  const name = slot.slot.charAt(0).toUpperCase() + slot.slot.slice(1) + ' Agent'
+  const why = (slot.error || slot.detail).replace(/^needs_input[：:]\s*/i, '').split(/[。！？\n]/)[0].trim() || '未提供具体原因'
+  const base = { name, why, color: 'red' }
+  if (slot.phase === 'failed' || slot.agentStatus === 'failed') {
+    return { ...base, mark: '✗', title: '执行失败', action: '请检查错误原因及 Agent 日志' }
+  }
+  if (slot.slot === 'quant' && state.quantFallback) {
+    const target = state.quantFallback === 'DOMAIN_KERNEL' ? 'Kernel' : state.quantFallback === 'DOMAIN_HYPERPARAM' ? 'Hyperparam' : '后续'
+    return { ...base, mark: '⚠', color: 'yellow', title: '量化未完成（needs_input）', action: `已回退至原始 FP 模型，继续 ${target} 优化` }
+  }
+  if ((state.stopped === 'blocked' || state.phase === 'BLOCKED') && SPINE[state.spine] === slot.slot.toUpperCase()) {
+    return { ...base, mark: '⏸', title: '等待人工处理（needs_input）', action: '流程已暂停，补充所需输入后可恢复' }
+  }
+  return { ...base, mark: '?', title: '需要补充输入（needs_input）', action: '尚未收到编排决策' }
+}
+
 /**
  * The run's spine: the phases it walks, where it stands on them, and the
  * measure the phase it stands in is made of.
@@ -770,6 +787,14 @@ function spineBlock(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildre
   const segments = slots.map((name, index) => {
     const isDone = closed || index < state.spine
     const isHere = !closed && index === state.spine
+    const problem = state.ledger.find(slot => slot.isProblem && slot.slot.toUpperCase() === name)
+    if (problem) {
+      const { mark, color } = problemOf(state, problem)
+      return { text: `${name} ${mark}`, color, dim: false, bold: true }
+    }
+    if (state.skippedDomains.includes(name.toLowerCase())) {
+      return { text: `${name} –`, color: skin.text, dim: true, bold: false }
+    }
     const sub = isHere ? spineSubOf(state) : ''
 
     return {
@@ -1679,89 +1704,31 @@ function footer(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActio
   )
 }
 
-/**
- * One slot of the run's ledger, as the row the pane draws.
- *
- * The mark says where the slot stands (`✓` delivered, `●` running, `✗`
- * failed); the words beside it are the ledger's own -- the summary it wrote,
- * the agent's progress read out of its workspace state. A failed slot's
- * error rides its own line in the error colour: the why is the row's point.
- */
-/**
- * The run's slot ledger, at the body's end -- problems only.
- *
- * A slot appears here when something is wrong: the executor marked it
- * `failed`, or its agent asked for a person (`needs_input`) instead of
- * delivering. A normal delivery is the spine's own good news -- the step
- * rows and the 读数 above already say it -- and stays off this block.
- */
-export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildren[] {
-  const { Box, Text } = kit
-  const skin = frame.skin
+export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame, compact = false): RenderChildren[] {
+  const { Text } = kit
   const width = Math.max(8, frame.columns)
   const rows: RenderChildren[] = []
-
-  for (const slot of state.ledger.filter(item => item.isProblem)) {
-    const isFailed = slot.phase === 'failed'
-    // Every problem row reads in the error colour -- failed and needs_input
-    // alike. "Stopped to ask" still gets its own mark (?) so the two stay
-    // tellable, but a question to a person is an alarm the same way a crash
-    // is; a dim/warn row disappears against the transcript it sits in.
-    const isAsking = slot.agentStatus === 'needs_input'
-    const mark = isFailed ? '✗' : isAsking ? '?' : '●'
-    const markColor = skin.bad
-    const bits: string[] = []
-
-    if (slot.attempt !== null && slot.attempt > 1) {
-      bits.push(`第 ${slot.attempt} 次`)
+  const order = (slot: string) => (SPINE as readonly string[]).indexOf(slot.toUpperCase())
+  const slots = state.ledger.filter(item => item.isProblem).sort((a, b) => order(a.slot) - order(b.slot))
+  for (const slot of slots) {
+    const { name, why, mark, title, action, color } = problemOf(state, slot)
+    const label = `${mark} ${name}`
+    if (compact) {
+      const short = mark === '⚠' ? '已回退原始 FP' : title.split('（')[0]
+      rows.push(<Text key={slot.slot} {...paint(frame.skin, color)} wrap="truncate-end">{clip(`${label} · ${short}：${why}`, width)}</Text>)
+      continue
     }
-
-    if (slot.progress !== null) {
-      const stage = slot.progress.stage === '' ? '' : ` · ${slot.progress.stage}`
-      bits.push(`进度 ${slot.progress.done}/${slot.progress.total}${stage}`)
-    }
-
-    if (slot.proposals !== null && slot.proposals > 0) {
-      bits.push(`提案 ${slot.proposals} 支`)
-    }
-
-    if (slot.claimedE2eDeltaPct !== null) {
-      bits.push(`声明 ${slot.claimedE2eDeltaPct > 0 ? '+' : ''}${Math.round(slot.claimedE2eDeltaPct * 10) / 10}%`)
-    }
-
-    const head = bits.length > 0 ? ` · ${bits.join(' · ')}` : ''
-    const say = slot.detail !== '' ? `${slot.detail}${head}` : `${slot.phase}${head}`
-
-    for (const line of wrapLine({ text: `${mark} ${slot.slot} ${say}`, color: skin.bad, dim: false, bold: false }, width)) {
-      rows.push(
-        <Box key={`ledger-${slot.slot}-${rows.length}`} {...fill(skin)}>
-          <Text {...paint(skin)}>{'  '}</Text>
-          <Text {...paint(skin, line.color)} dimColor={line.dim} bold={line.bold}>{line.text}</Text>
-        </Box>,
-      )
-    }
-
-    // The why rides the row for every problem slot -- but as its first
-    // sentence only. A status_detail can run hundreds of characters (the
-    // whole recovery matrix); the full text lives in agent_runtime.md, and
-    // the pane pointing there keeps the block to a screen.
-    if (slot.error !== '') {
-      const firstSentence = slot.error.split(/(?<=[。！？！])|(?=\n)/)[0] ?? slot.error
-      const why = firstSentence.length > 120 ? `${firstSentence.slice(0, 117)}…` : firstSentence
-      const pointing = slot.error.length > firstSentence.length
-        ? `${why}（详见 agent_runtime.md）`
-        : why
-      for (const line of wrapLine({ text: `⎿ ${pointing}`, dim: false, bold: false }, width)) {
-        rows.push(
-          <Box key={`ledger-${slot.slot}-err-${rows.length}`} {...fill(skin)}>
-            <Text {...paint(skin)}>{'  '}</Text>
-            <Text {...paint(skin, skin.bad)} dimColor={line.dim}>{line.text}</Text>
-          </Box>,
-        )
-      }
+    if (rows.length) rows.push(gapRow(kit, frame.skin, `gap-${slot.slot}`))
+    rows.push(<Text key={slot.slot} {...paint(frame.skin, color)} bold wrap="truncate-end">{clip(`${label} · ${title}`, width)}</Text>)
+    for (const [prefix, value, ink] of [['  原因：', why, color], ['  处理：', action, frame.skin.text]]) {
+      const indent = widthOf(prefix)
+      const lines = wrapPieces([{ text: value }], Math.max(1, width - indent), '')
+      lines.forEach((line, i) => {
+        const text = (i === 0 ? prefix : ' '.repeat(indent)) + line.map(piece => piece.text).join('')
+        rows.push(<Text key={`${slot.slot}-${prefix}-${i}`} {...paint(frame.skin, ink)} wrap="truncate-end">{text}</Text>)
+      })
     }
   }
-
   return rows
 }
 
@@ -1887,6 +1854,26 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
     }
   }
 
+  const problems = ledgerRowsOf(kit, state, bodyFrame)
+  if (problems.length > 0) {
+    const section = [rule(kit, bodyFrame, '运行态', bodyWidth), ...problems]
+    const room = rows - head.length - 3
+    const position = state.spine >= 0 ? 3 : 2
+    if (section.length <= room) {
+      head.splice(position, 0, ...section)
+    } else {
+      const compact = ledgerRowsOf(kit, state, bodyFrame, true)
+      if (compact.length <= room) {
+        head.splice(position, 0, ...compact)
+      } else if (compact.length <= room + 1) {
+        head.splice(1, 1)
+        head.splice(position - 1, 0, ...compact)
+      } else {
+        scrollingReadings.push(...compact)
+      }
+    }
+  }
+
   // A body too short for the whole head keeps the three rows that say which
   // run this is; the rest of the head waits for the rows to come back.
   while (rows - head.length - 1 < 2 && head.length > 3) {
@@ -1960,20 +1947,6 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
       }
     }
 
-    drawn = true
-  }
-
-  // The run's slot ledger, at the body's end: one line per slot, what it
-  // stands in and -- when its agent keeps an account -- where that agent
-  // stands in its own work. The executors' own words for "每个域 agent 怎么
-  // 样了", said whether or not the slots' steps above still carry an account.
-  if (state.ledger.length > 0) {
-    if (drawn) {
-      body.push(gapRow(kit, skin, 'gap-ledger'))
-    }
-
-    body.push(rule(kit, bodyFrame, '运行态', bodyWidth))
-    body.push(...ledgerRowsOf(kit, state, bodyFrame))
     drawn = true
   }
 

@@ -121,6 +121,9 @@ class RunState:
     round: int | None = None
     reason: str = ""
     stopped: str = ""
+    quant_fallback: str = ""
+    skipped_domains: list[str] = field(default_factory=list)
+    blocked_from: str = ""
     kernel: dict[str, Any] = field(default_factory=dict)
     running: dict[str, str] = field(default_factory=dict)
     succeeded: int = 0
@@ -157,6 +160,9 @@ class RunState:
 
         return {
             "kind": "run_state",
+            "quantFallback": self.quant_fallback,
+            "skippedDomains": list(self.skipped_domains),
+            "blockedFrom": self.blocked_from,
             "phase": self.phase,
             "outer": self.outer,
             "inner": self.inner,
@@ -401,7 +407,14 @@ class Watcher:
     def _absorb(self, row: dict[str, Any]) -> None:
         kind = row.get("kind")
 
-        if kind == "run_phase":
+        if kind == "domain_skipped":
+            slot = str(row.get("slot") or "")
+            if slot and slot not in self.state.skipped_domains:
+                self.state.skipped_domains.append(slot)
+        elif kind == "run_phase":
+            self.state.blocked_from = str(row.get("blockedFrom") or "")
+            if row.get("phase") == "DOMAIN_QUANT" or row.get("quantFallback"):
+                self.state.quant_fallback = str(row.get("quantFallback") or "")
             self.state.phase = str(row.get("phase") or "")
             self.state.outer = str(row.get("outer") or "")
             self.state.inner = str(row.get("inner") or "")
@@ -560,6 +573,9 @@ class Watcher:
             state.inner,
             state.round,
             state.stopped,
+            state.quant_fallback,
+            tuple(state.skipped_domains),
+            state.blocked_from,
             len(state.running),
             tuple(sorted(state.running)),
             state.succeeded,
