@@ -1,0 +1,151 @@
+"""Exercise fusion registration, measurement and replay through the state CLI."""
+
+import json
+import runpy
+
+import pytest
+
+from domain_agents.kernel.state_machine.fusion import SCRIPTS
+from test_state_machine import (
+    A_V2, SRC_A, cli, do_setup, ev, fill, implement_sections, make_ws, plan_sections,
+)
+
+PLAN = "r01_plan.json"
+IMPLEMENT = "r01_implement.json"
+
+
+def _plan(tmp_path, capsys, *, estimate=False):
+    ws, brief = make_ws(tmp_path)
+    do_setup(capsys, ws, brief)
+    sections = plan_sections(ws, PLAN, opp_id="H1", target=SRC_A,
+                             profiling="profile_agent", next_state="implement")
+    selected = sections["thinking"]["opportunities"][0]
+    selected["category"] = "fusion"
+    root = ws / "evidence"
+    for name in ("baseline.json", "cost-model.md", "source-and-tiling-review.md"):
+        ev(root, f"example-only/{name}")
+    chain = json.loads((SCRIPTS.parent / "assets/chain.example.json").read_text(encoding="utf-8"))
+    if not estimate:
+        chain.pop("estimate")
+        chain.pop("baseline")
+    evaluator = runpy.run_path(str(SCRIPTS / "fusion_candidate.py"))
+    assessment = evaluator["analyze"](chain)
+    assessment["evidence_files"] = evaluator["check_evidence_files"](chain, root)
+    selected["pre_edit_analysis"] = {
+        "route": "fusion", "implementation": sections["results"]["profiled_fingerprint"],
+        "source_evidence": "example-only/source-and-tiling-review.md",
+        "development_brief": ev(root, "brief.md"),
+        "chain": ev(root, "chain.json", json.dumps(chain)),
+        "assessment": ev(root, "candidate.json", json.dumps(assessment)),
+    }
+    fill(ws, PLAN, **sections)
+    return ws, brief, sections
+
+
+def test_non_fusion_plan_needs_no_assessment(tmp_path, capsys):
+    ws, brief, sections = _plan(tmp_path, capsys)
+    selected = sections["thinking"]["opportunities"][0]
+    selected.update(category="layout_copy", pre_edit_analysis={"route": "cache"})
+    fill(ws, PLAN, **sections)
+    code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
+    assert code == 0, out
+    assert "fusion_receipt" not in json.loads((ws / "states" / PLAN).read_text())["results"]
+
+
+def test_fusion_requires_current_verified_evidence(tmp_path, capsys):
+    ws, brief, sections = _plan(tmp_path, capsys)
+    selected = sections["thinking"]["opportunities"][0]
+    analysis = selected.pop("pre_edit_analysis")
+    root = ws / "evidence"
+
+    def rejected(reason):
+        fill(ws, PLAN, **sections)
+        code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
+        assert code == 1 and reason in out["errors"][0]["location"], out
+        assert not (ws / "states" / IMPLEMENT).exists()
+
+    rejected("pre_edit_analysis")
+    selected["pre_edit_analysis"] = dict(analysis, implementation="stale")
+    rejected("working_fingerprint")
+    selected["pre_edit_analysis"] = dict(analysis, source_evidence="../brief.json")
+    rejected("escapes")
+    selected["pre_edit_analysis"] = analysis
+    original = (root / "chain.json").read_text()
+    escaped = json.loads(original)
+    escaped["verification"]["evidence_refs"] = ["../brief.json"]
+    ev(root, "chain.json", json.dumps(escaped))
+    rejected("escapes evidence root")
+    ev(root, "chain.json", original)
+    ev(root, "example-only/source-and-tiling-review.md", "changed")
+    rejected("不一致")
+    chain = {"operators": [{"name": "producer"}, {"name": "consumer"}]}
+    evaluator = runpy.run_path(str(SCRIPTS / "fusion_candidate.py"))
+    ev(root, "chain.json", json.dumps(chain))
+    ev(root, "candidate.json", json.dumps(dict(evaluator["analyze"](chain), evidence_files={})))
+    rejected("needs-evidence")
+    (root / "candidate.json").unlink()
+    rejected("不存在")
+
+
+@pytest.mark.parametrize("estimate", [False, True])
+def test_fusion_plan_receipt_and_replay(tmp_path, capsys, estimate):
+    ws, brief, _ = _plan(tmp_path, capsys, estimate=estimate)
+    code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
+    assert code == 0, out
+    receipt = json.loads((ws / "states" / PLAN).read_text())["results"]["fusion_receipt"]
+    assert receipt["decision"] == ("high-priority" if estimate else "measure-first")
+    assert "candidate.json" in receipt["evidence_sha256"]
+    ev(ws, "evidence/brief.md", "changed after commit")
+    code, out = cli(capsys, ws, "status", brief=brief)
+    assert code == 2 and "哈希不一致" in out["errors"][0]["location"]
+
+
+@pytest.mark.parametrize("gain", [True, False])
+def test_paired_measurements_on_acceptance_and_rollback(tmp_path, capsys, gain):
+    ws, brief, _ = _plan(tmp_path, capsys)
+    code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
+    assert code == 0, out
+    target = "verify" if gain else "plan"
+    sections = implement_sections(
+        ws, IMPLEMENT, opp_id="H1", changes={SRC_A: A_V2} if gain else None,
+        outcome="ready_for_verify" if gain else "local_failed_rollback",
+        next_state=target, perf_ok=gain,
+    )
+    fill(ws, IMPLEMENT, **sections)
+    code, out = cli(capsys, ws, "check", brief=brief)
+    assert code == 1 and "paired_performance" in out["errors"][0]["field"], out
+    perf = sections["results"]["local_performance"]
+    perf["paired_performance"] = "paired.json"
+    fill(ws, IMPLEMENT, **sections)
+    protocol = {"hardware": "910B4", "software": "CANN9.1", "shape": [8, 5120],
+                "dtype": "bf16", "stride": [8192, 1], "graph_mode": "graph",
+                "timing_method": "npu_event", "scope": "full chain", "warmup": 10,
+                "repeats": 100, "allocation": "capture", "synchronization": "same stream"}
+    spec = {"schema_version": 1, "candidate_id": "wrong"}
+    for side in ("baseline", "candidate"):
+        value = perf[side + "_us"]
+        spec[side] = {"implementation": side, "protocol": dict(protocol),
+                      "samples_us": [value - 1, value + 1],
+                      "evidence_refs": [ev(ws / "evidence", side + ".log")]}
+
+    def submit(expected):
+        ev(ws, "evidence/paired.json", json.dumps(spec))
+        code, out = cli(capsys, ws, "next", "--to", target, brief=brief)
+        if expected:
+            assert code == 1 and expected in out["errors"][0]["location"], out
+        else:
+            assert code == 0, out
+
+    submit("candidate_id")
+    spec["candidate_id"] = "H1"
+    spec["candidate"]["protocol"]["timing_method"] = "replay"
+    submit("protocols differ")
+    spec["candidate"]["protocol"] = protocol
+    spec["candidate"]["samples_us"][0] += 2
+    submit("中位数")
+    spec["candidate"]["samples_us"][0] -= 2
+    submit(None)
+    assert cli(capsys, ws, "status", brief=brief)[0] == 0
+    ev(ws, "evidence/baseline.log", "changed")
+    code, out = cli(capsys, ws, "status", brief=brief)
+    assert code == 2 and "哈希不一致" in out["errors"][0]["location"]

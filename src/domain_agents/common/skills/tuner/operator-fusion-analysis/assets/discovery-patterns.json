@@ -1,0 +1,47 @@
+{
+  "version": "ascend-fusion-patterns-v1",
+  "patterns": [
+    {
+      "id": "residual-add-rmsnorm",
+      "categories": ["add", "norm"],
+      "source_anchor_groups": [["residual"], ["input_layernorm", "post_attention_layernorm", "ffn_norm", "rms_norm", "rmsnorm"]],
+      "existing_markers": ["fused_add_rmsnorm", "npu_add_rms_norm"],
+      "reference": "references/fusion-patterns.md#residual-add--rmsnorm"
+    },
+    {
+      "id": "scaled-residual-add-rmsnorm",
+      "categories": ["elementwise", "add", "norm"],
+      "source_anchor_groups": [["residual_multiplier", "attention_multiplier", "residual_scale"], ["layernorm", "rms_norm", "rmsnorm"]],
+      "existing_markers": ["scaled_add_rmsnorm"],
+      "reference": "references/fusion-patterns.md#scaled-residual-add--rmsnorm"
+    },
+    {
+      "id": "swiglu-projection-activation",
+      "categories": ["matmul", "activation"],
+      "source_anchor_groups": [["gate_up_proj", "w1", "w3"], ["silu", "swiglu", "siluandmul"]],
+      "existing_markers": ["gate_up_proj", "siluandmul", "groupedmatmulswigluquant"],
+      "reference": "references/fusion-patterns.md#swiglu-gateup-projection--silu--up"
+    },
+    {
+      "id": "qk-norm-rope",
+      "categories": ["norm", "rope"],
+      "source_anchor_groups": [["q_norm", "k_norm", "normalize_qk"], ["rotary_emb", "rope"]],
+      "existing_markers": ["fused_qk_norm", "qkv_rms_norm_rope"],
+      "reference": "references/fusion-patterns.md#qk-norm--blendtemperature--rope"
+    },
+    {
+      "id": "hybrid-scale-combine",
+      "categories": ["elementwise"],
+      "source_anchor_groups": [["attn_in_mult", "attn_out_mult"], ["ssm_in_mult", "ssm_out_mult"]],
+      "existing_markers": ["fused_scales"],
+      "reference": "references/fusion-patterns.md#hybrid-attentionssm-scale--combine"
+    },
+    {
+      "id": "dual-affine",
+      "categories": ["elementwise"],
+      "source_anchor_groups": [["residualscaling", "residual_bias"], ["residual_scale", "has_residual"]],
+      "existing_markers": ["fused_residual_scaling"],
+      "reference": "references/fusion-patterns.md#dual-affine-scaling"
+    }
+  ]
+}

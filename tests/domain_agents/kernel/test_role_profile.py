@@ -16,7 +16,7 @@ TUNER_SKILLS = {
     "hotspot-op-attribution", "vllm-operator-e2e-test", "ascend-op-rebuild",
     "tuning-evidence-report", "operator-accuracy-suite-generator",
     "tuner-workflow-controller",
-    "operator-performance-suite-generator", "glue-waste-elimination", "triton-pattern-cards",
+    "operator-performance-suite-generator", "operator-fusion-analysis", "glue-waste-elimination", "triton-pattern-cards",
     "vllm-model-service", "aisbench-model-benchmark",
 }
 # 新协议的整网性能委托 aisbench-agent；旧量具和 profiling 供载仍有原技能。

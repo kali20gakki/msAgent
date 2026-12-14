@@ -45,6 +45,14 @@ kernel_result.json # 正式交付卷（v1.4，deliver 校验时过外层验收�
 - **MCP**：cannbot（CANN 知识）、msprof-mcp（profiling 数据查询）。
 - 可自由用 shell/Python 写探测、单测与微基准脚本；工具不锁定执行路径。
 
+### 算子间融合
+
+明确要求融合分析时，核对输入后先调用 Skill `role-skills:operator-fusion-analysis`，再分析时间线或追踪张量。仅分析已有画像时也适用，缺报告或测量记为证据缺口。普通单算子调参不要求融合材料。
+
+- **plan** 核对 profile-agent 报告与当前实现，按 skill 的发现契约运行 `discover_fusion_candidates.py`，保存命令、退出码和三路结果。结合热点调用链、模式命中和时间线重复小算子链核查实际分支。遇到布局转换、拼接拆分或重复物化时调用该 skill 比较消除、缓存和融合。缺输入记 unavailable，不能凭事件相邻认定依赖。
+- **先分析再实现**。选中融合机会时在 `thinking.opportunities` 对应项填 `category=fusion` 和 `pre_edit_analysis`，按 skill 记录源码依赖、链外输出、数值与资源约束，运行 `fusion_candidate.py` 并写开发简报。画像和分析都须匹配 working 指纹。可行性通过即可登记，`measure-first` 在本轮补测。等待期间可准备原链参考与量具，须等 `state next --to implement` 成功后再写候选 kernel、wrapper 和接线，含 scratch 原型。
+- **implement** 按简报在隔离工程实现并保留 fallback，先验全集精度。实测时在 `results.local_performance.paired_performance` 引用原链与候选的同口径记录，退化回退也须留证。融合专属路径相对本工作区 `evidence/`，每轮独立保存。**verify** 核查实际加载、原调用替换与 fallback 情况，按整网结果保留或回退。
+
 ## 6. 断点续跑
 
 进程可能随时被宿主回收。新会话凭启动 Prompt 里的 **Resume Digest**（由 `state resume` 从 `states/` 编译）接续：按 `当前断点指令` 定位待完成 draft，参考上一态 `handoff_notes`；**不要假设推理服务仍在线**——前次进程退出时服务已回收，整网测验前重新起服。中断在 implement 中途时，状态机已把脏树备份到 `evidence/crash_recovery/` 并还原至 `working/`。

@@ -45,6 +45,7 @@ roles:
     - tuner:tuner-workflow-controller
     - tuner:operator-accuracy-suite-generator
     - tuner:operator-performance-suite-generator
+    - tuner:operator-fusion-analysis
     - tuner:glue-waste-elimination
     - tuner:triton-pattern-cards
     - operator:ops-performance-tuning

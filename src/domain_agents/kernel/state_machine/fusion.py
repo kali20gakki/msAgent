@@ -1,0 +1,102 @@
+"""Fusion evidence bound to a selected plan and its local measurements."""
+
+from __future__ import annotations
+
+import math
+import runpy
+from pathlib import Path
+
+from ..context import contained
+from ..contracts import ContractError, read_json
+from .snapshots import file_sha256
+from .validators import Ledger
+
+SCRIPTS = (Path(__file__).resolve().parents[2] / "common/skills/tuner"
+           / "operator-fusion-analysis/scripts")
+
+
+def _artifact(root: Path, ref: str) -> Path:
+    if not isinstance(ref, str) or not ref.strip() or Path(ref).is_absolute():
+        raise ContractError("融合证据路径必须相对 evidence/ 且非空")
+    path = contained(root, ref)
+    if not path.is_file() or not path.stat().st_size:
+        raise ContractError(f"融合证据文件不存在或为空：{ref}")
+    return path
+
+
+def _assessment(root: Path, analysis: dict, fingerprint: str) -> dict:
+    if not isinstance(analysis, dict) or analysis.get("route") != "fusion":
+        raise ContractError("选中融合机会须填写 pre_edit_analysis，route=fusion")
+    if analysis.get("implementation") != fingerprint:
+        raise ContractError("融合分析必须匹配当前 working_fingerprint")
+    paths = {key: _artifact(root, analysis.get(key)) for key in
+             ("source_evidence", "development_brief", "chain", "assessment")}
+    evaluator = runpy.run_path(str(SCRIPTS / "fusion_candidate.py"))
+    chain = read_json(paths["chain"])
+    result = evaluator["analyze"](chain)
+    result["evidence_files"] = evaluator["check_evidence_files"](chain, root, confined=True)
+    if result != read_json(paths["assessment"]):
+        raise ContractError("融合评估与当前 chain 或证据不一致，请重新运行 fusion_candidate.py")
+    if result["feasibility"] != "verified":
+        raise ContractError(f"融合可行性未通过：{result['decision']}")
+    return {"decision": result["decision"],
+            "evidence_sha256": {analysis[key]: file_sha256(path) for key, path in paths.items()}}
+
+
+def _measurement(root: Path, perf: dict, opportunity_id: str) -> dict:
+    path = _artifact(root, perf.get("paired_performance"))
+    spec = read_json(path)
+    if spec.get("candidate_id") != opportunity_id:
+        raise ContractError("配对性能 candidate_id 必须匹配本轮 selected_opportunity_id")
+    checker = runpy.run_path(str(SCRIPTS / "check_paired_performance.py"))
+    result = checker["check"](spec, root)
+    for key in ("baseline_us", "candidate_us"):
+        if not math.isclose(result[key], perf[key]):
+            raise ContractError(f"{key} 与配对样本中位数不一致")
+    return {"paired_sha256": file_sha256(path), "evidence_sha256": result["evidence_files"]}
+
+
+def validate(workspace: Path, ledger: Ledger, state: str, round_no: int, data: dict,
+             *, replay: bool) -> list[tuple[str, str]]:
+    """Compute receipts on draft validation and compare them on chain replay."""
+    if state not in ("plan", "implement"):
+        return []
+    plan = data if state == "plan" else ledger.plans.get(round_no)
+    if not plan or plan["decision"]["next_state"] != "implement":
+        return []
+    opportunities = plan["thinking"]["opportunities"]
+    index, selected = next((i, o) for i, o in enumerate(opportunities)
+                           if o["disposition"] == "selected")
+    analysis = selected.get("pre_edit_analysis")
+    if selected["category"] != "fusion" and not (
+            isinstance(analysis, dict) and analysis.get("route") == "fusion"):
+        return []
+    # Older kernel-state/v1 plans had a fusion category but no analysis contract.
+    # Only grandfather previously committed plans, never a new plan draft.
+    if (replay or state == "implement") and "pre_edit_analysis" not in selected and (
+            "fusion_receipt" not in plan["results"]):
+        return []
+    results = data["results"]
+    field = (f"thinking.opportunities[{index}].pre_edit_analysis" if state == "plan"
+             else "results.local_performance.paired_performance")
+    try:
+        root = contained(workspace, "evidence")
+        if state == "plan":
+            if results["profiled_fingerprint"] != ledger.working_fingerprint:
+                raise ContractError("融合画像必须匹配当前 working_fingerprint")
+            receipt = _assessment(root, analysis, ledger.working_fingerprint)
+        else:
+            perf = results["local_performance"]
+            if not isinstance(perf, dict):
+                raise ContractError("local_performance 必须为对象")
+            if not perf["measured"] and data["decision"]["outcome"] == "local_failed_rollback":
+                return []
+            receipt = _measurement(root, perf, selected["opportunity_id"])
+    except (ValueError, OSError, OverflowError) as exc:
+        return [(field, str(exc))]
+    if replay:
+        if results.get("fusion_receipt") != receipt:
+            return [(field, "融合证据与提交时的哈希不一致")]
+    else:
+        results["fusion_receipt"] = receipt
+    return []

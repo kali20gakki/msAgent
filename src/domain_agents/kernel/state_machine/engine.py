@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from ..context import contained
 from ..contracts import ContractError, atomic_json, read_json
-from . import schemas, spec, validators
+from . import fusion, schemas, spec, validators
 from .snapshots import SnapshotStore
 from .spec import SCHEMA_VERSION, STATES, TERMINAL, TRANSITIONS, parse_filename, state_filename
 from .validators import Ledger, ValidateContext
@@ -287,6 +287,9 @@ class Engine:
                 if problems:
                     raise ContractError(f"{entry.name}: meta 与链上重算不符（疑似篡改）: {problems}")
                 schema_errors = schemas.validate(state, entry.data)
+                if not schema_errors:
+                    schema_errors = fusion.validate(self.workspace, chain.ledger, state, round_no,
+                                                    entry.data, replay=True)
                 if schema_errors:
                     first = schema_errors[0]
                     raise ContractError(
@@ -340,6 +343,9 @@ class Engine:
                            f"meta 为只读区，由状态机从链与快照实时重算——请勿修改：{problem}"))
         errors.extend(schemas.validate(state, draft.data))
         errors.extend(validators.validate(self._context(chain.ledger, round_no), state, draft.data))
+        if not errors:
+            errors.extend(fusion.validate(self.workspace, chain.ledger, state, round_no,
+                                          draft.data, replay=False))
         return errors
 
     # ------------------------------------------------------------ draft 生成
