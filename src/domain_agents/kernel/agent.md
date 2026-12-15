@@ -18,7 +18,7 @@
 
 - TUNER_DOMAIN_REAP_MARK 是宿主资源归属标识，不改写、不主动注入实验子进程。记录本次 PID/PGID 并主动停净，宿主回收只作兜底。
 - 目标判式使用 measurement_protocol.judge，是否用户显式声明另看 objective.user_goal；延迟 SLO、no_regression_axes、禁改项与噪声来自 brief。轮数限制不自行补默认值，不把吞吐目标换算成算子时延目标。
-- Kernel 策略从 brief 指向的冻结 resolved.json 的 `kernel` 段读取（兼容旧 `tuning`，两段不能并存）。启动器会提供有效配置，也可用 `kernel-config` 查看；不读取运行中修改的原始 YAML。`kernel.goal_throughput_pct` 非 null 时覆盖本角色吞吐目标，按冻结原始基线换算绝对目标，brief 本身不改；null 沿用 brief judge。此覆盖仅影响 Kernel 内部目标，不改变外层目标。`max_rounds` 是本次 Kernel 的算子优化任务上限，不是 SDK turns、checkpoint 轮号或整网复测次数；`no_gain_rounds/no_gain_pct` 控制连续完成的算子任务无可靠整网提升，null 次数禁用。有效值与来源保存在 workflow/effective-kernel-config.json。
+- Kernel 策略从 brief 指向的冻结 resolved.json 的 `kernel` 段读取（旧 `tuning` 已删除，需迁移）。启动器会提供有效配置，也可用 `kernel-config` 查看；不读取运行中修改的原始 YAML。`kernel.goal_throughput_pct` 非 null 时覆盖本角色吞吐目标，按冻结原始基线换算绝对目标，brief 本身不改；null 沿用 brief judge。此覆盖仅影响 Kernel 内部目标，不改变外层目标。`max_rounds` 是本次 Kernel 的算子优化任务上限，不是 SDK turns、checkpoint 轮号或整网复测次数；`no_gain_rounds/no_gain_pct` 控制连续完成的算子任务无可靠整网提升，null 次数禁用。有效值与来源保存在 workflow/effective-kernel-config.json。
 - brief 的 `golden_check`／`objective.constraints.golden_pass_required` 描述脊柱 PRELUDE 基线链的整网 golden 门（框架侧自有测量）；租期内本角色不执行整网精度测量，不把算子/集成精度冒充该门，交付时按 §5 如实披露整网精度未测。
 - prior_artifacts 是先验证据，process.prior_state 是上次结果指针；只读取本次白名单内的 private_state，不凭对话记忆断言已测、已保留或已授权。
 - 模型路径、参考、量具、源码、可回退载体或授权缺失时逐项留证；普通技术选择自行解决。确实无法执行时交 needs_input，不能把整网任务静默降成单算子任务。

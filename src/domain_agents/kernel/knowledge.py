@@ -20,9 +20,9 @@ def _policy(context):
         value = {**value, "selfcheck": str(Path(__file__).resolve().parents[3] / "knowledge/operator_kb/selfcheck.py"),
                  "audit": str(Path(value["root"]).parent / "adapter-audit/experience.jsonl")}
     if (not isinstance(value, dict) or not {"selfcheck", "audit"}.issubset(value)
-            or set(value) - {"required", "enabled", "selfcheck", "audit", "root"}):
+            or set(value) - {"enabled", "selfcheck", "audit", "root"}):
         raise ContractError("kernel.knowledge requires selfcheck and audit")
-    enabled = value.get("enabled", value.get("required", True))
+    enabled = value.get("enabled", True)
     if type(enabled) is not bool:
         raise ContractError("kernel.knowledge.enabled must be boolean")
     if not enabled:

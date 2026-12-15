@@ -1,39 +1,5 @@
 #!/usr/bin/env python3
-"""解析可选的 e2e_config.yaml，产出确定性的服务拉起与调优参数。
-
-闭环多轮迭代时，用户把环境信息（模型路径/卡号/端口/工程根目录）与调优口径
-（循环控制 / bench 参数 / profiling 采集）写进工作目录的 e2e_config.yaml，
-agent 用本脚本解析，免去每轮对话重复输入。
-
-服务参数优先级：显式覆盖 > e2e_config.yaml > 本脚本默认值。
-Kernel 非空目标覆盖本角色 brief 目标；null 沿用 brief，不改外层目标。
-冒烟口径照妖镜：max_rounds < 3 / no_gain_rounds < 2 / perf_rounds < 3 /
-num_prompts < 64 / window_seconds < 30 会告警（stderr + resolved JSON 的
-warnings 字段）——0.5B 冒烟配置被逐字复制到正式 run 的血统（1.95/115 实锤：
-max_rounds: 1 值熄火、run 在首个 E2E 判定轮即收口）靠这面镜子在源头照出。
-
-配置段：
-  顶层字段     模型路径/卡号/端口/serve 参数（B–C 阶段消费）
-  kernel:      调优循环控制——goal_throughput_pct / max_rounds / no_gain_rounds /
-               no_gain_pct / op_gain_threshold_pct（Kernel 从冻结配置读取；
-               workflow-evaluate 按算子任务账消费；L0/O 阶段消费
-               op_gain_threshold_pct 作为回灌门槛）
-  bench:       D/E/Q 阶段 bench 口径——num_prompts / input_len / output_len / seed /
-               max_concurrency / perf_rounds / num_warmups（temperature 固定 0 不开放）
-  profiling:   E 阶段整网采集口径——window_seconds / warmup_rounds / loads
-               （负载形状列表，至少覆盖 decode 型与 prefill 型）
-
-用法:
-  # 解析（自动选卡 + 默认值 + 校验），stdout 输出 resolved JSON
-  python3 scripts/resolve_e2e_config.py --config e2e_config.yaml
-
-  # 指定卡号（跳过自动选卡）
-  python3 scripts/resolve_e2e_config.py --config e2e_config.yaml --npu-devices 2,3
-
-字段见 assets/e2e_config.example.yaml。model_path 必填且必须存在。
-extra_serve_args：任意 vllm serve 附加参数透传（如 ["--enable-expert-parallel"] 或
-["--compilation-config", '{"cudagraph_mode":"FULL"}']）。
-"""
+"""Resolve the current e2e YAML contract. Kernel owns profiling configuration."""
 
 from __future__ import annotations
 
@@ -59,8 +25,6 @@ DEFAULTS = {
     # 编辑落上游时只有配了它控制面才核得到那棵树——不配则 op.edit 仍只认
     # vllm_ascend_root（与旧口径一致）。控制面不探测不猜：上游仓位置是环境事实
     "vllm_root": None,
-    "with_profiler_config": False,
-    "profiler_output_dir": "./model_profiler/e2e_pf",
     "extra_serve_args": None,   # 任意 vllm serve 附加参数（社区优化项透传）
     # 带 torch_npu 的解释器（离线解析 profiling 交付件要用）；不是环境入口。
     "torch_npu_python": "",
@@ -79,10 +43,9 @@ DEFAULTS = {
 # AISBench 基准（golden 精度 / perf 性能 / pressure 负载）的默认口径。
 # D 与 Q 阶段前后两轮必须逐项一致（闭环口径锁定），改任何一项都要两侧重跑。
 DEFAULT_AISBENCH = {
-    "work_dir": "./aisbench_out",
-    "golden_dataset": "",       # golden prompts 数据集（qa 类型 jsonl）；空 = 无 golden，退回 loss 级对比
+    "accuracy_max_out_len": 512,
     "perf": {
-        "num_prompts": 200,     # 每轮请求总数（>= 3-5 x batch_size 才能达到稳态）
+        "num_prompts": 240,     # 每轮请求总数（配置向导要求 >= 15 x batch_size）
         "input_len": 128,       # 合成数据集输入长度（uniform Min=Max 定长）
         "output_len": 32,       # 合成数据集输出长度（定长 + ignore_eos）
         "batch_size": 16,       # 请求并发数
@@ -94,7 +57,7 @@ DEFAULT_AISBENCH = {
 
 DEFAULT_SERVE_ARGS = {
     "gpu_memory_utilization": 0.85,
-    "max_model_len": 5120,
+    "max_model_len": 12288,
     "max_num_batched_tokens": 8192,
     "max_num_seqs": 8,
     "block_size": 16,
@@ -107,11 +70,6 @@ DEFAULT_KERNEL_ARGS = {
     "max_rounds": None,             # 本次 Kernel 算子优化任务上限；None=不限制
     "no_gain_rounds": 3,            # 连续 N 个完成的算子任务无整网提升；null=不启用
     "no_gain_pct": 2.0,             # 增量收益低于该 % 视为无进展
-    "op_gain_threshold_pct": 0.0,   # 算子级收益回灌门槛（%）：净收益 > 该值才回灌模型复测；
-                                     # 默认 0 = 只要有正向收益（>0%）即回灌，负/零收益不回灌
-    "accuracy_suite_error_codes": [],  # 套件自身错误退出码（#50 config 回退通道，如 [3]）：
-                                     # plan 未声明 accuracy_suite_error_codes 时按此口径判
-                                     # 套件自爆＝测量无效（不烧 edit_round 逼换机制）
     "cann_auto_clone": True,        # G 阶段 TOP1 为 CANN 候选时自动克隆配套源码（预授权，免询问）。
                                      # ② grant 停点（10-30 拍板）默认翻 True：默认形态走源码获取时序
                                      # 分支②直接克隆，无人值守不被 CANN 候选打断；置 false＝TOP1 撞
@@ -121,36 +79,7 @@ DEFAULT_KERNEL_ARGS = {
     "candidate_readmission_ban": True,  # ③ 准入禁令（10-30 拍板）：正式阶段上一轮 rejected 的
                                      # 算子不得作为下一轮 selected（env_or_build 拒因例外可复活）。
                                      # 默认开；调试期在 e2e_config.yaml kernel 节置 false 关掉
-    "health_timeout_sec": None,       # ② 服务就绪等待窗口（秒）。None=自校准（成功 service.start
-                                     # 实测耗时×2，下限 900 上限 3600）；给数即固定窗口。
-                                     # 27B 冷加载实测 931s 超 900 缺省——大模型给显式值或靠自校准
-    "baseline_max_age_hours": None,   # ④ 基线新鲜度门（小时）：基线测得比这旧，本轮判不可比。
-                                     # 缺省 None=关门（11-07 候裁③「和skill保持一致」：skill 线
-                                     # 无新鲜度概念，一个 run 一个基线到底）；显式正数才开门
-    "env_tolerances": {},             # ④ 环境容差覆盖（key→允许差值），只认容差表已有键
-                                     # （npu_temp_max_c/host_loadavg_1m/npu_hbm_used_mb/
-                                     # service_rss_mb）；值非数值的条目忽略并记进产物 unknown
-}
 
-# D/E/Q 阶段 bench 口径（调优循环与判定脚本消费；temperature 固定 0 不开放）
-DEFAULT_BENCH_ARGS = {
-    "num_prompts": 64,       # golden/perf 的 prompt 数
-    "input_len": 128,        # 基准负载输入长度
-    "output_len": 128,       # 基准负载输出长度
-    "seed": 0,               # 前后两轮必须一致
-    "max_concurrency": 8,    # perf 并发
-    "perf_rounds": 3,        # perf 重复轮数（取中位；判定口径要求 ≥3）
-    "num_warmups": 3,        # warmup 请求数（不计结果）
-}
-
-# 整网 profiling 采集口径（model-profiling-analysis/SKILL.md）
-DEFAULT_PROFILING_ARGS = {
-    "window_seconds": 60,    # 采集窗口时长；推荐 30–120，>300 禁止
-    "warmup_rounds": 3,      # 采集前 warmup 轮次
-    "loads": [               # 负载形状（至少覆盖 decode 型与 prefill 型）
-        {"name": "decode_128", "input_len": 128, "output_len": 128},
-        {"name": "prefill_2048", "input_len": 2048, "output_len": 512},
-    ],
 }
 
 FREE_CARD_THRESHOLD_MB = 8192  # HBM 占用低于此值视为空闲卡
@@ -263,13 +192,12 @@ def _resolve_environment(cfg: dict, aisbench: dict) -> dict | None:
 
 
 def _validate_kernel(tuning: dict) -> None:
-    import math
     for key in ("max_rounds", "no_gain_rounds"):
         value = tuning[key]
         if value is not None and (type(value) is not int or value < 1):
             print(f"[ERROR] kernel.{key} must be a positive integer or null", file=sys.stderr)
             sys.exit(1)
-    for key in ("goal_throughput_pct", "no_gain_pct", "op_gain_threshold_pct"):
+    for key in ("goal_throughput_pct", "no_gain_pct"):
         value = tuning[key]
         if value is None and key != "no_gain_pct":
             continue
@@ -297,77 +225,7 @@ def _validate_kernel(tuning: dict) -> None:
     if not isinstance(tuning["cann_auto_clone"], bool):
         print("[ERROR] kernel.cann_auto_clone 必须是 true/false", file=sys.stderr)
         sys.exit(1)
-    # 套件自爆退出码（#50 config 回退通道）：人写 config 没有 proposal 反馈环，
-    # typo 只能在这拦——读侧静默降级会把「配错了」隐形成「未配置」，套件自爆
-    # 又会被记成精度未通过照烧轮（r27 形态）。空清单＝未声明，不在此报错
-    codes = tuning["accuracy_suite_error_codes"]
-    if codes and (
-        not isinstance(codes, list)
-        or any(isinstance(c, bool) or not isinstance(c, int) for c in codes)
-    ):
-        print("[ERROR] kernel.accuracy_suite_error_codes 必须是非空整数清单"
-              "（套件自身错误退出码，如 [3]）", file=sys.stderr)
-        sys.exit(1)
-    # ② ②/④ 三键（10-31 拍板刀批）：typo 在这拦——读侧静默降级会把「配错了」
-    # 隐形成「未配置」（与 accuracy_suite_error_codes 同一条纪律）
-    health = tuning["health_timeout_sec"]
-    if health is not None and (
-        isinstance(health, bool) or not isinstance(health, (int, float)) or health <= 0
-    ):
-        print("[ERROR] kernel.health_timeout_sec 必须是正数（秒）或 null（=自校准）",
-              file=sys.stderr)
-        sys.exit(1)
-    max_age = tuning["baseline_max_age_hours"]
-    if max_age is not None and (
-        isinstance(max_age, bool) or not isinstance(max_age, (int, float)) or max_age <= 0
-    ):
-        print("[ERROR] kernel.baseline_max_age_hours 必须是正数（小时）或 null（=关门）",
-              file=sys.stderr)
-        sys.exit(1)
-    tolerances = tuning["env_tolerances"]
-    if tolerances and (
-        not isinstance(tolerances, dict)
-        or any(
-            isinstance(v, bool) or not isinstance(v, (int, float))
-            for v in tolerances.values()
-        )
-    ):
-        print("[ERROR] kernel.env_tolerances 必须是 key→数值 的 mapping"
-              "（只认容差表已有键：npu_temp_max_c/host_loadavg_1m/"
-              "npu_hbm_used_mb/service_rss_mb）", file=sys.stderr)
-        sys.exit(1)
 
-
-def _validate_bench(bench: dict) -> None:
-    if bench["num_prompts"] < 1 or bench["perf_rounds"] < 1:
-        print("[ERROR] bench.num_prompts / bench.perf_rounds 必须 ≥ 1", file=sys.stderr)
-        sys.exit(1)
-    if bench["perf_rounds"] < 3:
-        _warn(f"bench.perf_rounds={bench['perf_rounds']} < 3："
-              f"中位数口径要求 ≥3 轮，Q 阶段对比噪声控制会变弱")
-    if bench["num_prompts"] < 64:
-        _warn(f"bench.num_prompts={bench['num_prompts']} < 64："
-              f"golden 一致率置信区间过宽（n=32 时约 ±14pp），精度判定可靠性下降")
-
-
-def _validate_profiling(profiling: dict) -> None:
-    w = profiling["window_seconds"]
-    if w > 300:
-        print(f"[ERROR] profiling.window_seconds={w} > 300：禁止（数据量与解析时间线性膨胀，"
-              f"model-profiling-analysis/SKILL.md）", file=sys.stderr)
-        sys.exit(1)
-    if w < 30:
-        _warn(f"profiling.window_seconds={w} < 30：样本可能不足，推荐 30–120")
-    loads = profiling.get("loads") or []
-    if not loads or not isinstance(loads, list):
-        print("[ERROR] profiling.loads 必须是非空列表（至少覆盖 decode 型与 prefill 型）",
-              file=sys.stderr)
-        sys.exit(1)
-    for load in loads:
-        if not isinstance(load, dict) or not load.get("name"):
-            print(f"[ERROR] profiling.loads 条目必须是含 name/input_len/output_len 的 mapping: {load}",
-                  file=sys.stderr)
-            sys.exit(1)
 
 
 def load_yaml(path: Path) -> dict:
@@ -419,14 +277,6 @@ def build_serve_command(cfg: dict) -> list[str]:
         "--max-num-seqs", str(cfg["serve_args"]["max_num_seqs"]),
         "--block-size", str(cfg["serve_args"]["block_size"]),
     ]
-    if cfg["with_profiler_config"]:
-        profiler_cfg = {
-            "profiler": "torch",
-            "torch_profiler_dir": str(Path(cfg["profiler_output_dir"]).resolve()),
-            "torch_profiler_with_stack": False,
-            "torch_profiler_with_memory": False,
-        }
-        cmd += ["--profiler-config", json.dumps(profiler_cfg, ensure_ascii=False)]
     # 社区优化项透传：extra_serve_args 列表原样追加（如 ["--enable-expert-parallel"]
     # 或 ["--compilation-config", '{"cudagraph_mode":"FULL"}']）
     for arg in cfg.get("extra_serve_args") or []:
@@ -450,7 +300,7 @@ def main() -> int:
                         help=f"自动选卡的空闲判据：HBM 占用阈值 MB（默认 {FREE_CARD_THRESHOLD_MB}）")
     parser.add_argument("--output", default=None, help="resolved JSON 落盘路径（默认只打 stdout）")
     parser.add_argument("--orchestration-mode", action="store_true",
-                        help="仅解析部署与基准配置，不校验角色自有的 profiling 参数")
+                        help="解析部署与基准配置（保留调用接口）")
     parser.add_argument("--total-rounds", type=int, default=None, help="覆盖总业务轮数")
     parser.add_argument("--budget-minutes", type=float, default=None, help="覆盖任务总时间（分钟）")
     parser.add_argument("--token-budget", type=int, default=None,
@@ -460,6 +310,15 @@ def main() -> int:
 
     WARNINGS.clear()  # 模块级收集器幂等（重复调用/测试同进程多跑不累积）
     raw = load_yaml(Path(args.config))
+    # Validate USER fields before deriving internal node runtimes.
+    src_root = str(Path(__file__).resolve().parents[6])
+    if src_root not in sys.path:
+        sys.path.insert(0, src_root)
+    from tuner.setup.contract import field_issues
+    issues = field_issues(raw)
+    if issues:
+        print("[ERROR] configuration: " + "; ".join(issues), file=sys.stderr)
+        return 1
     deployment = raw.get("deployment")
     if deployment is not None:
         # 两入口是 serving 的唯一来源：先把它投影到 model-service 节点事实，
@@ -469,13 +328,8 @@ def main() -> int:
             for node in deployment.get("nodes") or []:
                 if not isinstance(node, dict):
                     continue
-                previous = str(node.get("serving_python") or "").strip()
-                if previous and previous != declared:
-                    _warn("deployment.nodes." + str(node.get("id")) +
-                          ".serving_python 与 envs.aisbench_env.python 不一致，已按两入口契约覆盖")
                 node["serving_python"] = declared
-                if node.get("container") and not node.get("python"):
-                    node["python"] = declared
+                node["python"] = declared
         from domain_agents.common.model_service.plan import validate_plan
         try:
             deployment = validate_plan(deployment)
@@ -488,25 +342,13 @@ def main() -> int:
     source = {k: ("file" if k in raw else "default") for k in DEFAULTS}
 
     cfg = {k: raw.get(k, v) for k, v in DEFAULTS.items()}
-    # 旧槽位键已不在 DEFAULTS 里；显式给出时保留，由 _resolve_environment 报错拒绝。
-    for legacy in ("runtime", "serving"):
-        if legacy in raw:
-            cfg[legacy] = raw[legacy]
     if args.port is not None:
         cfg["port"] = args.port
         source["port"] = "cli"
     serve_args = dict(DEFAULT_SERVE_ARGS)
     serve_args.update(raw.get("serve_args") or {})
     cfg["serve_args"] = serve_args
-    if "kernel" in raw and "tuning" in raw:
-        print("[ERROR] kernel 与旧 tuning 不能同时配置，请仅使用 kernel", file=sys.stderr)
-        return 1
-    legacy_kernel = "tuning" in raw
-    if legacy_kernel:
-        _warn("tuning 已更名为 kernel；请迁移 e2e_config.yaml，旧配置仍兼容读取")
-    kernel_raw = dict(raw)
-    if legacy_kernel:
-        kernel_raw["kernel"] = raw["tuning"]
+    kernel_raw = raw
     kernel_args, kernel_src = _merge_section(kernel_raw, "kernel", DEFAULT_KERNEL_ARGS)
     round_config = None
     if args.legacy_round_limits and ("round_budget" in raw or args.total_rounds is not None):
@@ -587,33 +429,13 @@ def main() -> int:
             return 1
         token_config = {"total_tokens": total, "metric": metric}
     _validate_kernel(kernel_args)
-    bench_args, bench_src = _merge_section(raw, "bench", DEFAULT_BENCH_ARGS)
-    _validate_bench(bench_args)
-    profiling_args, profiling_src = _merge_section(raw, "profiling", DEFAULT_PROFILING_ARGS)
-    if not args.orchestration_mode:
-        _validate_profiling(profiling_args)
-
     # AISBench 段：顶层字段与 perf 口径分别合并（嵌套 dict 不能整体覆盖默认值）
     raw_aisbench = raw.get("aisbench") or {}
     aisbench = dict(DEFAULT_AISBENCH)
     aisbench.update({k: v for k, v in raw_aisbench.items() if k != "perf"})
     aisbench["perf"] = {**DEFAULT_AISBENCH["perf"], **(raw_aisbench.get("perf") or {})}
-    # num_warmups 双段镜像（174249 雷定谳）：bench.num_warmups 与
-    # aisbench_args.perf.num_warmups 是同一味药的两个落点——resolver 此前只
-    # 往 bench 段写（DEFAULT_BENCH_ARGS 有缺省、user yaml 可覆盖），aisbench
-    # 段没写 → §5b 渲染对账断言对任何 fresh run 100% 触发（spec 有值、
-    # resolved 没值）。镜像规则：aisbench.perf 显式值优先；缺席时从 bench 段
-    # 镜像（两段同义同值是既有惯例——bench_spec 的 spec 产物就是从 bench 段
-    # 读的）。DEFAULT_AISBENCH["perf"] 不放死缺省：镜像保证「要么用户显式、
-    # 要么与 bench 同源」，永不出现两段各说各话。
-    if aisbench["perf"].get("num_warmups") is None:
-        aisbench["perf"]["num_warmups"] = bench_args.get("num_warmups")
-    if aisbench["golden_dataset"]:
-        gd = Path(aisbench["golden_dataset"]).expanduser()
-        if not gd.exists():
-            print(f"[ERROR] aisbench.golden_dataset 不存在: {gd}", file=sys.stderr)
-            return 1
-        aisbench["golden_dataset"] = str(gd)
+    # Keep the resolved warmup count explicit for benchmark reconciliation.
+    aisbench["perf"].setdefault("num_warmups", 3)
 
     # 必填校验
     if not cfg.get("model_path"):
@@ -684,14 +506,6 @@ def main() -> int:
     if type(optix["allow_concurrency_search"]) is not bool:
         print("[ERROR] optix.allow_concurrency_search must be a boolean", file=sys.stderr)
         return 1
-    for key in ("ttft_limit_ms", "tpot_limit_ms"):
-        value = optix[key]
-        if value is not None and (
-            type(value) not in (int, float) or isinstance(value, bool)
-            or not math.isfinite(value) or value <= 0
-        ):
-            print(f"[ERROR] optix.{key} must be a positive number of milliseconds or null", file=sys.stderr)
-            return 1
     if not isinstance(optix["forbidden_changes"], list) or any(
         not isinstance(name, str) or not name for name in optix["forbidden_changes"]
     ):
@@ -711,8 +525,6 @@ def main() -> int:
         "kernel": kernel_args,
         "knowledge": raw.get("knowledge", {}),
         "optix": optix,
-        "bench": bench_args,
-        "profiling": profiling_args,
         "env": {"ASCEND_RT_VISIBLE_DEVICES": cfg["npu_devices"]},
         "serve_command": build_serve_command(cfg) if deployment is None else [],
         # 服务连接信息（通用）
@@ -738,9 +550,7 @@ def main() -> int:
                          "round_budget": "cli" if args.total_rounds is not None else "file" if "round_budget" in raw else "default",
                          "token_budget": "cli" if args.token_budget is not None else "file" if "token_budget" in raw else "default",
                          "serve_args": "file" if raw.get("serve_args") else "default",
-                         "kernel": kernel_src,
-                         "bench": bench_src,
-                         "profiling": profiling_src},
+                         "kernel": kernel_src},
         # 冒烟口径/弱口径告警（11-06 刀）：stderr 之外的机器可见面——编排器
         # env.resolve 机器派发时无人盯终端，告警必须随产物落盘。空清单＝已检查、
         # 无告警（与「旧 resolver 无此字段」可区分）

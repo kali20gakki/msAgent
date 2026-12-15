@@ -106,11 +106,11 @@ def test_perf_section_translates_to_upstream_names():
     assert section["seed"] == 42
 
 
-def test_formal_requests_defaults_to_ten_times_concurrency():
-    """请求总数缺席＝并发 ×10（稳态口径的上游缺省规则）；显式给值则原样。"""
+def test_formal_requests_defaults_to_fifteen_times_concurrency():
+    """请求总数缺席＝并发 ×15（稳态口径的上游缺省规则）；显式给值则原样。"""
     perf = {k: v for k, v in _PERF.items() if k != "num_prompts"}
     section = bench_spec.build_perf_section({"perf": perf})
-    assert section["formal_requests"] == 32 * 10
+    assert section["formal_requests"] == 32 * 15
     explicit = bench_spec.build_perf_section(
         {"perf": {**perf, "num_prompts": 5}}
     )
@@ -130,7 +130,7 @@ def test_golden_section_pins_the_dataset_and_defaults(tmp_path):
     dataset = tmp_path / "golden.jsonl"
     dataset.write_text('{"question": "q", "answer": "a"}\n', encoding="utf-8")
     section = bench_spec.build_golden_section(
-        {"golden_dataset": str(dataset)}, seed=42
+        {"golden": {"dataset": str(dataset)}}, seed=42
     )
     assert section["mode"] == "golden"
     assert section["dataset"] == {
@@ -153,7 +153,7 @@ def test_a_configured_but_missing_dataset_fails_closed(tmp_path):
     """配了数据集而文件不在场＝拒绝冻结——引用面须可对账。"""
     with pytest.raises(ValueError, match="golden 数据集不在场"):
         bench_spec.build_golden_section(
-            {"golden_dataset": str(tmp_path / "nope.jsonl")}, seed=7
+            {"golden": {"dataset": str(tmp_path / "nope.jsonl")}}, seed=7
         )
 
 

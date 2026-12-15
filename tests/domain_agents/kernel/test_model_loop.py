@@ -350,12 +350,13 @@ class ModelLoopTests(unittest.TestCase):
         self.assertTrue(receipt["authorized"])
         self.assertEqual(receipt["url"], "https://gitcode.com/cann/ops-nn.git")
 
-    def test_legacy_config_is_supported_but_conflicting_sections_are_rejected(self):
+    def test_legacy_config_and_conflicting_sections_are_rejected(self):
         self.configure({"max_rounds": 4}, section="tuning")
-        self.assertEqual(load_config(self.context)["options"]["max_rounds"], 4)
+        with self.assertRaisesRegex(ContractError, "legacy tuning is removed"):
+            load_config(self.context)
         path = Path(self.context.brief["baseline_reference"]["launch"]["recipe_ref"])
         atomic_json(path, {"kernel": {}, "tuning": {}})
-        with self.assertRaisesRegex(ContractError, "cannot coexist"):
+        with self.assertRaisesRegex(ContractError, "legacy tuning is removed"):
             load_config(self.context)
 
     def test_bad_kernel_config_is_rejected(self):
