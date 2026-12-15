@@ -236,6 +236,15 @@ def add_tuner_parser(subparsers: Any) -> None:
         dest="detach",
         help=argparse.SUPPRESS,
     )
+    # resume 的续体标记：与 run 侧同接线的内部旗标（隐藏于 help）——
+    # 父侧 spawn 子进程时自带，子进程据此进前台驱动路径不再转投
+    # （缺了它＋转投分支不排除＝resume 无限自循环，1215 实机 26 代实锤）。
+    resume_parser.add_argument(
+        "--detached-child",
+        action="store_true",
+        dest="detached_child",
+        help=argparse.SUPPRESS,
+    )
     resume_parser.add_argument(
         "--foreground",
         action="store_true",
@@ -443,8 +452,13 @@ def _run(args: argparse.Namespace) -> int:
     sc.materialize_monitor_skill(run_dir)
     # 缺省（非 --foreground）且非预览：子进程跑同一条前台路径（只多一个
     # 续体标记），父侧起跑后即返回。dry-run 是预览语义（前台直接打印），
-    # 不转投（v2 §5 同款理由：后台日志无人看）。
-    if not getattr(args, "foreground", False) and not args.dry_run:
+    # 不转投（v2 §5 同款理由：后台日志无人看）。续体标记排除在外——子
+    # 进程就是这条路径的终点，再转投＝无限自循环（1215 实机 2840 代实锤）。
+    if (
+        not getattr(args, "foreground", False)
+        and not args.dry_run
+        and not detached_child
+    ):
         return _detach(args, run_dir, _run_child_argv(args, run_dir))
 
     if args.agent_max_turns is not None:
@@ -688,10 +702,14 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
 def _resume_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
     """出：detach 子进程的 resume 子命令 argv（不含程序名前缀）。
 
-    ``--detach``/``--foreground`` 剥离；其余旗标原样转递（unblock／
+    ``--detach``/``--foreground`` 剥离、换成 ``--detached-child``（子进程
+    据此进前台驱动路径，不再转投）；其余旗标原样转递（unblock／
     accept-artifact 等语义属子进程，父侧不解读）。
     """
-    argv = ["tuner", "resume", str(run_dir.resolve()), "--max-ticks", str(args.max_ticks)]
+    argv = [
+        "tuner", "resume", str(run_dir.resolve()),
+        "--max-ticks", str(args.max_ticks), "--detached-child",
+    ]
     if args.unblock:
         argv.append("--unblock")
     for rel in args.accept_artifact or []:
@@ -1554,10 +1572,13 @@ def _resume(args: argparse.Namespace) -> int:
             f"{amended['effective_tokens']:,}(第 {len(amended['amendments'])} 次修订,剩余"
             "由计量面刷新)"
         )
-    # 缺省（非 --foreground）或显式 --detach：探活过后转投子进程，父侧即
-    # 返回；子进程回前台路径拿驱动锁（1209 死因刀：缺省独立会话起跑，
-    # 会话拆线不再连带杀驱动）
-    if not getattr(args, "foreground", False):
+    # 缺省（非 --foreground）：探活过后转投子进程，父侧即返回；子进程带
+    # 续体标记回前台路径拿驱动锁（1209 死因刀：缺省独立会话起跑，会话
+    # 拆线不再连带杀驱动）。续体标记排除在外——子进程就是这条路径的
+    # 终点，再转投＝无限自循环（1215 实机 26 代实锤）。
+    if not getattr(args, "foreground", False) and not getattr(
+        args, "detached_child", False
+    ):
         store.close()
         return _detach(args, run_dir, _resume_child_argv(args, run_dir))
     params = _params_from_run(run)

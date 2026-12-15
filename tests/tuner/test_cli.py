@@ -1203,6 +1203,74 @@ def test_run_detach_spawns_the_foreground_path(tmp_path, capsys, monkeypatch):
     assert any("status" in step for step in payload["next_steps"])
 
 
+def test_run_child_argv_is_the_last_generation(tmp_path, capsys, monkeypatch):
+    """续体标记是转投链的终点（1215 实机 2840 代自循环定谳的行为钉）：
+    带 ``--detached-child`` 再进 run 子命令时**不再转投**——修前它会被
+    ``--detached-child`` 只豁免空目录门、转投分支照走再 spawn 一代（每代
+    start_new_session 扛断连，活着的是循环不是 run）；修后子进程直接走
+    前台驱动路径。双向对照：不带标记的缺省面照旧转投一次。
+    """
+    fake = _FakeSpawn()
+    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake)
+    run_dir = tmp_path / "tuner-child"
+    run_dir.mkdir()
+    # 复刻父侧动作把目录弄「脏」：续体标记同时豁免空目录门（旧坑面）
+    (run_dir / ".claude" / "skills" / "tuner").mkdir(parents=True)
+    reached: list[str] = []
+
+    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+        reached.append("drove")
+        return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
+
+    monkeypatch.setattr(Coordinator, "run", fake_run)
+    rc = dispatch(
+        [
+            "tuner", "run", "--model", "Qwen", "--run-dir", str(run_dir),
+            "--detached-child",
+        ]
+    )
+    assert rc == 0, "带续体标记的子进程必须直接进前台驱动路径（不再转投）"
+    assert reached == ["drove"], "子进程必须真驱动循环——它是转投链的终点"
+    assert fake.calls == [], "修前此处会再 spawn 一代＝自循环；修后一次都不许"
+
+
+def test_resume_child_argv_is_the_last_generation(tmp_path, capsys, monkeypatch):
+    """resume 腿同钉：缺省 resume 转投的子进程带续体标记回来时**不再转投**
+    （修前 ``_resume_child_argv`` 无标记、转投分支不排除——每代必再转投，
+    1215 实机 26 代实锤）；且子 argv 必须真带 ``--detached-child``。
+    """
+    fake = _FakeSpawn()
+    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake)
+    run_dir = seed_run(tmp_path)
+    rc = dispatch(["tuner", "resume", str(run_dir)])
+    assert rc == 0
+    (argv, _) = fake.calls[0]
+    assert "--detached-child" in argv, "子进程必须带续体标记，回前台路径拿驱动锁"
+    assert "--foreground" not in argv and "--detach" not in argv
+
+    # 子进程形态回放：带标记再进 resume＝前台驱动路径，零 spawn
+    fake2 = _FakeSpawn()
+    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake2)
+    reached: list[str] = []
+    monkeypatch.setattr(
+        Coordinator,
+        "run",
+        lambda self, *, max_ticks=1000, deadline=None: (
+            reached.append("droved"),
+            RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", ""),
+        )[1],
+    )
+    rc = dispatch(
+        [
+            "tuner", "resume", str(run_dir), "--max-ticks", "1",
+            "--detached-child",
+        ]
+    )
+    assert rc == 0
+    assert reached == ["droved"], "子进程必须真驱动循环——它是转投链的终点"
+    assert fake2.calls == [], "带续体标记的 resume 一次都不许再 spawn"
+
+
 def test_run_runs_root_places_the_run_under_the_given_root(tmp_path, monkeypatch):
     """--runs-root＝在给定根下生成目录；父侧解析完只给子进程 --run-dir。"""
     fake = _FakeSpawn()
