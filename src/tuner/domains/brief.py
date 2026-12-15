@@ -324,6 +324,32 @@ def serving_flags_from_command(serve_command: Any) -> dict[str, Any]:
     return flags
 
 
+def serving_env_from_resolved(resolved: dict[str, Any]) -> dict[str, str]:
+    """Effective serving environment actually exported by the deploy compiler.
+
+    AISBench/deploy promotion copies ``environment.profiles.aisbench_env.environment``
+    (HCCL_*, OMP_*, TASK_QUEUE_ENABLE, ...) into the serving launch script and
+    then overlays ``resolved["env"]`` (device visibility). Briefs must expose
+    the same map so domains do not infer framework defaults that contradict
+    the measured baseline.
+    """
+    env: dict[str, str] = {}
+    environment = resolved.get("environment")
+    profiles = environment.get("profiles") if isinstance(environment, dict) else None
+    profile = profiles.get("aisbench_env") if isinstance(profiles, dict) else None
+    profile_env = profile.get("environment") if isinstance(profile, dict) else None
+    if isinstance(profile_env, dict):
+        for key, value in profile_env.items():
+            if isinstance(key, str) and key and isinstance(value, str):
+                env[key] = value
+    resolved_env = resolved.get("env")
+    if isinstance(resolved_env, dict):
+        for key, value in resolved_env.items():
+            if isinstance(key, str) and key and isinstance(value, str):
+                env[key] = value
+    return env
+
+
 def _coerce_flag_value(raw: str) -> Any:
     """旗标值的 JSON 友好还原（int→float→bool→str；失败留原串）。"""
     try:
@@ -486,7 +512,7 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     effective_env = (
         sources.effective_env
         if sources.effective_env is not None
-        else dict(resolved.get("env") or {})
+        else serving_env_from_resolved(resolved)
     )
 
     perf = dict((resolved.get("aisbench_args") or {}).get("perf") or {})

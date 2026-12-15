@@ -54,10 +54,22 @@ def control_event(record: dict[str, Any]) -> list[dict[str, Any]]:
     round_no = record.get("round_no")
     seq = record.get("seq")
 
+    if rtype == "domain_agent_skipped" and payload.get("reason") == "user_specified":
+        return [{"kind": "domain_skipped", "slot": payload.get("slot"), "seq": seq}]
+
     if rtype == "phase_decision":
+        inputs = payload.get("predicate_inputs")
+        inputs = inputs if isinstance(inputs, dict) else {}
+        fallback = (
+            payload.get("from") == "DOMAIN_QUANT"
+            and payload.get("reason") == "switch_domain"
+            and "needs_input" in (inputs.get("result_status"), inputs.get("round_outcome"))
+        )
         return [
             {
                 "kind": "run_phase",
+                **({"quantFallback": payload.get("to")} if fallback else {}),
+                **({"blockedFrom": payload.get("from")} if payload.get("to") == "BLOCKED" else {}),
                 "phase": str(payload.get("to") or phase),
                 "outer": payload.get("outer"),
                 "inner": payload.get("inner"),

@@ -152,6 +152,7 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
     from .performance_evidence import summarize
     performance=summarize(folder,case,native,deadline=deadline,cancelled=cancelled)
     verified=performance['status']=='VERIFIED'
+    limitations=list(performance.get('limitations') or [])
     # Prefix routing coverage is separate from native request performance.
     # A zero ratio means no prefix is shared, so nothing needs verification.
     if case.get('shared_prefix_ratio', 0) > 0:
@@ -159,7 +160,14 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
             dataset_verified = tester['datasets'][case['dataset_id']].get('generation_manifest') is not None
         else:
             dataset_verified = matches_prefix_target(synthetic, case)
-        verified=verified and dataset_verified and prefix['status']=='VERIFIED' and prefix['routing_coverage']=='VERIFIED' and prefix['warmup_route_coverage'] in ('VERIFIED','NOT_REQUESTED')
+        # Synthetic length is a target, not a promise; a shortfall is advisory.
+        # Warmup routing limits already arrive from prefix evidence, so they are
+        # not duplicated here. Only captured counters and measured query traffic
+        # decide validity.
+        if not dataset_verified:
+            limitations.append('PREFIX_DATASET_UNVERIFIED')
+        limitations.extend(prefix.get('limitations') or [])
+        verified=verified and prefix['status']=='VERIFIED' and prefix['routing_coverage']=='VERIFIED'
     # Measured input length prefers native details, where AISBench reports the
     # service prompt_tokens when available and only falls back to its tokenizer.
     observed=None
@@ -173,10 +181,14 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
     result = dict(schema_version='1.0', evaluation_type='perf', service_id=plan['service']['service_id'],
                   case_id=case['case_id'], execution_status='SUCCEEDED', evidence_status='COMPLETE' if verified else 'PARTIAL',
                   performance_validity='VERIFIED' if verified else 'UNVERIFIED',
+                  # The evaluation adapter has no service-release authority; deploy,
+                  # release or failure paths carry the actual cleanup evidence.
+                  cleanup_status='NOT_REQUESTED',
                   performance=performance,
                   performance_evidence=dict(host=verified_local_host,path=str(folder/'performance-evidence.json')),
                   prefix_metric_status=prefix['status'],prefix_evidence=dict(host=verified_local_host,path=str(folder/'prefix-evidence.json')),
                   reason='Native request performance evidence verified' if verified else 'See performance and prefix evidence for unverified conditions',
+                  limitations=sorted(set(limitations)),
                   time=now(), actual_load=dict(planned=case, observed=observed))
     if synthetic is not None:
         result['synthetic_evidence']=dict(status=synthetic['status'],host=verified_local_host,path=str(folder/'synthetic-evidence.json'))
@@ -202,8 +214,12 @@ def run_accuracy_case(plan, tester, case, folder, argv, runner, environment,
                 case_id=case['case_id'], execution_status='SUCCEEDED',
                 evidence_status='COMPLETE' if complete else 'PARTIAL',
                 accuracy_validity='VERIFIED' if verified else 'UNVERIFIED',
+                # The evaluation adapter has no service-release authority; deploy,
+                # release or failure paths carry the actual cleanup evidence.
+                cleanup_status='NOT_REQUESTED',
                 accuracy=accuracy,
                 accuracy_evidence=dict(host=verified_local_host,path=str(folder/'accuracy-evidence.json')),
+                limitations=list(accuracy.get('limitations') or []),
                 reason='Native accuracy evidence verified' if verified else
                        'See accuracy evidence for unverified conditions',
                 time=now(), actual_load=dict(case))

@@ -81,7 +81,7 @@ evidence/  results/  FINAL-REPORT.md  contracts/  requests/  agent-output/
 deploy-eval-v2 --config <task_root>/control.json task-summary --task-ref <task.id>
 ```
 
-它给出 `task-summary/1`：`task`（模型、`model_id`、connector、节点、`device_map`）、`state`（`get-status` / `unavailable`）、`phases`（固定阶段名与来源）、`operations`（deploy/eval/release 摘要）、`service`、`evaluation`、`cleanup`、`limitations`。
+它给出 `task-summary/1`：`task`（模型、`model_id`、connector、节点、`device_map`）、`state`（`get-status` / `unavailable`）、`phases`（固定阶段名与来源）、`operations`（deploy/eval/release 摘要）、`service`、`evaluation`、`cleanup`、`limitations`。顶层 `limitations` 只记全景派生问题（冻结缺失、状态不可达等）；评测有效性限制属于评测阶段内部概念，读 `evaluation.limitations` 或 `operations[].summary.limitations`。
 
 四项结论缺一不可：
 

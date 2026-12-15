@@ -261,7 +261,9 @@ class PlanContext:
                     "baseline.aisbench_perf", "baseline.aisbench_gpqa"}:
             # Model selection belongs to planning, never to a service executor.
             from domain_agents.common.model_service.inputs import bind_model
-            base = None if self.phase in {pm.INIT, pm.PREFLIGHT, pm.BASELINE} else _model_base(self.store.run_dir)
+            # FINAL_BENCH already froze the model and all launch parameters.
+            frozen = self.phase == pm.FINAL_BENCH and self.done("final.compose")
+            base = None if frozen or self.phase in {pm.INIT, pm.PREFLIGHT, pm.BASELINE} else _model_base(self.store.run_dir)
             params["resolved"] = bind_model(params.get("resolved") or self.resolved, base)
         return Task(
             task_id=make_task_id(self.round_no, kind, self.next_seq()),
@@ -347,10 +349,14 @@ def _preflight(context: PlanContext) -> list[Task]:
 
 
 def _run_baseline_eval(
-    context: PlanContext, *, scope: str, snapshot_phase: str
+    context: PlanContext,
+    *,
+    scope: str,
+    snapshot_phase: str,
+    resolved: dict[str, Any] | None = None,
 ) -> list[Task]:
     """AISBench 起服并测性能 → 环境快照 → GPQA → 基线摘要（BASELINE / FINAL_BENCH 共用）。"""
-    resolved = context.resolved
+    resolved = resolved if isinstance(resolved, dict) else context.resolved
     params = {"resolved": resolved, "scope": scope}
     if not context.done("baseline.aisbench_perf"):
         return [context.task("baseline.aisbench_perf", params, resources=["service", "port"],
@@ -361,8 +367,7 @@ def _run_baseline_eval(
         return [context.task("baseline.aisbench_gpqa", params, resources=["service"],
                              side_effects=["evaluation"], timeout_sec=86400)]
     if not context.done("report.baseline_summary"):
-        return [context.task("report.baseline_summary", {**params,
-                             "latency_slo": _declared_latency_slo(context.params)})]
+        return [context.task("report.baseline_summary", params)]
     return []
 
 
@@ -374,24 +379,85 @@ def _baseline(context: PlanContext) -> list[Task]:
     return _run_baseline_eval(context, scope="baseline", snapshot_phase="before")
 
 
+def _accepted_deliveries(store: StateStore) -> dict[str, dict[str, str]]:
+    """Use collect order and the registered result digest, never workspace mtimes."""
+    results = {
+        item["produced_by_task"]: item for item in store.all_artifacts()
+        if item["type"] == "domain_result"
+    }
+    accepted = {}
+    for row in store.tasks_by_state("succeeded"):
+        if row["kind"] != "domain.collect":
+            continue
+        metrics = store.task_metrics(row["task_id"])
+        if metrics.get("status") not in {"completed", "partial"} or not metrics.get("proposals"):
+            continue
+        slot = Task.from_row(row).params["slot"]
+        if slot == "quant" and (metrics.get("model_delivery") or {}).get("ok") is False:
+            continue
+        item = results.get(row["task_id"])
+        if item is None:
+            raise ValueError(f"missing registered {slot} delivery for {row['task_id']}")
+        accepted[slot] = {"path": item["path"], "sha256": item["sha256"]}
+    return accepted
+
+
 def _final_bench(context: PlanContext) -> list[Task]:
-    """FINAL_BENCH：优化后复测（流程与 BASELINE 同构，产出落 final_bench/）。"""
-    return _run_baseline_eval(context, scope="final_bench", snapshot_phase="after")
+    """FINAL_BENCH: compose quant/kernel/hyperparam delivery, then re-measure."""
+    run_dir = context.store.run_dir
+    composed_path = run_dir / "final_bench" / "resolved.json"
+    if not context.done("final.compose"):
+        # Legacy runs that already produced final_bench before composition existed
+        # must keep their historical result; never retrofit a different config.
+        legacy_done = any(
+            path.is_file()
+            for path in (
+                run_dir / "final_bench" / "e2e" / "perf_summary.json",
+                run_dir / "final_bench" / "e2e" / "accuracy" / "gpqa.json",
+                run_dir / "final_bench" / "baseline.json",
+            )
+        )
+        if legacy_done and not composed_path.is_file():
+            return _run_baseline_eval(
+                context, scope="final_bench", snapshot_phase="after"
+            )
+        return [
+            context.task(
+                "final.compose",
+                {"resolved": context.resolved, "accepted": _accepted_deliveries(context.store)},
+                timeout_sec=300,
+            )
+        ]
+    resolved = _json_or_none(composed_path)
+    if not isinstance(resolved, dict):
+        raise ValueError(
+            "final.compose completed but final_bench/resolved.json is missing "
+            "or unreadable; refusing to fall back to the baseline config"
+        )
+    return _run_baseline_eval(
+        context, scope="final_bench", snapshot_phase="after", resolved=resolved
+    )
 
 
-def _declared_latency_slo(params: dict[str, Any]) -> dict[str, Any]:
-    """入：run 级参数。出：``baseline.json`` 的 ``latency_slo`` 段（只含已声明键）。
+def _latency_slo_for(slot: str, resolved: dict[str, Any]) -> dict[str, float]:
+    """入：域槽位、resolved 配置。出：该槽位 brief 的延迟 SLO（``{轴: 毫秒}``）。
 
-    键名对齐 :func:`...state.decision.declared_latency_slo` 的读法
-    （``ttft_limit_ms`` / ``tpot_limit_ms``），未声明的键不写——「段在场但键
-    缺席」与「没声明」在读侧同义，不塞 null 污染声明面。
+    延迟 SLO 只属于 hyperparam（OptiX 服务参数寻优）：声明面是 e2e_config 的
+    ``optix.ttft_limit_ms`` / ``optix.tpot_limit_ms``。kernel/quant 的 brief
+    不携带这两项（空字典），因此 kernel 评估器不会因 TPOT/TTFT 上限回退候选。
     """
-    declared: dict[str, Any] = {}
-    for key in ("ttft_limit_ms", "tpot_limit_ms"):
-        value = params.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            declared[key] = float(value)
-    return declared
+    if slot != "hyperparam":
+        return {}
+    optix = resolved.get("optix") or {}
+    if not isinstance(optix, dict):
+        return {}
+    slo: dict[str, float] = {}
+    for axis, key in (("ttft", "ttft_limit_ms"), ("tpot", "tpot_limit_ms")):
+        value = optix.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            slo[axis] = float(value)
+    return slo
+
 
 
 def _close(context: PlanContext) -> list[Task]:
@@ -610,7 +676,6 @@ def _domain_brief(
     dataset_ref＝负载数据集指针（custom_dataset_path 有则透传）。
     """
     from tuner.domains import brief as dbrief
-    from tuner.state.decision import declared_latency_slo
 
     inputs = context.inputs
     run_dir = context.store.run_dir
@@ -641,11 +706,14 @@ def _domain_brief(
     npu_type = "unknown"
     if devices and isinstance(devices[0], dict) and devices[0].get("name"):
         npu_type = str(devices[0]["name"])
+    memory_gb_per_card = _memory_gb_per_card(devices)
     # 吞吐目标折算已随 --goal 下线（11-25 D5）：brief 的 objective.user_goal
     # 恒写 ``{"declared": false}``，判式回落「打过基线读数」（maximize 轴）。
-    baseline_decl = _json_or_none(run_dir / "baseline" / "baseline.json")
     user_goal = None
-    latency_slo = declared_latency_slo(baseline_decl)
+    # 延迟 SLO 只作用于 hyperparam（OptiX）：声明面在 e2e_config 的 optix 段；
+    # kernel/quant 不感知这两项，brief 的 constraints.latency_slo 为空。
+    slot_name = str(inputs.get("slot") or "")
+    latency_slo = _latency_slo_for(slot_name, resolved)
     # 上一槧位产物面（跨槧位续链——prior_artifacts 进 shared_evidence、
     # prior_state 进 process 段；首个槧位调起为空/None）：history 回溯单源
     # 于 coordinator（Coordinator._prior_slot_artifacts），不再按轮号跨树
@@ -667,7 +735,6 @@ def _domain_brief(
     grant = dbrief.lease_from_resolved(resolved, lease_window_s)
     # 量化底座（11-25 R2）：quant 自己不吃底座（它就是产底座的那一环），
     # 其余槽位读 run 级记账件——缺席＝沿用 resolved 的原始模型。
-    slot_name = str(inputs.get("slot") or "")
     model_base = None if slot_name == "quant" else _model_base(run_dir)
     from tuner.execution import freeze_recipe
     _, recipe = freeze_recipe(run_dir, resolved, model_base)
@@ -684,6 +751,7 @@ def _domain_brief(
                 _json_or_none(run_dir / "baseline" / "env_versions.json") or {}
             ),
             npu_type=npu_type,
+            memory_gb_per_card=memory_gb_per_card,
             baseline_metrics=dbrief.baseline_axes(
                 baseline_median, perf.get("latency")
             ),
@@ -713,6 +781,21 @@ def _domain_brief(
             grant=grant,
         )
     )
+
+
+def _memory_gb_per_card(devices: Any) -> float | None:
+    """Single-card HBM capacity (GiB) from the latest health npu_devices snapshot."""
+    if not isinstance(devices, list):
+        return None
+    totals = [
+        device["hbm_total_mb"]
+        for device in devices
+        if isinstance(device, dict)
+        and isinstance(device.get("hbm_total_mb"), (int, float))
+        and not isinstance(device.get("hbm_total_mb"), bool)
+        and device["hbm_total_mb"] > 0
+    ]
+    return round(max(totals) / 1024.0, 2) if totals else None
 
 
 def _model_base(run_dir: Any) -> dict[str, Any] | None:

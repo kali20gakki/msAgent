@@ -277,6 +277,47 @@ export type TokenBudgetAccount = {
 }
 
 /**
+ * The agent's own progress a ledger slot carries, read by the bridge out of
+ * the workspace state.json the slot's protocol writes: the stages walked,
+ * the step it stands on, its own words. A slot whose agent keeps no account
+ * (a non-protocol domain, an agent dead before its first move) carries none.
+ */
+export type LedgerProgress = {
+  done: number
+  total: number
+  stage: string
+  status: string
+  message: string
+}
+
+/**
+ * One slot of the run's ledger (``state/agent-runtime.json``): the coarse
+ * phase the slot stands in (`running` / `delivered` / `failed`), the words
+ * its entry carries, and the agent's own progress beside them. This is the
+ * run's answer to "每个域 agent 怎么样了、退出时做到了哪一步" -- said by the
+ * executors themselves, not read back out of files by the pane.
+ */
+export type LedgerRow = {
+  slot: string
+  phase: string
+  attempt: number | null
+  agentStatus: string
+  detail: string
+  proposals: number | null
+  proposalsRejected: number | null
+  claimedE2eDeltaPct: number | null
+  claimedVs: string
+  errorClass: string
+  error: string
+  workspace: string
+  updatedAt: string
+  progress: LedgerProgress | null
+  /** Whether this row is a problem the pane must show: failed, or an agent
+   * that asked for a person (needs_input) instead of delivering. */
+  isProblem: boolean
+}
+
+/**
  * The phases the run walks, in order -- the pane's own map of the machine's
  * spine (`src/tuner/phases/model.py`). The engine retired PROFILE: BASELINE
  * hands straight to the kernel slot and the profiling work lives inside its
@@ -388,6 +429,11 @@ export type PaneState = {
   /** The quant agent's own account, the same deal in the chain's head slot: domains/quant/<cX-rY>/state.json. */
   quant: QuantAccount | null
   tokenBudget: TokenBudgetAccount | null
+  /** The run's slot ledger (state/agent-runtime.json), said whole on every change:
+   * one row per slot, the coarse phase it stands in and the agent's own progress. */
+  ledger: LedgerRow[]
+  quantFallback: string
+  skippedDomains: string[]
   stopped: string
   /** The tasks the run says are running, with the live count a bench round carries. */
   running: { taskId: string; taskKind: string; requests: number | null; total: number | null }[]
@@ -754,6 +800,9 @@ export function initialState(): PaneState {
     optix: null,
     quant: null,
     tokenBudget: null,
+    ledger: [],
+    quantFallback: '',
+    skippedDomains: [],
     stopped: '',
     running: [],
     done: { succeeded: 0, failed: 0, other: 0 },
@@ -802,6 +851,10 @@ export function resetRun(state: PaneState): void {
   state.kernel = null
   state.optix = null
   state.quant = null
+  state.tokenBudget = null
+  state.ledger = []
+  state.quantFallback = ''
+  state.skippedDomains = []
   state.stopped = ''
   state.running = []
   state.done = { succeeded: 0, failed: 0, other: 0 }
@@ -839,6 +892,7 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
 
   switch (row.kind) {
     case 'run_started':
+      if (state.runId && text(row.runId) && state.runId !== row.runId) resetRun(state)
       state.runId = text(row.runId) || state.runId
       state.runDir = text(row.runDir) || state.runDir
       state.attached = text(row.source) === 'attached'
@@ -856,6 +910,9 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
       return state
 
     case 'run_state':
+      if (typeof row.quantFallback === 'string') state.quantFallback = row.quantFallback
+      if (Array.isArray(row.skippedDomains)) state.skippedDomains = row.skippedDomains.map(name => text(name))
+      if (row.phase === 'BLOCKED') state.spine = spineIndexOf(text(row.blockedFrom)) ?? state.spine
       state.phase = text(row.phase)
       state.stopped = text(row.stopped)
       state.reason = text(row.reason) || state.reason
@@ -973,7 +1030,60 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
       return state
     }
 
+    case 'runtime_ledger': {
+      // The run's slot ledger, said whole on every change: the pane keeps the
+      // last whole of it, never a mix of two reads. The rows the bridge sorted
+      // are kept in that order -- slot name ascending -- so the block reads
+      // the same way the markdown ledger does.
+      const held = row.slots
+
+      if (!Array.isArray(held)) {
+        return state
+      }
+
+      const rows: LedgerRow[] = []
+
+      for (const item of held) {
+        const entry = (item ?? {}) as Row
+        const heldProgress = entry.agentProgress
+        const progress =
+          heldProgress !== null && typeof heldProgress === 'object'
+            ? {
+                done: count((heldProgress as Row).done),
+                total: count((heldProgress as Row).total),
+                stage: text((heldProgress as Row).stage),
+                status: text((heldProgress as Row).status),
+                message: text((heldProgress as Row).message),
+              }
+            : null
+
+        rows.push({
+          slot: text(entry.slot),
+          phase: text(entry.phase),
+          attempt: numberOrNull(entry.attempt),
+          agentStatus: text(entry.agentStatus),
+          detail: text(entry.detail),
+          proposals: numberOrNull(entry.proposals),
+          proposalsRejected: numberOrNull(entry.proposalsRejected),
+          claimedE2eDeltaPct: numberOrNull(entry.claimedE2eDeltaPct),
+          claimedVs: text(entry.claimedVs),
+          errorClass: text(entry.errorClass),
+          error: text(entry.error),
+          workspace: text(entry.workspace),
+          updatedAt: text(entry.updatedAt),
+          progress: progress !== null && progress.total > 0 ? progress : null,
+          isProblem:
+            text(entry.phase) === 'failed' || ['failed', 'needs_input'].includes(text(entry.agentStatus)),
+        })
+      }
+
+      state.ledger = [...new Map(rows.map(slot => [slot.slot, slot])).values()]
+
+      return state
+    }
+
     case 'run_phase': {
+      if (row.phase === 'DOMAIN_QUANT' || row.quantFallback) state.quantFallback = text(row.quantFallback)
       state.phase = text(row.phase) || state.phase
       state.reason = text(row.reason)
       state.outer = text(row.outer) || state.outer

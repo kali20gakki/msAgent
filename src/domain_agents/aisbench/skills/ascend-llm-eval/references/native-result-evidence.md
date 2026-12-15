@@ -23,8 +23,9 @@ the synthetic target and the observed length is diagnostic only.
 
 Passing native requests does not establish a valid steady-state window or server
 metric agreement. Those separate checks are implemented in performance_evidence.py
-and result-validation.md; the evaluation result keeps performance_validity=UNVERIFIED
-until they are satisfied. `prefix-evidence.json` reports prefix counters and routing
+and result-validation.md. Missing timing evidence, unparseable summaries or
+inconsistent values keep performance_validity=UNVERIFIED; a short stable window or
+unisolatable warmup routing is reported as a limitation instead. `prefix-evidence.json` reports prefix counters and routing
 coverage only and does not carry its own `performance_validity`; that field stays
 authoritative in the result/stage evidence. Local tests use generated native-format
 evidence, not a real AISBench run.

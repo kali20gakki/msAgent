@@ -4,6 +4,10 @@
   "dataset_id": "gpqa",
   "num_prompts": 30,
   "concurrency": 8,
-  "max_out_len": 2048,
-  "timeout_seconds": 3600
+  "max_out_len": 16384,
+  "timeout_seconds": 3600,
+  "generation_kwargs": {
+    "temperature": 1.0,
+    "top_p": 0.95
+  }
 }

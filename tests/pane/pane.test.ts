@@ -2,7 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 import type { RenderNode } from 'claude-code'
 
 import { autoSkin, lightSkin, skinOf } from '../../hooks/palette'
-import { applyRow, initialState, type PaneState } from '../../hooks/model'
+import { applyRow, initialState, type PaneState, type Row } from '../../hooks/model'
 import { activityRows, barView, paneView, wrapPieces, type Kit, type PaneActions } from '../../hooks/view'
 import { OPTIMIZER, PANE, REVIEWER_A, REVIEWER_B, ROOT, RUN_CHUNKS } from './fixtures'
 import { treeOf } from '../../hooks/model'
@@ -2318,4 +2318,109 @@ describe('domain stage progress in the phase header and expanded step', () => {
       })
     }
   }
+})
+
+describe('the run’s slot ledger on the pane', () => {
+  const ledgerRow = (slots: Record<string, unknown>[]): Row => ({
+    kind: 'runtime_ledger',
+    slots,
+    updatedAt: '2026-12-08T10:00:00+00:00',
+  })
+
+  const quantSlot = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    slot: 'quant',
+    phase: 'delivered',
+    attempt: 1,
+    agentStatus: 'completed',
+    detail: 'agent 交卷（completed） · 提案 1 支',
+    proposals: 1,
+    proposalsRejected: null,
+    claimedE2eDeltaPct: null,
+    claimedVs: null,
+    errorClass: null,
+    error: null,
+    workspace: 'domains/quant/c0-r1',
+    updatedAt: '2026-12-02T18:07:41+00:00',
+    agentProgress: {
+      done: 8, total: 8, stage: 'summary', status: 'completed', message: '量化达标',
+    },
+    ...over,
+  })
+
+  const paneWithLedger = (slots: Record<string, unknown>[]): RenderNode => {
+    const state: PaneState = initialState()
+    applyRow(state, { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' } as Row)
+    applyRow(state, ledgerRow(slots))
+
+    return paneView(KIT, state, { columns: 80, rows: 30, placement: 'right', isStopArmed: false, skin: skinOf('auto') }, ACTIONS) as RenderNode
+  }
+
+  test('fallback requires a decision; a later blocked agent has its own aligned block', () => {
+    const state = initialState()
+    const draw = (rows = 30) => textOf(paneView(KIT, state, { ...frameOf(autoSkin, rows), columns: 126, followEnd: true }, ACTIONS) as RenderNode)
+    applyRow(state, { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' })
+    const quant = quantSlot({ agentStatus: 'needs_input', error: 'needs_input：缺少 agfsm。三个 Python 解释器', proposals: null })
+    applyRow(state, ledgerRow([quant]))
+    applyRow(state, { kind: 'run_state', phase: 'DOMAIN_KERNEL', stopped: '' })
+    expect(draw()).not.toContain('原始 FP')
+    applyRow(state, { kind: 'run_state', phase: 'DOMAIN_KERNEL', stopped: 'blocked', quantFallback: 'DOMAIN_KERNEL' })
+    applyRow(state, ledgerRow([quantSlot({ slot: 'kernel', agentStatus: 'needs_input', error: 'NPU 被占用' }), quant]))
+    for (const rows of [7, 30]) {
+      const screen = draw(rows)
+      expect(screen).toContain('QUANT ⚠')
+      expect(screen).toContain('KERNEL ⏸')
+      expect(screen).toContain('原始 FP')
+      expect(screen).toContain('缺少 agfsm')
+      expect(screen).toContain('NPU 被占用')
+      expect(screen.indexOf('⚠ Quant Agent')).toBeLessThan(screen.indexOf('⏸ Kernel Agent'))
+      expect(screen).not.toContain('三个 Python')
+    }
+    expect(draw()).toContain('  原因：缺少 agfsm')
+    expect(draw()).toContain('  处理：已回退至原始 FP 模型，继续 Kernel 优化')
+    expect(draw()).toContain('  处理：流程已暂停')
+    applyRow(state, ledgerRow([quantSlot()]))
+    expect(draw()).toContain('QUANT ✓')
+    expect(draw()).not.toContain('原始 FP')
+  })
+
+  test('quant problems stay above agent activity while following a long run', () => {
+    const state = initialState()
+    applyRow(state, ledgerRow([quantSlot({ agentStatus: 'needs_input', error: '请安装依赖' })]))
+    for (let i = 0; i < 30; i++) {
+      applyRow(state, { kind: 'agent_discovered', invocationId: `k${i}`, role: 'kernel' })
+    }
+    for (const followEnd of [false, true]) {
+      const text = textOf(paneView(KIT, state, { ...frameOf(autoSkin, 20), columns: 80, followEnd }, ACTIONS) as RenderNode)
+      expect(text.split('运行态')).toHaveLength(2)
+      expect(text.split('Quant Agent')).toHaveLength(2)
+      expect(text.indexOf('请安装依赖')).toBeGreaterThan(text.indexOf('Quant Agent'))
+      expect(text.indexOf('[Agent] kernel')).toBeGreaterThan(text.indexOf('请安装依赖'))
+    }
+  })
+
+  test('normal outcomes without readings and voluntary skips are not alerts', () => {
+    for (const agentStatus of ['completed', 'partial', 'exhausted']) {
+      expect(textOf(paneWithLedger([quantSlot({ agentStatus, proposals: 0 })]))).not.toContain('运行态')
+    }
+    const state = initialState()
+    applyRow(state, { kind: 'run_state', phase: 'DOMAIN_KERNEL', skippedDomains: ['quant'] })
+    expect(textOf(paneView(KIT, state, { ...frameOf(), columns: 126 }, ACTIONS) as RenderNode)).toContain('QUANT –')
+  })
+
+  test('a failed slot keeps its error and a normal replacement clears it', () => {
+    const failed = quantSlot({ slot: 'hyperparam', phase: 'failed', error: '插件进程退出（pid=555）' })
+    const screen = textOf(paneWithLedger([failed]))
+    expect(screen).toContain('✗ Hyperparam Agent')
+    expect(screen).toContain('  原因：插件进程退出（pid=555）')
+    expect(textOf(paneWithLedger([failed, quantSlot({ slot: 'hyperparam' })]))).not.toContain('运行态')
+  })
+
+  test('a run without a ledger says no 运行态 section at all', () => {
+    const state: PaneState = initialState()
+    applyRow(state, { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' } as Row)
+
+    const text = stringsOf(paneView(KIT, state, { columns: 80, rows: 30, placement: 'right', isStopArmed: false, skin: skinOf('auto') }, ACTIONS) as RenderNode)
+
+    expect(text.some(line => line.includes('运行态'))).toBe(false)
+  })
 })

@@ -12,8 +12,8 @@ def payload(queries,hits):
 
 
 class MetricEvidenceTests(unittest.TestCase):
-    def test_zero_queries_and_multi_dp_do_not_prove_routing_coverage(self):
-        for dp,queries,expected in [(1,0,'UNVERIFIED'),(1,10,'VERIFIED'),(2,10,'UNVERIFIED')]:
+    def test_zero_queries_gate_routing_coverage_and_multi_dp_is_advisory(self):
+        for dp,queries,expected in [(1,0,'UNVERIFIED'),(1,10,'VERIFIED'),(2,10,'VERIFIED')]:
             with tempfile.TemporaryDirectory() as folder:
                 instances=[dict(id='p',role='prefill',url='http://example.invalid/metrics',dp=dp)]
                 flag=threading.Event()
@@ -22,7 +22,13 @@ class MetricEvidenceTests(unittest.TestCase):
                 report=summarize(folder,{'num_warmups':0})
                 self.assertEqual(report['routing_coverage'],expected)
                 self.assertEqual(report['warmup_route_coverage'],'NOT_REQUESTED')
-                self.assertEqual(summarize(folder,{'num_warmups':1})['warmup_route_coverage'],'UNVERIFIED')
+                if dp>1 and queries:
+                    self.assertIn('DP_SERIES_IDENTITY_UNAVAILABLE',report['limitations'])
+                else:
+                    self.assertNotIn('DP_SERIES_IDENTITY_UNAVAILABLE',report['limitations'])
+                warmed=summarize(folder,{'num_warmups':1})
+                self.assertEqual(warmed['warmup_route_coverage'],'UNVERIFIED')
+                self.assertIn('COMBINED_NATIVE_WINDOW_DOES_NOT_ISOLATE_WARMUP',warmed['limitations'])
 
     def run_case(self,folder,first,last):
         instances=[dict(id='p',role='prefill',url='http://example.invalid/metrics',dp=1)]

@@ -885,32 +885,3 @@ def evaluate_from_root(
 # ------------------------------------------------------- objective 快速通道（v7 S2e）
 
 
-def declared_latency_slo(baseline: dict | None) -> dict[str, float]:
-    """入：``baseline.json`` 的解析结果（可为 ``None``）。出：延迟 SLO 上限表
-    ``{轴名: 毫秒}``；未声明＝空字典。
-
-    轴名用 brief 与判卷同一套词（``ttft``/``tpot``——见
-    ``phases.domain_machine.LATENCY_AXES``），键名用 ``<轴>_limit_ms``。
-    段名两读（11-25 D3 改名）：新段 ``latency_slo`` 优先，存量 run 的
-    ``user_goal`` 段作为回退——两个段同键时新段说了算。类型不符/非正数按
-    未声明处理（fail-closed；落盘期已有 schema 拦截，此处是读侧兜底）。
-    """
-    baseline = baseline or {}
-    segment: Any = baseline.get("latency_slo")
-    if not isinstance(segment, dict):
-        segment = baseline.get("user_goal")
-    if not isinstance(segment, dict):
-        return {}
-    slo: dict[str, float] = {}
-    for axis in ("ttft", "tpot"):
-        value = segment.get(f"{axis}_limit_ms")
-        if value is None or isinstance(value, bool):
-            continue
-        try:
-            limit = float(value)
-        except (TypeError, ValueError):
-            continue
-        if limit > 0:
-            slo[axis] = limit
-    return slo
-

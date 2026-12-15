@@ -91,7 +91,7 @@ class PerformanceEvidenceTests(unittest.TestCase):
             summary.write_text(json.dumps(data))
             self.assertEqual(summarize(root,case,native)['groups'][0]['reason'],'SUMMARY_TIMING_MISMATCH')
 
-    def test_real_short_stable_interval_is_not_verified(self):
+    def test_real_short_stable_interval_is_a_limitation(self):
         with tempfile.TemporaryDirectory() as folder:
             root,path,summary,data,case,_=self.fixture(folder,True)
             path.write_text('\n'.join(path.read_text().splitlines()[:4]))
@@ -101,7 +101,10 @@ class PerformanceEvidenceTests(unittest.TestCase):
             data['Request Throughput']['stable']='4 req/s'
             data['Total Requests']['stable']=2;data['Success Requests']['stable']=2
             summary.write_text(json.dumps(data))
-            self.assertEqual(summarize(root,case,native)['groups'][0]['reason'],'STEADY_WINDOW_TOO_SHORT')
+            report=summarize(root,case,native)
+            # A short stable window is advisory: measured values stay valid.
+            self.assertEqual(report['status'],'VERIFIED')
+            self.assertEqual(report['limitations'],['STEADY_WINDOW_TOO_SHORT'])
 
     def test_summary_count_and_throughput_must_agree(self):
         for field,value in [('Total Requests',19),('Failed Requests',1),('Request Throughput','99 req/s'),

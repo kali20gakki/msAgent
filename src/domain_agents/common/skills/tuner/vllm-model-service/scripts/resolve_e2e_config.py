@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -661,10 +662,20 @@ def main() -> int:
         cfg["tokenizer"] = cfg["model_path"]
 
     optix = raw.get("optix", {})
-    if not isinstance(optix, dict) or set(optix) - {"search_trials", "allow_concurrency_search", "forbidden_changes"}:
-        print("[ERROR] optix must contain only search_trials, allow_concurrency_search and forbidden_changes", file=sys.stderr)
+    if not isinstance(optix, dict) or set(optix) - {
+        "search_trials", "allow_concurrency_search", "forbidden_changes",
+        "ttft_limit_ms", "tpot_limit_ms",
+    }:
+        print(
+            "[ERROR] optix must contain only search_trials, allow_concurrency_search, "
+            "forbidden_changes, ttft_limit_ms and tpot_limit_ms",
+            file=sys.stderr,
+        )
         return 1
-    optix = {"search_trials": 15, "allow_concurrency_search": False, "forbidden_changes": [], **optix}
+    optix = {
+        "search_trials": 15, "allow_concurrency_search": False, "forbidden_changes": [],
+        "ttft_limit_ms": None, "tpot_limit_ms": None, **optix,
+    }
     if optix["search_trials"] is not None and (
         type(optix["search_trials"]) is not int or optix["search_trials"] < 1
     ):
@@ -673,6 +684,14 @@ def main() -> int:
     if type(optix["allow_concurrency_search"]) is not bool:
         print("[ERROR] optix.allow_concurrency_search must be a boolean", file=sys.stderr)
         return 1
+    for key in ("ttft_limit_ms", "tpot_limit_ms"):
+        value = optix[key]
+        if value is not None and (
+            type(value) not in (int, float) or isinstance(value, bool)
+            or not math.isfinite(value) or value <= 0
+        ):
+            print(f"[ERROR] optix.{key} must be a positive number of milliseconds or null", file=sys.stderr)
+            return 1
     if not isinstance(optix["forbidden_changes"], list) or any(
         not isinstance(name, str) or not name for name in optix["forbidden_changes"]
     ):

@@ -738,6 +738,23 @@ function spineSubOf(state: PaneState): string {
   return ''
 }
 
+function problemOf(state: PaneState, slot: PaneState['ledger'][number]) {
+  const name = slot.slot.charAt(0).toUpperCase() + slot.slot.slice(1) + ' Agent'
+  const why = (slot.error || slot.detail).replace(/^needs_input[：:]\s*/i, '').split(/[。！？\n]/)[0].trim() || '未提供具体原因'
+  const base = { name, why, color: 'red' }
+  if (slot.phase === 'failed' || slot.agentStatus === 'failed') {
+    return { ...base, mark: '✗', title: '执行失败', action: '请检查错误原因及 Agent 日志' }
+  }
+  if (slot.slot === 'quant' && state.quantFallback) {
+    const target = state.quantFallback === 'DOMAIN_KERNEL' ? 'Kernel' : state.quantFallback === 'DOMAIN_HYPERPARAM' ? 'Hyperparam' : '后续'
+    return { ...base, mark: '⚠', color: 'yellow', title: '量化未完成（needs_input）', action: `已回退至原始 FP 模型，继续 ${target} 优化` }
+  }
+  if ((state.stopped === 'blocked' || state.phase === 'BLOCKED') && SPINE[state.spine] === slot.slot.toUpperCase()) {
+    return { ...base, mark: '⏸', title: '等待人工处理（needs_input）', action: '流程已暂停，补充所需输入后可恢复' }
+  }
+  return { ...base, mark: '?', title: '需要补充输入（needs_input）', action: '尚未收到编排决策' }
+}
+
 /**
  * The run's spine: the phases it walks, where it stands on them, and the
  * measure the phase it stands in is made of.
@@ -770,6 +787,14 @@ function spineBlock(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildre
   const segments = slots.map((name, index) => {
     const isDone = closed || index < state.spine
     const isHere = !closed && index === state.spine
+    const problem = state.ledger.find(slot => slot.isProblem && slot.slot.toUpperCase() === name)
+    if (problem) {
+      const { mark, color } = problemOf(state, problem)
+      return { text: `${name} ${mark}`, color, dim: false, bold: true }
+    }
+    if (state.skippedDomains.includes(name.toLowerCase())) {
+      return { text: `${name} –`, color: skin.text, dim: true, bold: false }
+    }
     const sub = isHere ? spineSubOf(state) : ''
 
     return {
@@ -1679,6 +1704,34 @@ function footer(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActio
   )
 }
 
+export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame, compact = false): RenderChildren[] {
+  const { Text } = kit
+  const width = Math.max(8, frame.columns)
+  const rows: RenderChildren[] = []
+  const order = (slot: string) => (SPINE as readonly string[]).indexOf(slot.toUpperCase())
+  const slots = state.ledger.filter(item => item.isProblem).sort((a, b) => order(a.slot) - order(b.slot))
+  for (const slot of slots) {
+    const { name, why, mark, title, action, color } = problemOf(state, slot)
+    const label = `${mark} ${name}`
+    if (compact) {
+      const short = mark === '⚠' ? '已回退原始 FP' : title.split('（')[0]
+      rows.push(<Text key={slot.slot} {...paint(frame.skin, color)} wrap="truncate-end">{clip(`${label} · ${short}：${why}`, width)}</Text>)
+      continue
+    }
+    if (rows.length) rows.push(gapRow(kit, frame.skin, `gap-${slot.slot}`))
+    rows.push(<Text key={slot.slot} {...paint(frame.skin, color)} bold wrap="truncate-end">{clip(`${label} · ${title}`, width)}</Text>)
+    for (const [prefix, value, ink] of [['  原因：', why, color], ['  处理：', action, frame.skin.text]]) {
+      const indent = widthOf(prefix)
+      const lines = wrapPieces([{ text: value }], Math.max(1, width - indent), '')
+      lines.forEach((line, i) => {
+        const text = (i === 0 ? prefix : ' '.repeat(indent)) + line.map(piece => piece.text).join('')
+        rows.push(<Text key={`${slot.slot}-${prefix}-${i}`} {...paint(frame.skin, ink)} wrap="truncate-end">{text}</Text>)
+      })
+    }
+  }
+  return rows
+}
+
 /**
  * The pane.
  *
@@ -1798,6 +1851,26 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
       head.push(...readings)
     } else {
       scrollingReadings = [rule(kit, bodyFrame, '读数', bodyWidth), ...measuresRowsOf(kit, measures, bodyFrame)]
+    }
+  }
+
+  const problems = ledgerRowsOf(kit, state, bodyFrame)
+  if (problems.length > 0) {
+    const section = [rule(kit, bodyFrame, '运行态', bodyWidth), ...problems]
+    const room = rows - head.length - 3
+    const position = state.spine >= 0 ? 3 : 2
+    if (section.length <= room) {
+      head.splice(position, 0, ...section)
+    } else {
+      const compact = ledgerRowsOf(kit, state, bodyFrame, true)
+      if (compact.length <= room) {
+        head.splice(position, 0, ...compact)
+      } else if (compact.length <= room + 1) {
+        head.splice(1, 1)
+        head.splice(position - 1, 0, ...compact)
+      } else {
+        scrollingReadings.push(...compact)
+      }
     }
   }
 
