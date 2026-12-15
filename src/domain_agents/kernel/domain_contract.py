@@ -235,7 +235,8 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _str(effective["launch_recipe"], "baseline_reference.effective_config.launch_recipe")
     for i, edit in enumerate(_list(effective["code_edits"], "baseline_reference.effective_config.code_edits")):
         _map(edit, f"baseline_reference.effective_config.code_edits[{i}]")
-    _map(baseline["metrics"], "baseline_reference.metrics", nonempty=True)
+    # metrics 允许为空表：上游（tuner）未传基线时，domain 在 setup 自测（measured_fresh）。
+    _map(baseline["metrics"], "baseline_reference.metrics")
     _num(baseline["noise_band_pct"], "baseline_reference.noise_band_pct", 0)
     _str(baseline["artifacts_dir"], "baseline_reference.artifacts_dir")
     launch = _object(baseline["launch"], "argv env recipe_ref", "multi_node", path="baseline_reference.launch")

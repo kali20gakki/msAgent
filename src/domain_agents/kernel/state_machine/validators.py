@@ -129,16 +129,6 @@ def check_setup(ctx: ValidateContext, data: dict, errors: Errors) -> None:
                              f"与盘上隔离源码指纹不符（申报 {declared}，实算 {actual}）")
         except ContractError as exc:
             _err(errors, "results.isolated_source_root", str(exc))
-    metrics = results.get("baseline_metrics", {})
-    drift = results.get("baseline_drift_check")
-    if results.get("baseline_source_mode") == "reused_prelude" and isinstance(drift, dict):
-        drift_pct = drift.get("drift_pct")
-        noise = metrics.get("noise_band_pct")
-        if isinstance(drift_pct, (int, float)) and isinstance(noise, (int, float)):
-            if abs(drift_pct) > noise:
-                _err(errors, "results.baseline_drift_check.drift_pct",
-                     f"漂移 {drift_pct}% 超过噪声带 {noise}%——应降级为 measured_fresh 重测（§11.5）")
-        _evidence(ctx, drift.get("evidence_ref"), "results.baseline_drift_check.evidence_ref", errors)
     _evidence_list(ctx, results.get("evidence_refs"), "results.evidence_refs", errors)
 
 

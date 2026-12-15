@@ -54,8 +54,13 @@ def load_config(context):
     goal = options["goal_throughput_pct"]
     goal_source = "brief.measurement_protocol.judge"
     if goal is not None:
-        baseline = finite_number(brief["baseline_reference"]["metrics"].get("throughput_qps"),
-                                 "throughput baseline", positive=True)
+        try:
+            baseline = finite_number(brief["baseline_reference"]["metrics"].get("throughput_qps"),
+                                     "throughput baseline", positive=True)
+        except ContractError as exc:
+            raise ContractError(
+                f"kernel.goal_throughput_pct 需要 brief.baseline_reference.metrics.throughput_qps，"
+                f"但上游未传基线（独立使用时请先自测基线或改用 brief judge 绝对阈值）: {exc}") from exc
         judge = {"metric": "throughput_qps", "op": ">=", "value": baseline * (1 + goal / 100)}
         brief["measurement_protocol"]["judge"] = judge
         goal_source = f"resolved.{section}.goal_throughput_pct"

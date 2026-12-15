@@ -156,7 +156,7 @@ def _check_samples(errors: Errors, group: dict, where: str, *, min_len: int) -> 
         _err(errors, f"{where}.throughput_samples", f"长度应 >= {min_len}，实际为 {len(values)}")
         return None
     median = _req_num(errors, group, "throughput_qps_median", where, positive=True)
-    if median is not None and abs(_median(values) - median) > 1e-3:
+    if median is not None and values and abs(_median(values) - median) > 1e-3:
         _err(errors, f"{where}.throughput_qps_median",
              f"与 samples 中位数不一致（申报 {median}，复算 {_median(values)}）")
     return values
@@ -182,20 +182,14 @@ def validate_setup(data: dict) -> Errors:
     metrics = _req(errors, results, "baseline_metrics", "results")
     if isinstance(metrics, dict):
         mode = results.get("baseline_source_mode")
+        # reused_prelude＝tuner 已给基线：直接复用零补测，samples 可为空；
+        # measured_fresh＝brief 未带基线（如算子 Agent 独立使用）：本地实测 >=3 样本。
         _check_samples(errors, metrics, "results.baseline_metrics",
-                       min_len=1 if mode == "reused_prelude" else 3)
+                       min_len=0 if mode == "reused_prelude" else 3)
         _req_num(errors, metrics, "ttft_ms_median", "results.baseline_metrics", nonneg=True)
         _req_num(errors, metrics, "tpot_ms_median", "results.baseline_metrics", nonneg=True)
         _req_num(errors, metrics, "noise_band_pct", "results.baseline_metrics", positive=True)
 
-    drift = results.get("baseline_drift_check")
-    if results.get("baseline_source_mode") == "reused_prelude":
-        if not isinstance(drift, dict):
-            _err(errors, "results.baseline_drift_check",
-                 "reused_prelude 必须补 1 次漂移核对测量（§11.5；漂移超噪声带应降级 measured_fresh 重测）")
-        else:
-            _req_num(errors, drift, "drift_pct", "results.baseline_drift_check")
-            _req_str(errors, drift, "evidence_ref", "results.baseline_drift_check")
     _req_str_list(errors, results, "evidence_refs", "results", non_empty=True)
 
     _req_enum(errors, decision, "next_state", "decision", ("plan",))

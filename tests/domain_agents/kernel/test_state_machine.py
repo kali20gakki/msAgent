@@ -375,6 +375,60 @@ def do_deliver(capsys, ws: Path, brief: Path, *, verify_ref: str, changed: list[
     return out
 
 
+# ------------------------------------------------------------------ setup 基线来源
+
+def test_setup_reused_prelude_direct_reuse(tmp_path, capsys):
+    """tuner 已给基线：reused_prelude 直接复用，零补测（samples 可空、无漂移核对）。"""
+    ws, brief = make_ws(tmp_path)
+    code, out = cli(capsys, ws, "resume")
+    assert code == 0 and out["digest"]["situation"] == "initialized_fresh"
+    fill(ws, "setup.json",
+         thinking={"objective_understanding": "吞吐最大化，延迟 SLO 不破",
+                   "environment_assessment": "8 卡单机，容器版本已核对",
+                   "baseline_strategy_rationale": "tuner PRELUDE 已给基线，直接复用零补测"},
+         results={"brief_verified": True,
+                  "isolated_source_root": ISOLATED,
+                  "tracked_source_package": "vllm_ascend",
+                  "original_fingerprint": "",
+                  "baseline_source_mode": "reused_prelude",
+                  "baseline_metrics": {"throughput_qps_median": BASELINE,
+                                       "throughput_samples": [],
+                                       "ttft_ms_median": 42.3, "tpot_ms_median": 18.7,
+                                       "noise_band_pct": NOISE},
+                  "evidence_refs": [ev(ws, "evidence/setup/env.log"),
+                                    ev(ws, "evidence/setup/prelude_perf_summary.json")]},
+         decision={"next_state": "plan", "handoff_notes": "复用 tuner 基线"})
+    code, out = cli(capsys, ws, "next", "--to", "plan", brief=brief)
+    assert code == 0, out
+    assert out["next_draft"] == "states/r01_plan.json"
+
+
+def test_setup_measured_fresh_still_requires_three_samples(tmp_path, capsys):
+    """brief 未带基线：measured_fresh 仍需本地实测 >=3 样本。"""
+    ws, brief = make_ws(tmp_path)
+    code, out = cli(capsys, ws, "resume")
+    assert code == 0 and out["digest"]["situation"] == "initialized_fresh"
+    fill(ws, "setup.json",
+         thinking={"objective_understanding": "吞吐最大化",
+                   "environment_assessment": "8 卡单机",
+                   "baseline_strategy_rationale": "brief 未带基线，本地实测"},
+         results={"brief_verified": True,
+                  "isolated_source_root": ISOLATED,
+                  "tracked_source_package": "vllm_ascend",
+                  "original_fingerprint": "",
+                  "baseline_source_mode": "measured_fresh",
+                  "baseline_metrics": {"throughput_qps_median": BASELINE,
+                                       "throughput_samples": [217.9, 219.1],
+                                       "ttft_ms_median": 42.3, "tpot_ms_median": 18.7,
+                                       "noise_band_pct": NOISE},
+                  "evidence_refs": [ev(ws, "evidence/setup/env.log"),
+                                    ev(ws, "evidence/setup/baseline.json")]},
+         decision={"next_state": "plan", "handoff_notes": ""})
+    code, out = cli(capsys, ws, "check")
+    assert code == 1
+    assert "results.baseline_metrics.throughput_samples" in fields(out)
+
+
 # ------------------------------------------------------------------ T1
 
 def test_t1_defer_e2e_and_final_forced_verify(tmp_path, capsys):
