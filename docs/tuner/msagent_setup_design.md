@@ -459,6 +459,7 @@ resolver 默认值与 Kernel 独立加载器在缺少冻结字段时的 fallback
 | `optix.search_trials` | 向导写入 `15` | 候选尝试上限，不包括基线与独立复测。 | 正整数或 null。 | |
 | `optix.allow_concurrency_search` | 可省，默认 `true` | 是否探索客户端并发；正式比较仍应回到冻结并发口径。 | 可省，但默认值设置为true | |
 | `optix.forbidden_changes` | 可省，默认 `[]` | 禁改列表。当前解析与传递不等于已并入 brief 的机器强制限制，生成器实现时须验证约束落地，不能承诺已硬执行。 | | |
+| `optix.ttft_limit_ms`、`optix.tpot_limit_ms` | 各自默认 `null` | 仅 Hyperparam 使用的首个 token 延迟上限和后续每个 token 平均耗时上限（毫秒）。 | 可单独设置，有限正数或 null。 | |
 
 省略 optix 不等于跳过 Hyperparam；所选域所需的环境依赖另行探测，不虚构为 YAML 模型参数。
 

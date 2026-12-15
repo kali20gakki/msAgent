@@ -63,6 +63,7 @@ def test_standalone_skill_without_checkout(tmp_path, pd):
     data["benchmark_scenario"] = "long_cot"
     data["config"]["aisbench"]["perf"] = {"input_len": 257}
     data["config"]["time_budget"] = {"total_minutes": 60}
+    data["config"]["optix"] = {"ttft_limit_ms": 1000, "tpot_limit_ms": 40.5 if pd else None}
     data["config"]["token_budget"] = {"total_tokens": "2M"}
     (work / "input.json").write_text(json.dumps(data), encoding="utf-8")
 
@@ -91,6 +92,8 @@ def test_standalone_skill_without_checkout(tmp_path, pd):
     assert (folder / "draft.yaml").read_bytes() == (folder / "e2e_config.yaml").read_bytes()
     cfg = read(folder / "e2e_config.yaml")
     assert ("deployment" in cfg) == pd
+    for key, limit in data["config"]["optix"].items():
+        assert cfg["optix"][key] == limit
     assert cfg["aisbench"]["perf"]["input_len"] == 257
     assert cfg["aisbench"]["perf"]["output_len"] == 512
     assert cfg["aisbench"]["perf"]["temperature"] == 0
@@ -152,6 +155,13 @@ def test_explicit_nonzero_temperature_blocks_confirmation_and_preserves_intent(t
     with pytest.raises(ValueError, match=f"aisbench.{section}.temperature"):
         confirm(tmp_path, result["draft_sha256"])
     assert not (tmp_path / "e2e_config.yaml").exists()
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, "40", float("inf"), float("nan")])
+def test_setup_rejects_invalid_latency_limits(value):
+    for key in ("ttft_limit_ms", "tpot_limit_ms"):
+        issues = field_issues({"optix": {key: value}})
+        assert any(f"optix.{key}" in message for message in issues)
 
 
 def test_setup_defaults_without_recipe_and_migrates_gpqa_sampling():

@@ -192,7 +192,6 @@ def _resolve_environment(cfg: dict, aisbench: dict) -> dict | None:
 
 
 def _validate_kernel(tuning: dict) -> None:
-    import math
     for key in ("max_rounds", "no_gain_rounds"):
         value = tuning[key]
         if value is not None and (type(value) is not int or value < 1):
@@ -507,14 +506,6 @@ def main() -> int:
     if type(optix["allow_concurrency_search"]) is not bool:
         print("[ERROR] optix.allow_concurrency_search must be a boolean", file=sys.stderr)
         return 1
-    for key in ("ttft_limit_ms", "tpot_limit_ms"):
-        value = optix[key]
-        if value is not None and (
-            type(value) not in (int, float) or isinstance(value, bool)
-            or not math.isfinite(value) or value <= 0
-        ):
-            print(f"[ERROR] optix.{key} must be a positive number of milliseconds or null", file=sys.stderr)
-            return 1
     if not isinstance(optix["forbidden_changes"], list) or any(
         not isinstance(name, str) or not name for name in optix["forbidden_changes"]
     ):

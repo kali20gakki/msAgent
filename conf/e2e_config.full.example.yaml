@@ -85,6 +85,8 @@ optix:
   search_trials: 15
   allow_concurrency_search: true                      # 向导生成值，正式解析器缺省为 false
   forbidden_changes: []                              # 接受字段，勿依赖它强制执行自定义限制
+  ttft_limit_ms: null                                # 仅 Hyperparam，首个 token 延迟上限（毫秒）
+  tpot_limit_ms: null                                # 仅 Hyperparam，后续每个 token 平均耗时上限（毫秒）
 
 knowledge:
   enabled: true

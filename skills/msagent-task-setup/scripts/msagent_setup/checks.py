@@ -64,7 +64,6 @@ def _warn(msg: str) -> None:
 
 
 def _validate_kernel(tuning: dict) -> None:
-    import math
     for key in ("max_rounds", "no_gain_rounds"):
         value = tuning[key]
         if value is not None and (type(value) is not int or value < 1):

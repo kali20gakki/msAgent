@@ -111,6 +111,7 @@ def review(result, yaml_hash, intent, yaml_text):
               "| `kernel.goal_throughput_pct`、`health_timeout_sec` | Kernel 内部吞吐提升目标（%）和 AISBench 部署就绪等待秒数。 |",
               "| `kernel.cann_auto_clone`、`candidate_readmission_ban` | 允许调优时自动获取 CANN 源码、限制拒绝过的候选再次入选。 |",
               "| `optix.search_trials`、`allow_concurrency_search`、`forbidden_changes` | 搜索次数、是否搜索并发、禁止调整的参数。 |",
+              "| `optix.ttft_limit_ms`、`optix.tpot_limit_ms` | 首个 token 延迟和后续每个 token 的平均耗时上限（毫秒），仅用于 Hyperparam。可单独设置，默认不限。 |",
               "| `round_budget`、`time_budget`、`token_budget` | 全局轮数、时长和 token 上限及分配。未指定则不设全局上限。 |",
               "| `knowledge.enabled`、`knowledge.root` | 控制经验库使用和所在目录。 |", ""]
     for name in ("errors", "missing", "limitations"):
