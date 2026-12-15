@@ -19,6 +19,7 @@ from tuner.executors import (
     benchmark,
     domain,
     env,
+    final_compose,
     post_run_verifier,
     report,
     service,
@@ -37,6 +38,7 @@ _MODULES = (
     report,
     aisbench_baseline,
     post_run_verifier,
+    final_compose,
 )
 
 

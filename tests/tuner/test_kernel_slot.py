@@ -103,14 +103,14 @@ _RESOLVED = {
 }
 
 
-def test_kernel_brief_carries_the_declared_latency_slo_and_time_budget(tmp_path: Path):
-    """run 级延迟 SLO 声明与时间账进 brief。
+def test_kernel_brief_ignores_latency_slo_and_carries_time_budget(tmp_path: Path):
+    """kernel 不感知延迟 SLO：旧 baseline 里残留的 latency_slo 也不得进 brief。
 
-    11-25 D5/D3：吞吐目标随 ``--goal`` 下线（brief 的 objective.user_goal 恒
-    ``declared:false``，判式回落"打过基线读数"），延迟 SLO 段改名 ``latency_slo``。
-    仍钉：①无吞吐目标时 declared=false；②延迟 SLO 上限进
-    constraints.latency_slo，且声明轴同时作无回退轴；③延迟基线读数进
-    baseline_reference.metrics；④process.time_budget 三键。
+    延迟上限只作用于 hyperparam（e2e_config.optix）；kernel 的 constraints
+    .latency_slo 必须为空、no_regression_axes 必须为空——否则 kernel 评估器
+    会因 TPOT/TTFT 上限把有吞吐收益的候选判 rollback。仍钉：①无吞吐目标时
+    declared=false；②延迟基线读数进 baseline_reference.metrics；③process
+    .time_budget 三键。
     """
     run_dir = _seed_run(tmp_path)
     (run_dir / "baseline" / "e2e" / "perf_summary.json").write_text(
@@ -129,6 +129,7 @@ def test_kernel_brief_carries_the_declared_latency_slo_and_time_budget(tmp_path:
         ),
         encoding="utf-8",
     )
+    # 存量 run 可能带着旧声明——kernel 仍不感知
     (run_dir / "baseline" / "baseline.json").write_text(
         json.dumps(
             {
@@ -158,10 +159,10 @@ def test_kernel_brief_carries_the_declared_latency_slo_and_time_budget(tmp_path:
     # ① 无吞吐目标：brief 恒 declared=false，判式回落"打过基线读数"
     assert brief["objective"]["user_goal"] == {"declared": False}
     assert brief["measurement_protocol"]["judge"]["value"] == pytest.approx(4012.3)
-    # ② SLO 上限＋声明轴同作无回退轴
+    # ② kernel 不感知延迟 SLO（旧 baseline 残留也不进）
     constraints = brief["objective"]["constraints"]
-    assert constraints["latency_slo"] == {"ttft": 2500.0, "tpot": 50.0}
-    assert sorted(constraints["no_regression_axes"]) == ["tpot", "ttft"]
+    assert constraints["latency_slo"] == {}
+    assert constraints["no_regression_axes"] == []
     # ③ 基线延迟读数在场（轴名自带单位）
     metrics = brief["baseline_reference"]["metrics"]
     assert metrics["throughput_qps"] == pytest.approx(4012.3)

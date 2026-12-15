@@ -21,7 +21,7 @@ def cards_unprobed(monkeypatch):
 
 
 def _args(**extra) -> argparse.Namespace:
-    base = dict(mode="full_loop", ttft_limit_ms=None, tpot_limit_ms=None,
+    base = dict(mode="full_loop",
                 budget_minutes=None, config="e2e_config.yaml", dataset=None,
                 npu_devices=None, port=None, max_rounds=None, total_rounds=None,
                 token_budget=None, skip_domains=None, model="m",

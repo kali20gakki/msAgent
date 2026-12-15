@@ -1,11 +1,12 @@
-"""Offline checks: domain exports hyperparam-resolved.json; tuner promotes it and FINAL_BENCH prefers it."""
+"""Offline checks: domain exports hyperparam-resolved.json; tuner promotes it and FINAL_BENCH composes it."""
 
+import hashlib
 import json
 from types import SimpleNamespace
 
 from domain_agents.optix import recipe_export as export
 from tuner.executors import domain as domain_exec
-from tuner.phases import handlers
+from tuner.final_compose import compose_final_resolved
 
 _BASE_ENV = {"ASCEND_RT_VISIBLE_DEVICES": "0,1"}
 
@@ -153,42 +154,48 @@ def test_pd_side_medians_use_paired_measurements():
     assert _side_medians({"measurements": [{"performance": {"generate_speed": None}}]}, ("generate_speed",)) == {}
 
 
-def test_final_bench_skips_archived_script_plan(tmp_path):
-    state = tmp_path / "state"
-    state.mkdir(parents=True)
-    (state / "hyperparam-resolved.json").write_text(json.dumps(
-        {"deployment": {"services": [{"argv": ["bash", "-l", "./p.sh"]}]}}), encoding="utf-8")
-    assert handlers._effective_resolved(tmp_path) is None
-
-
-def _ctx(run_dir, resolved):
-    class Ctx:
-        def __init__(self):
-            self.store = SimpleNamespace(run_dir=run_dir)
-            self.resolved = resolved
-            self.params = {}
-
-        def done(self, kind):
-            return False
-
-        def task(self, kind, params, **kwargs):
-            return {"kind": kind, "params": params}
-
-    return Ctx()
-
-
-def test_final_bench_prefers_effective_recipe_and_baseline_stays_frozen(tmp_path):
+def test_final_bench_composes_exported_proposal_and_baseline_stays_frozen(tmp_path):
     case = _fixture(tmp_path)
-    frozen = json.loads(case.recipe_path.read_text(encoding="utf-8"))
-    ctx = _ctx(case.root, frozen)
-    assert handlers._final_bench(ctx)[0]["params"]["resolved"] == frozen
+    frozen_bytes = case.recipe_path.read_bytes()
+    frozen = json.loads(frozen_bytes.decode("utf-8"))
+    (case.workspace / "proposals").mkdir(parents=True, exist_ok=True)
+    proposal_path = case.workspace / "proposals" / "optix-best.json"
+    proposal_path.write_text(json.dumps({
+        **case.proposal,
+        "priority": 1,
+        "title": "OptiX best",
+        "rationale": "test",
+        "evidence_refs": [],
+        "expected_effect": {
+            "metric": "throughput_qps", "delta_pct": 1.0,
+            "confidence": "medium", "conditions": "",
+        },
+        "internal_validation": {
+            **case.proposal["internal_validation"],
+            "self_tested": True,
+            "protocol": "OptiX AISBench trial",
+        },
+        "reversible": True,
+        "artifacts": [],
+    }), encoding="utf-8")
+    result_path = case.workspace / "result.json"
+    result_path.write_text(json.dumps({
+        "schema_version": "1.3", "brief_id": "b", "status": "completed",
+        "proposals": ["proposals/optix-best.json"],
+    }), encoding="utf-8")
+    accepted = {"hyperparam": {
+        "path": result_path.relative_to(case.root).as_posix(),
+        "sha256": hashlib.sha256(result_path.read_bytes()).hexdigest(),
+    }}
 
-    effective = export.build_effective_resolved(case.brief, case.proposal, case.optix_run)
-    (case.workspace / "hyperparam-resolved.json").write_text(json.dumps(effective), encoding="utf-8")
-    assert domain_exec._promote_effective_recipe(case.workspace, case.root) == {"promoted": True}
-
-    ctx = _ctx(case.root, frozen)
-    task = handlers._final_bench(ctx)[0]
-    assert task["params"]["scope"] == "final_bench"
-    assert task["params"]["resolved"]["serve_args"]["max_num_batched_tokens"] == 4096
-    assert handlers._baseline(ctx)[0]["params"]["resolved"] is frozen
+    composed, composition = compose_final_resolved(case.root, frozen, accepted=accepted)
+    assert composition["roles"]["hyperparam"]["status"] == "applied"
+    assert composed["serve_args"]["max_num_batched_tokens"] == 4096
+    assert "--async-scheduling" in composed["serve_command"]
+    compilation = next(
+        arg.split("=", 1)[1] for arg in composed["serve_command"]
+        if arg.startswith("--compilation-config=")
+    )
+    assert json.loads(compilation)["cudagraph_mode"] == "FULL_DECODE_ONLY"
+    assert composed["env"]["HCCL_OP_EXPANSION_MODE"] == "AIV"
+    assert case.recipe_path.read_bytes() == frozen_bytes

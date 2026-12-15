@@ -7,9 +7,7 @@ coordinator 的 tick 头快通道、域弧 ``goal_reached`` 分支）已整段�
 保留两条面向历史的只读契约：
 
 * ``stop_goal_reached`` / ``target_reached`` 两个**词表字符串**仍在
-  ``phases.model`` 里——旧 run 的事件流、终报与 ``replay`` 要能读它们；
-* ``decision.declared_latency_slo`` 双读 ``latency_slo``（新）与 ``user_goal``
-  （存量 run），延迟两轴语义不变。
+  ``phases.model`` 里——旧 run 的事件流、终报与 ``replay`` 要能读它们。
 """
 
 from __future__ import annotations
@@ -40,30 +38,6 @@ def test_chain_completion_is_a_normal_stop_reason():
     assert pm.ExitReason.STOP_CHAIN_COMPLETED in pm.STOP_REASONS
     assert pm.ExitReason.STOP_CHAIN_COMPLETED in pm.NORMAL_STOP_REASONS
     assert pm.is_stop_reason(pm.ExitReason.STOP_CHAIN_COMPLETED)
-
-
-def test_latency_slo_reads_the_new_segment_and_the_legacy_one():
-    """D3 改名双读：新段优先，存量 ``user_goal`` 段作回退。"""
-    assert sd.declared_latency_slo({}) == {}
-    assert sd.declared_latency_slo(
-        {"latency_slo": {"ttft_limit_ms": 2500, "tpot_limit_ms": 90.5}}
-    ) == {"ttft": 2500.0, "tpot": 90.5}
-    # 存量 run：段名还是 user_goal
-    assert sd.declared_latency_slo(
-        {"user_goal": {"ttft_limit_ms": 1200}}
-    ) == {"ttft": 1200.0}
-    # 两段同键：新段说了算
-    assert sd.declared_latency_slo(
-        {
-            "latency_slo": {"ttft_limit_ms": 1000},
-            "user_goal": {"ttft_limit_ms": 2000},
-        }
-    ) == {"ttft": 1000.0}
-    for bad in (True, "abc", -1):
-        assert sd.declared_latency_slo(
-            {"latency_slo": {"ttft_limit_ms": bad}}
-        ) == {}
-    assert sd.declared_latency_slo({"latency_slo": 5}) == {}
 
 
 def test_the_verdict_keeps_no_goal_input_from_the_orchestrator():
