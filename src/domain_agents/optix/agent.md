@@ -6,6 +6,8 @@
 
 先运行 `"$TUNER_PYTHON" -m domain_agents.optix.prepare --brief <workspace>/handoff_brief.json`。返回 `mode=optix_agent_pd_inputs` 时，读取 OptiX Skill 的 `references/pd.md`，用返回的部署、设备、benchmark 和约束准备配置。不得猜测缺失的设备、网络、KV、RPC 或 SLO。SLO 来源优先级：TPOT SLO（OptiX 必填）用返回的 `prior_delivered_latency` 的 tpot 轴（解析序：brief 声明 > 链上前一槽位交付实测 > 冻结基线实测），抄进 config 的 `tpot_slo`（毫秒转秒）；该轴无读数（极少见，说明发车前的基线测量连它都探不出）时如实报 needs_input，不得自填。TTFT SLO 不主动填：仅当 brief 约束里声明了 ttft 轴才写入 config 的 `ttft_slo`（毫秒转秒），未声明就不写该键——避免引入 TTFT 维度的复测合规约束。按返回的 optix.search_trials 设置原生 PD 搜索预算，独立复测另计；为空时遵循 OptiX 原生流程。optix.allow_concurrency_search 为 false 时保持 Tuner benchmark 不变；为 true 时可探索并发，其他负载口径不变；交付前须在 Tuner 基线并发下完成基线与胜选方案的配对复测，不得将不同并发的结果声称为可比收益。
 
+基线环境与硬件事实（单机与 PD 通用）：服务环境以 brief.baseline_reference.launch.env（prepare 返回的 baseline_env）为准，必须逐项写入 config.toml 的 `[vllm.env]`（PD 按角色写入对应 env），不得依赖外层 shell 继承或把“brief 未列出的变量”当作框架默认值；只有确实与 baseline_env 不同的取值才算候选改动，已在基线生效的变量（如 HCCL_OP_EXPANSION_MODE=AIV、HCCL_BUFFSIZE、OMP_NUM_THREADS）不得声明为新增收益。`collect_context.py` 必须传 `--memory-gb <prepare 返回的 hardware.single_card_memory_gb>`，不得省略或让 single_card_memory_gb 落成 0；缺该值时按 needs_input 说明。
+
 Tuner PD 软截止：brief.process.budget_control.deadline_epoch 是显式业务搜索截止时间；为空时不设搜索墙钟上限，旧租约环境变量不参与判定；到期后不得启动新的搜索或基线准备轮，已启动轮次继续完成和清理。搜索结束后按 OptiX 原生流程完成基线和胜选候选的独立复测、导出结果并交付 proposal；独立复测不受搜索软截止限制。无合规候选或复测失败时据实交付，不得伪造已验证结果。
 
 PD 寻优由 OptiX 原生 Skill 完成：生成候选、执行、分析、独立复测及导出均按 `references/pd.md` 进行。将返回的 `tuner_pythonpath` 加入 `PYTHONPATH`，每轮使用 `"$OPTIX_PYTHON" -m domain_agents.optix.pd_round --brief <brief> --run-dir <run-dir> --round N`；该入口调用 OptiX 原生 `run_pd_round.py` 并校验 Tuner 的资源租约。按 Skill 指定 `--purpose`，不得绕过租约或改变已冻结的负载口径。

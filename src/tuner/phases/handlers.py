@@ -706,6 +706,7 @@ def _domain_brief(
     npu_type = "unknown"
     if devices and isinstance(devices[0], dict) and devices[0].get("name"):
         npu_type = str(devices[0]["name"])
+    memory_gb_per_card = _memory_gb_per_card(devices)
     # 吞吐目标折算已随 --goal 下线（11-25 D5）：brief 的 objective.user_goal
     # 恒写 ``{"declared": false}``，判式回落「打过基线读数」（maximize 轴）。
     user_goal = None
@@ -750,6 +751,7 @@ def _domain_brief(
                 _json_or_none(run_dir / "baseline" / "env_versions.json") or {}
             ),
             npu_type=npu_type,
+            memory_gb_per_card=memory_gb_per_card,
             baseline_metrics=dbrief.baseline_axes(
                 baseline_median, perf.get("latency")
             ),
@@ -779,6 +781,21 @@ def _domain_brief(
             grant=grant,
         )
     )
+
+
+def _memory_gb_per_card(devices: Any) -> float | None:
+    """Single-card HBM capacity (GiB) from the latest health npu_devices snapshot."""
+    if not isinstance(devices, list):
+        return None
+    totals = [
+        device["hbm_total_mb"]
+        for device in devices
+        if isinstance(device, dict)
+        and isinstance(device.get("hbm_total_mb"), (int, float))
+        and not isinstance(device.get("hbm_total_mb"), bool)
+        and device["hbm_total_mb"] > 0
+    ]
+    return round(max(totals) / 1024.0, 2) if totals else None
 
 
 def _model_base(run_dir: Any) -> dict[str, Any] | None:

@@ -66,5 +66,12 @@ def test_delivery_cli_from_tuner_brief(tmp_path):
     (run / "best_result.json").write_text(json.dumps({**trial, "source_ref": "results.round-1.json#trials[0]"}))
     (run / "serve_command.json").write_text(json.dumps({"argv": brief["baseline_reference"]["launch"]["argv"]}))
     assert main(["--brief", str(brief_path), "--run-dir", str(run)]) == 0
-    proposal = json.loads((workspace / "proposals" / "optix-best.json").read_text(encoding="utf8"))
+    proposal_path = workspace / "proposals" / "optix-best.json"
+    proposal = json.loads(proposal_path.read_text(encoding="utf8"))
     assert validate_domain_proposal(proposal, path="proposal") == []
+    receipt = json.loads((workspace / "evidence" / "workflow" / "decision.json").read_text(encoding="utf8"))
+    assert receipt["schema"] == "hyperparam-decision/v1"
+    assert receipt["proposal"] == "proposals/optix-best.json"
+    import hashlib
+    assert receipt["proposal_sha256"] == hashlib.sha256(proposal_path.read_bytes()).hexdigest()
+    assert isinstance(receipt["selected"], bool) and receipt["directive"] in {"adopt_best", "reject"}
