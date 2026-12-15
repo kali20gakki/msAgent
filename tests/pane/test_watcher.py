@@ -7,7 +7,10 @@ import json
 import os
 import shutil
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 from bridge.discovery import project_dir_from_cwd, transcript_paths
 from bridge.protocol import Emitter
@@ -281,8 +284,7 @@ def test_an_attach_to_a_running_run_still_reads_the_agents_it_missed(tmp_path: P
     run = tmp_path / "run"
     shutil.copytree(FIXTURE_RUN, run)
     events = run / "events" / "events.jsonl"
-    # 一个「还在跑」的 run：既没有 run_stopped，也没有走到 CLOSE 相位——
-    # watcher 认 CLOSE 就是认结束，两条少一条都会退回「已终止、从头读」。
+    # A live run has neither reached CLOSE nor recorded a stop.
     kept = [
         line
         for line in events.read_text(encoding="utf-8").splitlines()
@@ -371,6 +373,21 @@ def test_a_run_that_exits_without_saying_so_ends_the_watch(tmp_path: Path) -> No
 
     assert _of(rows, "run_completed")[0]["reason"] == "exited"
     assert len(asked) >= 2
+
+
+def test_the_started_process_exit_preserves_its_reported_blocker(tmp_path: Path) -> None:
+    (tmp_path / "events").mkdir()
+    (tmp_path / "events" / "events.jsonl").write_text(
+        _phase(1, "PREFLIGHT", 1) + "\n"
+        + json.dumps({"seq": 2, "type": "run_stopped", "payload": {"reason": "blocked"}}) + "\n"
+    )
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer), fresh=True, poll_seconds=0.01)
+
+    assert watcher.run(on_idle=lambda: "exited") == 0
+
+    assert _of(_rows(buffer), "run_state")[-1]["stopped"] == "blocked"
+    assert _of(_rows(buffer), "run_completed")[-1]["reason"] == "blocked"
 
 
 def test_a_running_task_is_said_again_on_a_heartbeat(tmp_path: Path) -> None:
@@ -783,16 +800,275 @@ def _task_done(seq: int, task_id: str, kind: str, status: str = "succeeded", **m
     )
 
 
-def _watch_once(run_dir: Path, lines: list[str]) -> list[dict]:
+def _watch_once(run_dir: Path, lines: list[str], *, fresh: bool = True) -> list[dict]:
     (run_dir / "events").mkdir(parents=True, exist_ok=True)
     (run_dir / "events" / "events.jsonl").write_text("\n".join(lines) + "\n")
 
     buffer = io.StringIO()
-    watcher = Watcher(run_dir, Emitter(buffer), fresh=True, poll_seconds=0.01, transcript_grace=0.0)
+    watcher = Watcher(run_dir, Emitter(buffer), fresh=fresh, poll_seconds=0.01, transcript_grace=0.0)
     watcher.emitter.emit("run_started")
     watcher._poll()
 
     return _rows(buffer)
+
+
+def test_aisbench_progress_is_known_as_soon_as_the_performance_task_starts(tmp_path: Path) -> None:
+    task = json.dumps({
+        "seq": 2,
+        "type": "task_submitted",
+        "payload": {"task_id": "perf", "kind": "baseline.aisbench_perf"},
+    })
+    events = [_phase(1, "BASELINE", 1), task]
+    for fresh in (True, False):
+        rows = _watch_once(tmp_path / str(fresh), events, fresh=fresh)
+        assert _of(rows, "run_state")[-1]["bench"] == {
+            "aisbench": True, "perf": 0, "perfTotal": 1, "golden": 0, "goldenTotal": 1,
+        }
+
+
+def test_an_attached_pane_clears_a_previous_manual_stop_when_a_run_resumes(tmp_path: Path) -> None:
+    history = [
+        _phase(1, "DOMAIN_QUANT", 2),
+        json.dumps({"seq": 2, "type": "run_stopped", "payload": {"reason": "stopped"}}),
+    ]
+    assert _of(_watch_once(tmp_path / "stopped", history, fresh=False), "run_state")[-1]["stopped"] == "stopped"
+    for resumed in (
+        {"type": "run_resumed", "payload": {"previous_stop_reason": "stopped"}},
+        {"type": "task_submitted", "payload": {"task_id": "spawn", "kind": "domain.spawn"}},
+    ):
+        rows = _watch_once(tmp_path / resumed["type"], [*history, json.dumps({"seq": 3, **resumed})], fresh=False)
+        assert _of(rows, "run_state")[-1]["stopped"] == ""
+
+
+@pytest.mark.parametrize("old_stop_at", ("2026-12-11T05:59:59Z", None))
+def test_resuming_waits_past_the_previous_drivers_stop(tmp_path: Path, old_stop_at: str | None) -> None:
+    events = tmp_path / "events"
+    events.mkdir()
+    log = events / "events.jsonl"
+    log.write_text(_phase(1, "DOMAIN_QUANT", 2) + "\n" + json.dumps({
+        "seq": 2, "ts": old_stop_at, "type": "run_stopped", "payload": {"reason": "crashed"},
+    }) + "\n")
+    buffer = io.StringIO()
+    watcher = Watcher(
+        tmp_path, Emitter(buffer),
+        resume_started_at=datetime(2026, 12, 11, 6, tzinfo=timezone.utc),
+    )
+    watcher._poll()
+    assert _of(_rows(buffer), "run_completed") == []
+
+    with log.open("a") as stream:
+        stream.write(json.dumps({
+            "seq": 3, "ts": "2026-12-11T06:00:01Z", "type": "task_submitted",
+            "payload": {"task_id": "spawn", "kind": "domain.spawn"},
+        }) + "\n")
+    watcher._poll()
+    assert _of(_rows(buffer), "run_state")[-1]["stopped"] == ""
+
+    with log.open("a") as stream:
+        stream.write(json.dumps({
+            "seq": 4, "ts": "2026-12-11T06:00:02Z", "type": "run_stopped",
+            "payload": {"reason": "failed"},
+        }) + "\n")
+    watcher._settle_end = lambda: None  # type: ignore[method-assign]
+    watcher._poll()
+    assert _of(_rows(buffer), "run_completed")[-1]["reason"] == "failed"
+
+
+def test_resuming_uses_current_driver_progress_before_the_next_dispatch(tmp_path: Path) -> None:
+    events = tmp_path / "events"
+    events.mkdir()
+    (events / "events.jsonl").write_text(_phase(1, "DOMAIN_QUANT", 2) + "\n" + json.dumps({
+        "seq": 2, "ts": "2026-12-11T05:59:59Z", "type": "run_stopped", "payload": {"reason": "crashed"},
+    }) + "\n")
+    buffer = io.StringIO()
+    watcher = Watcher(
+        tmp_path, Emitter(buffer),
+        resume_started_at=datetime(2026, 12, 11, 6, tzinfo=timezone.utc),
+    )
+    progress = {"current_stage": "DOMAIN_QUANT", "status": "running", "stages": []}
+    _write_progress(tmp_path, {**progress, "updated_at": "2026-12-11T05:59:58Z"})
+    watcher._poll()
+    assert _of(_rows(buffer), "run_state")[-1]["stopped"] == "crashed"
+    assert _of(_rows(buffer), "run_completed") == []
+
+    _write_progress(tmp_path, {**progress, "updated_at": "2026-12-11T06:00:01Z"})
+    watcher._poll()
+    assert _of(_rows(buffer), "run_state")[-1]["stopped"] == ""
+
+
+def test_domain_chain_tracks_actual_visits_in_started_and_attached_runs(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "domain_chain.json").write_text(json.dumps({"chain_order": ["kernel", "quant", "hyperparam"]}))
+    (state / "intent.json").write_text(json.dumps({"skip_domains": ["quant"]}))
+    events = tmp_path / "events"
+    events.mkdir()
+    log = events / "events.jsonl"
+    log.write_text("\n".join([
+        _phase(1, "PREFLIGHT", 1, **{"from": "INIT"}),
+        _phase(2, "BASELINE", 1),
+        _phase(3, "DOMAIN_KERNEL", 2),
+        _phase(4, "DOMAIN_HYPERPARAM", 3),
+        _phase(5, "DOMAIN_KERNEL", 4, reason="reloop_self"),
+        _phase(6, "BLOCKED", 4),
+    ]) + "\n")
+    expected = {
+        "order": ["kernel", "quant", "hyperparam"], "skipped": ["quant"],
+        "visited": ["INIT", "PREFLIGHT", "BASELINE", "DOMAIN_KERNEL", "DOMAIN_HYPERPARAM"],
+        "completed": ["INIT", "PREFLIGHT", "BASELINE", "DOMAIN_HYPERPARAM"],
+        "active": "DOMAIN_KERNEL",
+    }
+    for fresh in (False, True):
+        buffer = io.StringIO()
+        watcher = Watcher(tmp_path, Emitter(buffer), fresh=fresh)
+        watcher._poll()
+        last = _of(_rows(buffer), "run_state")[-1]
+        assert (last["phase"], last["round"], last["domainChain"]) == ("BLOCKED", 4, expected)
+        assert bool(_of(_rows(buffer), "run_phase")) is fresh
+    with log.open("a") as stream:
+        stream.write(_phase(7, "DOMAIN_KERNEL", 4, reason="unblocked") + "\n")
+        stream.write(_phase(8, "FINAL_BENCH", 4) + "\n")
+        stream.write(_phase(9, "CLOSE", 4) + "\n")
+        stream.write(json.dumps({"seq": 10, "type": "run_stopped", "payload": {"reason": "closed"}}) + "\n")
+    watcher._poll()
+    final = _of(_rows(buffer), "run_state")[-1]["domainChain"]
+    assert final["completed"] == [*expected["completed"], "DOMAIN_KERNEL", "FINAL_BENCH", "CLOSE"]
+    assert final["active"] == "CLOSE"
+
+
+def test_close_is_running_until_the_driver_records_its_completion(tmp_path: Path) -> None:
+    events = tmp_path / "events"
+    events.mkdir()
+    log = events / "events.jsonl"
+    log.write_text(_phase(1, "CLOSE", 2, **{"from": "FINAL_BENCH"}) + "\n")
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer))
+    watcher._poll()
+    entered = _of(_rows(buffer), "run_state")[-1]
+    assert entered["phase"] == "CLOSE"
+    assert entered["stopped"] == ""
+    assert "CLOSE" not in entered["domainChain"]["completed"]
+    assert _of(_rows(buffer), "run_completed") == []
+
+    with log.open("a") as stream:
+        stream.write(json.dumps({"seq": 2, "type": "run_stopped", "payload": {"reason": "closed"}}) + "\n")
+    _write_progress(tmp_path, {
+        "current_stage": "CLOSE",
+        "status": "closed",
+        "stages": [{"id": "CLOSE", "visit": 1, "status": "done"}],
+    })
+    watcher._poll()
+    closed = _of(_rows(buffer), "run_state")[-1]
+    assert closed["stopped"] == "closed"
+    assert closed["domainChain"]["completed"] == ["FINAL_BENCH", "CLOSE"]
+    assert _of(_rows(buffer), "run_completed")[-1]["reason"] == "closed"
+
+
+def test_an_archive_can_confirm_close_using_the_persisted_progress(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "phase.json").write_text(json.dumps({
+        "phase": "CLOSE",
+        "stop_reason": "stop_budget",
+        "history": [{"from": "FINAL_BENCH", "to": "CLOSE"}],
+    }))
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer))
+    watcher._poll()
+    assert _of(_rows(buffer), "run_completed") == []
+
+    _write_progress(tmp_path, {
+        "current_stage": "CLOSE",
+        "status": "closed",
+        "stages": [{"id": "CLOSE", "visit": 1, "status": "done"}],
+    })
+    watcher._poll()
+    closed = _of(_rows(buffer), "run_state")[-1]
+    assert closed["stopped"] == "closed"
+    assert closed["domainChain"]["completed"] == ["FINAL_BENCH", "CLOSE"]
+    assert _of(_rows(buffer), "run_completed")[-1]["reason"] == "closed"
+
+
+def test_handoff_retains_failed_domain_until_it_is_reentered(tmp_path: Path) -> None:
+    events = [
+        _phase(1, "DOMAIN_QUANT", 1, **{"from": "BASELINE"}),
+        _phase(2, "DOMAIN_KERNEL", 2, **{
+            "from": "DOMAIN_QUANT", "reason": "switch_domain",
+            "predicate_inputs": {"round_outcome": "failed"},
+        }),
+    ]
+    rows = _watch_once(tmp_path / "handoff", events, fresh=False)
+    chain = _of(rows, "run_state")[-1]["domainChain"]
+    assert chain["active"] == "DOMAIN_KERNEL"
+    assert chain["failed"] == ["DOMAIN_QUANT"]
+
+    events.append(_phase(3, "DOMAIN_QUANT", 3, reason="reloop_self"))
+    rows = _watch_once(tmp_path / "retry", events, fresh=False)
+    chain = _of(rows, "run_state")[-1]["domainChain"]
+    assert chain["active"] == "DOMAIN_QUANT"
+    assert chain.get("failed", []) == []
+
+
+def test_late_domain_chain_and_legacy_phase_snapshot_without_events(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "phase.json").write_text(json.dumps({
+        "phase": "BLOCKED", "round_no": 2, "blocked_from": "DOMAIN_KERNEL",
+        "history": [{"from": "BASELINE", "to": "DOMAIN_KERNEL"}, {"from": "DOMAIN_KERNEL", "to": "BLOCKED"}],
+    }))
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer))
+    watcher._poll()
+    last = _of(_rows(buffer), "run_state")[-1]
+    assert last["phase"] == "BLOCKED"
+    assert last["domainChain"] == {
+        "order": None, "skipped": [], "visited": ["BASELINE", "DOMAIN_KERNEL"],
+        "completed": ["BASELINE"], "active": "DOMAIN_KERNEL",
+    }
+    for invalid in ([], ["quant", "quant"], ["BAD"], [None], "quant"):
+        (state / "domain_chain.json").write_text(json.dumps({"chain_order": invalid}))
+        watcher._poll()
+        assert len(_of(_rows(buffer), "run_state")) == 1
+    (state / "domain_chain.json").write_bytes(b'{"chain_order":["\xff"]}')
+    watcher._poll()
+    assert len(_of(_rows(buffer), "run_state")) == 1
+    (state / "domain_chain.json").write_text(json.dumps({"chain_order": ["kernel", "quant"]}))
+    (state / "intent.json").write_text(json.dumps({"skip_domains": ["quant"]}))
+    watcher._poll()
+    rows = _of(_rows(buffer), "run_state")
+    assert len(rows) == 2
+    assert rows[-1]["domainChain"] == dict(last["domainChain"], order=["kernel", "quant"], skipped=["quant"])
+
+
+def test_replacing_the_event_log_discards_visits_and_reloads_the_run_intent(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "domain_chain.json").write_text(json.dumps({"chain_order": ["kernel", "quant"]}))
+    (tmp_path / "events").mkdir()
+    log = tmp_path / "events" / "events.jsonl"
+    log.write_text(_phase(12, "DOMAIN_KERNEL", 2, **{"from": "BASELINE"}) + "\n" +
+                   json.dumps({"seq": 13, "type": "domain_agent_skipped", "payload": {"slot": "quant"}}) + "\n")
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer))
+    watcher._poll()
+    assert _of(_rows(buffer), "run_state")[-1]["domainChain"]["skipped"] == ["quant"]
+    (state / "intent.json").write_text(json.dumps({"skip_domains": ["kernel"]}))
+    log.write_text(_phase(1, "PREFLIGHT", 1, **{"from": "INIT"}) + "\n")
+    watcher._poll()
+    assert _of(_rows(buffer), "run_state")[-1]["domainChain"] == {
+        "order": ["kernel", "quant"], "skipped": ["kernel"], "visited": ["INIT", "PREFLIGHT"],
+        "completed": ["INIT"], "active": "PREFLIGHT",
+    }
+
+
+def test_progress_keeps_a_domain_stage_without_a_pane_specific_label(tmp_path: Path) -> None:
+    (tmp_path / "state.json").write_text(json.dumps({
+        "current_stage": "DOMAIN_SERVING",
+        "stages": [{"id": "DOMAIN_SERVING", "visit": 1, "status": "running"}],
+    }))
+    rows = _of(_watch_progress(tmp_path)[0], "run_progress")
+    assert rows[-1]["currentPhase"] == "serving"
+    assert rows[-1]["steps"]["serving"]["phase"] == "DOMAIN_SERVING"
 
 
 def test_the_bench_line_counts_the_rounds_the_machine_gates_by(tmp_path: Path) -> None:
@@ -991,6 +1267,44 @@ def test_a_running_bench_round_says_its_own_live_count(tmp_path: Path) -> None:
     assert state["running"] == [
         {"taskId": "r001-bench.perf-0012", "taskKind": "bench.perf", "requests": 42, "total": 240}
     ]
+
+
+def test_aisbench_live_count_comes_from_the_current_scope(tmp_path: Path) -> None:
+    for scope, task_id, operation, count in (
+        ("baseline", "ba", "a" * 32, 21),
+        ("final_bench", "fba", "b" * 32, 9),
+    ):
+        status = _write_quant_eval(tmp_path, task_id, operation, "2026-12-11T05:48:00+00:00", count)
+        envelope = tmp_path / scope / "aisbench/acc/top_input.json"
+        envelope.parent.mkdir(parents=True)
+        envelope.write_text(json.dumps({"task": {"id": task_id, "eval_mode": "acc"}}))
+    watcher = Watcher(tmp_path, Emitter(io.StringIO()), fresh=True)
+    watcher.state.running = {"coord-accuracy": "baseline.aisbench_gpqa"}
+
+    watcher.state.phase = "BASELINE"
+    watcher._refresh_bench_live()
+    assert watcher.state.bench_live["coord-accuracy"] == {"requests": 21, "total": 198}
+
+    watcher.state.phase = "FINAL_BENCH"
+    watcher._refresh_bench_live()
+    assert watcher.state.bench_live["coord-accuracy"] == {"requests": 9, "total": 198}
+    status.write_text("[]")
+    watcher._refresh_bench_live()
+    assert watcher.state.bench_live["coord-accuracy"] == {"requests": 9, "total": 198}
+
+    index_path = tmp_path / "a/fba/results/operation-index.json"
+    index = json.loads(index_path.read_text())
+    index["operations"]["b" * 32]["status"] = "EVALUATED"
+    index_path.write_text(json.dumps(index))
+    (tmp_path / "a/fba/state.json").write_text(json.dumps({
+        "task_id": "fba", "operation_id": None, "task_cancelled": True,
+    }))
+    watcher._refresh_bench_live()
+    assert watcher.state.bench_live["coord-accuracy"] == {"requests": 9, "total": 198}
+
+    watcher.state.running.clear()
+    watcher._refresh_bench_live()
+    assert watcher.state.bench_live == {}
 
 
 def test_the_live_count_takes_the_newest_round_only(tmp_path: Path) -> None:
@@ -1773,6 +2087,163 @@ def test_a_quant_account_without_numbers_says_none_of_them(tmp_path: Path) -> No
     assert row["best"] is None
 
 
+@pytest.mark.parametrize("runs_dir", ("runs", ".agfsm-runs"))
+def test_a_newer_native_quant_stage_updates_the_pane_before_the_role_reports_it(
+    tmp_path: Path, runs_dir: str,
+) -> None:
+    stages = [
+        {"id": "adapt", "status": "running", "visit": 1},
+        {"id": "quantize", "status": "completed", "visit": 1},
+        {"id": "evaluate", "status": "pending", "visit": 0},
+    ]
+    doc = _quant_doc(current_stage="adapt", current_step="adapt", stages=stages,
+                     started_at="2026-11-28T09:00:00",
+                     step_progress={"completed": 2, "total": 3, "unit": "files"})
+    _write_quant_account(tmp_path, "c0-r1", doc)
+    outer = tmp_path / "domains/quant/c0-r1/state.json"
+    native = outer.parent / runs_dir / "quant-c0-r1/state.json"
+    native.parent.mkdir(parents=True)
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer))
+    watcher.state.phase = "DOMAIN_QUANT"
+    watcher._emit_quant_state()
+    base_mtime = outer.stat().st_mtime_ns
+
+    for run_id, offset in (("another-run", 2), ("quant-c0-r1", -2), ("quant-c0-r1", 2)):
+        native.write_text(json.dumps({"flow": "model_quantization", "run_id": run_id, "state": "QUANTIZE"}))
+        os.utime(native, ns=(base_mtime, base_mtime + offset * 10**9))
+        watcher._emit_quant_state()
+
+    rows = _of(_rows(buffer), "quant_progress")
+    assert [row["stage"] for row in rows] == ["adapt", "quantize"]
+    live = rows[-1]
+    assert live["step"] == "quantize" and live["stages"][1]["status"] == "running"
+    assert live["baseline"] == 25.76 and live["best"] is None
+    assert live["stepProgress"] is None and live["message"] is None
+
+    _write_quant_account(tmp_path, "c0-r1", {**doc, "current_stage": "evaluate"})
+    os.utime(outer, ns=(base_mtime, base_mtime + 3 * 10**9))
+    watcher._emit_quant_state()
+    assert _of(_rows(buffer), "quant_progress")[-1]["stage"] == "evaluate"
+
+
+def test_native_quant_stage_can_be_older_than_the_role_report_in_the_current_attempt(tmp_path: Path) -> None:
+    started_at = datetime(2026, 12, 11, 6, 16, 46, tzinfo=timezone.utc)
+    started_ns = int(started_at.timestamp()) * 10**9
+    doc = _quant_doc(
+        attempt=2, current_stage="env_quant", current_step="prepare",
+        started_at=started_at.isoformat(), updated_at="2026-12-11T06:29:45+00:00",
+    )
+    _write_quant_account(tmp_path, "c0-r1", doc)
+    outer = tmp_path / "domains/quant/c0-r1/state.json"
+    outer_ns = started_ns + 20 * 10**9
+    os.utime(outer, ns=(outer_ns, outer_ns))
+    native = outer.parent / ".agfsm-runs/quant/state.json"
+    native.parent.mkdir(parents=True)
+    native.write_text(json.dumps({"flow": "model_quantization", "run_id": "quant", "state": "FP_EVAL"}))
+
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer))
+    watcher.state.phase = "DOMAIN_QUANT"
+    for saved_ns in (started_ns - 1, started_ns):
+        os.utime(native, ns=(saved_ns, saved_ns))
+        watcher._emit_quant_state()
+
+    rows = _of(_rows(buffer), "quant_progress")
+    assert [row["stage"] for row in rows] == ["env_quant", "fp_eval"]
+    assert rows[-1]["attempt"] == 2
+    assert rows[-1]["heartbeatAt"] == doc["updated_at"]
+
+
+def _write_quant_eval(
+    workspace: Path, task_id: str, operation_id: str, accepted_at: str, progress: int,
+) -> Path:
+    dispatch = workspace / "evidence/workflow/aisbench/dispatch" / task_id
+    dispatch.mkdir(parents=True, exist_ok=True)
+    (dispatch / "top_input.json").write_text(json.dumps({
+        "task": {"id": task_id, "action": "eval_only"},
+    }))
+    task = workspace / "a" / task_id
+    status = task / "results" / operation_id / "benchmark/outputs/20261211_054853/status_tmp/tmp_gpqa.json"
+    status.parent.mkdir(parents=True)
+    status.write_text(json.dumps([{"finish_count": progress, "total_count": 198}]))
+    (task / "state.json").write_text(json.dumps({
+        "task_id": task_id, "operation_id": operation_id, "state": "EXTERNAL_READY", "task_cancelled": False,
+    }))
+    (task / "results/operation-index.json").write_text(json.dumps({
+        "task_id": task_id,
+        "operations": {operation_id: {
+            "operation_id": operation_id, "kind": "eval", "status": "RUNNING", "time": accepted_at,
+        }},
+    }))
+    return status
+
+
+def _active_quant_eval_watcher(
+    tmp_path: Path, *, step_progress: dict | None = None,
+) -> tuple[Path, Watcher, io.StringIO]:
+    _write_quant_account(tmp_path, "c0-r1", _quant_doc(
+        started_at="2026-12-11T05:00:00Z", current_stage="evaluate",
+        step_progress=step_progress,
+    ))
+    workspace = tmp_path / "domains/quant/c0-r1"
+    native = workspace / ".agfsm-runs/quant/state.json"
+    native.parent.mkdir(parents=True)
+    native.write_text(json.dumps({"flow": "model_quantization", "run_id": "quant", "state": "EVALUATE"}))
+    entered = datetime(2026, 12, 11, 5, 44, 18, tzinfo=timezone.utc).timestamp()
+    os.utime(native, (entered, entered))
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer))
+    watcher.state.phase = "DOMAIN_QUANT"
+    return workspace, watcher, buffer
+
+
+def test_quant_progress_counts_the_active_eval_and_holds_it_during_partial_writes(tmp_path: Path) -> None:
+    workspace, watcher, buffer = _active_quant_eval_watcher(tmp_path)
+    first = _write_quant_eval(workspace, "q3-acc1", "a" * 32, "2026-12-11T05:48:36Z", 195)
+    watcher._emit_quant_state()
+    for partial in ("[", '[{"finish_count":true,"total_count":198}]', '[{"finish_count":199,"total_count":198}]'):
+        first.write_text(partial)
+        watcher._emit_quant_state()
+    first.write_text('[{"finish_count":196,"total_count":198}]')
+    watcher._emit_quant_state()
+
+    # A new operation on the same task has no count until it writes its own.
+    next_eval = _write_quant_eval(workspace, "q3-acc1", "b" * 32, "2026-12-11T06:48:36Z", 0)
+    next_eval.unlink()
+    watcher._emit_quant_state()
+
+    rows = _of(_rows(buffer), "quant_progress")
+    assert [row["stepProgress"] for row in rows] == [
+        {"completed": 195, "total": 198, "unit": "samples"},
+        {"completed": 196, "total": 198, "unit": "samples"},
+        None,
+    ]
+    assert all(row["stage"] == "evaluate" and row["baseline"] == 25.76 for row in rows)
+
+
+def test_quant_progress_excludes_previous_stage_and_rejects_ambiguous_active_evals(tmp_path: Path) -> None:
+    workspace, watcher, buffer = _active_quant_eval_watcher(tmp_path)
+    _write_quant_eval(workspace, "q2-acc1", "a" * 32, "2026-12-11T05:00:00Z", 198)
+    _write_quant_eval(workspace, "q3-acc1", "b" * 32, "2026-12-11T05:48:36Z", 5)
+    watcher._emit_quant_state()
+    _write_quant_eval(workspace, "q4-acc1", "c" * 32, "2026-12-11T05:50:00Z", 0)
+    watcher._emit_quant_state()
+
+    rows = _of(_rows(buffer), "quant_progress")
+    assert [row["stepProgress"] for row in rows] == [
+        {"completed": 5, "total": 198, "unit": "samples"},
+        None,
+    ]
+
+
+def test_quant_progress_keeps_same_stage_protocol_progress_without_a_native_count(tmp_path: Path) -> None:
+    progress = {"completed": 23, "total": 198, "unit": "samples"}
+    _, watcher, buffer = _active_quant_eval_watcher(tmp_path, step_progress=progress)
+    watcher._emit_quant_state()
+    assert _of(_rows(buffer), "quant_progress")[-1]["stepProgress"] == progress
+
+
 def test_only_the_quant_protocols_own_file_is_said(tmp_path: Path) -> None:
     """The workspace may hold another account's file; the workflow stamp is the
     word that says whose it is, and only quant's own is this channel's."""
@@ -2063,5 +2534,9 @@ def test_runtime_decisions_survive_attach_and_reset_on_quant_reentry(tmp_path: P
     apply('phase_decision', **decision, predicate_inputs={'result_status': 'needs_input'})
     assert watcher.state.as_event()['quantFallback'] == 'DOMAIN_KERNEL'
     assert watcher.state.as_event()['skippedDomains'] == ['hyperparam']
+    assert watcher.state.as_event()['domainChain']['skipped'] == ['hyperparam']
     apply('phase_decision', to='DOMAIN_QUANT')
     assert not watcher.state.as_event().get('quantFallback')
+    apply('phase_decision', to='BLOCKED')
+    assert watcher.state.as_event()['blockedFrom'] == 'DOMAIN_QUANT'
+    assert watcher.state.as_event()['domainChain']['active'] == 'DOMAIN_QUANT'

@@ -327,6 +327,108 @@ describe('the control plane’s own account', () => {
 describe('the run’s spine', () => {
   const lines = (rows: readonly object[]): string[] => [rows.map(row => JSON.stringify(row)).join('\n')]
 
+  test('an attached run with no plan shows its observed stages and keeps a reentered domain marked blocked', () => {
+    const state = stateOf(lines([
+      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'attached' },
+      {
+        kind: 'run_state',
+        phase: 'BLOCKED',
+        round: 4,
+        domainChain: {
+          order: null,
+          active: 'DOMAIN_KERNEL',
+          visited: ['PREFLIGHT', 'BASELINE', 'DOMAIN_KERNEL', 'DOMAIN_SERVING'],
+          completed: ['PREFLIGHT', 'BASELINE', 'DOMAIN_SERVING'],
+          skipped: [],
+        },
+      },
+    ]))
+    const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
+
+    expect(text).toContain('BASELINE ✓  KERNEL !  SERVING ✓')
+    expect(text).not.toContain('QUANT')
+    expect(text).not.toContain('HYPERPARAM')
+  })
+
+  test('a run that closes early keeps an unvisited planned domain pending', () => {
+    const state = stateOf(lines([{
+      kind: 'run_state',
+      phase: 'CLOSE',
+      stopped: 'closed',
+      domainChain: {
+        order: ['kernel', 'hyperparam'],
+        active: 'CLOSE',
+        visited: ['BASELINE', 'DOMAIN_KERNEL', 'CLOSE'],
+        completed: ['BASELINE', 'DOMAIN_KERNEL', 'CLOSE'],
+        skipped: [],
+      },
+    }]))
+    const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
+
+    expect(text).toContain('KERNEL ✓  HYPERPARAM ·  CLOSE ✓')
+  })
+
+  test('CLOSE remains active until the run reports a closed stop', () => {
+    for (const domainChain of [undefined, {
+      order: ['kernel'], active: 'CLOSE', visited: ['DOMAIN_KERNEL', 'CLOSE'],
+      completed: ['DOMAIN_KERNEL'], skipped: [],
+    }]) {
+      const state = stateOf(lines([{ kind: 'run_state', phase: 'CLOSE', domainChain }]))
+      expect(textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)).toContain('CLOSE ●')
+
+      applyRow(state, { kind: 'run_stopped', phase: 'CLOSE', reason: 'closed' })
+      expect(textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)).toContain('CLOSE ✓')
+    }
+  })
+
+  test('only configured domains can be listed as skipped when the run has a frozen chain', () => {
+    const state = stateOf(lines([{
+      kind: 'run_state', phase: 'DOMAIN_KERNEL',
+      domainChain: {
+        order: ['kernel', 'hyperparam'], active: 'DOMAIN_KERNEL', visited: ['BASELINE', 'DOMAIN_KERNEL'],
+        completed: ['BASELINE'], skipped: ['quant', 'hyperparam'],
+      },
+    }]))
+    const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
+
+    expect(text).toContain('KERNEL ●  HYPERPARAM skip  FINAL_BENCH ·  CLOSE ·')
+    expect(text).not.toContain('QUANT')
+  })
+
+  test('a stopped run can be blocked without entering the BLOCKED phase', () => {
+    const state = stateOf(lines([{
+      kind: 'run_state',
+      phase: 'PREFLIGHT',
+      stopped: 'blocked',
+      domainChain: {
+        order: null,
+        active: 'PREFLIGHT',
+        visited: ['INIT', 'PREFLIGHT'],
+        completed: ['INIT'],
+        skipped: ['hyperparam'],
+      },
+    }]))
+    const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
+
+    expect(text).toContain('INIT ✓  PREFLIGHT !  BASELINE ·  HYPERPARAM skip')
+  })
+
+  test('a failed quant domain stays marked as failed after handing off to Kernel', () => {
+    const state = stateOf(lines([{
+      kind: 'run_state', phase: 'DOMAIN_KERNEL',
+      domainChain: {
+        order: ['quant', 'kernel'],
+        active: 'DOMAIN_KERNEL',
+        visited: ['BASELINE', 'DOMAIN_QUANT', 'DOMAIN_KERNEL'],
+        completed: ['BASELINE', 'DOMAIN_QUANT'],
+        failed: ['DOMAIN_QUANT'],
+        skipped: [],
+      },
+    }]))
+    const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
+    expect(text).toContain('BASELINE ✓  QUANT ✗  KERNEL ●')
+  })
+
   test('where the run stands is one row, read left to right, with the whole domain chain drawn from the start', () => {
     const state = stateOf(lines([
       { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
@@ -360,7 +462,7 @@ describe('the run’s spine', () => {
   })
 
   test('BASELINE counts golden first, then perf', () => {
-    const of = (bench: Record<string, number>) =>
+    const of = (bench: Record<string, number | boolean>, running: object[] = []) =>
       stateOf(lines([
         { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
         { kind: 'run_phase', phase: 'BASELINE', round: 1, reason: 'env_ready' },
@@ -371,7 +473,7 @@ describe('the run’s spine', () => {
           stopped: '',
           bench,
           profile: { collected: 0, parsed: 0, loads: 2 },
-          running: [],
+          running,
           done: { succeeded: 0, failed: 0, other: 0 },
         },
       ]))
@@ -382,6 +484,18 @@ describe('the run’s spine', () => {
     expect(golden, 'perf is not counted before golden is done').not.toContain('perf 0/5')
     expect(perf).toContain('BASELINE ● perf 2/5')
     expect(perf).not.toContain('golden')
+
+    const aisbench = { aisbench: true, perf: 0, perfTotal: 1, golden: 0, goldenTotal: 1 }
+    const waiting = textOf(paneView(KIT, of({ perf: 0, perfTotal: 5, golden: 0, goldenTotal: 3 }), frameOf(), ACTIONS) as any)
+    const first = textOf(paneView(KIT, of(aisbench), frameOf(), ACTIONS) as any)
+    const next = textOf(paneView(KIT, of({ ...aisbench, perf: 1 }, [
+      { taskId: 'a', taskKind: 'baseline.aisbench_gpqa', requests: 42, total: 198 },
+    ]), frameOf(), ACTIONS) as any)
+
+    expect(first).toContain('BASELINE ● perf 0/1')
+    expect(next).toContain('BASELINE ● GPQA 42/198 题')
+    expect(first).not.toContain('golden')
+    expect(waiting).not.toContain('golden')
   })
 
   test('E′ sits in the KERNEL slot, and says which agent call is running', () => {
@@ -2030,6 +2144,40 @@ describe('the run’s own numbers', () => {
     expect(text, 'the step still running has nothing to say yet').not.toContain('收口 ·')
   })
 
+  for (const { label, order, visited } of [
+    { label: 'Kernel-first YAML', order: ['kernel', 'quant'], visited: ['kernel', 'quant'] },
+    { label: 'Quant-first YAML', order: ['quant', 'kernel'], visited: ['quant', 'kernel'] },
+    { label: 'an archive without YAML', order: null, visited: ['kernel', 'quant'] },
+  ]) {
+    test('readings and phase details follow ' + label, () => {
+      const phases = visited.map(role => 'DOMAIN_' + role.toUpperCase())
+      const state = stateOf(lines([
+        {
+          kind: 'run_progress', currentPhase: 'close', status: 'closed',
+          steps: {
+            quant: step({
+              phase: 'DOMAIN_QUANT', title: 'quant tuning', status: 'done',
+              metrics: { quant_baseline_accuracy_pct: 27.3 },
+            }),
+            kernel: step({
+              phase: 'DOMAIN_KERNEL', title: 'kernel tuning', status: 'done',
+              metrics: { claimed_e2e_delta_pct: 4.9 },
+            }),
+            close: step({ phase: 'CLOSE', title: 'closing phase', status: 'done' }),
+          },
+        },
+        {
+          kind: 'run_state', phase: 'CLOSE', stopped: 'closed',
+          domainChain: { order, visited: [...phases, 'CLOSE'], completed: [...phases, 'CLOSE'] },
+        },
+      ]))
+      const text = textOf(paneView(KIT, state, { ...frameOf(autoSkin, 40), columns: 112 }, ACTIONS) as any)
+      expect(text.match(/(?:quant|kernel) tuning ·/g)).toEqual(visited.map(role => role + ' tuning ·'))
+      expect(text.match(/✓ (?:(?:quant|kernel) tuning|closing phase)/g))
+        .toEqual([...visited.map(role => '✓ ' + role + ' tuning'), '✓ closing phase'])
+    })
+  }
+
   test('a step that ended with numbers and no words has them said by the numbers', () => {
     const state = stateOf(lines([
       { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
@@ -2148,7 +2296,22 @@ describe('the quant slot’s own block', () => {
     expect(text).toContain('FP 基线')
     expect(text, 'a stage it has not reached is still drawn as ahead').toContain('执行量化')
     expect(text, 'the reading says what the two numbers are').toContain('基线精度 25.8%')
-    expect(text, 'the best a round has reached is not there yet').not.toContain('优化后精度')
+    expect(text, 'the best a round has reached is not there yet').not.toContain('候选最高精度')
+  })
+
+  test('keeps measured candidate accuracy visible when quant delivery fails', () => {
+    const text = textOf(paneView(KIT, stateOf(withQuant([{
+      kind: 'quant_progress',
+      invocation: 'c0-r0',
+      executionStatus: 'failed',
+      stage: 'summary',
+      stages: [{ id: '收口', status: 'failed', visit: 1 }],
+      baseline: 31.3131,
+      best: 33.8384,
+    }])), frameOf(), ACTIONS) as any)
+
+    expect(text).toContain('基线精度 31.3% · 候选最高精度 33.8%')
+    expect(text).not.toContain('优化后精度')
   })
 })
 
@@ -2166,6 +2329,7 @@ describe('domain stage progress in the phase header and expanded step', () => {
       receipt?: 'partial' | 'needs_input'
       exitAttempt?: string
       deliveryCheck?: string
+      sampleCount?: number
     } = {}) {
       const state = initialState()
       const stepStatus = options.receipt === 'needs_input' ? 'blocked' : options.receipt ? 'done' : 'running'
@@ -2182,6 +2346,7 @@ describe('domain stage progress in the phase header and expanded step', () => {
         { kind: 'agent_discovered', invocationId: ROOT, role },
         { kind: role + '_progress', invocation: 'c0-r1', executionId: 'attempt-A', executionStatus,
           deliveryCheck: options.deliveryCheck, stage: current,
+          stepProgress: options.sampleCount === undefined ? null : { completed: options.sampleCount, total: 198, unit: 'samples' },
           stages: stages.map((status, i) => ({
             id: names[i], ...(options.legacy ? {} : { key: keys[i] }), status, visit: status === 'pending' ? 0 : 1,
           })) },
@@ -2193,6 +2358,16 @@ describe('domain stage progress in the phase header and expanded step', () => {
       const compact = boxes.find(row => row.startsWith('[Agent] ' + (role === 'optix' ? 'hyperparam' : role) + ' · '))
       expect(compact).toBeDefined()
       return { compact: compact ?? '', screen: textOf(view as any) }
+    }
+
+    if (role === 'quant') {
+      test('keeps the current evaluation count in the phase header as tool output scrolls', () => {
+        const stages = ['done', 'done', 'running', 'pending', 'pending']
+        const withCount = draw(stages, 'fp_eval', 'running', { sampleCount: 192 })
+        expect(withCount.compact).toContain('基线 ● 192/198 题')
+        expect(draw(stages, 'fp_eval', 'failed', { sampleCount: 192 }).compact).not.toContain('192/198')
+        expect(draw(stages, 'strategy', 'running', { sampleCount: 192 }).compact).not.toContain('192/198')
+      })
     }
 
     test(role + ' checks earlier unreported stages when a later stage is entered', () => {
@@ -2396,6 +2571,26 @@ describe('the run’s slot ledger on the pane', () => {
       expect(text.indexOf('请安装依赖')).toBeGreaterThan(text.indexOf('Quant Agent'))
       expect(text.indexOf('[Agent] kernel')).toBeGreaterThan(text.indexOf('请安装依赖'))
     }
+  })
+
+  test('problem markers and details follow the run’s configured domain order', () => {
+    const state = initialState()
+    applyRow(state, {
+      kind: 'run_state', phase: 'BLOCKED', stopped: 'blocked', blockedFrom: 'DOMAIN_QUANT',
+      domainChain: {
+        order: ['kernel', 'quant'], active: 'DOMAIN_QUANT',
+        visited: ['BASELINE', 'DOMAIN_KERNEL', 'DOMAIN_QUANT'],
+        completed: ['BASELINE', 'DOMAIN_KERNEL'], failed: ['DOMAIN_KERNEL'],
+      },
+    })
+    applyRow(state, ledgerRow([
+      quantSlot({ agentStatus: 'needs_input', error: '缺少校准集' }),
+      quantSlot({ slot: 'kernel', phase: 'failed', agentStatus: 'failed', error: '进程退出' }),
+    ]))
+    const screen = textOf(paneView(KIT, state, { ...frameOf(autoSkin, 30), columns: 126 }, ACTIONS) as RenderNode)
+
+    expect(screen).toContain('KERNEL ✗  QUANT ⏸')
+    expect(screen.match(/[✗⏸] (?:Kernel|Quant) Agent/g)).toEqual(['✗ Kernel Agent', '⏸ Quant Agent'])
   })
 
   test('normal outcomes without readings and voluntary skips are not alerts', () => {

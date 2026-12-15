@@ -14,8 +14,10 @@ import {
   isStepOpen,
   isThinkOpen,
   measuresOf,
-  SPINE,
+  orderedStepsOf,
   roleStageStatuses,
+  SPINE,
+  spineOf,
   type TokenBudgetAccount,
   treeOf,
   type ActivityLine,
@@ -715,15 +717,28 @@ function troubleRowsOf(kit: Kit, state: PaneState, frame: PaneFrame): RenderChil
 /**
  * What the phase the run stands in is made of, as the count it keeps.
  *
- * BASELINE is golden then perf (`src/tuner/phases/handlers.py` runs them in
- * that order); KERNEL is one agent per invocation of the slot. The numbers
- * are the machine's own -- the succeeded rounds its gates count by -- so the
- * row quotes the gate rather than estimating beside it.
+ * AISBench runs performance before GPQA. Older runs used golden then perf.
+ * Each count comes from the succeeded rounds the matching plan tracks.
  */
 function spineSubOf(state: PaneState): string {
   const progress = state.progress
 
   if ((state.phase === 'BASELINE' || state.phase === 'FINAL_BENCH') && progress !== null) {
+    if (progress.aisbench) {
+      const isPerf = progress.perf < progress.perfTotal
+      const label = isPerf ? 'perf' : 'GPQA'
+      const kind = isPerf ? 'baseline.aisbench_perf' : 'baseline.aisbench_gpqa'
+      const active = state.running.find(task => task.taskKind === kind)
+      if (active?.requests != null && active.total != null) {
+        return `${label} ${active.requests}/${active.total} ${isPerf ? '请求' : '题'}`
+      }
+      return `${label} ${isPerf ? progress.perf : progress.golden}/${isPerf ? progress.perfTotal : progress.goldenTotal}`
+    }
+    if (progress.perf === 0 && progress.golden === 0 && !state.running.some(({ taskKind }) =>
+      taskKind === 'bench.golden' || taskKind === 'bench.perf',
+    )) {
+      return ''
+    }
     return progress.golden < progress.goldenTotal
       ? `golden ${progress.golden}/${progress.goldenTotal}`
       : `perf ${progress.perf}/${progress.perfTotal}`
@@ -738,7 +753,7 @@ function spineSubOf(state: PaneState): string {
   return ''
 }
 
-function problemOf(state: PaneState, slot: PaneState['ledger'][number]) {
+function problemOf(state: PaneState, slot: PaneState['ledger'][number], active: string | undefined) {
   const name = slot.slot.charAt(0).toUpperCase() + slot.slot.slice(1) + ' Agent'
   const why = (slot.error || slot.detail).replace(/^needs_input[：:]\s*/i, '').split(/[。！？\n]/)[0].trim() || '未提供具体原因'
   const base = { name, why, color: 'red' }
@@ -749,59 +764,45 @@ function problemOf(state: PaneState, slot: PaneState['ledger'][number]) {
     const target = state.quantFallback === 'DOMAIN_KERNEL' ? 'Kernel' : state.quantFallback === 'DOMAIN_HYPERPARAM' ? 'Hyperparam' : '后续'
     return { ...base, mark: '⚠', color: 'yellow', title: '量化未完成（needs_input）', action: `已回退至原始 FP 模型，继续 ${target} 优化` }
   }
-  if ((state.stopped === 'blocked' || state.phase === 'BLOCKED') && SPINE[state.spine] === slot.slot.toUpperCase()) {
+  if ((state.stopped === 'blocked' || state.phase === 'BLOCKED') && active === slot.slot.toUpperCase()) {
     return { ...base, mark: '⏸', title: '等待人工处理（needs_input）', action: '流程已暂停，补充所需输入后可恢复' }
   }
   return { ...base, mark: '?', title: '需要补充输入（needs_input）', action: '尚未收到编排决策' }
 }
 
-/**
- * The run's spine: the phases it walks, where it stands on them, and the
- * measure the phase it stands in is made of.
- *
- * One row, read left to right: what is done (`✓`), where it stands (`●` with
- * the count that phase keeps), what is left (`·`). The domain chain past the
- * kernel slot is drawn from the start, so the whole road is readable before
- * the run walks it. A row too narrow for the whole spine keeps where the run
- * stands above all: the phases behind it give way first, and the road ahead
- * is packed from where the run stands outward -- the next slot says more to a
- * narrow row than the far end of the road does.
- */
+const SPINE_MARK = { done: '✓', failed: '✗', active: '●', blocked: '!', skipped: 'skip', pending: '·' }
+
+/** Fit the run's stages on a line, keeping the active stage visible. */
 function spineBlock(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildren {
   const { Box, Text } = kit
   const skin = frame.skin
   const width = Math.max(16, frame.columns)
   const gap = '  '
-  // The spine's own names, whole: the slots the engine's chain walks are the
-  // pane's own map, drawn whether or not the run has reached them yet.
-  const slots: readonly string[] = SPINE
+  const steps = spineOf(state)
+  if (steps.length === 0) {
+    return null
+  }
+  const active = steps.find(step => step.status === 'active' || step.status === 'blocked')
+  const at = Math.max(0, steps.findIndex(step =>
+    step === active || (step.name === 'CLOSE' && step.status === 'done'),
+  ))
 
-  // One segment per phase: the name, its mark, and -- for the phase the run
-  // stands in -- the count that phase is made of. A run that has closed stands
-  // nowhere: its advice is over, so the last slot it stood in reads done (`✓`)
-  // rather than keeping a `●` a reader would take for work still under way.
-  // Both halves of the end say so -- the phase the run closed in, and the
-  // stop that closed it -- since an account can carry either without the other.
-  const closed = state.phase === 'CLOSE' || state.stopped === 'closed'
-
-  const segments = slots.map((name, index) => {
-    const isDone = closed || index < state.spine
-    const isHere = !closed && index === state.spine
+  const segments = steps.map(({ name, status }) => {
     const problem = state.ledger.find(slot => slot.isProblem && slot.slot.toUpperCase() === name)
     if (problem) {
-      const { mark, color } = problemOf(state, problem)
+      const { mark, color } = problemOf(state, problem, active?.name)
       return { text: `${name} ${mark}`, color, dim: false, bold: true }
     }
-    if (state.skippedDomains.includes(name.toLowerCase())) {
+    if (state.domainChain === null && state.skippedDomains.includes(name.toLowerCase())) {
       return { text: `${name} –`, color: skin.text, dim: true, bold: false }
     }
-    const sub = isHere ? spineSubOf(state) : ''
-
+    const focused = status === 'active' || status === 'blocked'
+    const sub = status === 'active' ? spineSubOf(state) : ''
     return {
-      text: `${name} ${isDone ? '✓' : isHere ? '●' : '·'}${sub === '' ? '' : ` ${sub}`}`,
-      color: isDone ? skin.text : isHere ? skin.head : skin.text,
-      dim: !isHere,
-      bold: isHere,
+      text: `${name} ${SPINE_MARK[status]}${sub === '' ? '' : ` ${sub}`}`,
+      color: status === 'blocked' || status === 'failed' ? skin.bad : status === 'active' ? skin.head : skin.text,
+      dim: !focused && status !== 'failed',
+      bold: focused,
     }
   })
 
@@ -809,7 +810,6 @@ function spineBlock(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildre
   // drawn, the ones behind it while they fit, and the ones ahead from the
   // next slot forward -- the road a run still has to walk reads nearest
   // first, and the far end of the chain outranks nothing it can wait behind.
-  const at = state.spine >= 0 && state.spine < slots.length ? state.spine : 0
   const kept: typeof segments = [segments[at]]
   let used = widthOf(segments[at].text)
 
@@ -870,9 +870,8 @@ function spineBlock(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildre
  * stay and only the road between them is shortened, one ellipsis per gap. The
  * stage it stands on is never cut: it is why the row exists.
  *
- * Only the walk is said here. What the agent is running right now belongs to
- * the agent's own account below -- its row in the body, and the running stage
- * of the phase -- not to a second tail on this line.
+ * The current quant eval count stays visible while the agent's detailed
+ * account and tool output scroll in the body.
  */
 function agentStageRow(kit: Kit, agent: AgentView, stage: AgentStageView, frame: PaneFrame): RenderChildren {
   const { Box, Text } = kit
@@ -890,8 +889,10 @@ function agentStageRow(kit: Kit, agent: AgentView, stage: AgentStageView, frame:
     const active = stage.statuses ? stage.statuses[index] === 'running' : isHere && stage.running
     const mark = failed ? '✗' : done ? '✓' : active ? '●' : '·'
 
+    const count = active && index === anchor && stage.sampleProgress ? ` ${stage.sampleProgress}` : ''
+
     return {
-      text: `${name} ${mark}`,
+      text: `${name} ${mark}${count}`,
       color: failed ? skin.bad : active ? skin.head : skin.text,
       dim: !done && !active && !failed,
       bold: active || failed,
@@ -1246,8 +1247,8 @@ const withAttempt = (status: string, attempt: number, text: string): string =>
  * ended with. A finished step is folded by the run's own move to the next
  * one; the step the run stands in opens, and a fold is a person's answer,
  * kept while the run stays where it is. The fold mark every step carries
- * keeps the account a column, not a stepped margin. Chronological, the way
- * the spine above it is.
+ * keeps each group aligned. Domain groups follow the spine, with the
+ * current group kept last.
  */
 function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number): StepGroup[] {
   const step = state.step
@@ -1348,7 +1349,7 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
     }
   }
 
-  for (const done of state.steps.filter(other => other.key !== step.key).slice(-STEPS_DRAWN)) {
+  for (const done of orderedStepsOf(state).filter(other => other.key !== step.key).slice(-STEPS_DRAWN)) {
     groups.push(of(done, false))
   }
 
@@ -1708,10 +1709,16 @@ export function ledgerRowsOf(kit: Kit, state: PaneState, frame: PaneFrame, compa
   const { Text } = kit
   const width = Math.max(8, frame.columns)
   const rows: RenderChildren[] = []
-  const order = (slot: string) => (SPINE as readonly string[]).indexOf(slot.toUpperCase())
+  const steps = spineOf(state)
+  const active = steps.find(step => step.status === 'active' || step.status === 'blocked')?.name
+  const names: readonly string[] = steps.length > 0 ? steps.map(step => step.name) : SPINE
+  const order = (slot: string) => {
+    const index = names.indexOf(slot.toUpperCase())
+    return index < 0 ? names.length : index
+  }
   const slots = state.ledger.filter(item => item.isProblem).sort((a, b) => order(a.slot) - order(b.slot))
   for (const slot of slots) {
-    const { name, why, mark, title, action, color } = problemOf(state, slot)
+    const { name, why, mark, title, action, color } = problemOf(state, slot, active)
     const label = `${mark} ${name}`
     if (compact) {
       const short = mark === '⚠' ? '已回退原始 FP' : title.split('（')[0]
@@ -1831,11 +1838,12 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
   const phaseAgent = agentOfPhase(state)
   const phaseStep = state.steps.find(step => step.phase === state.phase)
   const measures = measuresOf(state)
+  const spine = spineBlock(kit, state, frame)
 
   const head: RenderChildren[] = [
     <Text key="title" {...paint(skin, skin.head)} bold wrap="truncate-end">{titleLine(state, width)}</Text>,
     rule(kit, frame, '', width),
-    state.spine >= 0 ? spineBlock(kit, state, frame) : null,
+    spine,
     phaseAgent === null
       ? null
       : agentStageRow(kit, phaseAgent, agentStageOf(phaseAgent, state.kernel, state.optix, state.quant, phaseStep), frame),
@@ -1858,7 +1866,7 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
   if (problems.length > 0) {
     const section = [rule(kit, bodyFrame, '运行态', bodyWidth), ...problems]
     const room = rows - head.length - 3
-    const position = state.spine >= 0 ? 3 : 2
+    const position = spine !== null ? 3 : 2
     if (section.length <= room) {
       head.splice(position, 0, ...section)
     } else {

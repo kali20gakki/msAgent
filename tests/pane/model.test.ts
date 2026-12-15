@@ -1137,6 +1137,22 @@ describe('where an agent stands in its own work', () => {
     expect(agentOfPhase(optix)?.role, 'a slot\'s agent may register under its own name').toBe('optix')
   })
 
+  test('the phase header follows the newest live invocation of a reentered role', () => {
+    const state = stateOf([
+      { kind: 'run_phase', phase: 'DOMAIN_HYPERPARAM', round: 3 },
+      { kind: 'agent_discovered', invocationId: 'first', role: 'optix' },
+      { kind: 'agent_failed', invocationId: 'first' },
+      { kind: 'agent_discovered', invocationId: 'retry', role: 'optix' },
+      { kind: 'agent_discovered', invocationId: 'reentry', role: 'hyperparam' },
+    ])
+
+    expect(agentOfPhase(state)?.invocationId).toBe('reentry')
+    applyRow(state, { kind: 'agent_completed', invocationId: 'reentry' })
+    expect(agentOfPhase(state)?.invocationId).toBe('retry')
+    applyRow(state, { kind: 'agent_completed', invocationId: 'retry' })
+    expect(agentOfPhase(state)?.invocationId).toBe('reentry')
+  })
+
   test('every agent without an account of its own reads by the domain contract\'s arc', () => {
     const stageOf = (role: string, rows: readonly object[]) =>
       agentStageOf(treeOf(stateOf([
@@ -1470,7 +1486,7 @@ describe('the run’s own numbers', () => {
     expect(
       measuresOf(quant(25.76, 25.42)).rows,
       'a slot that is still working already has its numbers to read',
-    ).toEqual([{ key: 'quant', label: 'DOMAIN_QUANT', text: '基线精度 25.8% · 优化后精度 25.4%' }])
+    ).toEqual([{ key: 'quant', label: 'DOMAIN_QUANT', text: '基线精度 25.8% · 候选最高精度 25.4%' }])
 
     expect(
       measuresOf(quant(25.76, null)).rows.map(row => row.text),
@@ -1511,7 +1527,7 @@ describe('the run’s own numbers', () => {
 
     expect(
       measuresOf(reloaded({ quant_baseline_accuracy_pct: 25.76, quant_best_accuracy_pct: 25.42 })).rows,
-    ).toEqual([{ key: 'quant', label: 'DOMAIN_QUANT', text: '基线精度 25.8% · 优化后精度 25.4%' }])
+    ).toEqual([{ key: 'quant', label: 'DOMAIN_QUANT', text: '基线精度 25.8% · 候选最高精度 25.4%' }])
 
     // 字符串形态（读的是 JSON 原值，不假定数字类型）
     expect(measuresOf(reloaded({ quant_baseline_accuracy_pct: '25.76' })).rows.map(row => row.text)).toEqual([
