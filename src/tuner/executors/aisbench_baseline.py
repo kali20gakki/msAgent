@@ -223,6 +223,7 @@ def _site(root, resolved, *, deliverables_dir=None):
         # Kept for the archived OptiX deployment path: serving == aisbench_env.
         "serving_python": aisbench_python,
         "aisbench_environment": dict(aisbench_env.get("environment") or {}),
+        "serving_env_delta": dict(resolved.get("serving_env_delta") or {}),
         "work_root": str(work),
         "guard_root": str(root / "a-guard"),
         "machine_id": machine_id,

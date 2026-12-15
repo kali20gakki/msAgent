@@ -87,7 +87,20 @@ def test_optix_options_are_frozen_and_validated(monkeypatch, tmp_path):
         "search_trials": 6,
         "allow_concurrency_search": True,
         "forbidden_changes": ["tp_degree"],
+        "ttft_limit_ms": None,
+        "tpot_limit_ms": None,
     }
+    # 延迟上限只作用于 hyperparam：声明面在 optix 段（毫秒）
+    resolved = _run_resolve(
+        monkeypatch,
+        tmp_path,
+        "optix:\n  ttft_limit_ms: 1000\n  tpot_limit_ms: 40\n",
+    )
+    assert resolved["optix"]["ttft_limit_ms"] == 1000
+    assert resolved["optix"]["tpot_limit_ms"] == 40
+    _run_resolve(monkeypatch, tmp_path, "optix:\n  ttft_limit_ms: 0\n", expected_code=1)
+    _run_resolve(monkeypatch, tmp_path, "optix:\n  tpot_limit_ms: -1\n", expected_code=1)
+    _run_resolve(monkeypatch, tmp_path, "optix:\n  tpot_limit_ms: fast\n", expected_code=1)
     _run_resolve(monkeypatch, tmp_path, "optix:\n  search_trials: 0\n", expected_code=1)
     _run_resolve(monkeypatch, tmp_path, "optix:\n  allow_concurrency_search: maybe\n", expected_code=1)
 
