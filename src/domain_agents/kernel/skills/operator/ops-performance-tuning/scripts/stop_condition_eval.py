@@ -71,7 +71,7 @@ DEFAULT_MAX_CONSEC_NO_GAIN = 2
 DEFAULT_TUNING_CONFIG = {
     "stop_conditions": {
         "max_consecutive_no_gain": 2,       # 连续 N 轮无稳定收益 → 终止（SKILL 条件③）
-        "noise_band_pct": 5.0,              # 噪声带（±% 内不算收益/劣化）
+        "noise_band_pct": 5.0,              # 已弃用（保留键仅为兼容旧配置）：收益硬线固定 5%，见 NOISE_BAND_PCT
         "hardware_limit_evidence": False,   # 是否采信硬件上限证据触发终止
         "max_rounds": None,                 # 硬轮次上限（null=不限制，仅靠条件③等判定）
     },
@@ -129,8 +129,9 @@ def _rule_hits(state: dict, cfg: dict) -> tuple[list[dict], str | None]:
     """rules 后端：逐条评估四条件 + 硬门禁。返回 (rule_hits, action_override)。"""
     rounds = state.get("rounds", [])
     stop_cfg = cfg.get("stop_conditions", {})
-    noise = float(state.get("goal", {}).get("noise_band_pct",
-                            stop_cfg.get("noise_band_pct", NOISE_BAND_PCT)))
+    # 收益硬线固定 5%：goal_reached 达标线与 no_gain 判定统一使用，
+    # 不再采信 state/配置中的 noise_band_pct 覆盖
+    noise = NOISE_BAND_PCT
     budget = state.get("budget", {}) or {}
     cand = state.get("candidates", {}) or {}
     hits: list[dict] = []

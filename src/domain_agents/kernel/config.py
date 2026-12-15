@@ -24,7 +24,7 @@ def load_config(context):
     if not isinstance(raw, dict):
         raise ContractError("kernel must be an object")
     options = {"goal_throughput_pct": None, "max_rounds": None,
-               "no_gain_rounds": None, "no_gain_pct": context.brief["baseline_reference"]["noise_band_pct"],
+               "no_gain_rounds": None, "no_gain_pct": 0,
                "cann_auto_clone": False}
     options.update(raw)
     knowledge = resolved.get("knowledge", {})

@@ -16,6 +16,9 @@ from .snapshots import SnapshotStore, file_sha256, fingerprint_tree
 
 Errors = list[tuple[str, str]]
 
+# 单算子层进整网强制门槛：局部加速比必须 > 1.05（收益 > 5%），fail-closed
+MIN_LOCAL_SPEEDUP_FOR_VERIFY = 1.05
+
 
 @dataclass
 class Ledger:
@@ -292,6 +295,12 @@ def check_implement(ctx: ValidateContext, data: dict, errors: Errors) -> None:
                 _err(errors, "results.local_performance.candidate_us",
                      f"设备级无正向证据（candidate_us={candidate} >= baseline_us={baseline}）"
                      "的候选禁止进入 verify，只能走 local_failed_rollback 换方向（§11.4 否决前置）")
+            elif (isinstance(baseline, (int, float)) and isinstance(candidate, (int, float))
+                    and candidate > 0 and not baseline / candidate > MIN_LOCAL_SPEEDUP_FOR_VERIFY):
+                _err(errors, "results.local_performance.candidate_us",
+                     f"局部加速比 {baseline / candidate:.4f}x 未超过强制门槛"
+                     f" {MIN_LOCAL_SPEEDUP_FOR_VERIFY}x（单算子收益 > 5%）——禁止进入 verify，"
+                     "只能继续迭代或走 local_failed_rollback 换方向")
         if outcome == "local_accepted_defer_e2e":
             if (ctx.assigned_rounds is not None
                     and ledger.completed_rounds + 1 >= ctx.assigned_rounds):
@@ -341,27 +350,17 @@ def check_verify(ctx: ValidateContext, data: dict, errors: Errors) -> None:
         _err(errors, "results.measured_fingerprint", "必须等于 meta.working_fingerprint（被测对象即当前累积工作态）")
 
     baseline = ledger.baseline_median
-    noise = ledger.noise_band_pct
     prev_median = ledger.prev_verified_median
     samples = [s for s in metrics.get("throughput_samples", [])
                if isinstance(s, (int, float)) and not isinstance(s, bool)]
     median = metrics.get("throughput_qps_median")
 
-    if baseline and samples:
-        if metrics.get("early_reject") is True:
-            first_delta = (samples[0] - baseline) / baseline * 100
-            if not first_delta < -3 * (noise or 0):
-                _err(errors, "results.metrics.early_reject",
-                     f"首样本与基线差距 {first_delta:.2f}% 未达到负向 3×噪声带（{3 * (noise or 0):.1f}%）"
-                     "——不允许单样本早判，须补满 3 轮同窗测量（§11.1）")
-            if decision.get("round_outcome") != "rollback":
-                _err(errors, "decision.round_outcome", "early_reject 候选直接按 rollback 裁决（§11.1）")
-        if isinstance(median, (int, float)):
-            expected_original = (median - baseline) / baseline * 100
-            declared = metrics.get("delta_vs_original_pct")
-            if isinstance(declared, (int, float)) and abs(declared - expected_original) > 0.05:
-                _err(errors, "results.metrics.delta_vs_original_pct",
-                     f"与复算值不符（申报 {declared}，复算 {expected_original:.2f}，容忍 0.05 百分点）")
+    if baseline and samples and isinstance(median, (int, float)):
+        expected_original = (median - baseline) / baseline * 100
+        declared = metrics.get("delta_vs_original_pct")
+        if isinstance(declared, (int, float)) and abs(declared - expected_original) > 0.05:
+            _err(errors, "results.metrics.delta_vs_original_pct",
+                 f"与复算值不符（申报 {declared}，复算 {expected_original:.2f}，容忍 0.05 百分点）")
     if prev_median and isinstance(median, (int, float)):
         expected_prev = (median - prev_median) / prev_median * 100
         declared_prev = metrics.get("delta_vs_prev_verified_best_pct")
@@ -390,9 +389,10 @@ def check_verify(ctx: ValidateContext, data: dict, errors: Errors) -> None:
         if declared_passed is not True:
             _err(errors, "results.slo_check.passed", "keep 要求 SLO 无违约")
         delta_prev = metrics.get("delta_vs_prev_verified_best_pct")
-        if isinstance(delta_prev, (int, float)) and noise is not None and not delta_prev > noise:
+        if isinstance(delta_prev, (int, float)) and not delta_prev > 0:
             _err(errors, "results.metrics.delta_vs_prev_verified_best_pct",
-                 f"实测增益 {delta_prev}% 未超过噪声带 {noise}%——禁止把噪声波动当正式收益保留")
+                 f"实测增益 {delta_prev}% 非正——整网层裁决不设噪声带："
+                 "delta_vs_prev_verified_best_pct > 0 才允许 keep，否则必须 rollback")
         _isolated_diff(ctx, "working", errors, "results.measured_fingerprint")
         if (results.get("post_decision_state") or {}).get("effective_fingerprint") not in (
                 None, results.get("measured_fingerprint")):

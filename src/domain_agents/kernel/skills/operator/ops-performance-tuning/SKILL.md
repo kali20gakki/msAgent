@@ -19,7 +19,7 @@ description: Compile, profile, diagnose, optimize, and compare Ascend NPU operat
 - Kernel 通过 SDK 文件工具读取授权证据、修改隔离源码，通过 shell 执行真实构建和测试。阶段顺序、模型循环、目标、资源和交付以 `kernel/agent.md` 与冻结 brief 为准。
 - 使用 kernel-local-v0.2 支持库时，`python -m domain_agents.kernel --brief <brief> --run-root <root> test --context <context> --label <label> --allow-local-execution` 负责 build/effective/align/accuracy/perf、best 与失败恢复；NPU 另传匹配授权的 `--host`。没有该计划时按授权执行工程 harness，保存命令、实现指纹、原始输出和逐 case 结果。
 - 建基线前必须编译并验证正确性；每轮先全集精度再测性能，精度失败时性能数字无效；结束时提供 comparison.md 及前后精度证据。无法完成验证时明确缺口。
-- 停止判定与小收益保留以角色契约为准，显式传入本次目标、噪声和停止参数。没有算子目标时，不因首个超噪声收益直接结束模型任务。
+- 停止判定与收益保留以角色契约为准：单算子层收益硬线固定 5%（改善方向 >5% 才允许 op_best 晋升并进入整网验证，≤5% 按无稳定收益处理）。没有算子目标时，不因首个超线收益直接结束模型任务。
 - 结果写冻结 brief 指定的 result 文件并返回 SDK 镜像。内部读数是 claim，正式采纳由宿主决定。
 
 ## 必须解析的输入
@@ -120,7 +120,7 @@ bash <skill_dir>/scripts/env_check.sh --mode <board|sim> --cann-path <cann-path>
 - **工程无 benchmark/计时设施**（cann-samples 样例普遍如此）：允许在产物目录的工程副本上给 host 侧补 aclrtEvent 计时 harness（warmup/repeat 固定），属测量设施而非优化变量；模板与归类规则见 [benchmark-harness.md](references/profile/benchmark-harness.md)。原始基线源码必须先备份。
 - **长 kernel（ms 级）且工程无 event 设施**：允许用 msopprof `OpBasicInfo` Task Duration 作基线（result_saver `--timing-method msprof_task_duration`），报告中注明口径；工程 README 的参考数字同口径时才可对比。
 - **短 kernel（µs 级单 launch）**：launch 开销会掩盖 kernel 级收益（wall 口径下任何优化都不可归因）。用 stream 内多 launch 单 event 对计时；仍不可归因时以 profiler device duration 作辅助口径并注明，不要按 wall 噪声判回滚或宣称收益。
-- **冷跑/稳态差异**：首跑含初始化与缓存预热（实测可差 25%），固定 warmup 剔除；稳态 ≥3 次取中位，run 间噪声 >5% 时小于噪声幅度的收益不得归因。
+- **冷跑/稳态差异**：首跑含初始化与缓存预热（实测可差 25%），固定 warmup 剔除；稳态 ≥3 次取中位，收益幅度 ≤5% 一律按无稳定收益处理，不得归因。
 - **工程自带 profiler 对比框架**（如 torch_npu op_summary 的 torch vs triton benchmark）：视为工程正式 benchmark，按本节优先级采信。
 
 ```bash
@@ -185,7 +185,7 @@ python3 <skill_dir>/scripts/bound_analyzer.py \
 
 ### Step 7：单变量迭代
 
-每轮只实施一个可归因机制或一组不可拆分的原子修改：保存 diff，执行最小改动，以同一命令重编译，先跑完整精度再跑同口径 benchmark，最后补采受影响指标。精度失败或负优化恢复 op_best 并记录原因；精度与逐 shape 约束通过的正向小收益可保存 op_best 及补丁供整网累计验证，噪声内不得宣称稳定改善。模型 best 的晋升由角色整网复验决定。
+每轮只实施一个可归因机制或一组不可拆分的原子修改：保存 diff，执行最小改动，以同一命令重编译，先跑完整精度再跑同口径 benchmark，最后补采受影响指标。精度失败或负优化恢复 op_best 并记录原因；精度与逐 shape 约束通过且收益 >5%（改善方向）的改动才可保存 op_best 及补丁进入整网验证；收益 ≤5% 的轮次按无稳定收益处理，补丁不得进整网。模型 best 的晋升由角色整网复验决定。
 
 每个可测组合在隔离工程中执行 harness，先 accuracy 后 perf，并记录源码与载体指纹。不可拆分的修改组按整组验证；交付内容必须与最后一次有效测量一致，测量后继续改码则重新验证。
 
@@ -207,7 +207,7 @@ python3 <skill_dir>/scripts/stop_condition_eval.py --state round_state.json
 **负优化是正常且可处置的**（21 案例实测中出现率约 1/3）：机制与瓶颈不匹配、容量/深度联动假设被破坏（tiling 改动后 fault）、同步协议改动死锁、或收益被噪声淹没，都会导致某轮变慢或不可用。本流程用四道机制兜住：
 
 1. **可预防**：候选机制必须有当前算子的 profiling 证据（不是案例数字外推）；单变量保证可归因；原子修改对先二分验证单路径可用性。
-2. **可检测**：同口径对比（`delta_report.py` 硬口径校验）+ 本次实际噪声带判定（噪声内需加采样，不套固定 5%）+ 冷跑/稳态区分。
+2. **可检测**：同口径对比（`delta_report.py` 硬口径校验）+ 固定 5% 收益硬线判定（≤5% 即无稳定收益）+ 冷跑/稳态区分。
 3. **可回滚**：每轮有 diff、基线源码有备份，回滚后必须复跑确认回到基线水平（验证回滚干净），再进入下一轮。
 4. **可交代**：回滚的轮次与原因写进最终报告的"保留和回滚的修改"——负优化记录本身是瓶颈证据的组成部分，不是失败。
 

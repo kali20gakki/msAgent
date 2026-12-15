@@ -478,16 +478,7 @@ def validate_verify(data: dict) -> Errors:
 
     metrics = _req(errors, results, "metrics", "results")
     if isinstance(metrics, dict):
-        early = metrics.get("early_reject")
-        if not isinstance(early, bool):
-            _err(errors, "results.metrics.early_reject", "应为布尔（§11.1 粗筛早判）")
-        samples = _check_samples(errors, metrics, "results.metrics",
-                                 min_len=1 if early is True else 3)
-        if early is True:
-            _req_str(errors, metrics, "early_reject_basis", "results.metrics")
-            if isinstance(samples, list) and len(samples) != 1:
-                _err(errors, "results.metrics.throughput_samples",
-                     "early_reject=true 时应恰为 1 个样本（§11.1；落在噪声带附近或正向须补满 3 轮）")
+        _check_samples(errors, metrics, "results.metrics", min_len=3)
         for key in ("ttft_ms_median", "tpot_ms_median"):
             _req_num(errors, metrics, key, "results.metrics", nonneg=True)
         for key in ("delta_vs_original_pct", "delta_vs_prev_verified_best_pct",
@@ -509,10 +500,8 @@ def validate_verify(data: dict) -> Errors:
         _req_str(errors, post, "evidence_ref", "results.post_decision_state")
     _req_str_list(errors, results, "evidence_refs", "results", non_empty=True)
 
-    outcome = _req_enum(errors, decision, "round_outcome", "decision", ROUND_OUTCOMES)
+    _req_enum(errors, decision, "round_outcome", "decision", ROUND_OUTCOMES)
     next_state = _req_enum(errors, decision, "next_state", "decision", VERIFY_NEXT)
-    if outcome == "rollback" and isinstance(metrics, dict) and metrics.get("early_reject") is not True:
-        pass  # 普通 rollback 合法；keep 门禁在 validators（需要噪声带与基线）
     if next_state == "deliver":
         _req_enum(errors, decision, "stop_reason", "decision", VERIFY_STOP_REASONS)
     _req_str(errors, decision, "handoff_notes", "decision")

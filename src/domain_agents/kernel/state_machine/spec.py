@@ -173,8 +173,6 @@ def draft_template(state: str) -> dict[str, Any]:
                     "delta_vs_prev_verified_best_pct": None,
                     "ttft_delta_vs_prev_verified_best_pct": None,
                     "tpot_delta_vs_prev_verified_best_pct": None,
-                    "early_reject": None,
-                    "early_reject_basis": None,
                 },
                 "slo_check": {"passed": None, "violations": []},
                 "post_decision_state": {

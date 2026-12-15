@@ -8,8 +8,8 @@
 
 - **setup**：核对 brief/环境，复制隔离源码到 `scratch/`，建立或复用基线（>=3 样本中位数 + 噪声带）。
 - **plan**：整网 profiling 归因（可委托 `profile-agent`），列出机会并做 Amdahl 理论收益评估，选定本轮 1 个机会。占比 >=5% 的热点若放弃，必须给出非空 `rejection_basis` 与真实探测证据。
-- **implement**：编码 + 生效确认 + 算子局部精度/性能验证。三种结局：`local_accepted_defer_e2e`（局部过、**中间轮可暂缓 E2E**，改动暂存 `working/` 直接进下轮 plan）、`ready_for_verify`（局部过、立即整网验收）、`local_failed_rollback`（局部败、回退到 `working/` 换方向）。
-- **verify**：对 `working/` 全部累积改动起服做 >=3 次整网实测（可委托 `aisbench-agent`），裁决 `keep`（升级为 `verified_best/`）或 `rollback`（双回退）。
+- **implement**：编码 + 生效确认 + 算子局部精度/性能验证。三种结局：`local_accepted_defer_e2e`（局部过、**中间轮可暂缓 E2E**，改动暂存 `working/` 直接进下轮 plan）、`ready_for_verify`（局部过、立即整网验收；**强制门槛：局部加速比 > 1.05（单算子收益 > 5%）**，不达标只能继续迭代或 `local_failed_rollback`）、`local_failed_rollback`（局部败、回退到 `working/` 换方向）。
+- **verify**：对 `working/` 全部累积改动起服做 >=3 次整网实测（可委托 `aisbench-agent`），裁决 `keep`（升级为 `verified_best/`）或 `rollback`（双回退）。**整网层不设噪声带：实测增益 `delta_vs_prev_verified_best_pct > 0` 即 keep，非正一律 rollback。**
 - **deliver**：**末轮强制 E2E 闸门**——存在未测累积改动（`has_unverified_changes`）时禁止直接交付；到最后一轮配额或时间收尾窗时禁止再 `defer_e2e`。清场、写 `kernel_result.json` 与最终提案后交付。
 
 ## 2. 四个命令

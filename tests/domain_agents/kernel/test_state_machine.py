@@ -202,7 +202,8 @@ def do_plan(capsys, ws: Path, brief: Path, name: str, *, opp_id: str, target: st
 
 def implement_sections(ws: Path, name: str, *, opp_id: str, outcome: str,
                        changes: dict[str, str] | None = None, next_state: str,
-                       perf_ok: bool = True, accuracy_ok: bool = True) -> dict:
+                       perf_ok: bool = True, accuracy_ok: bool = True,
+                       candidate_us: float | None = None) -> dict:
     meta = meta_of(ws, name)
     stem = name[:-5]
     ev(ws, f"evidence/{stem}/patch.diff")
@@ -216,7 +217,7 @@ def implement_sections(ws: Path, name: str, *, opp_id: str, outcome: str,
         mutate(ws, rel, content)
         modified.append({"path": rel, "before_sha256": before,
                          "after_sha256": file_sha256(ws / ISOLATED / rel)})
-    candidate = 100.0 if perf_ok else 130.0
+    candidate = candidate_us if candidate_us is not None else (100.0 if perf_ok else 130.0)
     return {
         "thinking": {"opportunity_id": opp_id,
                      "implementation_design": "替换 AllReduce 实现并保留 fallback 开关",
@@ -260,19 +261,18 @@ def do_implement(capsys, ws: Path, brief: Path, name: str, *, opp_id: str, outco
 def verify_sections(ws: Path, name: str, *, outcome: str, median: float = 232.0,
                     prev_median: float = BASELINE, next_state: str = "deliver",
                     stop_reason: str | None = "goal_reached",
-                    covered: list[int] | None = None, opp_ids: tuple[str, ...] = ("op1",),
-                    early_reject: bool = False) -> dict:
+                    covered: list[int] | None = None, opp_ids: tuple[str, ...] = ("op1",)) -> dict:
     meta = meta_of(ws, name)
     stem = name[:-5]
     for rel in ("runtime_binding.log", "precheck.log", "pair.json", "post_state.log"):
         ev(ws, f"evidence/{stem}/{rel}")
-    samples = [median - 1.0] if early_reject else [median - 0.1, median, median + 0.1]
+    samples = [median - 0.1, median, median + 0.1]
     effective = (meta["working_fingerprint"] if outcome == "keep"
                  else meta["verified_best_fingerprint"])
     return {
         "thinking": {"verified_opportunity_ids": list(opp_ids),
                      "estimated_vs_actual_review": "预估 4-6.2%，实测吻合",
-                     "tradeoff_and_adoption_reasoning": "增益超噪声带且无回归，保留" if outcome == "keep" else "增益不足，回退",
+                     "tradeoff_and_adoption_reasoning": "实测正收益且无回归，保留" if outcome == "keep" else "增益非正，回退",
                      "next_step_reasoning": "交付"},
         "results": {"verified_rounds_covered": covered if covered is not None else meta["unverified_rounds"],
                     "measured_fingerprint": meta["working_fingerprint"],
@@ -282,14 +282,12 @@ def verify_sections(ws: Path, name: str, *, outcome: str, median: float = 232.0,
                                           "deploy_wait_s": 30.0,
                                           "precheck_ref": f"evidence/{stem}/precheck.log"},
                     "metrics": {"throughput_samples": samples,
-                                "throughput_qps_median": sorted(samples)[len(samples) // 2] if early_reject else median,
+                                "throughput_qps_median": median,
                                 "ttft_ms_median": 42.0, "tpot_ms_median": 18.5,
                                 "delta_vs_original_pct": (median - BASELINE) / BASELINE * 100,
                                 "delta_vs_prev_verified_best_pct": (median - prev_median) / prev_median * 100,
                                 "ttft_delta_vs_prev_verified_best_pct": 0.7,
-                                "tpot_delta_vs_prev_verified_best_pct": 1.0,
-                                "early_reject": early_reject,
-                                "early_reject_basis": "首样本负向超 3×噪声带" if early_reject else None},
+                                "tpot_delta_vs_prev_verified_best_pct": 1.0},
                     "slo_check": {"passed": True, "violations": []},
                     "post_decision_state": {"effective_fingerprint": effective,
                                             "state_verified": True,
@@ -554,7 +552,7 @@ def test_t6_round_and_time_hard_limits(tmp_path, capsys):
 # ------------------------------------------------------------------ T7
 
 def test_t7_fail_closed_anti_cheat(tmp_path, capsys):
-    """T7：高占比热点弃权、Amdahl 夸大、精度未过、噪声内 keep、meta/链篡改逐项 fail-closed。"""
+    """T7：高占比热点弃权、Amdahl 夸大、精度未过、非正收益 keep、meta/链篡改逐项 fail-closed。"""
     # ① 高占比热点标 rejected 但无证伪依据
     ws, brief = make_ws(tmp_path, tag=1)
     do_setup(capsys, ws, brief)
@@ -578,15 +576,17 @@ def test_t7_fail_closed_anti_cheat(tmp_path, capsys):
                        next_state="verify", accuracy_ok=False, expect_fail=True)
     assert "results.local_accuracy.passed" in fields(out)
 
-    # ④ 噪声带内的波动禁止 keep
+    # ④ 整网层无噪声带：非正收益禁止 keep，任意正收益（含旧噪声带内）放行
     ws, brief = make_ws(tmp_path, tag=4)
     do_setup(capsys, ws, brief)
     do_plan(capsys, ws, brief, "r01_plan.json", opp_id="op1", target=SRC_A)
     do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
                  outcome="ready_for_verify", changes={SRC_A: A_V2}, next_state="verify")
-    out = do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep", median=220.0,
+    out = do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep", median=218.5,
                     expect_fail=True)
-    assert any("噪声带" in e["location"] for e in out["errors"])
+    assert any("非正" in e["location"] for e in out["errors"])
+    # 修正为正收益（旧噪声带 2% 内）→ keep 放行
+    do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep", median=220.0)
 
     # ⑤ 篡改 draft meta 只读区
     ws, brief = make_ws(tmp_path, tag=5)
@@ -610,6 +610,20 @@ def test_t7_fail_closed_anti_cheat(tmp_path, capsys):
     code, out = cli(capsys, ws, "status", brief=brief)
     assert code == 2
     assert any("篡改" in e["location"] or "prev_sha256" in e["location"] for e in out["errors"])
+
+    # ⑦ 局部收益 <= 5% 禁止 ready_for_verify 进整网（强制门槛），达标后放行
+    ws, brief = make_ws(tmp_path, tag=7)
+    do_setup(capsys, ws, brief)
+    do_plan(capsys, ws, brief, "r01_plan.json", opp_id="op1", target=SRC_A)
+    out = do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
+                       outcome="ready_for_verify", changes={SRC_A: A_V2},
+                       next_state="verify", candidate_us=115.0, expect_fail=True)
+    assert "results.local_performance.candidate_us" in fields(out)
+    assert any("> 5%" in e["location"] for e in out["errors"])
+    # 达标（120/114 ≈ 1.0526x > 1.05）→ 放行
+    do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
+                 outcome="ready_for_verify", changes={SRC_A: A_V2},
+                 next_state="verify", candidate_us=114.0)
 
 
 # ------------------------------------------------------------------ T8
