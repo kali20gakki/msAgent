@@ -776,6 +776,20 @@ def output_text(kind: str, result: Any, repeat: Any = None) -> str:
     if kind == "profile.plan":
         loads = _num(metrics.get("loads"))
         return f"规划 {int(loads)} 个负载" if loads is not None else "画像规划完成"
+    if kind == "env.preflight_check":
+        # cannbot 自愈事实一行短文案（与 aisbench 的 `检查完成` 同格式）：
+        # clone 成功说装了几个，已在位说在位，失败给原因首行——pane 的
+        # 步骤行 tail 直接吃这段，不再织长句
+        if metrics.get("cannbot_install_error"):
+            first = str(metrics["cannbot_install_error"]).splitlines()[0].strip()
+            return f"核对完成；cannbot 自愈失败：{first}"
+        count = metrics.get("cannbot_skill_count")
+        count = int(count) if count is not None else None
+        if metrics.get("cannbot_resolve_level") == "installed":
+            return f"核对完成；cannbot 自愈 clone {count if count is not None else '?'} 个 skill"
+        if metrics.get("cannbot_skills_ok") is True:
+            return f"核对完成；cannbot 在位（{count if count is not None else '?'} 个 skill）"
+        return "核对完成"
     if kind == "service.start":
         return "vLLM 服务已起"
     if kind == "bench.aggregate":

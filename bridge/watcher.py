@@ -887,26 +887,6 @@ class Watcher:
     # The projection layer's one-line intro per phase: what the phase is for,
     # shown under the phase's name when the run enters it (the pane drops it
     # again when the phase folds). UI words only -- the disk carries no intro.
-    def _step_intro(self, kind: str, item: dict) -> str:
-        """步骤级一行事实：从任务 metrics 织出，空模板 intro 恒为 UI 词。
-
-        只说盘面上有据的事实（探针落了什么、装了多少），不编故事；metrics
-        缺席（任务还没跑到）就是空串——宁可留白不猜。
-        """
-        metrics = item.get("metrics") if isinstance(item, dict) else None
-        if kind == "env.preflight_check" and isinstance(metrics, dict):
-            bits: list[str] = []
-            if metrics.get("cannbot_skills_ok") is True:
-                bits.append(
-                    f"cannbot 知识库自愈 clone {metrics.get('cannbot_skill_count', '?')} 个 SKILL.md"
-                    if metrics.get("cannbot_resolve_level") == "installed"
-                    else f"cannbot 知识库已在位（{metrics.get('cannbot_skill_count', '?')} 个 SKILL.md）"
-                )
-            elif metrics.get("cannbot_install_error"):
-                bits.append(f"cannbot 自愈失败：{metrics.get('cannbot_install_error')}")
-            return "；".join(bits)
-        return ""
-
     _PHASE_INTROS = {
         "INIT": "登记调优意图、目标与预算，校验输入齐备",
         "PREFLIGHT": "解析 e2e 配置，核对 vllm/npu-smi/ais_bench 与端口，落版本快照",
@@ -926,7 +906,7 @@ class Watcher:
     # A kind without a row shows itself -- never an error, never a blank.
     _STEP_LABELS = {
         "env.resolve": "解析 e2e 配置",
-        "env.preflight_check": "核对环境（含 cannbot 知识库自愈）",
+        "env.preflight_check": "核对环境",
         "env.check_aisbench": "检查 AISBench",
         "env.versions": "落版本快照",
         "service.start": "起 vLLM 服务",
@@ -1048,7 +1028,7 @@ class Watcher:
                 entry = {
                     "key": kind,
                     "title": self._STEP_LABELS.get(kind, kind),
-                    "intro": self._step_intro(kind, item),
+                    "intro": "",
                 }
                 for field in (
                     "status", "result", "metrics", "rounds", "rounds_done",
