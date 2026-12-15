@@ -19,9 +19,9 @@
 | 字段 | 生成规则 |
 |---|---|
 | `npu_devices`、`tensor_parallel_size`、`port` | 选已授权且核实可用的卡，写成逗号分隔的字符串。TP 等于卡数。HTTP 端口须空闲，不能与 HCCL 基端口 64023 冲突。 |
-| `serve_args.dtype`、`gpu_memory_utilization` | 下列六个参数都放在 `serve_args`。默认精度 `auto`、显存比例 0.85，取值大于 0 且不超过 1。核对真实权重和显存余量。 |
-| `max_model_len` | 起始值 12288。按[评测规则](benchmark-policy.md)计算最低需求。非用户指定时向上取 1024 的倍数且保留更大的配方值。超出模型上限时停止。 |
-| `max_num_batched_tokens`、`max_num_seqs`、`block_size` | 默认 8192、8、16。按[部署指引](deployment-policy.md)核验批 token、序列槽和 KV 块大小，区分调度容量与客户端并发。 |
+| `serve_args.dtype`、`gpu_memory_utilization` | 下列六个参数都放在 `serve_args`。核对真实权重精度和显存余量后决定，显存比例大于 0 且不超过 1。 |
+| `max_model_len` | 按[评测规则](benchmark-policy.md)核算最低需求，再依据模型上限、显存和业务负载选值。容量不足时重新分析，不自动扩大。 |
+| `max_num_batched_tokens`、`max_num_seqs`、`block_size` | 按[部署指引](deployment-policy.md)核验批 token、序列槽和 KV 块大小，区分调度容量与客户端并发。 |
 | `extra_serve_args` | 字符串列表，复杂 JSON 作为单个参数。不能重复结构化字段、模型、主机、端口、服务名、TP、KV 传输配置或内部 profiler 参数。 |
 
 ## AISBench
@@ -30,6 +30,7 @@
 |---|---|
 | `aisbench.gpqa_dataset_dir` | 用户提供，核验控制端可读的 `gpqa_diamond.csv` 共 198 行数据。 |
 | `aisbench.accuracy_max_out_len` | 默认和下限 8192，上限 32768。先定输出预算，再核实服务容量。 |
+| `aisbench.accuracy_generation_kwargs` | GPQA 采样参数。向导显式写入 `temperature: 0`，其余参数按键合并。 |
 | `aisbench.performance_metric_stage` | 向导只生成 `stable`。 |
 | `aisbench.post_run_accuracy_timeout_seconds`、`aisbench.post_run_performance_timeout_seconds` | 角色后置测试超时，分别默认 7200、1800 秒，可填 1 到 86400 的整数。设置超时不会启用测试。 |
 | `aisbench.pd_guard_root`、`aisbench.model_sync.mode` | PD 守卫目录须独立可写。双机同步模式为 `auto` 或 `off`，条件见[意图示例](input.md)。 |
@@ -50,8 +51,8 @@
 
 - 无用户要求时省略全局预算。`round_budget` 支持 `total_rounds/weights/exact_rounds`，与 `kernel.max_rounds` 冲突。`time_budget` 支持 `total_minutes/weights/exact_minutes`，有总时长时须留出 20 分钟测量和 10 分钟收尾。同一角色不同时指定权重和固定额度。
 - `token_budget.total_tokens` 支持正整数或 k/m 后缀。`metric` 默认 `total`，`io` 不计缓存读取。
-- `kernel` 未指定时省略。`goal_throughput_pct` 和 `max_rounds` 默认不限，`no_gain_rounds` 默认 3，`no_gain_pct` 默认 2.0，`cann_auto_clone` 和 `candidate_readmission_ban` 默认开启。生成配置期间不执行克隆。
-- 向导显式写入 `optix.search_trials=12` 和 `optix.allow_concurrency_search=true`。用户可以覆盖。`forbidden_changes` 使用非空名称组成的列表。正式比较使用冻结并发。
+- 向导写入 `kernel.max_rounds: null`、`no_gain_rounds: 3`、`no_gain_pct: 0.1`、`goal_throughput_pct: 50`、`cann_auto_clone: true`、`health_timeout_sec: 3600`。50 表示 Kernel 内部吞吐提升目标百分比。调优时可自动获取 CANN 源码。AISBench 部署就绪等待默认一小时，显式 `deployment.health_timeout_seconds` 优先。
+- 向导显式写入 `optix.search_trials=15` 和 `optix.allow_concurrency_search=true`。用户可以覆盖。`forbidden_changes` 使用非空名称组成的列表。正式比较使用冻结并发。
 - `knowledge.enabled` 默认开启，`knowledge.root` 只在明确覆盖方法库位置时填写。
 
 ## 旧配置迁移
@@ -61,5 +62,5 @@
 - `bench`、`profiling`、`with_profiler_config`、`profiler_output_dir` 不再填写。重新确认业务负载并填写 `aisbench.perf`。
 - `runtime`、`serving`、`aisbench.python/env_cmd/tester` 和节点 `python/serving_python` 统一改用两套 `envs`。
 - 移除 `aisbench.work_dir/golden_dataset`，单独核验 GPQA 目录。移除 `deployment.lease_seconds`，按实际需求配置预算。
-- `tuning` 只迁移仍支持的策略到 `kernel`。移除 `kernel.op_gain_threshold_pct/accuracy_suite_error_codes/health_timeout_sec/baseline_max_age_hours/env_tolerances`。
+- `tuning` 只迁移仍支持的策略到 `kernel`。移除 `kernel.op_gain_threshold_pct/accuracy_suite_error_codes/baseline_max_age_hours/env_tolerances`。
 - `knowledge.required` 的意图需核对后改用 `enabled`，省略内部的 `selfcheck` 和 `audit`。

@@ -67,7 +67,9 @@ run 产物落在仓根的 `runs/<模型名>-<MMDDHHMM>/`（如 `runs/Qwen3-0.6B-
 
 ## 文档
 
-在 Claude Code 使用 `/msagent-setup <模型、目标机器/容器、权重路径、GPQA目录>` 生成配置。向导补问缺失信息，核对指定环境，展示草稿供用户确认。保存后可另用 `/msagent-tuner` 启动调优。参见[向导入口](skills/msagent-task-setup/SKILL.md)、[配置字段与处理规则](skills/msagent-task-setup/references/yaml-fields.md)和[设计说明](docs/tuner/msagent_setup_design.md)。
+通过 `claude --plugin-dir <仓库目录>` 加载插件后，使用 `/msagent-tuner:msagent-setup <模型、目标机器/容器、权重路径、GPQA目录>` 生成配置。Claude Code 为插件命令添加插件名前缀。若仅需要独立的短命令 `/msagent-setup`，可将整个 `skills/msagent-task-setup` 作为项目 Skill 放到 `.claude/skills/msagent-setup/`，在该副本中将名称改为 `msagent-setup` 并删除 `user-invocable: false`。无需同时安装两种入口。
+
+向导核对指定环境，在对话中展示完整草稿和可选配置表，确认后保存。另用 `/msagent-tuner` 启动调优。参见[向导入口](skills/msagent-task-setup/SKILL.md)、[配置字段与处理规则](skills/msagent-task-setup/references/yaml-fields.md)和[设计说明](docs/tuner/msagent_setup_design.md)。
 
 - Role 接入开发指南（接入步骤、配置与交付示例）：[role_integration_guide](docs/tuner/role_integration_guide.md)
 - 接入外部 agent：[domain_plugin_guide](docs/tuner/domain_plugin_guide.md)

@@ -2,7 +2,7 @@
 
 仅为 MSAgent YAML 选择参数。以下路径相对于本文件所在的 `bench/` 目录。将适用值写入意图，保留来源；不生成独立的 AISBench 任务。
 
-MSAgent 的 AISBench 精度和性能评测均固定使用 `temperature: 0`。下方 GPQA 参考配置已按此规则调整。性能配置写入 `aisbench.perf.temperature: 0`，精度温度由运行端固定，无需添加额外的 YAML 字段。
+向导将 `aisbench.accuracy_generation_kwargs.temperature` 和 `aisbench.perf.temperature` 都固定为 `0`。下方 GPQA 参考配置已按此规则调整。
 
 ## 性能场景
 

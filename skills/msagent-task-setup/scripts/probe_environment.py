@@ -163,6 +163,7 @@ def probe(args):
         except OSError as exc:
             info["errors"].append("gpqa: " + str(exc))
     info["npu_smi"] = run(["npu-smi", "info"])
+    info["deploy_eval_v2"] = shutil.which("deploy-eval-v2")
     info["npu_list"] = run(["npu-smi", "info", "-l"])
     info["cards"] = parse_cards(info["npu_smi"]["stdout"])
     info["visible_devices"] = {k: os.environ.get(k) for k in ("ASCEND_RT_VISIBLE_DEVICES", "NPU_VISIBLE_DEVICES")}

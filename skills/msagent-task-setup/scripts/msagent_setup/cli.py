@@ -66,7 +66,7 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def review(result, yaml_hash, intent):
+def review(result, yaml_hash, intent, yaml_text):
     groups = {"模型与环境": [], "模型部署": [], "AISBench": [], "调优控制": []}
     hidden = {"aisbench.perf.seed", "aisbench.perf.temperature", "aisbench.perf.request_rate"}
 
@@ -97,7 +97,22 @@ def review(result, yaml_hash, intent):
               f"| {cell(intent.get('topology'))} | {cell(control)} | {cell(targets)} |", ""]
     for name, rows in groups.items():
         lines += [f"## {name}", "", "| 字段 | 值 | 来源 | 依据 |", "|---|---|---|---|", *rows, ""]
-    lines += ["预算未提供时不设全局上限；其余普通默认项请查看完整 YAML 和 config_sources.json。", ""]
+    fence = "```"
+    while fence in yaml_text:
+        fence += "`"
+    lines += ["## 完整草稿", "", f"{fence}yaml", yaml_text.rstrip("\n"), fence, "",
+              "## 可调整配置", "", "| 字段 | 作用 |", "|---|---|",
+              "| `serve_args`、`extra_serve_args` | 调整上下文容量、显存占比、调度和模型专用参数。 |",
+              "| `deployment.services[].argv/env`、`deployment.health_timeout_seconds` | PD 各角色启动参数、环境和优先使用的就绪超时。 |",
+              "| `aisbench.accuracy_max_out_len`、`accuracy_generation_kwargs` | 精度输出预算及采样选项。向导固定精度和性能温度为 0。 |",
+              "| `aisbench.perf` | 指定输入输出长度、并发、请求数、预热次数、到达率和种子。 |",
+              "| `aisbench.model_sync.mode`、`post_run_accuracy_timeout_seconds`、`post_run_performance_timeout_seconds` | 对端权重同步和收尾复测时限。 |",
+              "| `kernel.max_rounds`、`no_gain_rounds`、`no_gain_pct` | 算子任务上限、连续无增益早停次数和增益阈值（%）。 |",
+              "| `kernel.goal_throughput_pct`、`health_timeout_sec` | Kernel 内部吞吐提升目标（%）和 AISBench 部署就绪等待秒数。 |",
+              "| `kernel.cann_auto_clone`、`candidate_readmission_ban` | 允许调优时自动获取 CANN 源码、限制拒绝过的候选再次入选。 |",
+              "| `optix.search_trials`、`allow_concurrency_search`、`forbidden_changes` | 搜索次数、是否搜索并发、禁止调整的参数。 |",
+              "| `round_budget`、`time_budget`、`token_budget` | 全局轮数、时长和 token 上限及分配。未指定则不设全局上限。 |",
+              "| `knowledge.enabled`、`knowledge.root` | 控制经验库使用和所在目录。 |", ""]
     for name in ("errors", "missing", "limitations"):
         lines += [f"## {name}", "", *[f"- {item}" for item in result[name]], ""]
     return "\n".join(lines)
@@ -120,7 +135,7 @@ def build_files(intent, directory):
     validation = {k: v for k, v in result.items() if k not in {"config", "sources"}}
     validation["draft_sha256"] = yaml_hash
     put(directory / "validation.json", validation)
-    atomic(directory / "review.md", review(result, yaml_hash, intent))
+    atomic(directory / "review.md", review(result, yaml_hash, intent, yaml_text))
     return validation
 
 

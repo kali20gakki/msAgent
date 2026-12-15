@@ -83,6 +83,9 @@ def test_standalone_skill_without_checkout(tmp_path, pd):
     result = run("build", "--input", "input.json", "--output-dir", "review")
     assert result["status"] == "ready_for_review"
     folder = work / "review"
+    review = (folder / "review.md").read_text(encoding="utf-8")
+    assert (folder / "draft.yaml").read_text(encoding="utf-8") in review
+    assert "## 可调整配置" in review and "optix.search_trials" in review
     assert not (folder / "e2e_config.yaml").exists()
     assert run("confirm", "--directory", "review", "--sha256", result["draft_sha256"])["status"] == "saved"
     assert (folder / "draft.yaml").read_bytes() == (folder / "e2e_config.yaml").read_bytes()
@@ -91,6 +94,7 @@ def test_standalone_skill_without_checkout(tmp_path, pd):
     assert cfg["aisbench"]["perf"]["input_len"] == 257
     assert cfg["aisbench"]["perf"]["output_len"] == 512
     assert cfg["aisbench"]["perf"]["temperature"] == 0
+    assert cfg["aisbench"]["accuracy_generation_kwargs"]["temperature"] == 0
     (work / "old.yaml").write_text("bench: {}\naisbench: {perf: {temperature: 1}}\n", encoding="utf-8")
     assert run("migrate", "--input", "old.yaml", "--output-dir", "migration")["changes"] == 2
     assert read(work / "migration/migrated.draft.yaml")["aisbench"]["perf"]["temperature"] == 0
@@ -125,25 +129,38 @@ def intent():
 
 def test_temperature_recommendation_cannot_override_setup_policy(tmp_path):
     data = intent()
-    data["recommendation"] = {"aisbench": {"perf": {"temperature": 1.0, "input_len": 256}}}
+    data["recommendation"] = {"aisbench": {"perf": {"temperature": 1.0, "input_len": 256},
+                                          "accuracy_generation_kwargs": {"temperature": 1, "top_p": 0.9}}}
     data["recommendation_basis"] = "model example"
     result = build_files(data, tmp_path)
     confirm(tmp_path, result["draft_sha256"])
-    perf = read(tmp_path / "e2e_config.yaml")["aisbench"]["perf"]
+    aisbench = read(tmp_path / "e2e_config.yaml")["aisbench"]
+    assert aisbench["accuracy_generation_kwargs"] == {"temperature": 0, "top_p": 0.9}
+    perf = aisbench["perf"]
     assert perf["temperature"] == 0 and perf["input_len"] == 256
     assert read(tmp_path / "config_sources.json")["aisbench.perf.temperature"]["value"] == 0
 
 
-def test_explicit_nonzero_temperature_blocks_confirmation_and_preserves_intent(tmp_path):
+@pytest.mark.parametrize("section", ["perf", "accuracy_generation_kwargs"])
+def test_explicit_nonzero_temperature_blocks_confirmation_and_preserves_intent(tmp_path, section):
     data = intent()
-    data["config"]["aisbench"]["perf"] = {"temperature": 1}
+    data["config"]["aisbench"][section] = {"temperature": 1}
     result = build_files(data, tmp_path)
     assert result["status"] == "needs_input"
-    assert read(tmp_path / "draft.yaml")["aisbench"]["perf"]["temperature"] == 0
-    assert read(tmp_path / "intent.json")["config"]["aisbench"]["perf"]["temperature"] == 1
-    with pytest.raises(ValueError, match="aisbench.perf.temperature"):
+    assert read(tmp_path / "draft.yaml")["aisbench"][section]["temperature"] == 0
+    assert read(tmp_path / "intent.json")["config"]["aisbench"][section]["temperature"] == 1
+    with pytest.raises(ValueError, match=f"aisbench.{section}.temperature"):
         confirm(tmp_path, result["draft_sha256"])
     assert not (tmp_path / "e2e_config.yaml").exists()
+
+
+def test_setup_defaults_without_recipe_and_migrates_gpqa_sampling():
+    data = intent()
+    del data["recipe_id"]
+    assert build(data)["config"]["aisbench"]["accuracy_max_out_len"] == 8192
+    migrated, changes = migrate({"aisbench": {"accuracy_generation_kwargs": {"temperature": 1, "top_p": 0.9}}})
+    assert migrated["aisbench"]["accuracy_generation_kwargs"] == {"temperature": 0, "top_p": 0.9}
+    assert changes[0]["field"] == "aisbench.accuracy_generation_kwargs.temperature"
 
 
 def test_accuracy_first_and_fifteen_batches():
@@ -152,8 +169,9 @@ def test_accuracy_first_and_fifteen_batches():
     assert result["config"]["aisbench"]["accuracy_max_out_len"] == 8192
     assert result["config"]["aisbench"]["perf"]["num_prompts"] == 960
     assert result["config"]["serve_args"]["max_model_len"] >= 8192 + 3000 + 1024
-    assert "kernel" not in result["config"]
-    assert result["config"]["optix"] == {"search_trials": 12, "allow_concurrency_search": True}
+    assert result["config"]["kernel"] == {"max_rounds": None, "no_gain_rounds": 3, "no_gain_pct": 0.1,
+                                        "goal_throughput_pct": 50, "cann_auto_clone": True, "health_timeout_sec": 3600}
+    assert result["config"]["optix"] == {"search_trials": 15, "allow_concurrency_search": True}
 
 
 @pytest.mark.parametrize("change", ["short_acc", "few_requests", "short_context", "wrong_precision", "wrong_version", "weights_missing", "unknown_field", "wrong_host", "missing_gpqa", "unverified_runtime"])
@@ -178,7 +196,14 @@ def test_user_values_preserved_and_dependencies_recomputed():
     result = build(data)
     assert result["config"]["aisbench"]["accuracy_max_out_len"] == 16384
     assert result["config"]["aisbench"]["perf"]["batch_size"] == 32
-    assert result["config"]["serve_args"]["max_model_len"] >= 16384 + 3000 + 1024
+    assert result["status"] == "needs_input"
+    assert any("20408" in msg for msg in result["missing"])
+    data["recommendation"] = {"serve_args": {"max_model_len": 24576}}
+    data["recommendation_basis"] = "Rechecked memory for 24k context and current concurrency"
+    result = build(data)
+    assert result["status"] == "ready_for_review"
+    assert result["config"]["serve_args"]["max_model_len"] == 24576
+    assert result["sources"]["serve_args.max_model_len"]["source"] == "recommendation"
     assert result["sources"]["aisbench.accuracy_max_out_len"]["source"] == "user"
 
 
@@ -241,6 +266,32 @@ def test_probe_uses_effective_tokenizer_directory(tmp_path, monkeypatch):
     assert first["tokenizer_fingerprint"] != probe.probe(args)["tokenizer_fingerprint"]
 
 
+def test_gpqa_measurement_matches_task_without_dumping_questions(tmp_path):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.tasks.gpqa_gen_0_shot_cot_chat_prompt import GPQA_COT_CHAT_PROMPT
+    spec = importlib.util.spec_from_file_location("measure", SKILL / "scripts/measure_gpqa_prompt.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.PROMPT == GPQA_COT_CHAT_PROMPT
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            assert not tokenize and add_generation_prompt
+            return messages[0]["content"]
+
+        def encode(self, text, *, add_special_tokens):
+            assert not add_special_tokens
+            return [1] * (42 if "A) second" in text else 23)
+
+    path = tmp_path / "gpqa_diamond.csv"
+    header = "Question,Correct Answer,Incorrect Answer 1,Incorrect Answer 2,Incorrect Answer 3\n"
+    row = "question,first,second,third,fourth\n"
+    path.write_text(header + row * 198, encoding="utf-8")
+    assert module.measure(path, Tokenizer()) == {"rows": 198, "max_tokens": 42, "min_tokens": 23}
+    path.write_text(header + row, encoding="utf-8")
+    with pytest.raises(ValueError, match="198"):
+        module.measure(path, Tokenizer())
+
+
 def test_probe_hbm_parser_does_not_assume_64gb():
     path = Path(__file__).resolve().parents[2] / "skills/msagent-task-setup/scripts/probe_environment.py"
     spec = importlib.util.spec_from_file_location("setup_probe", path)
@@ -254,6 +305,10 @@ def test_probe_hbm_parser_does_not_assume_64gb():
 def pd_intent():
     data = intent()
     data.pop("recipe_id")
+    data["recommendation_basis"] = "verified shared PD strategy"
+    data["recommendation"] = {"serve_args": {"max_model_len": 16384, "gpu_memory_utilization": 0.88,
+                                             "max_num_batched_tokens": 4096, "max_num_seqs": 8,
+                                             "block_size": 128, "dtype": "bfloat16"}}
     data["model_id"] = "Qwen3.5-122B-A10B"
     data["topology"] = "pd"
     data["control_node"] = "p"
@@ -347,7 +402,7 @@ def test_changed_intent_invalidates_previous_confirmation(tmp_path):
 
 def test_pd_user_serving_values_take_priority_and_extra_flags_are_consumed():
     data = pd_intent()
-    data["pd_recipe"]["prefill"] = {"args": {"max-model-len": 9000, "max-num-seqs": 8}}
+    data["pd_recipe"]["prefill"] = {"args": {"max-model-len": 15360, "max-num-seqs": 8}}
     data["config"]["serve_args"] = {"max_num_seqs": 48}
     data["config"]["extra_serve_args"] = ["--trust-remote-code", "--distributed-executor-backend", "mp"]
     result = build(data)
@@ -358,6 +413,32 @@ def test_pd_user_serving_values_take_priority_and_extra_flags_are_consumed():
         assert int(args[args.index("--max-model-len") + 1]) >= 8192 + 3000 + 1024
         assert "--trust-remote-code" in args
         assert args[args.index("--distributed-executor-backend") + 1] == "mp"
+
+
+def test_setup_rejects_unsourced_defaults_and_undersized_pd_context():
+    data = intent()
+    del data["recipe_id"]
+    data["recommendation_basis"] = "performance only"
+    data["recommendation"] = {"aisbench": {"perf": {"batch_size": 4}}}
+    result = build(data)
+    assert result["status"] == "needs_input"
+    assert "gpu_memory_utilization" not in result["config"]["serve_args"]
+    assert any("extra_serve_args" in issue for issue in result["missing"])
+    data = pd_intent()
+    data["pd_recipe"]["prefill"] = {"args": {"max-model-len": 9000}}
+    result = build(data)
+    assert result["status"] == "needs_input"
+    assert any("too small for accuracy" in error for error in result["errors"])
+
+
+def test_setup_control_overrides():
+    data = intent()
+    data["config"].update(kernel={"health_timeout_sec": 1300, "cann_auto_clone": False, "goal_throughput_pct": None},
+                          optix={"allow_concurrency_search": False, "search_trials": 4})
+    result = build(data)
+    assert result["status"] == "ready_for_review"
+    for section in ("kernel", "optix"):
+        assert data["config"][section].items() <= result["config"][section].items()
 
 
 def test_target_paths_may_differ_when_pd_material_identity_matches():

@@ -43,7 +43,7 @@ DEFAULTS = {
 # AISBench 基准（golden 精度 / perf 性能 / pressure 负载）的默认口径。
 # D 与 Q 阶段前后两轮必须逐项一致（闭环口径锁定），改任何一项都要两侧重跑。
 DEFAULT_AISBENCH = {
-    "accuracy_max_out_len": 8192,
+    "accuracy_max_out_len": 512,
     "perf": {
         "num_prompts": 240,     # 每轮请求总数（配置向导要求 >= 15 x batch_size）
         "input_len": 128,       # 合成数据集输入长度（uniform Min=Max 定长）

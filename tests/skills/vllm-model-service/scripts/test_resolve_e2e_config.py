@@ -165,7 +165,16 @@ def test_resolved_does_not_reintroduce_dead_defaults(monkeypatch, tmp_path):
         assert key not in resolved
         assert key not in resolved["value_source"]
     assert "--profiler-config" not in resolved["serve_command"]
+    assert resolved["aisbench_args"]["accuracy_max_out_len"] == 512
+
+
+def test_explicit_gpqa_settings_survive_yaml_resolution(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path,
+                            "aisbench:\n  accuracy_max_out_len: 8192\n"
+                            "  accuracy_generation_kwargs: {temperature: 0.7, top_p: 0.95}\n",
+                            orchestration=True)
     assert resolved["aisbench_args"]["accuracy_max_out_len"] == 8192
+    assert resolved["aisbench_args"]["accuracy_generation_kwargs"] == {"temperature": 0.7, "top_p": 0.95}
 
 
 def test_defaults_are_production_caliber(monkeypatch, tmp_path):
@@ -186,7 +195,13 @@ def test_defaults_are_production_caliber(monkeypatch, tmp_path):
     assert resolved["warnings"] == []
 
 
-@pytest.mark.parametrize("field", ["baseline_max_age_hours", "health_timeout_sec", "env_tolerances", "op_gain_threshold_pct", "accuracy_suite_error_codes"])
+def test_kernel_startup_timeout_reaches_resolved(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path, "kernel: {health_timeout_sec: 3600}\n")
+    assert resolved["kernel"]["health_timeout_sec"] == 3600
+    _run_resolve(monkeypatch, tmp_path, "kernel: {health_timeout_sec: false}\n", expected_code=1)
+
+
+@pytest.mark.parametrize("field", ["baseline_max_age_hours", "env_tolerances", "op_gain_threshold_pct", "accuracy_suite_error_codes"])
 def test_unused_kernel_overrides_are_removed(monkeypatch, tmp_path, field):
     _run_resolve(monkeypatch, tmp_path, f"kernel:\n  {field}: 24\n", expected_code=1)
 

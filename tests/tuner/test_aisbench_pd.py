@@ -79,6 +79,15 @@ def _add_perf(order):
                                       'timeout_seconds': 120}}
 
 
+def test_setup_timeout_respects_explicit_pd_setting(pd_recipe):
+    resolved, site = pd_recipe
+    resolved["kernel"] = {"health_timeout_sec": 3600}
+    resolved["deployment"].pop("health_timeout_seconds", None)
+    assert aisbench_pd.prepare(resolved, site, "bd")[1]["execution"]["startup_timeout_seconds"] == 3600
+    resolved["deployment"]["health_timeout_seconds"] = 1200
+    assert aisbench_pd.prepare(resolved, site, "bd")[1]["execution"]["startup_timeout_seconds"] == 1200
+
+
 def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
     resolved, site = pd_recipe
     order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')

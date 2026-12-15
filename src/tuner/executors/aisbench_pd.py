@@ -359,7 +359,8 @@ def prepare(resolved, site, task_id):
                                       'routing': [{'proxy': router['id'], 'prefillers': [prefill], 'decoders': [decode]}]}},
                    'policy': {'idle_timeout_seconds': DEFAULT_IDLE_TIMEOUT_SEC, 'on_idle': 'keep_service',
                               'on_failure': 'release_owned'},
-                   'execution': {'startup_timeout_seconds': plan.get('health_timeout_seconds', DEFAULT_STARTUP_TIMEOUT_SEC),
+                   'execution': {'startup_timeout_seconds': plan.get('health_timeout_seconds') or
+                                 resolved.get('kernel', {}).get('health_timeout_sec') or DEFAULT_STARTUP_TIMEOUT_SEC,
                                  'smoke_timeout_seconds': DEFAULT_SMOKE_TIMEOUT_SEC,
                                  'dependency_timeout_seconds': DEFAULT_DEPENDENCY_TIMEOUT_SEC,
                                  'proxy_start_after_models_healthy': True, 'enable_cache_reset_api': False,

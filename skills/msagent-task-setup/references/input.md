@@ -33,7 +33,11 @@
 
 脚本的相对文件参数按调用时的工作目录解析。建议传入绝对路径。配方 ID 和适用条件见 [recipes.json](recipes.json)，字段取舍见[配置字段与处理规则](yaml-fields.md)。`benchmark_scenario` 可选 `general_decode`、`long_cot`、`prefill_long_context`。显式选择场景会覆盖配方的输入、输出长度和请求速率，`config` 中的用户设置优先。
 
+除用户给出完整部署图外，单机和 PD 的每个模型实例都需要明确 `dtype`、`gpu_memory_utilization`、`max_model_len`、`max_num_batched_tokens`、`max_num_seqs`、`block_size`。由 Agent 提出推荐值并说明依据。单机还要判断专用旗标，不需要时显式给 `extra_serve_args: []`。容量不足时重新评估显存和图模式，再提出新值。未明确的技术参数由 Agent 主动分析补齐。
+
 PD 额外输入：
+
+- 共享建议置于 `recommendation.serve_args`，P/D 差异写入 `pd_recipe.prefill.args` 和 `pd_recipe.decode.args`。分别核对两端的 KV、批处理、图捕获、通信和环境，解释为什么相同或不同。根据已验证的拓扑、代理程序和端口复核生成的三组 argv。用户明确的共享参数优先。
 
 - `placement={"prefill":"node-a","decode":"node-b","router":"node-a"}`、`control_node`，由用户明确。
 - 各target含`host`、`container`、`model_path`，远端通过已有 SSH 配置连接。实际使用非默认端口时，将端口写入 SSH 配置别名，YAML 的 ssh.port 仍用 22。control_node 与唯一 self 目标一致。

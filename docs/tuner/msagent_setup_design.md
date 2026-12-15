@@ -4,7 +4,7 @@
 
 ## 1. 目标与范围
 
-新增 CC 命令 `/msagent-setup`，引导用户通过自然语言描述调优任务，自动收集缺失信息、探测运行环境、补全配置，生成可审查的 `e2e_config.yaml`。用户确认后保存 YAML；调优任务仍由用户另行使用现有 `/msagent-tuner` 入口启动。
+插件命令 `/msagent-tuner:msagent-setup` 引导用户描述调优任务，核验环境、补全配置并生成可审查的 `e2e_config.yaml`。用户确认后保存，调优任务仍由用户另行使用 `/msagent-tuner` 启动。
 
 本设计以后续统一使用 AISBench Agent 部署模型、移除共享 `model_service` 起停方式为前提。这里描述的是目标方案，不表示迁移已经完成。超参搜索仍沿用自身工具链，其所需输入由同一份已冻结配置提供。
 
@@ -16,10 +16,9 @@
 
 ## 2. 命令与交互流程
 
-建议命令名为 `/msagent-setup`，对应 Skill 名为 `msagent-task-setup`。
+插件只展示一个配置命令，内部 Skill `msagent-task-setup` 设置 `user-invocable: false`。
 
-- `/msagent-setup`：展示简短说明与单机/多机必需信息表，开始交互。
-- `/msagent-setup <自然语言任务>`：先提取已提供的信息，再展示相应拓扑的信息表和缺失项，不重复询问已明确内容。
+- 使用 `/msagent-tuner:msagent-setup` 开始交互。命令后可附自然语言任务，已给出的信息不重复询问。
 - 确认页提供“确认并保存”“修改配置”两种操作。操作形式由 CC 的现有交互能力决定，不预设尚不存在的按钮或工具。
 
 整体流程：
@@ -126,7 +125,7 @@ flowchart TD
 
 | 字段／步骤 | 实现规则 | 适用边界 |
 |---|---|---|
-| 精度输出预算 | 首先确定 `accuracy_max_out_len`，默认8192、不得低于8192；GPT-OSS等经验需要更高时提高。 | 当前 Tuner 上限32768，超出时阻塞，不静默裁剪。历史更低的成功值不作为新生成规则。 |
+| 精度输出预算 | 首先确定 `accuracy_max_out_len`，默认8192、不得低于8192；GPT-OSS等经验需要更高时提高。 | 向导上限为 32768，超出时阻塞，不静默裁剪。运行端允许手写配置按上下文容量设置至 262144。 |
 | 服务上下文 | 不小于 `max(accuracy_max_out_len + max(GPQA最大prompt,1024) + 1024, perf.input_len + perf.output_len + 1024)`，向上取1024整数倍，并保留适用配方的更大容量。 | GPQA prompt 须含真实 chat/template；使用有来源的保守上界时注明。不得超模型核验上限或以降低精度输出解决容量不足。 |
 | 服务并发与客户端并发 | 根据权重精度、硬件/显存、TP、版本和模型经验确定 `max_num_seqs`、批 token 预算及 `batch_size`。 | 两种并发不要求相等；客户端超过服务并发时展示排队含义。chunked prefill不能被误判为必须一次容纳所有输入。 |
 | 请求总数 | `num_prompts >= 15 * batch_size`；缺省/旧配方值自动提高，用户显式不足则报冲突。 | 15倍是准备阶段规则，不保证实际稳态窗口时长；不能在此启动压测来证明。 |
@@ -148,7 +147,7 @@ flowchart TD
 | AISBench 精度 | 数据集、输出上限 | 实际值 | 目录来自用户、输出上限来自用户/默认/规则，提示显著输出截断风险。 |
 | 调优控制 | 目标、参与域、预算、关键限制 | 实际值 | 用户/默认；未设预算时明确显示。 |
 
-低影响的默认项折叠为“其余采用默认值”，提供完整 YAML 及来源明细的路径。用户可以用自然语言修改任意已展示项；只追问仍缺失/冲突的信息，但重新计算和校验所有受影响字段。
+确认前在对话中完整展示本轮 YAML、摘要哈希、可调整配置及用途表。用户提出修改后重新核验并完整展示新版。Agent 根据经验和实际环境提出部署参数，脚本检查缺项和容量下限，不替代 Agent 选择部署策略。
 
 用户选择“确认并保存”后输出 YAML；“修改配置”返回配置阶段。本功能不启动模型服务或调优任务。失败或中断可恢复草稿，先核实现场变化再继续。
 
@@ -218,7 +217,7 @@ Setup 用只读轻量探测获取生成所需的事实，使用字段关系和 A
 
 `aisbench.golden_dataset` 虽来自旧接口，原来参与数据路径校验和 bench_spec 构建。本次已删除该 YAML 入口；正式 GPQA 使用 gpqa_dataset_dir，自定义 golden 数据集继续通过内部任务/spec 的 golden.dataset 输入校验并冻结文件指纹，不新增同义 YAML 入口。
 
-消费者核对确认以下 Kernel 字段只有解析、校验或序列化，没有当前 Kernel 执行消费者，本次一并退役：`op_gain_threshold_pct`、`accuracy_suite_error_codes`、`health_timeout_sec`、`baseline_max_age_hours`、`env_tolerances` 及子项。内部算子测试、环境快照和部署就绪超时能力仍由各自实际任务契约控制，不能把同名工具参数一起删除。
+退役的 Kernel 字段包括 `op_gain_threshold_pct`、`accuracy_suite_error_codes`、`baseline_max_age_hours`、`env_tolerances` 及子项。保留 `health_timeout_sec` 供 AISBench 部署计划使用。
 
 ### 10.3 兼容与迁移边界
 
@@ -307,7 +306,8 @@ Setup 用只读轻量探测获取生成所需的事实，使用字段关系和 A
 | `aisbench.gpqa_dataset_dir` | 必须由用户提供，无默认 | 含完整 `gpqa_diamond.csv` 的目录；正式 GPQA-Diamond 基线使用全量 198 题，测试端须可读。 | 用户必填；未提供时追问，不自动探测补齐。提供后校验文件存在和可读性。 | |
 | `aisbench.model_path` | 可省，继承 tokenizer／模型素材路径 | 控制端测试所需的模型/分词器素材，可与远端服务权重路径不同；显式值优先。 | 用户没有提供就继承 tokenizer／模型素材路径，需要注意兼容单机和多机 | |
 | `aisbench.work_dir` | 可省，默认 `./aisbench_out` | 保留的输出根配置；当前 Tuner 产物主要按 run 管理，不能用它迁移所有工单和评测产物。 | 本次删除用户入口及正向兼容，见第10节。 | |
-| `aisbench.accuracy_max_out_len` | 可省，默认 `8192` | GPQA 输出 token 上限。底层执行契约允许至少16，但本向导要求至少8192，且不超过 `min(最小服务上下文长度 - 1024, 32768)`；生成规则见第6.2节。 | 原默认512易截断；本需求先定精度输出，默认且最低8192，再推导服务上下文 | |
+| `aisbench.accuracy_max_out_len` | 向导默认 `8192` | 手写 YAML 省略时运行端采用 512。向导要求 8192 至 32768。 | 先定精度输出，再推导服务上下文，见第 6.2 节。 | |
+| `aisbench.accuracy_generation_kwargs` | 向导写入 `{temperature: 0}` | GPQA 采样参数按键合并，手写配置可覆盖运行端默认值。 | 向导固定零温度，保留其余采样参数。 | |
 | `aisbench.performance_metric_stage` | 可省，默认 `stable` | 选择 `stable` 或 `total` 性能统计口径；基线与候选不得混用。 | 用户未要求时使用 `stable`；本 Skill 的经验参考库 若选择其他受支持口径，必须在确认页说明并保证基线/候选一致。 | |
 | `aisbench.post_run_accuracy_timeout_seconds` | 可省，默认 `7200` | 角色后置精度评测超时，秒，允许1–86400。此字段本身不负责开启角色后置测试。 | 用户未要求时使用默认7200秒；经验 Skill 可结合模型输出速度提出调整，但必须在支持范围内冻结，不能把超时字段当作测试开关。 | |
 | `aisbench.post_run_performance_timeout_seconds` | 可省，默认 `1800` | 角色后置性能评测超时，秒，允许1–86400。开启条件由角色设置决定。 | 用户未要求时使用默认1800秒；本 Skill 的经验参考库 可结合负载和测量预算提出调整，必须在支持范围内冻结。 | |
@@ -324,7 +324,7 @@ Setup 用只读轻量探测获取生成所需的事实，使用字段关系和 A
 | `aisbench.perf.num_warmups` | 可省，spec 缺省 `null`，现役执行器补至少1个 | warmup 请求数。不同于旧 profiling.warmup_rounds；未填写不等于跳过预热。 | 用户未要求时由本 Skill 的经验参考库 按模型编译/预热特征和负载生成；无适用规则时沿用现有效默认行为，不能默认为不预热。 | |
 | `aisbench.perf.request_rate` | 可省，默认 `0` | 请求到达速率，0表示无固定到达率限制，按并发供载；不能将其理解为零请求。 | 用户明确到达率时按支持范围映射；否则默认0。经验 Skill 若推荐特定供载场景，须明确标记，不能冒充业务实际到达率。 | |
 | `aisbench.perf.seed` | 可省，默认 `0` | 合成数据随机种子，基线与候选保持一致。 | 用户未要求时使用默认0；不按硬件随机生成，基线和候选始终复用冻结值。 | |
-| `aisbench.perf.temperature` | 固定 `0` | AISBench 精度和性能评测均使用零温度，精度温度由运行端固定。 | 向导始终写入 `0`。推荐值不能覆盖，历史配置迁移时记录变更。用户明确要求非零值时阻止确认，待解决冲突后重新生成。 | |
+| `aisbench.perf.temperature` | 固定 `0` | 向导生成的 AISBench 精度和性能评测均使用零温度。 | 向导始终写入 `0`。推荐值不能覆盖，历史配置迁移时记录变更。用户明确要求非零值时阻止确认，待解决冲突后重新生成。 | |
 | `aisbench.perf.timeout_sec` | 可省，无统一显式默认 | 转换为 spec 的 timeout_seconds；原生基线评测另有缺省超时。当前 OptiX benchmark generator 拒绝显式 timeout_seconds，全链填写前须解决兼容。 | 用户未要求时不显式设置，沿用有效执行器默认；用户或经验 Skill 提出覆盖时先验证全链兼容，不支持则说明并追问。 | |
 | `aisbench.perf.shared_prefix_ratio` | 可省，默认 `0.0` | 共享前缀比例会进入 spec，但当前编排外部评测不支持非零，会拒绝。不能直接用此项开启完整 prefix-cache 调优场景。 | 当前默认0；用户或经验 Skill 要求非零时说明现役路径不支持并阻塞该场景，不生成看似有效的非零配置。 | |
 
@@ -442,10 +442,11 @@ Setup 用只读轻量探测获取生成所需的事实，使用字段关系和 A
 
 | YAML 配置项 | 必需性／当前 resolver 默认值 | 含义、使用方式与约束 | 处理方式／补充说明（待填写） | 实现方案 |
 |---|---|---|---|---|
-| `kernel.goal_throughput_pct` | 可省，默认 `null` | Kernel 内部吞吐目标覆盖；不是已删除的全局 CLI --goal，也不保证表达任意全局目标。 | | |
+| `kernel.goal_throughput_pct` | 向导写入 `50` | Kernel 内部吞吐提升目标百分比。 | 手写配置省略时沿用 brief 目标。 | |
+| `kernel.health_timeout_sec` | 向导写入 `3600` | AISBench 部署就绪等待秒数，正整数或 null。 | 显式部署图超时优先，仍受全局预算限制。 | |
 | `kernel.max_rounds` | 可省，默认 `null` | Kernel 算子任务上限，正整数；与全局业务轮数及 CLI 域轮数帽含义不同。 | | |
 | `kernel.no_gain_rounds` | 可省，默认 `3` | 连续完成算子任务无整网收益的早停轮数，null关闭；旧预算协议存在冲突限制。 | | |
-| `kernel.no_gain_pct` | 可省，默认 `2.0` | 无增益判断的百分比阈值，须非负，结合冻结噪声口径。 | | |
+| `kernel.no_gain_pct` | 向导写入 `0.1` | 无增益判断的百分比阈值，须非负，结合冻结噪声口径。 | 手写配置省略时为 2.0。 | |
 | `kernel.cann_auto_clone` | 可省，默认 `true` | 允许按冻结 CANN 版本获取对应算子源码的策略。 | | |
 | `kernel.candidate_readmission_ban` | 可省，默认 `true` | 非构建原因被拒候选禁止紧接下一轮重入；false主要用于调试。 | | |
 
@@ -455,7 +456,7 @@ resolver 默认值与 Kernel 独立加载器在缺少冻结字段时的 fallback
 
 | YAML 配置项 | 必需性／当前默认值 | 含义、使用方式与约束 | 处理方式／补充说明（待填写） | 实现方案 |
 |---|---|---|---|---|
-| `optix.search_trials` | 可省，默认 `12` | 候选尝试上限，不包括基线与独立复测，设置时须正整数。 | 可省，但默认值设置为12 | |
+| `optix.search_trials` | 向导写入 `15` | 候选尝试上限，不包括基线与独立复测。 | 正整数或 null。 | |
 | `optix.allow_concurrency_search` | 可省，默认 `true` | 是否探索客户端并发；正式比较仍应回到冻结并发口径。 | 可省，但默认值设置为true | |
 | `optix.forbidden_changes` | 可省，默认 `[]` | 禁改列表。当前解析与传递不等于已并入 brief 的机器强制限制，生成器实现时须验证约束落地，不能承诺已硬执行。 | | |
 
@@ -500,7 +501,6 @@ resolver 默认值与 Kernel 独立加载器在缺少冻结字段时的 fallback
 | `profiler_output_dir` | 可省，默认 `./model_profiler/e2e_pf` | 上述 profiler 配置的输出目录，须在服务环境可写；不决定实际采集窗口时长。 | 本次删除用户入口与正向兼容；内部能力使用实际任务契约，见第10节。 | |
 | `kernel.op_gain_threshold_pct` | 可省，默认 `0.0` | 单算子收益回灌门槛；不是全局最终收益目标。 | 本次删除用户入口与正向兼容；内部能力使用实际任务契约，见第10节。 | |
 | `kernel.accuracy_suite_error_codes` | 可省，默认 `[]` | 精度套件自身异常退出码，区分测量无效与候选精度失败。 | 本次删除用户入口与正向兼容；内部能力使用实际任务契约，见第10节。 | |
-| `kernel.health_timeout_sec` | 可省，默认 `null` | 历史服务就绪等待覆盖；当前没有有效执行消费者，不能当成 PD timeout 同义项。 | 本次删除用户入口与正向兼容；内部能力使用实际任务契约，见第10节。 | |
 | `kernel.baseline_max_age_hours` | 可省，默认 `null` | 历史基线新鲜度小时上限；当前没有执行消费者。 | 本次删除用户入口与正向兼容；内部能力使用实际任务契约，见第10节。 | |
 | `kernel.env_tolerances` | 可省，默认 `{}` | 历史环境容差映射；当前没有执行消费者。 | 本次删除用户入口与正向兼容；内部能力使用实际任务契约，见第10节。 | |
 | `kernel.env_tolerances.npu_temp_max_c` | 可选数值 | NPU 温度相关容差键。 | 本次删除用户入口与正向兼容；内部能力使用实际任务契约，见第10节。 | |

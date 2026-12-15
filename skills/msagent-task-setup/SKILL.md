@@ -1,5 +1,6 @@
 ---
 name: msagent-task-setup
+user-invocable: false
 description: 在 Claude Code 中为 MSAgent 单机混部、单机 PD 或双机 PD 生成、检查或迁移 e2e_config.yaml。根据指定容器的观测和用户负载准备草稿，确认后保存。仅配置，不部署或启动调优。
 ---
 
@@ -27,7 +28,9 @@ description: 在 Claude Code 中为 MSAgent 单机混部、单机 PD 或双机 P
 2. 按[经验索引](references/index.md)选择匹配的模型、精度、拓扑、芯片和版本。用[部署指引](references/deployment-policy.md)核对 TP、显存余量与专用参数。历史路径、卡号、端口和补丁只用于理解当时条件。
 3. 没有匹配配方时，可采用有来源的推荐值或用户已验证的完整配置。需要查证时优先查安装版本对应的 [vLLM-Ascend 模型教程](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/index.html)。记录实际查阅的 URL、版本、日期和适用条件。无法访问时说明限制。
 4. 按[评测规则](references/benchmark-policy.md)先确定 GPQA 输出预算及含模板的最大提示词长度，再推导上下文、批处理容量和性能负载。需要场景或分模型参数时查[评测参考](references/bench/guide.md)。向用户区分业务要求和推荐场景。
-5. AISBench 精度和性能评测的 `temperature` 固定为 `0`。外部推荐值不能覆盖此约束。用户明确指定非零温度时说明冲突，待用户接受固定值后更新意图并重新生成。
+5. 使用[环境探测说明](references/environment.md)中的内置 GPQA 测量工具。禁止临时编写测量或调试脚本、打印题目、安装包或修改环境。无法测量时记录原因和有依据的保守上界，缺少上界就保留待补项。
+6. AISBench 精度和性能评测的 `temperature` 固定为 `0`。外部推荐值不能覆盖此约束。用户明确指定非零温度时说明冲突，待用户接受固定值后更新意图并重新生成。
+7. 由你根据实测环境、模型架构、业务负载和查阅的资料提出完整的部署方案。逐项决定 `serve_args`、`extra_serve_args` 及 PD 各角色的参数，说明选用或排除的经验、替代方案及不确定性。缺少同型号配方时也要主动分析，不能把脚本缺省值或其他模型配方当成已验证结论。详见[输入规则](references/input.md)。
 
 ## 3. 生成、复核和保存
 
@@ -40,7 +43,8 @@ description: 在 Claude Code 中为 MSAgent 单机混部、单机 PD 或双机 P
 
 - `inspect` 检查意图结构和必需输入。`complete` 仅表示可继续准备，不能据此保存正式配置。
 - `build` 生成 `draft.yaml`、`review.md`、`validation.json`、`config_sources.json` 和意图、环境快照。返回码 2 时读取 JSON 中的 `errors`、`missing` 或 `error`。先补能通过探测取得的事实，再询问剩余问题。
-- 仅当 `status=ready_for_review`，才展示本轮模型、目标、部署、精度、性能、预算和限制，列出关键推导依据、排队风险、草稿绝对路径及 SHA-256。用户修改要求后重新生成并展示。
+- 当 `status=ready_for_review` 时，在当前对话中先展示模型、目标、部署、精度、性能、预算和限制，说明来源、关键推导、排队风险、草稿绝对路径和 SHA-256。并发不超过序列槽也可能受 KV、调度、预填充和资源竞争影响。
+- **提问确认前**，读取本轮 `draft.yaml` 并用 YAML 代码块逐字贴出全部内容，包括 PD 的完整 argv、环境和默认项。长文件分段连续展示，不用路径、摘要、折叠的工具输出或省略号替代。接着展示 `review.md` 中的“可调整配置”表，说明可改字段及作用。不得把凭据写入配置或聊天。展示不完整时先补齐，用户修改后重新生成并完整展示。
 - **仅在用户明确确认本轮摘要后**，用本轮展示的摘要值作为 `SHA256` 执行下面的保存命令。观测超过 24 小时或目标已变化时，先更新相关证据，重新生成并确认。已确认的目录不可覆盖。
 
 ```bash

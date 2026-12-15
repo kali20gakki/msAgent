@@ -39,6 +39,8 @@ aisbench:
   gpqa_dataset_dir: /datasets/gpqa                     # 必填，控制端含全量 gpqa_diamond.csv
   model_path: /models/example-model                   # PD 控制端评测素材覆盖，混部使用 tokenizer
   accuracy_max_out_len: 8192                          # 向导默认且最低 8192
+  accuracy_generation_kwargs:
+    temperature: 0                                    # 向导固定为 0
   performance_metric_stage: stable                   # 手写配置另接受 total，向导生成 stable
   post_run_accuracy_timeout_seconds: 7200
   post_run_performance_timeout_seconds: 1800
@@ -71,15 +73,16 @@ aisbench:
 #   metric: total                                    # total（默认）或 io
 
 kernel:
-  goal_throughput_pct: null                           # 可省，沿用 Kernel brief 的目标
+  goal_throughput_pct: 50                             # 向导目标，null 沿用 Kernel brief
   max_rounds: null                                    # 不限，与全局 round_budget 的轮数上限互斥
   no_gain_rounds: 3                                   # null 禁用该早停阈值
-  no_gain_pct: 2.0
+  no_gain_pct: 0.1
+  health_timeout_sec: 3600                            # AISBench 服务就绪等待秒数
   cann_auto_clone: true
   candidate_readmission_ban: true
 
 optix:
-  search_trials: 12                                   # 向导生成值，正式解析器缺省为 15
+  search_trials: 15
   allow_concurrency_search: true                      # 向导生成值，正式解析器缺省为 false
   forbidden_changes: []                              # 接受字段，勿依赖它强制执行自定义限制
 

@@ -4,6 +4,7 @@
 
 | 模型/拓扑 | 案例 | 适用点与限制 |
 |---|---|---|
+| Qwen3-Next-80B-A3B-Instruct BF16 A2 TP8 | [单机性能基线](experiments/qwen3-next-80b-lessons.md) | v0.30.0 上 FULL_DECODE_ONLY 已完成一次性能基线。精度和调优收益待核验。 |
 | DeepSeek-V4-Flash-0731 W8A8 A2 TP8 | [deepseek-v4-lessons.md](experiments/deepseek-v4-lessons.md) | 不等同于bench标准中的V4.1-Flash-1017；720000上下文只适用该栈内存实测，不自动扩大其他模型。稳态请求数512/32满足15C。 |
 | gpt-oss-120b BF16 A2 TP8 | [gpt-oss-120b-lessons.md](experiments/gpt-oss-120b-lessons.md) | v0.30已EOL，旧官方配方只是best-effort；FULL_DECODE_ONLY失败，PIECEWISE通过；context32768/acc16384，环境和harmony素材另验。 |
 | Qwen3-8B BF16 A2 TP4 | [qwen3-8b-lessons.md](experiments/qwen3-8b-lessons.md) | BF16不能套W8A8量化旗标；先定accuracy8192再升上下文；未知additional-config键会起服失败。 |

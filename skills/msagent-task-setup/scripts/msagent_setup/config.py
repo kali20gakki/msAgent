@@ -9,7 +9,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
-from .contract import field_issues, fix_setup_temperature
+from .contract import TEMPERATURE_SECTIONS, field_issues, fix_setup_temperatures
 from . import budget, checks
 from .checks import GENERATED_ARGS, TRUSTED_MODEL_ID, _parse_extra_args
 
@@ -69,8 +69,10 @@ def inspect(intent):
             errors.extend(field_issues(intent[key]))
     if errors:
         return {"errors": errors, "missing": missing, "status": "needs_input"}
-    if intent.get("config", {}).get("aisbench", {}).get("perf", {}).get("temperature", 0) != 0:
-        errors.append("aisbench.perf.temperature must be 0; remove the override or set it to 0")
+    aisbench = intent.get("config", {}).get("aisbench", {})
+    for section in TEMPERATURE_SECTIONS:
+        if aisbench.get(section, {}).get("temperature", 0) != 0:
+            errors.append(f"aisbench.{section}.temperature must be 0; remove the override or set it to 0")
     topology = intent.get("topology")
     if topology not in ("colocated", "pd"):
         missing.append("topology: colocated or pd (one/two nodes)")
@@ -282,7 +284,7 @@ def build(intent):
     limitations = ["Tuner will run the full preflight at startup. Setup uses static checks and recorded observations; NPU and port availability are point-in-time observations."]
     if errors:
         draft = copy.deepcopy(intent["config"]) if isinstance(intent.get("config"), dict) else {}
-        fix_setup_temperature(draft)
+        fix_setup_temperatures(draft)
         return {"config": draft, "sources": {}, "errors": errors, "missing": missing, "limitations": limitations, "status": "needs_input", "context": {}, "intent_sha256": digest(intent)}
     cfg = {}
     sources = {}
@@ -293,7 +295,19 @@ def build(intent):
         for key, value in leaves(values):
             sources[key] = {"source": source, "basis": basis, "value": copy.deepcopy(value)}
 
-    apply({"serve_args": checks.DEFAULT_SERVE_ARGS, "aisbench": {**checks.DEFAULT_AISBENCH, "performance_metric_stage": "stable"}, "optix": {"search_trials": 12, "allow_concurrency_search": True}}, "default", "runtime defaults + setup policy v1")
+    aisbench_defaults = {
+        **checks.DEFAULT_AISBENCH,
+        "accuracy_max_out_len": MIN_ACC,
+        "accuracy_generation_kwargs": {"temperature": 0},
+        "performance_metric_stage": "stable",
+    }
+    apply({
+        "serve_args": {},
+        "aisbench": aisbench_defaults,
+        "kernel": {"max_rounds": None, "no_gain_rounds": 3, "no_gain_pct": 0.1,
+                   "goal_throughput_pct": 50, "cann_auto_clone": True, "health_timeout_sec": 3600},
+        "optix": {"search_trials": 15, "allow_concurrency_search": True},
+    }, "default", "setup defaults")
     recipe_id = intent.get("recipe_id")
     recipe = None
     if recipe_id:
@@ -314,10 +328,10 @@ def build(intent):
             missing.append("recommendation_basis: official URL/version or local experience and applicability evidence")
         errors.extend(field_issues(recommendation))
         if set(recommendation) - {"serve_args", "extra_serve_args", "aisbench"} or (
-            set(recommendation.get("aisbench", {})) - {"perf", "accuracy_max_out_len", "performance_metric_stage"}
+            set(recommendation.get("aisbench", {})) - {"perf", "accuracy_max_out_len", "accuracy_generation_kwargs", "performance_metric_stage"}
         ):
             errors.append("recommendation may only set serving/perf strategy; cannot change user target/path/runtime")
-        apply(recommendation, "recipe", intent.get("recommendation_basis"))
+        apply(recommendation, "recommendation", intent.get("recommendation_basis"))
     scenario = intent.get("benchmark_scenario")
     if scenario:
         reference = f"references/bench/references/perf/scenarios/{scenario}.json"
@@ -332,7 +346,7 @@ def build(intent):
     errors.extend(field_issues(detected))
     apply(detected, "detected", "environment evidence supplied in intent.facts")
     apply(intent.get("config", {}), "user", "explicit user configuration")
-    if change := fix_setup_temperature(cfg):
+    for change in fix_setup_temperatures(cfg):
         sources[change["field"]] = {"source": "calculated", "basis": change["action"], "value": 0}
     targets = intent.get("targets") or []
     control_target = next((t for t in targets if t.get("id") == intent.get("control_node")), targets[0] if targets else {})
@@ -346,16 +360,30 @@ def build(intent):
     prompt_tokens = prompt.get("tokens")
     if not prompt.get("basis") or prompt.get("kind") not in {"measured", "conservative"}:
         missing.append("prompt_budget.kind/basis: real template measurement or sourced conservative bound")
+    # Check the proposed capacity, never silently increase a model-specific
+    # context length (it changes KV and graph memory requirements).
+    explicit = intent.get("config", {})
+    if not explicit.get("deployment"):
+        required = {"dtype", "gpu_memory_utilization", "max_model_len", "max_num_batched_tokens", "max_num_seqs", "block_size"}
+        pd = intent.get("pd_recipe", {}) if intent.get("topology") == "pd" else {}
+        for role in (("prefill", "decode") if pd else ("colocated",)):
+            settings = pd.get(role, {})
+            args = settings.get("args", {}) if isinstance(settings, dict) else None
+            if not isinstance(args, dict) or not all(isinstance(k, str) and "_" not in k for k in args):
+                errors.append(f"pd_recipe.{role}.args: expected argument mapping")
+                continue
+            proposed = {**cfg["serve_args"], **{k.replace("-", "_"): v for k, v in args.items()},
+                        **explicit.get("serve_args", {})}
+            absent = {k for k in required if proposed.get(k) in (None, "")}
+            if absent:
+                missing.append(f"{role}: propose deployment parameters with evidence: {', '.join(sorted(absent))}")
+        if not pd and cfg.get("extra_serve_args") is None:
+            missing.append("extra_serve_args: assess model-specific flags, use [] if none are needed")
     if positive(acc) and positive(prompt_tokens) and positive(perf.get("input_len")) and positive(perf.get("output_len")):
         needed = max(acc + max(1024, prompt_tokens) + 1024, perf["input_len"] + perf["output_len"] + 1024)
         cap = cfg["serve_args"].get("max_model_len")
-        if sources.get("serve_args.max_model_len", {}).get("source") != "user":
-            apply({"serve_args": {"max_model_len": max(cap or 0, math.ceil(needed / 1024) * 1024)}}, "calculated", {"formula": "ceil(max(acc+max(prompt,1024)+1024,input+output+1024)/1024)*1024", "prompt": prompt, "accuracy_first": acc})
-    explicit = intent.get("config", {})
-    explicit_strategy = bool(explicit.get("deployment")) or {"dtype", "gpu_memory_utilization", "max_model_len", "max_num_batched_tokens", "max_num_seqs", "block_size"} <= set(explicit.get("serve_args", {}))
-    if not recipe_id and not recommendation and not explicit_strategy:
-        if not intent.get("pd_recipe"):
-            missing.append("model deployment recipe or sourced recommendation: no model-specific strategy was selected")
+        if intent.get("topology") == "colocated" and (not positive(cap) or cap < needed):
+            missing.append(f"review context and memory budget: minimum max_model_len {needed}, rounded up {math.ceil(needed / 1024) * 1024}")
     facts = intent.get("facts") or {}
     sync = cfg["aisbench"].get("model_sync", {})
     sync_enabled = (
@@ -600,6 +628,8 @@ def generate_pd(cfg, intent):
         fact, node = facts[key], by_id[key]
         network = fact["network_binding"]
         settings = recipe.get(role, {})
+        if not isinstance(settings, dict):
+            raise ValueError(f"{role}: expected PD role settings mapping")
         ports = fact["allocated_ports"][role]
         cards = fact["role_cards"][role] if place["prefill"] == place["decode"] else node["cards"]
         if not isinstance(cards, list) or not cards or not set(cards) <= set(node["cards"]):
@@ -607,13 +637,8 @@ def generate_pd(cfg, intent):
         args = {k.replace("_", "-"): v for k, v in cfg["serve_args"].items()}
         args.update(copy.deepcopy(settings.get("args", {})))
         args.update(extra)
-        # A role-specific recipe may specialize defaults, but cannot override
-        # an explicit user setting or a larger calculated accuracy capacity.
+        # Role-specific recommendations take precedence over shared recommendations.
         args.update({k.replace("_", "-"): v for k, v in intent.get("config", {}).get("serve_args", {}).items()})
-        calculated_cap = cfg["serve_args"].get("max_model_len")
-        if "max_model_len" not in intent.get("config", {}).get("serve_args", {}) and positive(calculated_cap):
-            role_cap = args.get("max-model-len")
-            args["max-model-len"] = max(calculated_cap, role_cap) if positive(role_cap) else calculated_cap
         args.update({"host": "0.0.0.0", "port": ports["http"], "tensor-parallel-size": len(cards), "served-model-name": cfg["served_model_name"]})
         if "profiler-config" in args:
             raise ValueError("Kernel owns profiler config; remove from PD baseline recipe")

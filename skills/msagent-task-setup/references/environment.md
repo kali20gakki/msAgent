@@ -16,6 +16,20 @@ python3 "$SKILL_DIR/scripts/probe_environment.py" --model-path /user/model --gpq
 
 ## 候选解释器和源码
 
+在实际启动 Tuner 的 shell 中检查 `command -v deploy-eval-v2`，比较两个解释器的 `sys.prefix`。即使路径不同，指向同一环境也无法通过 PF-7。找不到命令或环境冲突时说明缺口，不能把 `runtime_verified` 标为真。不要替用户修改 PATH 或安装依赖。
+
+### GPQA 提示词测量
+
+使用控制节点上已有 transformers 的评测解释器，运行[内置测量脚本](../scripts/measure_gpqa_prompt.py)，只读 CSV 与本地分词器。不要写临时 Python 脚本或输出题目。目标无法直接访问 Skill 时同样可以通过标准输入传送脚本。
+
+```bash
+HF_HUB_OFFLINE=1 "$AISBENCH_PY" -I -B "$SKILL_DIR/scripts/measure_gpqa_prompt.py" --gpqa-dir "$GPQA_DIR" --tokenizer-path "$TOKENIZER_DIR"
+```
+
+仅在本次任务使用相同的 GPQA CoT 模板、选项轮转和分词器时，将 198 题的 `max_tokens` 记为 `prompt_budget.tokens`，注明路径和测量依据。缺包、模板不匹配或必须执行自定义代码时，采用有来源的保守上界并标为 `conservative`，否则说明缺失项。
+
+### 解释器核对
+
 - 从用户指定、VIRTUAL_ENV、PATH、vllm/ais_bench脚本shebang及其同目录python、用户明确的venv根中找候选，不全盘递归。脚本的`--python-candidate`可重复。
 - 用候选 Python 读取 sys.executable、sys.prefix、版本、包查找结果和安装元数据；检查同目录 ais_bench 是否存在、可执行及 shebang 归属。多个候选无法唯一选择时询问用户。实际依赖导入、CLI 执行测试和网关预检由 Tuner 完成。
 - 从目标控制容器的已选环境、启动约定或实际控制解释器确认 cli_runtime 路径，记入 control fact 的 cli_runtime_python。使用 sys.prefix 区分两个环境，两个 venv 可以指向同一个基础二进制。部署解释器按同一冻结路径逐目标记录。

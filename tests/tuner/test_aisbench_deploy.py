@@ -271,7 +271,8 @@ def test_single_baseline_passes_native_freeze_and_readiness(tmp_path, monkeypatc
         "steady_state": True, "formal_requests": 40, "concurrency": 4,
         "input_tokens": 128, "output_tokens": 32, "num_warmups": 1, "timeout_seconds": 120,
     }}
-    plan, bindings = _deployment_inputs(order, SITE, None)
+    plan, bindings = _deployment_inputs(order, SITE, None, health_timeout_sec=3600)
+    assert plan["execution"]["startup_timeout_seconds"] == 3600
     archive = tmp_path / "runtime.zip"
     runtime_digest = publication.build_archive(Path(publication.__file__).parent, archive)["runtime_sha256"]
     review = {"schema_version": "1.0", "status": "APPROVED", "evidence_refs": ["offline-test"],
