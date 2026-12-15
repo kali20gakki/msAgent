@@ -1,0 +1,4 @@
+interface:
+  display_name: "昇腾设备阶段 Tracing"
+  short_description: "为昇腾算子工程及推理框架接入设备阶段采集并导出可查看的 Trace JSON"
+  default_prompt: "使用 $ascendc-device-tracing 为我的昇腾算子接入设备阶段打点，构建并安装测试版本，上板运行后导出 Perfetto JSON。"
