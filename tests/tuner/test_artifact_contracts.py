@@ -44,6 +44,8 @@ COORDINATOR_INJECTED = {
     "profile_retry_count", "profile_num_prompts_ok",
     "artifact_tamper", "effective_undecidable", "env_blocking",
     "entry_domain_phase",
+    # coordinator.py `_inputs_for`：PREFLIGHT 相位注入 registry.slots_in_order()
+    "enabled_domains",
     "domain_registry_active", "domain_registry_errors", "domain_next_phase",
     "domain_state", "kernel_impl_agent", "kernel_agent_result",
     "kernel_agent_invocation_no", "remaining_budget_s",

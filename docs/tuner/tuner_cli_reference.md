@@ -34,7 +34,7 @@
 |---|---|
 | 0 | 成功，或预期停泊（`closed`/`handoff`/`paused`） |
 | 1 | 失败、阻塞、读取不到（run 记录缺席、报告缺席、目录不是 run 目录、`--expect` 有一项不命中、`replay` 有重算不一致、`pause`/`stop` 没有活进程） |
-| 2 | 用法错误（动词缺席、`--skip-domains` 名字不在登记表/点名 kernel、`follow` 自起模式参数冲突） |
+| 2 | 用法错误（动词缺席、`--skip-domains` 名字不在登记表、`follow` 自起模式参数冲突） |
 
 `--json` 输出供程序读，诊断文本可能走 stderr——**调用方必须同时看退出码**，
 不可只凭输出里出现某字段判成功。
@@ -121,6 +121,11 @@ envs:
 调试跑法，链序入口随首个在场槽位走）。名单随 run 入库，`resume` 自动沿用——
 **resume 没有这个旗标**，改名单＝对运行中 run 的干预，走手工改库流程。
 
+**域执行顺序**由部署源码中的 `src/tuner/phases/domain_chain.yaml` 定义。调整
+`chain_order` 后，同步调整 `transitions` 中的前向边与返回链首的边。顺序在新建批次时
+写入 `state/domain_chain.json`，Claude Code 的 `/msagent-tuner` 和 `/msagent-watch`
+均按该批次的顺序显示。
+
 **延迟 SLO 只在 hyperparam**：TTFT/TPOT 上限不再是 run 旗标，而是
 `e2e_config.yaml` 的 `optix.ttft_limit_ms` / `optix.tpot_limit_ms`。只有
 hyperparam 的 brief 携带 `objective.constraints.latency_slo`（OptiX 自行消费）；
@@ -170,6 +175,9 @@ python src/run.py tuner resume <run_dir> --unblock --detach --json
 
 预算、轮次上限、跳过名单、配置路径等 run 级输入**按首次登记的 intent 重臂**，
 不通过 resume 参数更改。
+
+续跑会校验域链快照。若部署中的顺序、成员或边已改变，请恢复到该批次起跑时的域链后
+再续跑，或使用新域链新建批次。
 
 ---
 

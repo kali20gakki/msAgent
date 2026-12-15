@@ -49,11 +49,11 @@ def options(raw, *, time=False):
     return result
 
 
-def distribute(raw, roles, *, time=False, pool=None):
+def distribute(raw, roles, *, time=False, pool=None, order=ORDER):
     """Largest remainders in stable chain order; fixed values are never shrunk."""
     cfg = options(raw, time=time)
     total, exact = ("total_minutes", "exact_minutes") if time else ("total_rounds", "exact_rounds")
-    roles = tuple(s for s in ORDER if s in roles)
+    roles = tuple(s for s in order if s in roles)
     explicit = cfg["weights"].keys() | cfg[exact].keys()
     if explicit - set(roles):
         raise ValueError(f"explicit allocation for unavailable/skipped role: {sorted(explicit - set(roles))}")
@@ -74,7 +74,7 @@ def distribute(raw, roles, *, time=False, pool=None):
         denominator = sum(Decimal(str(weights[s])) for s in eligible)
         shares = {s: Decimal(left) * Decimal(str(weights[s])) / denominator for s in eligible}
         counts.update({s: int(n) for s, n in shares.items()})
-        for s in sorted(eligible, key=lambda s: (-(shares[s] - int(shares[s])), ORDER.index(s)))[:left - sum(int(n) for n in shares.values())]:
+        for s in sorted(eligible, key=lambda s: (-(shares[s] - int(shares[s])), roles.index(s)))[:left - sum(int(n) for n in shares.values())]:
             counts[s] += 1
     return {s: counts.get(s, 0) for s in roles}
 

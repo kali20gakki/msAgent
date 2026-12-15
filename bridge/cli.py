@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .launcher import (
@@ -119,8 +120,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     process = None
+    resume_started_at = None
 
     if spec is not None:
+        if spec.verb == "resume":
+            resume_started_at = datetime.now(timezone.utc)
         try:
             process = start(spec)
         except LaunchError as error:
@@ -154,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         poll_seconds=max(0.05, args.poll_ms / 1000),
         transcript_grace=args.grace_seconds,
         stay=args.stay,
+        resume_started_at=resume_started_at,
     )
 
     exit_code = watcher.run(on_idle=_exit_check(process, emitter, run_dir))
