@@ -1522,3 +1522,107 @@ describe('the run’s own numbers', () => {
     expect(measuresOf(reloaded({ status: 'completed' })).rows.map(row => row.text)).toEqual(['无结果'])
   })
 })
+
+describe('the run’s slot ledger', () => {
+  const ledgerRow = (slots: Record<string, unknown>[]): Row => ({
+    kind: 'runtime_ledger',
+    slots,
+    updatedAt: '2026-12-08T10:00:00+00:00',
+  })
+
+  const quantSlot = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    slot: 'quant',
+    phase: 'delivered',
+    attempt: 1,
+    agentStatus: 'completed',
+    detail: 'agent 交卷（completed） · 提案 1 支',
+    proposals: 1,
+    proposalsRejected: null,
+    claimedE2eDeltaPct: null,
+    claimedVs: null,
+    errorClass: null,
+    error: null,
+    workspace: 'domains/quant/c0-r1',
+    updatedAt: '2026-12-02T18:07:41+00:00',
+    agentProgress: null,
+    ...over,
+  })
+
+  test('one row, whole: the slots arrive as the bridge sorted them', () => {
+    const state = stateOf([
+      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+      ledgerRow([quantSlot(), quantSlot({ slot: 'kernel', phase: 'running', detail: '已发车（pid=641011）', proposals: null, agentProgress: null })]),
+    ])
+
+    expect(state.ledger).toHaveLength(2)
+    expect(state.ledger[0]).toMatchObject({ slot: 'quant', phase: 'delivered', proposals: 1 })
+    expect(state.ledger[1]).toMatchObject({ slot: 'kernel', phase: 'running', detail: '已发车（pid=641011）' })
+  })
+
+  test('the agent’s own progress rides the slot: 进度 d/t 与当前段', () => {
+    const state = stateOf([
+      ledgerRow([
+        quantSlot({
+          agentProgress: { done: 8, total: 8, stage: 'summary', status: 'completed', message: '量化达标（loss 0.0pp）' },
+        }),
+      ]),
+    ])
+
+    expect(state.ledger[0]?.progress).toMatchObject({ done: 8, total: 8, stage: 'summary' })
+    expect(state.ledger[0]?.progress?.message).toBe('量化达标（loss 0.0pp）')
+  })
+
+  test('a progress without a total is no progress: the slot says itself alone', () => {
+    const state = stateOf([
+      ledgerRow([quantSlot({ agentProgress: { done: 0, total: 0, stage: '', status: '', message: '' } })]),
+    ])
+
+    expect(state.ledger[0]?.progress).toBeNull()
+  })
+
+  test('a failed slot carries its death: class and words', () => {
+    const state = stateOf([
+      ledgerRow([
+        quantSlot({
+          slot: 'kernel',
+          phase: 'failed',
+          attempt: 2,
+          agentStatus: null,
+          detail: null,
+          proposals: null,
+          errorClass: 'script_failed',
+          error: '插件进程退出但未交回账件（pid=555）',
+        }),
+      ]),
+    ])
+
+    const slot = state.ledger[0]
+    expect(slot.phase).toBe('failed')
+    expect(slot.errorClass).toBe('script_failed')
+    expect(slot.error).toContain('pid=555')
+    expect(slot.attempt).toBe(2)
+  })
+
+  test('a new run drops the old run’s ledger whole', () => {
+    const state = stateOf([
+      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+      ledgerRow([quantSlot()]),
+    ])
+    expect(state.ledger).toHaveLength(1)
+
+    applyRow(state, { kind: 'run_started', runId: 'r2', runDir: '/work/r2', source: 'started' })
+
+    expect(state.ledger).toEqual([])
+  })
+
+  test('a row without a usable slots list leaves the ledger alone', () => {
+    const state = stateOf([
+      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+      ledgerRow([quantSlot()]),
+    ])
+
+    applyRow(state, { kind: 'runtime_ledger', slots: 'no' } as unknown as Row)
+
+    expect(state.ledger).toHaveLength(1, 'the last whole is kept, never mixed with a bad read')
+  })
+})

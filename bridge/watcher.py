@@ -121,6 +121,9 @@ class RunState:
     round: int | None = None
     reason: str = ""
     stopped: str = ""
+    quant_fallback: str = ""
+    skipped_domains: list[str] = field(default_factory=list)
+    blocked_from: str = ""
     kernel: dict[str, Any] = field(default_factory=dict)
     running: dict[str, str] = field(default_factory=dict)
     succeeded: int = 0
@@ -157,6 +160,9 @@ class RunState:
 
         return {
             "kind": "run_state",
+            "quantFallback": self.quant_fallback,
+            "skippedDomains": list(self.skipped_domains),
+            "blockedFrom": self.blocked_from,
             "phase": self.phase,
             "outer": self.outer,
             "inner": self.inner,
@@ -265,6 +271,16 @@ class Watcher:
         self._quant_invocation: str | None = None
         self._token_sent: dict[str, Any] | None = None
 
+        # The run's slot ledger (``state/agent-runtime.json``, written by the
+        # executors' domain.spawn/domain.collect hooks): one entry per slot,
+        # the coarse three-phase word it stands in, and the agent's own
+        # progress read out of its workspace state.json. Said whole whenever
+        # the file changes -- one row per slot, the same discipline the
+        # progress account lives by. A run whose executors predate the ledger
+        # simply says nothing.
+        self._ledger_path = self.run_dir / "state" / "agent-runtime.json"
+        self._ledger_sent: dict[str, Any] | None = None
+
         # The last live count a poll really read, per task: AISBench rewrites
         # its status file in place, and a read that lands on half of it holds
         # the last whole count rather than dropping the line's number.
@@ -323,6 +339,7 @@ class Watcher:
         self._emit_optix_state()
         self._emit_quant_state()
         self._emit_token_budget()
+        self._emit_runtime_ledger()
         self._refresh_agents()
         self._drain_traces()
         self._drain_transcripts()
@@ -390,7 +407,14 @@ class Watcher:
     def _absorb(self, row: dict[str, Any]) -> None:
         kind = row.get("kind")
 
-        if kind == "run_phase":
+        if kind == "domain_skipped":
+            slot = str(row.get("slot") or "")
+            if slot and slot not in self.state.skipped_domains:
+                self.state.skipped_domains.append(slot)
+        elif kind == "run_phase":
+            self.state.blocked_from = str(row.get("blockedFrom") or "")
+            if row.get("phase") == "DOMAIN_QUANT" or row.get("quantFallback"):
+                self.state.quant_fallback = str(row.get("quantFallback") or "")
             self.state.phase = str(row.get("phase") or "")
             self.state.outer = str(row.get("outer") or "")
             self.state.inner = str(row.get("inner") or "")
@@ -549,6 +573,9 @@ class Watcher:
             state.inner,
             state.round,
             state.stopped,
+            state.quant_fallback,
+            tuple(state.skipped_domains),
+            state.blocked_from,
             len(state.running),
             tuple(sorted(state.running)),
             state.succeeded,
@@ -1199,6 +1226,100 @@ class Watcher:
             perRole={str(k): v for k, v in per_role.items()},
             at=_iso(),
         )
+
+    def _emit_runtime_ledger(self) -> None:
+        """Say the run's slot ledger when it changed, one row per slot, whole.
+
+        The ledger (``state/agent-runtime.json``) is the executors' own account
+        of every domain slot: one entry each, the coarse phase it stands in
+        (running / delivered / failed), and -- when the slot's agent keeps an
+        account of its own -- the progress that account says, read here so the
+        pane shows "做到哪一步" without a second channel. Said whole on every
+        change, the same way the run's progress account is: the pane keeps the
+        last whole of it, never a mix of two reads. Missing, unreadable or
+        wrongly-shaped is not an error: a run whose executors predate the
+        ledger is watched exactly as before.
+        """
+        doc = self._read_json_object(self._ledger_path)
+
+        if doc is None or not isinstance(doc.get("slots"), dict):
+            return
+
+        slots: dict[str, Any] = {}
+        for name in sorted(doc.get("slots")):
+            entry = doc["slots"][name]
+            if not isinstance(entry, dict):
+                continue
+            slots[str(name)] = {
+                "slot": str(entry.get("slot") or name),
+                "phase": str(entry.get("phase") or ""),
+                "attempt": entry.get("attempt"),
+                "agentStatus": str(entry.get("agent_status") or "") or None,
+                "detail": str(entry.get("detail") or "") or None,
+                "proposals": entry.get("proposals"),
+                "proposalsRejected": entry.get("proposals_rejected"),
+                "claimedE2eDeltaPct": entry.get("claimed_e2e_delta_pct"),
+                "claimedVs": str(entry.get("claimed_vs") or "") or None,
+                "errorClass": str(entry.get("error_class") or "") or None,
+                "error": str(entry.get("error") or "") or None,
+                "workspace": str(entry.get("workspace") or "") or None,
+                "updatedAt": str(entry.get("updated_at") or "") or None,
+                "agentProgress": self._ledger_agent_progress(entry),
+            }
+
+        if not slots:
+            return
+
+        if doc == self._ledger_sent:
+            return
+
+        self._ledger_sent = doc
+        self.emitter.emit(
+            "runtime_ledger",
+            slots=[slots[name] for name in sorted(slots)],
+            updatedAt=str(doc.get("updated_at") or "") or None,
+            at=_iso(),
+        )
+
+    def _ledger_agent_progress(self, entry: dict[str, Any]) -> dict[str, Any] | None:
+        """The slot agent's own progress, read out of its workspace state.json
+        where the ledger points -- the same file the kernel/optix/quant
+        channels say whole. Only the summary a ledger row can carry: the
+        stages walked, the step it is on, its own message. Missing is the
+        ordinary shape (a non-protocol domain, a dead-before-init agent)."""
+        workspace = str(entry.get("workspace") or "")
+
+        if not workspace:
+            return None
+
+        doc = self._read_json_object(self.run_dir / workspace / "state.json")
+
+        if doc is None or not isinstance(doc.get("stages"), list):
+            return None
+
+        stages = doc["stages"]
+        done = sum(
+            1
+            for stage in stages
+            if isinstance(stage, dict) and stage.get("status") == "completed"
+        )
+        running = next(
+            (
+                str(stage.get("id"))
+                for stage in stages
+                if isinstance(stage, dict) and stage.get("status") == "running"
+            ),
+            None,
+        )
+        message = str(doc.get("message") or "").strip()
+
+        return {
+            "done": done,
+            "total": len(stages),
+            "stage": str(doc.get("current_stage") or "") or running,
+            "status": str(doc.get("execution_status") or "") or None,
+            "message": message or None,
+        }
 
     def _heartbeat(self) -> None:
         """Say the state again while a task runs, so a pane's clock keeps moving.

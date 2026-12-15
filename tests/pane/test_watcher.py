@@ -1896,3 +1896,172 @@ def test_token_budget_bad_shapes_are_silence_not_errors(tmp_path: Path) -> None:
         watcher = Watcher(tmp_path, Emitter(buffer), fresh=True, poll_seconds=0.0)
         watcher._emit_token_budget()
         assert buffer.getvalue() == ""
+# ----------------------------------------------------- the slot ledger
+
+
+def _write_ledger(run_dir: Path, doc: object) -> None:
+    """The slot ledger, where the executors write it: ``state/agent-runtime.json``
+    at the run root. A string writes a broken file -- never an error, the run
+    simply says nothing."""
+    path = run_dir / "state" / "agent-runtime.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        doc if isinstance(doc, str) else json.dumps(doc, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def _ledger_doc(**overrides: object) -> dict:
+    doc: dict = {
+        "run": "tuner-x",
+        "updated_at": "2026-12-08T10:00:00+00:00",
+        "slots": {
+            "quant": {
+                "slot": "quant",
+                "phase": "delivered",
+                "attempt": 1,
+                "agent_status": "completed",
+                "detail": "agent 交卷（completed） · 提案 1 支",
+                "proposals": 1,
+                "workspace": "domains/quant/c0-r1",
+                "updated_at": "2026-12-02T18:07:41+00:00",
+            },
+        },
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _quant_workspace_state(run_dir: Path, doc: dict) -> None:
+    workspace = run_dir / "domains" / "quant" / "c0-r1"
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "state.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+
+def test_the_slot_ledger_is_said_one_row_per_slot(tmp_path: Path) -> None:
+    """The executors' ledger, said whole: one row per slot, the coarse phase,
+    the attempt, and the words the entry carries."""
+    _write_ledger(tmp_path, _ledger_doc())
+
+    rows = _of(_watch_progress(tmp_path)[0], "runtime_ledger")
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["updatedAt"] == "2026-12-08T10:00:00+00:00"
+    assert len(row["slots"]) == 1
+    slot = row["slots"][0]
+    assert slot["slot"] == "quant"
+    assert slot["phase"] == "delivered"
+    assert slot["attempt"] == 1
+    assert slot["agentStatus"] == "completed"
+    assert slot["detail"] == "agent 交卷（completed） · 提案 1 支"
+    assert slot["proposals"] == 1
+
+
+def test_the_ledger_row_carries_the_agents_own_progress(tmp_path: Path) -> None:
+    """When the slot's agent keeps an account of its own (the workspace
+    state.json its protocol writes), the row says its summary: the stages
+    walked, the step it stands on, its own words. This is the "做到哪一步"
+    the ledger row exists for."""
+    _write_ledger(tmp_path, _ledger_doc())
+    _quant_workspace_state(
+        tmp_path,
+        {
+            "workflow": "quant/v1",
+            "execution_status": "completed",
+            "current_stage": "summary",
+            "message": "round_1 W8A8 量化达标（loss 0.0pp）",
+            "stages": [
+                {"id": "goal", "status": "completed", "visit": 1},
+                {"id": "quantize", "status": "completed", "visit": 1},
+                {"id": "summary", "status": "completed", "visit": 1},
+            ],
+        },
+    )
+
+    row = _of(_watch_progress(tmp_path)[0], "runtime_ledger")[0]
+    progress = row["slots"][0]["agentProgress"]
+
+    assert progress["done"] == 3
+    assert progress["total"] == 3
+    assert progress["stage"] == "summary"
+    assert progress["status"] == "completed"
+    assert progress["message"] == "round_1 W8A8 量化达标（loss 0.0pp）"
+
+
+def test_a_ledger_without_a_protocol_workspace_says_no_progress(tmp_path: Path) -> None:
+    """A slot the ledger points at a workspace that keeps no account (a
+    non-protocol domain, an agent dead before its first move) says the slot
+    and nothing beside it -- missing is not an error."""
+    _write_ledger(tmp_path, _ledger_doc())
+
+    row = _of(_watch_progress(tmp_path)[0], "runtime_ledger")[0]
+
+    assert row["slots"][0]["agentProgress"] is None
+
+
+def test_a_failed_ledger_slot_carries_its_death(tmp_path: Path) -> None:
+    """A failed slot's row carries the error class and the words: the pane
+    reads the why from the row, not by opening files."""
+    _write_ledger(
+        tmp_path,
+        _ledger_doc(slots={
+            "kernel": {
+                "slot": "kernel",
+                "phase": "failed",
+                "attempt": 2,
+                "error_class": "script_failed",
+                "error": "插件进程退出但未交回账件（pid=555，result.json 不在场）",
+                "updated_at": "2026-12-02T15:30:00+00:00",
+            },
+        }),
+    )
+
+    row = _of(_watch_progress(tmp_path)[0], "runtime_ledger")[0]
+    slot = row["slots"][0]
+
+    assert slot["phase"] == "failed"
+    assert slot["errorClass"] == "script_failed"
+    assert "pid=555" in slot["error"]
+
+
+def test_a_run_without_a_ledger_says_nothing(tmp_path: Path) -> None:
+    """Executors older than the ledger write no file: the watch is exactly as
+    before -- no row, no error."""
+    assert _of(_watch_progress(tmp_path)[0], "runtime_ledger") == []
+
+
+def test_a_broken_ledger_file_says_nothing(tmp_path: Path) -> None:
+    _write_ledger(tmp_path, "{not json")
+
+    assert _of(_watch_progress(tmp_path)[0], "runtime_ledger") == []
+
+
+def test_an_unchanged_ledger_is_not_said_twice(tmp_path: Path) -> None:
+    """The ledger is said whole on every change, and only on a change: two
+    polls over one file say it once, the same discipline the progress
+    account lives by."""
+    _write_ledger(tmp_path, _ledger_doc())
+    events, _ = _watch_progress(tmp_path, polls=2)
+
+    assert len(_of(events, "runtime_ledger")) == 1
+
+
+def test_runtime_decisions_survive_attach_and_reset_on_quant_reentry(tmp_path: Path) -> None:
+    from bridge.projection import control_event
+
+    watcher = Watcher(tmp_path, Emitter(io.StringIO()), fresh=False)
+
+    def apply(kind: str, **payload: object) -> None:
+        for row in control_event({'type': kind, 'payload': payload}):
+            watcher._absorb(row)
+
+    apply('domain_agent_skipped', slot='hyperparam', reason='user_specified')
+    decision = {'from': 'DOMAIN_QUANT', 'to': 'DOMAIN_KERNEL', 'reason': 'switch_domain'}
+    apply('phase_decision', **decision)
+    assert not watcher.state.as_event().get('quantFallback')
+    apply('phase_decision', **decision, predicate_inputs={'result_status': 'needs_input'})
+    assert watcher.state.as_event()['quantFallback'] == 'DOMAIN_KERNEL'
+    assert watcher.state.as_event()['skippedDomains'] == ['hyperparam']
+    apply('phase_decision', to='DOMAIN_QUANT')
+    assert not watcher.state.as_event().get('quantFallback')
