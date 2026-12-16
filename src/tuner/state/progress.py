@@ -303,6 +303,8 @@ def _summarize_preflight(
     if isinstance(report, dict) and report.get("cannbot_install_error"):
         first = str(report["cannbot_install_error"]).splitlines()[0].strip()
         parts.append(f"cannbot 自愈失败：{first}")
+    elif isinstance(report, dict) and report.get("cannbot_installed_this_run"):
+        parts.append(f"cannbot skills 下载完成（{report.get('cannbot_skill_count', '?')} 个）")
     elif isinstance(report, dict) and report.get("cannbot_resolve_level") == "installed":
         count = report.get("cannbot_skill_count")
         parts.append(f"cannbot 自愈 clone {int(count) if count is not None else '?'} skill")
@@ -795,6 +797,8 @@ def output_text(kind: str, result: Any, repeat: Any = None) -> str:
             return f"核对完成；cannbot 自愈失败：{first}"
         count = metrics.get("cannbot_skill_count")
         count = int(count) if count is not None else None
+        if metrics.get("cannbot_installed_this_run"):
+            return f"cannbot skills 下载完成（{count if count is not None else '?'} 个）"
         if metrics.get("cannbot_resolve_level") == "installed":
             return f"核对完成；cannbot 自愈 clone {count if count is not None else '?'} 个 skill"
         if metrics.get("cannbot_skills_ok") is True:
@@ -940,11 +944,20 @@ class RunProgress:
         item = _step_of(checklist, kind)
         _bump_attempt(item)
         item["status"] = "running"
+        item["result"] = None
         round_item = _round_of(item, round_no)
         if round_item is not None:
             _bump_attempt(round_item)
             round_item["status"] = "running"
         self._save()
+
+    def update_step(self, kind: str, text: str) -> None:
+        entry = self._current_entry()
+        for item in (entry or {}).get("steps") or []:
+            if item["id"] == kind and item["status"] == "running":
+                item["result"] = text
+                self._save()
+                return
 
     def finish_step(
         self,

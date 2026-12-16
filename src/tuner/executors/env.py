@@ -198,7 +198,7 @@ CANNBOT_REPO_URL = "https://gitcode.com/cann/cannbot-skills.git"
 CANNBOT_CLONE_TIMEOUT_SEC = 600.0
 
 
-def _probe_cannbot_env() -> dict[str, Any]:
+def _probe_cannbot_env(context: RunnerContext) -> dict[str, Any]:
     """探测 kernel 域知识检索 MCP 的知识载荷（cannbot skills）是否就位。
 
     MCP 服务器进程（``python -m domain_agents.common.cannbot_mcp``）随控制面
@@ -216,7 +216,7 @@ def _probe_cannbot_env() -> dict[str, Any]:
     **缺席即自愈**（make-operations-idempotent）：探不到时当场
     :func:`install_cannbot_skills` clone 到三级解析能吃到的位置，再按消费方
     同口径复验——自愈成功，报告落的就是真实就位（cannbot_skills_ok=True、
-    level=installed）；失败（无外网/超时/半 clone），报告保持缺失事实并附
+    cannbot_installed_this_run=True）；失败（无外网/超时/半 clone），报告保持缺失事实并附
     install_error，门（PF-17）据此拦——自愈失败不掩盖原事实。自愈只属于
     探针层（IO 归执行器），谓词保持纯判读（decide_next_phase 无 IO 契约）。
     """
@@ -226,7 +226,11 @@ def _probe_cannbot_env() -> dict[str, Any]:
     has_payload = root.is_dir() and next(root.rglob("SKILL.md"), None) is not None
     install_error: str | None = None
 
-    if not has_payload:
+    missing = not has_payload
+    if missing:
+        report = context.extra.get("step_progress")
+        if report is not None:
+            report(context.task.kind, "cannbot skills 缺失，正在下载…")
         installed = install_cannbot_skills()
         install_error = installed.get("error")
         # 复验按消费方同口径：装完重新解析（ROOT 是模块级常量，但三级解析
@@ -242,10 +246,9 @@ def _probe_cannbot_env() -> dict[str, Any]:
         level = "default" if has_payload else "none"
     else:
         level = "none"
-    if has_payload and install_error is None and level == "none":
-        level = "installed"
     return {
         "cannbot_skills_ok": has_payload,
+        "cannbot_installed_this_run": missing and has_payload and install_error is None,
         "cannbot_skills_root": str(root),
         "cannbot_resolve_level": level,
         "cannbot_skill_count": (len(list(root.rglob("SKILL.md"))) if has_payload else 0),
@@ -519,7 +522,7 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                   "profiler_enabled": profiler_enabled(resolved),
                   **_probe_msprof_env(),
                   **_probe_hyperparam_env(),
-                  **_probe_cannbot_env(),
+                  **_probe_cannbot_env(context),
                   **agent_runtime_facts()}
         output_path = deps.run_dir / PREFLIGHT_REPORT_REL_PATH
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -574,7 +577,7 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "torch_npu_probed": npu_probed,
         **_probe_msprof_env(),
         **_probe_hyperparam_env(),
-        **_probe_cannbot_env(),
+        **_probe_cannbot_env(context),
         **agent_runtime_facts(),
     }
 
