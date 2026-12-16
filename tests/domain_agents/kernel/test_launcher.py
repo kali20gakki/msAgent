@@ -84,7 +84,7 @@ def _kernel_result(brief, *, completed, assigned):
             "round_usage": {"allocation_id": "a1", "assigned_rounds": assigned,
                             "completed_rounds": completed,
                             "quota_status": "fulfilled" if completed == assigned else "unfulfilled",
-                            "shortfall_reason": None if completed == assigned else "goal_reached",
+                            "shortfall_reason": None if completed == assigned else "candidates_exhausted",
                             "state_ref": "states/"}}
 
 
@@ -136,7 +136,7 @@ def _drive_full(capsys, ws, brief_path, brief, *, assigned=5):
                   "proposal_ref": "proposals/final_snapshot.json",
                   "final_report_ref": "evidence/final_report.md",
                   "final_e2e_delta_vs_original_pct": 6.18},
-         decision={"domain_status": "completed", "stop_reason": "goal_reached"})
+         decision={"domain_status": "completed", "stop_reason": "candidates_exhausted"})
     code, out = cli(capsys, ws, "next", "--to", "deliver", brief=brief_path)
     assert code == 0, out
     return completed

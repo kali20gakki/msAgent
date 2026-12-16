@@ -19,6 +19,11 @@ Errors = list[tuple[str, str]]
 # 单算子层进整网强制门槛：局部加速比必须 > 1.05（收益 > 5%），fail-closed
 MIN_LOCAL_SPEEDUP_FOR_VERIFY = 1.05
 
+# candidates_exhausted 收工硬门槛：剩余整网收益上限 > 5% 的候选必须已被整网
+# 实测裁决（keep/rollback 均可，rollback 即实测证伪）或以 rejected 显式排除
+# （plan 层已强制 rejection_basis + 证据文件）——deferred/未触碰不等于耗尽
+EXHAUSTED_GAIN_MIN_PCT = 5.0
+
 
 @dataclass
 class Ledger:
@@ -103,6 +108,80 @@ def _isolated_diff(ctx: ValidateContext, snapshot: str, errors: Errors, field_: 
              f"isolated_source_root 与 states/snapshots/{snapshot}/ 不一致（{len(diffs)} 处）: {preview}")
 
 
+def _unresolved_gainful_opportunities(ledger: Ledger,
+                                      inflight: dict | None = None) -> list[tuple[int, dict, float]]:
+    """扫描已提交 plan 链，列出收益上限 >5% 且未闭环的机会（按 (轮次, opp, 收益上限) 返回）。
+
+    inflight：正在提交、尚未进入 ledger 的 verify draft（check_verify 时传入），
+    其 verified_opportunity_ids 与 keep 裁决一并计入闭环口径。
+
+    闭环口径（满足其一即视为已排除）：
+    - opportunity_id 已被某轮 verify 整网实测覆盖（keep 或 rollback——rollback 即实测证伪，
+      证据在 verify 状态里），仅闭环该次尝试本身；
+    - 其 hotspot 已被某轮 keep 的 verify 覆盖（收益已落袋，同热点其余机会视为已闭环）；
+    - 在某轮已提交 plan 中以 disposition=rejected 显式排除（plan 层已强制 rejection_basis+
+      证据文件，按 opportunity_id 与 hotspot_id 双键认定，允许后续轮重新画像后对同一热点补排除）。
+    """
+    opp_hotspot: dict[str, str] = {}
+    rejected_opps: set[str] = set()
+    rejected_hotspots: set[str] = set()
+    for plan in ledger.plans.values():
+        if not isinstance(plan, dict):
+            continue
+        for opp in plan.get("thinking", {}).get("opportunities", []):
+            if not isinstance(opp, dict):
+                continue
+            if isinstance(opp.get("opportunity_id"), str) and isinstance(opp.get("hotspot_id"), str):
+                opp_hotspot[opp["opportunity_id"]] = opp["hotspot_id"]
+            if opp.get("disposition") == "rejected":
+                if isinstance(opp.get("opportunity_id"), str):
+                    rejected_opps.add(opp["opportunity_id"])
+                if isinstance(opp.get("hotspot_id"), str):
+                    rejected_hotspots.add(opp["hotspot_id"])
+    verified_ids: set[str] = set()
+    kept_hotspots: set[str] = set()
+    verifies = list(ledger.verifies.values()) + ([inflight] if isinstance(inflight, dict) else [])
+    for verify in verifies:
+        if not isinstance(verify, dict):
+            continue
+        ids = verify.get("thinking", {}).get("verified_opportunity_ids")
+        ids = {i for i in (ids or []) if isinstance(i, str)}
+        verified_ids.update(ids)
+        if verify.get("decision", {}).get("round_outcome") == "keep":
+            kept_hotspots.update(h for i in ids if (h := opp_hotspot.get(i)))
+    unresolved: list[tuple[int, dict, float]] = []
+    for round_no in sorted(ledger.plans):
+        plan = ledger.plans[round_no]
+        if not isinstance(plan, dict):
+            continue
+        for opp in plan.get("thinking", {}).get("opportunities", []):
+            if not isinstance(opp, dict):
+                continue
+            benefit = opp.get("benefit_estimation")
+            gain_range = benefit.get("amdahl_e2e_gain_pct_range") if isinstance(benefit, dict) else None
+            gains = [g for g in (gain_range or [])
+                     if isinstance(g, (int, float)) and not isinstance(g, bool)]
+            if not gains or max(gains) <= EXHAUSTED_GAIN_MIN_PCT:
+                continue
+            if (opp.get("opportunity_id") in verified_ids
+                    or opp.get("opportunity_id") in rejected_opps
+                    or opp.get("hotspot_id") in rejected_hotspots
+                    or opp.get("hotspot_id") in kept_hotspots):
+                continue
+            unresolved.append((round_no, opp, max(gains)))
+    return unresolved
+
+
+def _check_candidates_exhausted(ctx: ValidateContext, errors: Errors, field_: str,
+                                inflight: dict | None = None) -> None:
+    for round_no, opp, gain_high in _unresolved_gainful_opportunities(ctx.ledger, inflight):
+        _err(errors, field_,
+             f"r{round_no:02d} 候选 {opp.get('opportunity_id')}（{opp.get('title')}）剩余整网收益上限 "
+             f"{gain_high}% > {EXHAUSTED_GAIN_MIN_PCT}%，既未经整网实测裁决（keep/rollback）也未带证据 "
+             "rejected——deferred 不等于耗尽，禁止以 candidates_exhausted 收工；须继续迭代，"
+             "或在 plan 中以 disposition=rejected + rejection_basis + evidence_refs 给出显式排除证据")
+
+
 # ---------------------------------------------------------------- setup
 
 def check_setup(ctx: ValidateContext, data: dict, errors: Errors) -> None:
@@ -140,18 +219,25 @@ def check_plan(ctx: ValidateContext, data: dict, errors: Errors) -> None:
     decision = data.get("decision", {})
     ledger = ctx.ledger
 
-    # 指纹绑定与画像刷新策略
+    # 指纹绑定与画像策略：仅首轮强制新鲜画像；后续轮复用首轮归因，但必须可追溯
     profiled = results.get("profiled_fingerprint")
-    if profiled and profiled not in (ledger.verified_best_fingerprint, ledger.working_fingerprint):
-        _err(errors, "results.profiled_fingerprint",
-             "必须等于 meta.verified_best_fingerprint 或 meta.working_fingerprint")
-    must_refresh = ctx.round_no == 1
-    prev = ledger.prev_committed
-    if prev and prev[0] == "verify" and prev[2].get("decision", {}).get("round_outcome") == "keep":
-        must_refresh = True  # verified_best 刚发生真实变更，禁止复用过时画像
-    if must_refresh and results.get("profiling_source") == "reused_matching_verified_best":
-        _err(errors, "results.profiling_source",
-             "首轮或上一轮 verify(keep) 后必须重新 profile（profile_agent），不可复用过时画像")
+    source = results.get("profiling_source")
+    if source == "profile_agent":
+        if profiled and profiled not in (ledger.verified_best_fingerprint,
+                                         ledger.working_fingerprint):
+            _err(errors, "results.profiled_fingerprint",
+                 "新鲜画像必须等于 meta.verified_best_fingerprint 或 meta.working_fingerprint")
+    elif source == "reused_matching_verified_best":
+        if ctx.round_no == 1:
+            _err(errors, "results.profiling_source",
+                 "首轮必须重新 profile（profile_agent），不可复用画像")
+        else:
+            prior = {plan.get("results", {}).get("profiled_fingerprint")
+                     for plan in ledger.plans.values() if isinstance(plan, dict)}
+            if profiled not in prior:
+                _err(errors, "results.profiled_fingerprint",
+                     "复用画像必须如实等于某个前序已提交 plan 的 profiled_fingerprint"
+                     "（可追溯复用，禁止伪装成新画像）")
 
     # staged_in_working 只允许覆盖已暂存在未测轮次里的热点
     staged_hotspots: set[str] = set()
@@ -418,6 +504,11 @@ def check_verify(ctx: ValidateContext, data: dict, errors: Errors) -> None:
                  f"剩余墙钟 {ctx.remaining_s:.0f}s 已进入 120s 收尾窗——"
                  "强制迁移 deliver 且 stop_reason=time_exhausted")
 
+    # 进入 delivery 前 fail-fast：candidates_exhausted 必须是真话
+    if (decision.get("next_state") == "deliver"
+            and decision.get("stop_reason") == "candidates_exhausted"):
+        _check_candidates_exhausted(ctx, errors, "decision.stop_reason", inflight=data)
+
 
 # ---------------------------------------------------------------- deliver / aborted
 
@@ -467,6 +558,10 @@ def check_deliver(ctx: ValidateContext, data: dict, errors: Errors) -> None:
     if ledger.working_fingerprint != ledger.verified_best_fingerprint:
         _err(errors, "results.final_fingerprint",
              "working_fingerprint != verified_best_fingerprint（存在未验收改动）")
+
+    # 交付终闸：candidates_exhausted 必须是真话
+    if decision.get("stop_reason") == "candidates_exhausted":
+        _check_candidates_exhausted(ctx, errors, "decision.stop_reason")
 
     if results.get("final_fingerprint") and results["final_fingerprint"] != ledger.verified_best_fingerprint:
         _err(errors, "results.final_fingerprint", "必须等于最终 verified_best 指纹")

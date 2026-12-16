@@ -126,8 +126,16 @@ def do_setup(capsys, ws: Path, brief: Path) -> None:
 def plan_sections(ws: Path, name: str, *, opp_id: str, target: str, profiling: str,
                   next_state: str, stop_reason: str | None = None,
                   amdahl_low: float = 4.0, rejected_basis: str = "实测探测无收益",
-                  selected_disposition: str = "selected") -> dict:
+                  selected_disposition: str = "selected",
+                  profiled: str | None = None) -> dict:
     meta = meta_of(ws, name)
+    if profiled is None:
+        if profiling == "reused_matching_verified_best":
+            # 复用首轮归因：如实引用 r01 已提交 plan 的画像指纹
+            profiled = json.loads((ws / "states/r01_plan.json").read_text())[
+                "results"]["profiled_fingerprint"]
+        else:
+            profiled = meta["working_fingerprint"]
     ev(ws, f"evidence/{name[:-5]}/op_statistic.csv")
     ev(ws, f"evidence/{name[:-5]}/release.log")
     ev(ws, f"evidence/{name[:-5]}/probe_hs02.log")
@@ -160,7 +168,7 @@ def plan_sections(ws: Path, name: str, *, opp_id: str, target: str, profiling: s
             "selection_tradeoff": "先攻 24.6% 通信热点，放弃低收益 layout 项",
         },
         "results": {
-            "profiled_fingerprint": meta["working_fingerprint"],
+            "profiled_fingerprint": profiled,
             "profiling_source": profiling,
             "coverage": {"nodes_profiled": ["h"], "ranks_profiled": [0], "coverage_complete": True},
             "bottleneck_breakdown": {"compute_pct": 30.0, "communication_pct": 25.0,
@@ -260,7 +268,7 @@ def do_implement(capsys, ws: Path, brief: Path, name: str, *, opp_id: str, outco
 
 def verify_sections(ws: Path, name: str, *, outcome: str, median: float = 232.0,
                     prev_median: float = BASELINE, next_state: str = "deliver",
-                    stop_reason: str | None = "goal_reached",
+                    stop_reason: str | None = "candidates_exhausted",
                     covered: list[int] | None = None, opp_ids: tuple[str, ...] = ("op1",)) -> dict:
     meta = meta_of(ws, name)
     stem = name[:-5]
@@ -325,7 +333,7 @@ def kernel_result(ws: Path, *, status: str, completed: int, assigned: int,
             "round_usage": {"allocation_id": "a1", "assigned_rounds": assigned,
                             "completed_rounds": completed,
                             "quota_status": "fulfilled" if completed == assigned else "unfulfilled",
-                            "shortfall_reason": None if completed == assigned else "goal_reached",
+                            "shortfall_reason": None if completed == assigned else "candidates_exhausted",
                             "state_ref": "states/"}}
 
 
@@ -368,7 +376,7 @@ def do_deliver(capsys, ws: Path, brief: Path, *, verify_ref: str, changed: list[
                   "proposal_ref": "proposals/final_snapshot.json" if changed else None,
                   "final_report_ref": "evidence/final_report.md",
                   "final_e2e_delta_vs_original_pct": 6.18 if changed else 0.0},
-         decision={"domain_status": domain_status, "stop_reason": "goal_reached"})
+         decision={"domain_status": domain_status, "stop_reason": "candidates_exhausted"})
     code, out = cli(capsys, ws, "next", "--to", "deliver", brief=brief)
     if not expect_fail:
         assert code == 0, out
@@ -493,8 +501,8 @@ def test_t2_plan_cannot_deliver_with_unverified_changes(tmp_path, capsys):
 
 # ------------------------------------------------------------------ T3
 
-def test_t3_keep_forces_fresh_profile(tmp_path, capsys):
-    """T3：verify keep 后复用过时画像被拒，必须重新 profile。"""
+def test_t3_keep_allows_traceable_profile_reuse(tmp_path, capsys):
+    """T3：verify keep 后 r02 可复用首轮画像（不再强制重测），但复用必须可追溯。"""
     ws, brief = make_ws(tmp_path)
     do_setup(capsys, ws, brief)
     do_plan(capsys, ws, brief, "r01_plan.json", opp_id="op1", target=SRC_A)
@@ -502,12 +510,17 @@ def test_t3_keep_forces_fresh_profile(tmp_path, capsys):
                  outcome="ready_for_verify", changes={SRC_A: A_V2}, next_state="verify")
     do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep",
               next_state="plan", stop_reason=None)
-    # keep 改变了 verified_best → reused 画像非法
+    r01_profiled = json.loads((ws / "states/r01_plan.json").read_text())[
+        "results"]["profiled_fingerprint"]
+    current = meta_of(ws, "r02_plan.json")["working_fingerprint"]
+    assert current != r01_profiled  # keep 后 working 已切到候选
+    # 复用名义但指纹不指向任何前序 plan（伪装成新画像）→ 拒
     out = do_plan(capsys, ws, brief, "r02_plan.json", opp_id="op2", target=SRC_B,
-                  profiling="reused_matching_verified_best", expect_fail=True)
-    assert "results.profiling_source" in fields(out)
-    # 改为重新 profile → 放行
-    fill(ws, "r02_plan.json", results={"profiling_source": "profile_agent"})
+                  profiling="reused_matching_verified_best", profiled=current,
+                  expect_fail=True)
+    assert "results.profiled_fingerprint" in fields(out)
+    # 如实引用首轮画像 → 放行（keep 后无需重新 profile）
+    fill(ws, "r02_plan.json", results={"profiled_fingerprint": r01_profiled})
     code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
     assert code == 0, out
 
@@ -771,3 +784,93 @@ def test_t8_abort_flow(tmp_path, capsys):
     assert out["committed"] == "states/aborted.json"
     _, out = cli(capsys, ws, "status", brief=brief)
     assert out["tip"] == "states/aborted.json"
+
+
+# ------------------------------------------------------------------ T9
+
+def _deferred_big_opp() -> dict:
+    """剩余收益上限 9% 的 deferred 候选（moe grouped matmul 一类的大头）。"""
+    return {"opportunity_id": "op-big", "hotspot_id": "hs-03", "title": "MoE grouped matmul",
+            "category": "kernel_opt", "mechanism": "tiling 优化", "target_files": [SRC_A],
+            "benefit_estimation": {"hotspot_e2e_share_pct": 26.6,
+                                   "estimated_op_speedup_range": [1.2, 1.6],
+                                   "amdahl_e2e_gain_pct_range": [3.0, 9.0],
+                                   "assumptions_and_limits": "EP8 行密度固定"},
+            "disposition": "deferred", "rationale": "跨切面改造，后续轮再做",
+            "rejection_basis": None, "evidence_refs": []}
+
+
+def _plan_with_big_opp(capsys, ws: Path, brief: Path) -> None:
+    """r01：op1 selected 之外挂一个 deferred 的高收益候选 op-big。"""
+    sections = plan_sections(ws, "r01_plan.json", opp_id="op1", target=SRC_A,
+                             profiling="profile_agent", next_state="implement")
+    sections["thinking"]["opportunities"].append(_deferred_big_opp())
+    fill(ws, "r01_plan.json", **sections)
+    code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
+    assert code == 0, out
+
+
+def test_t9a_candidates_exhausted_blocked_with_deferred_big_opp(tmp_path, capsys):
+    """T9a：剩余收益>5% 候选仅标 deferred 时，verify→deliver 禁止 candidates_exhausted；
+    后续 plan 带证据 rejected 后放行（hotspot 级排除可追溯）。"""
+    ws, brief = make_ws(tmp_path)
+    do_setup(capsys, ws, brief)
+    _plan_with_big_opp(capsys, ws, brief)
+    do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
+                 outcome="ready_for_verify", changes={SRC_A: A_V2}, next_state="verify")
+    # op-big（上限 9%）仅 deferred——verify→deliver fail-fast 硬拒
+    out = do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep",
+                    covered=[1], opp_ids=("op1",), stop_reason="candidates_exhausted",
+                    expect_fail=True)
+    assert "decision.stop_reason" in fields(out)
+    assert any("op-big" in e["location"] for e in out["errors"])
+    # 转回 plan 继续迭代
+    do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep",
+              covered=[1], opp_ids=("op1",), next_state="plan", stop_reason=None)
+    # r02：对 op-big 给出显式排除证据（rejected + rejection_basis + 证据文件）
+    ev(ws, "evidence/r02_plan/probe_big.log")
+    sections = plan_sections(ws, "r02_plan.json", opp_id="op-big", target=SRC_A,
+                             profiling="reused_matching_verified_best",
+                             next_state="deliver", stop_reason="candidates_exhausted")
+    opp = _deferred_big_opp()
+    opp["disposition"] = "rejected"
+    opp["rationale"] = "复测证伪"
+    opp["rejection_basis"] = "r01 后复测热点占比已跌至 5% 以下，剩余收益不足"
+    opp["evidence_refs"] = ["evidence/r02_plan/probe_big.log"]
+    sections["thinking"]["opportunities"] = [opp]
+    sections["results"]["top_hotspots"] = [
+        {"hotspot_id": "hs-03", "name": "grouped_matmul", "category": "compute",
+         "device_time_pct": 26.6, "shapes_summary": "ep8",
+         "source_location": SRC_A, "evidence_ref": "evidence/r02_plan/op_statistic.csv"}]
+    fill(ws, "r02_plan.json", **sections)
+    code, out = cli(capsys, ws, "next", "--to", "deliver", brief=brief)
+    assert code == 0, out
+    do_deliver(capsys, ws, brief, verify_ref="states/r01_verify.json", changed=[SRC_A])
+
+
+def test_t9b_deliver_gate_blocks_unresolved_big_opp(tmp_path, capsys):
+    """T9b：verify 转 plan 绕过 fail-fast 后，deliver 终闸仍拦截未闭环的高收益候选。"""
+    ws, brief = make_ws(tmp_path)
+    do_setup(capsys, ws, brief)
+    _plan_with_big_opp(capsys, ws, brief)
+    do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
+                 outcome="ready_for_verify", changes={SRC_A: A_V2}, next_state="verify")
+    do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep",
+              covered=[1], opp_ids=("op1",), next_state="plan", stop_reason=None)
+    # r02_plan 回避 op-big（不引用、不证伪），直达 deliver
+    sections = plan_sections(ws, "r02_plan.json", opp_id="op-none", target=SRC_A,
+                             profiling="reused_matching_verified_best",
+                             next_state="deliver", stop_reason="candidates_exhausted")
+    sections["thinking"]["opportunities"] = []
+    sections["results"]["top_hotspots"] = [
+        {"hotspot_id": "hs-09", "name": "tail", "category": "other",
+         "device_time_pct": 3.0, "shapes_summary": "tail",
+         "source_location": SRC_B, "evidence_ref": "evidence/r02_plan/op_statistic.csv"}]
+    fill(ws, "r02_plan.json", **sections)
+    code, out = cli(capsys, ws, "next", "--to", "deliver", brief=brief)
+    assert code == 0, out
+    # deliver 终闸：r01 遗留的 deferred op-big 未闭环，candidates_exhausted 不成立
+    out = do_deliver(capsys, ws, brief, verify_ref="states/r01_verify.json",
+                     changed=[SRC_A], expect_fail=True)
+    assert "decision.stop_reason" in fields(out)
+    assert any("op-big" in e["location"] for e in out["errors"])

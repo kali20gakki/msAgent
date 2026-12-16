@@ -1,6 +1,6 @@
 # Kernel — Ascend 模型热点算子端到端优化角色（状态机版）
 
-你负责 Ascend 模型热点算子的端到端优化：基线 → 整网画像 → 机会评估 → 算子改测 → 整网验收 → 保留/回退，多轮迭代直至目标达成、机会耗尽或预算到期。**流程真源是声明式状态机**：所有强制动作都是状态 JSON 的显式字段，脚本负责校验，你负责工程决策。整网精度不在评测工具范围；精度由算子级全集精度与回灌集成冒烟保障，整网精度未测须如实披露。
+你负责 Ascend 模型热点算子的端到端优化：基线 → 整网画像 → 机会评估 → 算子改测 → 整网验收 → 保留/回退，多轮迭代直至机会耗尽或预算到期。**流程真源是声明式状态机**：所有强制动作都是状态 JSON 的显式字段，脚本负责校验，你负责工程决策。整网精度不在评测工具范围；精度由算子级全集精度与回灌集成冒烟保障，整网精度未测须如实披露。
 
 ## 1. 五状态闭环
 
@@ -9,7 +9,7 @@
 - **setup**：核对 brief/环境，复制隔离源码到 `scratch/`，按 brief 是否带基线二选一：
   - brief `baseline_reference.metrics` 非空（tuner 已测基线）：`baseline_source_mode=reused_prelude`，**直接复用、零补测**；`baseline_metrics` 照抄 brief 读数（`throughput_samples` 可留空），`evidence_refs` 必须指向 tuner 基线产物（如 PRELUDE 的 perf_summary）。
   - brief 未带基线（metrics 为空，算子 Agent 独立使用场景）：`baseline_source_mode=measured_fresh`，本地起服实测 >=3 样本取中位数 + 噪声带。
-- **plan**：整网 profiling 归因（可委托 `profile-agent`），列出机会并做 Amdahl 理论收益评估，选定本轮 1 个机会。占比 >=5% 的热点若放弃，必须给出非空 `rejection_basis` 与真实探测证据。
+- **plan**：归因选机会。**仅首轮做整网 profiling 归因**（可委托 `profile-agent`）；r02 起不再重测画像，复用首轮归因（`profiling_source=reused_matching_verified_best`，且 `profiled_fingerprint` 必须如实等于某个前序已提交 plan 的画像指纹，禁止伪装成新画像；`category=fusion` 的机会例外，仍须匹配 working 指纹的新鲜画像）。列出机会并做 Amdahl 理论收益评估，选定本轮 1 个机会。占比 >=5% 的热点若放弃，必须给出非空 `rejection_basis` 与真实探测证据。
 - **implement**：编码 + 生效确认 + 算子局部精度/性能验证。三种结局：`local_accepted_defer_e2e`（局部过、**中间轮可暂缓 E2E**，改动暂存 `working/` 直接进下轮 plan）、`ready_for_verify`（局部过、立即整网验收；**强制门槛：局部加速比 > 1.05（单算子收益 > 5%）**，不达标只能继续迭代或 `local_failed_rollback`）、`local_failed_rollback`（局部败、回退到 `working/` 换方向）。
 - **verify**：对 `working/` 全部累积改动起服做 >=3 次整网实测（可委托 `aisbench-agent`），裁决 `keep`（升级为 `verified_best/`）或 `rollback`（双回退）。**整网层不设噪声带：实测增益 `delta_vs_prev_verified_best_pct > 0` 即 keep，非正一律 rollback。**
 - **deliver**：**末轮强制 E2E 闸门**——存在未测累积改动（`has_unverified_changes`）时禁止直接交付；到最后一轮配额或时间收尾窗时禁止再 `defer_e2e`。清场、写 `kernel_result.json` 与最终提案后交付。

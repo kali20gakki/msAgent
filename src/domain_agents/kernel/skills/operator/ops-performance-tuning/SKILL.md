@@ -196,7 +196,7 @@ python3 <skill_dir>/scripts/stop_condition_eval.py --state round_state.json
 ```
 
 - `--state`：轮次状态 JSON（schema 见脚本 docstring：rounds[]/goal/candidates/hardware_limit_evidence/budget），由当前轮的 result JSON + 机制归因组装
-- 默认 `--evaluator rules`：确定性实现 Step 7 四条停止条件（goal_reached / candidates_exhausted / consecutive_no_gain / hardware_limit_evidence）+ 精度硬门禁（precision_gate 优先级最高）
+- 默认 `--evaluator rules`：确定性实现 Step 7 四条停止条件（goal_reached / candidates_exhausted / consecutive_no_gain / hardware_limit_evidence）+ 精度硬门禁（precision_gate 优先级最高）。goal_reached 仅当 tuner/用户给了显式目标（state 的 `goal.goal_pct` 非 null）时才可能命中；无目标时恒不命中——默认一直优化。5% 是单算子「正向优化」认定线：改善方向收益 ≤5% 不算正向优化，该轮按无稳定收益处理、补丁不晋升 op_best 也不进整网验证，由 agent 按当前条件判断放弃转下一个算子或换候选机制继续迭代
 - `hardware_limit_evidence` 必须引用 msOpProf 读数、字段、来源及推导，不能只断言“已到上限”。将证据写入轮次 state；默认仅记录（`stop_conditions.hardware_limit_evidence=false`），本次明确启用该停止条件时通过 `--config` 传入。
 - `--evaluator cmd --evaluator-cmd <命令>`：**外部评估器接入点（模型接口）**——外部进程收 state JSON（stdin）、回 verdict JSON（stdout，action ∈ continue/rollback_and_next/rollback_and_stop/stop/recollect），契约与内置 rules 完全一致，未来接入评估模型无需改本 skill
 - 退出码：0=continue，1=停止/回滚类（供编排脚本判定）
@@ -211,7 +211,7 @@ python3 <skill_dir>/scripts/stop_condition_eval.py --state round_state.json
 3. **可回滚**：每轮有 diff、基线源码有备份，回滚后必须复跑确认回到基线水平（验证回滚干净），再进入下一轮。
 4. **可交代**：回滚的轮次与原因写进最终报告的"保留和回滚的修改"——负优化记录本身是瓶颈证据的组成部分，不是失败。
 
-不硬编码固定轮数。判定一律通过上述 `stop_condition_eval.py` 接口完成：默认 rules 后端实现四条件（达到目标 / 候选耗尽 / 连续 N 轮无稳定收益默认 2 / 接近硬件上限证据），`--evaluator cmd` 可替换为外部评估器（含未来评估模型），输入输出契约见脚本 docstring。
+不硬编码固定轮数。判定一律通过上述 `stop_condition_eval.py` 接口完成：默认 rules 后端实现四条件（达到显式目标——无目标声明时不触发 / 候选耗尽 / 连续 N 轮无稳定收益默认 2 / 接近硬件上限证据），`--evaluator cmd` 可替换为外部评估器（含未来评估模型），输入输出契约见脚本 docstring。tuner 给了目标值就按目标值优化到达标即停；没有目标值时默认一直优化——单算子改善方向收益 >5% 才算正向优化（晋升 op_best、进整网验证）；不足 5% 时不算正向优化，由 agent 按当前条件（剩余候选、连续无收益轮数、硬件上限证据）判断放弃转下一个算子还是继续迭代本算子。
 
 ### Step 8：前后对比
 

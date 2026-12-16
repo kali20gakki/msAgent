@@ -40,7 +40,7 @@ def result_object(context: KernelContext, *, status: str, detail: str,
         from .round_budget import usage
         cap = context.brief["process"]["round_budget"].get("semantics") == "cap"
         reason = (shortfall_reason or _STATUS_REASON.get(status)
-                  or ("time_exhausted" if budget_exhausted and not cap else "goal_reached"))
+                  or ("time_exhausted" if budget_exhausted and not cap else "candidates_exhausted"))
         quota_fields["round_usage"] = usage(context, reason=reason)
     return {"schema_version": "1.4" if quota_fields else "1.3", **quota_fields, "brief_id": context.brief["brief_id"],
             "status": status, "status_detail": detail, "identity_echo": identity_echo(context),

@@ -49,7 +49,7 @@ def test_verify_usage_recounts_rounds_from_state_chain(capsys, tmp_path):
                      "quota_status": "unfulfilled", "shortfall_reason": "execution_failed",
                      "state_ref": STATE_REF}
     # claimed 与链上实算一致则原样返回
-    assert verify_usage(brief, tmp_path, {**value, "shortfall_reason": "goal_reached"})[
+    assert verify_usage(brief, tmp_path, {**value, "shortfall_reason": "candidates_exhausted"})[
         "completed_rounds"] == 2
 
 
@@ -96,7 +96,7 @@ def test_cap_semantics_running_then_finished(capsys, tmp_path):
     assert running["quota_status"] == "running" and running["shortfall_reason"] is None
     assert running["assigned_rounds"] is None and running["completed_rounds"] == 2
     finished = verify_usage(brief, tmp_path, {**running, "quota_status": "finished",
-                                              "shortfall_reason": "goal_reached"})
+                                              "shortfall_reason": "candidates_exhausted"})
     assert finished["quota_status"] == "finished"
 
 

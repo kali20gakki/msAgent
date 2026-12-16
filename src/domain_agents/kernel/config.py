@@ -23,7 +23,7 @@ def load_config(context):
     raw = resolved.get("kernel", {})
     if not isinstance(raw, dict):
         raise ContractError("kernel must be an object")
-    options = {"goal_throughput_pct": None, "max_rounds": None,
+    options = {"max_rounds": None,
                "no_gain_rounds": None, "no_gain_pct": 0,
                "cann_auto_clone": False}
     options.update(raw)
@@ -40,33 +40,23 @@ def load_config(context):
         value = options[key]
         if value is not None and (type(value) is not int or value < 1):
             raise ContractError(f"kernel.{key} must be a positive integer or null")
-    for key in ("goal_throughput_pct", "no_gain_pct"):
+    for key in ("no_gain_pct",):
         value = options[key]
         if value is not None:
             finite_number(value, f"kernel.{key}")
-            if value < 0 or (key == "goal_throughput_pct" and value == 0):
-                raise ContractError(f"kernel.{key} must be {'positive' if key.startswith('goal') else 'nonnegative'}")
+            if value < 0:
+                raise ContractError(f"kernel.{key} must be nonnegative")
         elif key == "no_gain_pct":
             raise ContractError("kernel.no_gain_pct cannot be null")
     if type(options["cann_auto_clone"]) is not bool:
         raise ContractError("kernel.cann_auto_clone must be boolean")
     brief = copy.deepcopy(context.brief)
-    goal = options["goal_throughput_pct"]
-    goal_source = "brief.measurement_protocol.judge"
-    if goal is not None:
-        try:
-            baseline = finite_number(brief["baseline_reference"]["metrics"].get("throughput_qps"),
-                                     "throughput baseline", positive=True)
-        except ContractError as exc:
-            raise ContractError(
-                f"kernel.goal_throughput_pct 需要 brief.baseline_reference.metrics.throughput_qps，"
-                f"但上游未传基线（独立使用时请先自测基线或改用 brief judge 绝对阈值）: {exc}") from exc
-        judge = {"metric": "throughput_qps", "op": ">=", "value": baseline * (1 + goal / 100)}
-        brief["measurement_protocol"]["judge"] = judge
-        goal_source = f"resolved.{section}.goal_throughput_pct"
+    # judge→goal 管道已拆（12-16）：judge 只是测量协议里每轮 keep/rollback
+    # 的量尺，不再折算成 kernel 的目标值——算子优化层的停止理由收敛为
+    # max_rounds/time_exhausted/candidates_exhausted/no_gain，不存在
+    # 「达标即停」。
     return {"options": options, "section": section, "recipe_ref": str(path),
-            "recipe_sha256": digest(resolved), "goal_source": goal_source,
-            "judge": brief["measurement_protocol"]["judge"], "brief": brief}
+            "recipe_sha256": digest(resolved), "brief": brief}
 
 
 def check_cann_source(context, repo, branch):

@@ -23,11 +23,11 @@ E2E_MODES = ("defer_to_final", "verify_this_round")
 SERVICE_DISPOSITIONS = ("released", "retained_required")
 ROUND_OUTCOMES = ("keep", "rollback")
 VERIFY_NEXT = ("plan", "deliver")
-VERIFY_STOP_REASONS = ("goal_reached", "max_rounds", "candidates_exhausted", "no_gain", "time_exhausted")
+VERIFY_STOP_REASONS = ("max_rounds", "candidates_exhausted", "no_gain", "time_exhausted")
 DOMAIN_STATUS_DELIVER = ("completed", "partial", "exhausted")
 DOMAIN_STATUS_ABORTED = ("failed", "needs_input")
 DELIVER_STOP_REASONS = (
-    "goal_reached", "candidates_exhausted", "max_rounds", "no_gain", "time_exhausted", "partial_delivery",
+    "candidates_exhausted", "max_rounds", "no_gain", "time_exhausted", "partial_delivery",
 )
 _BREAKDOWN_KEYS = ("compute_pct", "communication_pct", "memory_copy_pct", "host_scheduling_pct", "other_pct")
 HOTSPOT_COVERAGE_MIN_PCT = 5.0
