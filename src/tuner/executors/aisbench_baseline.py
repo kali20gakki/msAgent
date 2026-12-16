@@ -223,6 +223,7 @@ def _site(root, resolved, *, deliverables_dir=None):
         # Kept for the archived OptiX deployment path: serving == aisbench_env.
         "serving_python": aisbench_python,
         "aisbench_environment": dict(aisbench_env.get("environment") or {}),
+        "serving_env_delta": dict(resolved.get("serving_env_delta") or {}),
         "work_root": str(work),
         "guard_root": str(root / "a-guard"),
         "machine_id": machine_id,
@@ -615,13 +616,15 @@ def _restart_reconciles(frozen, request):
     return previous == request
 
 
-def _deployment_inputs(request, deploy_site, pd_order):
+def _deployment_inputs(request, deploy_site, pd_order, *, health_timeout_sec=None):
     if pd_order:
         _, plan, bindings = pd_order
     else:
         from tuner.executors.aisbench_deploy import to_plan
 
         plan, bindings = to_plan(request, deploy_site)
+        if health_timeout_sec is not None:
+            plan["execution"]["startup_timeout_seconds"] = health_timeout_sec
     evaluation = request["evaluation"]
     plan["evaluation"] = {"test_binding": "baseline", "cases": [{
         "case_id": "perf", "dataset_id": "synthetic", "reset_cache": False,
@@ -704,8 +707,13 @@ def execute(context, deps, mode):
         if not validation["valid"]:
             raise ValueError(f"AISBench dispatch validation failed: {validation['issues']}")
         inputs = []
+        startup_allowance = STARTUP_ALLOWANCE_SEC
         if deploy_site is not None:
-            for name, document in zip(("plan", "bindings"), _deployment_inputs(request, deploy_site, pd_order), strict=True):
+            deployment_inputs = _deployment_inputs(
+                request, deploy_site, pd_order, health_timeout_sec=resolved.get("kernel", {}).get("health_timeout_sec")
+            )
+            startup_allowance = max(startup_allowance, deployment_inputs[0]["execution"]["startup_timeout_seconds"])
+            for name, document in zip(("plan", "bindings"), deployment_inputs, strict=True):
                 input_path = folder / f"deploy-{name}.json"
                 if recover and read(input_path) != document:
                     raise ValueError(f"Frozen AISBench {name} differs from the current deployment and evaluation")
@@ -739,7 +747,7 @@ def execute(context, deps, mode):
         params = request["evaluation"]["params"]
         # 真机实锤（1.95 verify run 5）：agent 会话编排 85 分钟吃满任务窗后，
         # 收账 _cli 越线报 "release timed out"，已 VERIFIED 的评测证据被丢弃。
-        deadline = time.monotonic() + float(params.get("timeout_seconds", 3600)) + STARTUP_ALLOWANCE_SEC
+        deadline = time.monotonic() + float(params.get("timeout_seconds", 3600)) + startup_allowance
         collect_deadline = deadline + COLLECT_ALLOWANCE_SEC
         if context.extra.get("run_deadline") is not None:
             deadline = min(deadline, context.extra["run_deadline"])

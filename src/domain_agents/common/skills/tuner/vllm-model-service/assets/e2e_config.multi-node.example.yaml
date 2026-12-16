@@ -24,11 +24,12 @@ envs:
 aisbench:
   model_path: /models/example-model          # 控制端 tokenizer / 模型路径
   gpqa_dataset_dir: /workspace/datasets/gpqa # PF-8 必查：含 gpqa_diamond.csv
+  accuracy_max_out_len: 8192
   # existing 双机 PD 默认自动同步权重；仅在需要跳过时覆盖为 "off"。
   # model_sync:
   #   mode: "off"
   perf:
-    num_prompts: 160
+    num_prompts: 240
     input_len: 3000
     output_len: 1000
     batch_size: 16
@@ -40,7 +41,6 @@ aisbench:
 deployment:
   schema_version: model-service-v1
   mechanism: pd_disaggregated
-  lease_seconds: 3600
   health_timeout_seconds: 1800
   interconnect:
     type: ethernet
@@ -56,8 +56,6 @@ deployment:
         port: 22
       container:
         name: model-runtime
-      # model-service 独立使用时的节点事实；经 e2e_config 解析时由 envs.aisbench_env 覆盖。
-      python: /opt/aisbench-env/bin/python
       workspace: /work/tuner/deployment-a
       cards: [0, 1]
       runtime_device_ids: [0, 1]
@@ -71,8 +69,6 @@ deployment:
         port: 22
       container:
         name: model-runtime
-      # model-service 独立使用时的节点事实；经 e2e_config 解析时由 envs.aisbench_env 覆盖。
-      python: /opt/aisbench-env/bin/python
       workspace: /work/tuner/deployment-b
       cards: [0, 1]
       runtime_device_ids: [0, 1]
@@ -95,6 +91,8 @@ deployment:
         - "2"
         - --served-model-name
         - example-model
+        - --max-model-len
+        - "16384"
         - --kv-transfer-config
         - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_producer","kv_port":"33000","engine_id":"prefill"}'
       ports: [18100, 33000]
@@ -118,6 +116,8 @@ deployment:
         - "2"
         - --served-model-name
         - example-model
+        - --max-model-len
+        - "16384"
         - --kv-transfer-config
         - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_consumer","kv_port":"33100","engine_id":"decode"}'
       ports: [18200, 33100]

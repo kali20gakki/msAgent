@@ -7,7 +7,7 @@
 任务在运行则返回 False，迁移推迟到下一个 tick 重试（不阻塞等待）。这保证新阶段
 在资源静默的状态下开始——例如进入算子调优前服务已停、显存已释放。
 
-``advance()`` 的副作用：域相位族换轮边（进域/换域/reloop 回 kernel）递增轮号
+``advance()`` 的副作用：域相位族换轮边（进域/换域/reloop 回运行链首）递增轮号
 （**域调起一次计一
 轮**——调优产物、任务账与调起预算全按轮隔离，不换轮则旧候选的 tuning_result
 与 selected 原样顶着两边的门）；进入 BLOCKED 时记录来源阶段；停止类退出原因
@@ -56,13 +56,13 @@ def rolls_round(source: str, target: str) -> bool:
     域相位族（11-19 裁②「包含」：槽位调起一次计一轮——kernel 也在内）：
     进域（PROFILE→DOMAIN_KERNEL 首入、kernel→DOMAIN 域接手）＝该域调起占
     一轮；DOMAIN→DOMAIN 换域＝下一域调起占一轮；链末域→DOMAIN_KERNEL＝
-    宏 reloop 回 kernel 起步轮（域改动在场、入口重画像）。max_rounds 的
+    宏 reloop 回运行链首 起步轮（域改动在场、入口重画像）。max_rounds 的
     一轮因此覆盖整条链（kernel＋三域——同一帽下能跑的宏周期变少，存量
     显式配置的语义随裁②被动改变，照录）。
     """
     if source == pm.BLOCKED:
         return False  # 解除回原阶段＝原轮待决任务，不换轮（BLOCKED→X 全族同律）
-    # 域相位族：进域/换域/reloop 回 kernel（target 是域相位即换轮）
+    # 域相位族：进域/换域/reloop 回运行链首（target 是域相位即换轮）
     if pm.is_domain_phase(target):
         return True
     return False
@@ -249,7 +249,15 @@ class PhaseMachine:
         """
         source = self.state.phase
         target = decision.target
-        if not pm.is_legal_transition(source, target):
+        # Skipping or allocating zero rounds to the deployment head moves the
+        # cycle's return edge to the first role actually enabled for this run.
+        returns_to_run_head = (
+            decision.reason == pm.ExitReason.RELOOP_SELF
+            and source in pm.DOMAIN_TRANSITIONS
+            and target in pm.DOMAIN_TRANSITIONS
+            and target == decision.predicate_inputs.get("entry_domain_phase")
+        )
+        if not pm.is_legal_transition(source, target) and not returns_to_run_head:
             raise IllegalTransition(source, target)
 
         entered_at = _now()
@@ -294,7 +302,7 @@ class PhaseMachine:
         # 必须同改的风险，由「advance 直接调用投影」根治）。轮是隔离边界——
         # completed_kinds、调起预算全按轮键控：
         # * 域相位族三边＝域调起一次计一轮：进域/换域各占一轮（max_rounds
-        #   防循环门由此自然罩住域链）、reloop 回 kernel＝新周期起步轮。
+        #   防循环门由此自然罩住域链）、reloop 回运行链首＝新周期起步轮。
         if rolls_round(source, target):
             self.state.round_no += 1
 

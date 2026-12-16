@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 from tuner.domains import brief as dbrief
-from tuner.state.decision import declared_latency_slo
 
 __all__ = [
     "KERNEL_RESULT_NAME",
@@ -80,12 +79,11 @@ def materialize_kernel_brief(
 
     # 吞吐目标折算已随 --goal 下线（11-25 D5）：brief 的 objective.user_goal
     # 恒写 ``{"declared": false}``，判式回落「打过基线读数」。
-    baseline_decl = _json_or_none(run_dir / "baseline" / "baseline.json")
     user_goal = None
-    # 延迟 SLO（绝对上限）＋无回退轴（相对回归）：声明过 SLO 的轴同时进
-    # 两道门——上限管「不许超这个数」、回归轴管「不许比基线涨超 5%」。
-    # 单源同一段声明，装配方负责合并（判卷两门各判各的）
-    latency_slo = declared_latency_slo(baseline_decl)
+    # 延迟 SLO 只作用于 hyperparam（OptiX）：kernel 不感知 TTFT/TPOT 上限，
+    # 也不派生无回退轴——kernel 只管吞吐与精度，服务参数约束归 hyperparam。
+    latency_slo: dict[str, float] = {}
+    no_regression_axes: tuple[str, ...] = ()
 
     # 策展目录（run 根/kernel_context/）：测试计划书（kernel_context.json——
     # 隔离源码树/文件清单/cases/测量命令/独立 reference）与其引用件由操作者
@@ -104,7 +102,7 @@ def materialize_kernel_brief(
         "vllm_ascend_root", "vllm_root", "model_path", "tokenizer", "tokenizer_path",
     ) if isinstance((value := resolved.get(key)), str) and value.strip()]
     knowledge = resolved.get("knowledge", {})
-    if isinstance(knowledge, dict) and knowledge.get("enabled", knowledge.get("required", True)) is True:
+    if isinstance(knowledge, dict) and knowledge.get("enabled", True) is True:
         checker = str(Path(__file__).resolve().parents[3] / "knowledge/operator_kb/selfcheck.py")
         if isinstance(checker, str) and Path(checker).is_absolute():
             read_only.append(str(Path(checker).parent))
@@ -162,8 +160,7 @@ def materialize_kernel_brief(
         code_id=str(code_id or ""),
         user_goal=user_goal,
         latency_slo=latency_slo,
-        # 声明过 SLO 的轴同时作无回退轴（两道门并列，见上）
-        no_regression_axes=tuple(sorted(latency_slo)),
+        no_regression_axes=no_regression_axes,
         time_budget=time_budget,
         prior_artifacts=tuple(artifacts),
         read_only_paths=tuple(read_only),

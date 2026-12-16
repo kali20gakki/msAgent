@@ -34,7 +34,7 @@
 |---|---|
 | 0 | 成功，或预期停泊（`closed`/`handoff`/`paused`） |
 | 1 | 失败、阻塞、读取不到（run 记录缺席、报告缺席、目录不是 run 目录、`--expect` 有一项不命中、`replay` 有重算不一致、`pause`/`stop` 没有活进程） |
-| 2 | 用法错误（动词缺席、`--skip-domains` 名字不在登记表/点名 kernel、`follow` 自起模式参数冲突） |
+| 2 | 用法错误（动词缺席、`--skip-domains` 名字不在登记表、`follow` 自起模式参数冲突） |
 
 `--json` 输出供程序读，诊断文本可能走 stderr——**调用方必须同时看退出码**，
 不可只凭输出里出现某字段判成功。
@@ -78,8 +78,6 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 | `--run-dir <路径>` | 可选 | 按模型名＋时间戳生成 | 显式指定 run 目录 |
 | `--runs-root <路径>` | 可选 | 当前目录 | 在其下生成 `tuner-<模型>-<时间戳>`；目录解析是父侧一次性职责，不进 intent、不传子进程 |
 | `--mode <值>` | 可选 | `full_loop` | 意图模式，**词表只有 `full_loop`** |
-| `--ttft-limit-ms <浮点>` | 可选 | **不设** | TTFT 绝对上限（毫秒，SLO 硬约束）。候选超限＝判卷 REJECT（`latency_slo_violation`） |
-| `--tpot-limit-ms <浮点>` | 可选 | **不设** | TPOT 绝对上限（毫秒），语义同上 |
 | `--budget-minutes <浮点>` | 可选 | **不设** | 墙钟预算（分钟），覆盖 YAML total_minutes。缺省无墙钟截断（与 skill 模式同口径）；显式传值才开预算窗，`resume` 按 runs 表登记值重臂 |
 | `--total-rounds <整数>` | 可选 | **不设** | 总业务轮数上限，覆盖 YAML total_rounds；默认权重 quant 0.50、kernel／hyperparam 各 0.25，serving 不参与 |
 | `--max-rounds <整数>` | 可选 | **不设** | 轮次上限。缺省不硬编码轮数，靠候选耗尽/连续无收益判停；显式传值才开上限窗 |
@@ -130,11 +128,16 @@ envs:
 调试跑法，链序入口随首个在场槽位走）。名单随 run 入库，`resume` 自动沿用——
 **resume 没有这个旗标**，改名单＝对运行中 run 的干预，走手工改库流程。
 
-**延迟 SLO 两旗标**：`--ttft-limit-ms`／`--tpot-limit-ms` 落进
-`baseline/baseline.json` 的 **`latency_slo`** 段（BASELINE 相位写；存量 run 的
-旧段名 `user_goal` 读侧兼容），之后任务书装配与判卷都从那里读。两轴声明后同时
-成为「无回退轴」（相对基线不许涨超 5%）与「SLO 上限轴」（绝对值不许超限），
-两道门各判各的。缺省不设＝无延迟约束。
+**域执行顺序**由部署源码中的 `src/tuner/phases/domain_chain.yaml` 定义。调整
+`chain_order` 后，同步调整 `transitions` 中的前向边与返回链首的边。顺序在新建批次时
+写入 `state/domain_chain.json`，Claude Code 的 `/msagent-tuner` 和 `/msagent-watch`
+均按该批次的顺序显示。
+
+**延迟 SLO 只在 hyperparam**：TTFT/TPOT 上限不再是 run 旗标，而是
+`e2e_config.yaml` 的 `optix.ttft_limit_ms` / `optix.tpot_limit_ms`。只有
+hyperparam 的 brief 携带 `objective.constraints.latency_slo`（OptiX 自行消费）；
+kernel/quant 的 brief 该约束为空，kernel 评估器不会因延迟上限回退候选。缺省
+不设＝hyperparam 无延迟约束（OptiX 按 prior/baseline 延迟自行取值）。
 
 **已删除：`--goal`**（11-25 用户裁）：编排器不再有吞吐目标声明面，也没有
 "目标达成即收口"的判据——域链走完的收口理由是 `stop_chain_completed`。
@@ -179,6 +182,9 @@ python src/run.py tuner resume <run_dir> --unblock --json
 
 预算、轮次上限、跳过名单、配置路径等 run 级输入**按首次登记的 intent 重臂**，
 不通过 resume 参数更改。
+
+续跑会校验域链快照。若部署中的顺序、成员或边已改变，请恢复到该批次起跑时的域链后
+再续跑，或使用新域链新建批次。
 
 ---
 

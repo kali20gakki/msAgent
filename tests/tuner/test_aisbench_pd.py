@@ -79,6 +79,15 @@ def _add_perf(order):
                                       'timeout_seconds': 120}}
 
 
+def test_setup_timeout_respects_explicit_pd_setting(pd_recipe):
+    resolved, site = pd_recipe
+    resolved["kernel"] = {"health_timeout_sec": 3600}
+    resolved["deployment"].pop("health_timeout_seconds", None)
+    assert aisbench_pd.prepare(resolved, site, "bd")[1]["execution"]["startup_timeout_seconds"] == 3600
+    resolved["deployment"]["health_timeout_seconds"] = 1200
+    assert aisbench_pd.prepare(resolved, site, "bd")[1]["execution"]["startup_timeout_seconds"] == 1200
+
+
 def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
     resolved, site = pd_recipe
     order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
@@ -104,6 +113,37 @@ def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
     assert command['bootstrap'] == "cd '/work/source tree'"
     assert plan['policy']['idle_timeout_seconds'] == aisbench_pd.DEFAULT_IDLE_TIMEOUT_SEC
     assert plan['policy']['on_idle'] == 'keep_service'
+
+
+def test_final_bench_compiles_optix_changes_only_for_target_role(pd_recipe, tmp_path):
+    from tuner.final_compose import FinalComposeError, compose_final_resolved
+
+    base, site = pd_recipe
+    workspace = tmp_path / 'domains/hyperparam/c0-r1'
+    proposal = {
+        'id': 'optix-pd-delta', 'kind': 'pd_parameter_delta', 'title': 'PD', 'priority': 1,
+        'change': {'serving_flags': {}, 'env': {}, 'files': [], 'pd_parameter_delta': {
+            'MAX_NUM_SEQS_prefill': {'baseline': 8, 'winner': 16},
+            'MAX_NUM_BATCHED_TOKENS_decode': {'operation': 'add', 'winner': 4096},
+        }},
+        'rationale': 'test', 'evidence_refs': [], 'reversible': True, 'artifacts': [],
+        'expected_effect': {'metric': 'throughput_qps', 'delta_pct': 1, 'confidence': 'low', 'conditions': ''},
+        'internal_validation': {'self_tested': False, 'protocol': None, 'observed': None},
+    }
+    atomic_write_json(workspace / 'result.json', {'status': 'completed', 'proposals': ['pd.json']})
+    atomic_write_json(workspace / 'pd.json', proposal)
+    resolved, _ = compose_final_resolved(tmp_path, base)
+    _, plan, bindings = aisbench_pd.prepare(resolved, site, 'fb')
+    groups = compile_bound_deployment(plan, bindings)['groups']
+    prefill = groups['prefill/model']['commands'][0]['argv']
+    decode = groups['decode/model']['commands'][0]['argv']
+    assert prefill[prefill.index('--max-num-seqs') + 1] == '16'
+    assert decode[decode.index('--max-num-batched-tokens') + 1] == '4096'
+    assert '--max-num-seqs' not in decode and '--max-num-batched-tokens' not in prefill
+    proposal['change']['pd_parameter_delta']['deployment.layout'] = {'baseline': 'a', 'winner': 'b'}
+    atomic_write_json(workspace / 'pd.json', proposal)
+    with pytest.raises(FinalComposeError, match='deployment.layout'):
+        compose_final_resolved(tmp_path, base)
 
 
 def test_dual_host_pd_leaves_model_sync_to_aisbench(pd_recipe):

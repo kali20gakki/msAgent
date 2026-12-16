@@ -5,6 +5,7 @@ Conversion is fail-closed; the caller must stop its services before delivering.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from pathlib import Path
@@ -135,12 +136,16 @@ def build_proposal(brief: dict[str, Any], run_dir: Path) -> dict[str, Any]:
     }
 
 
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
+    import hashlib
     import sys
+    from domain_agents.optix.recipe_export import (
+        build_effective_resolved, build_selection_receipt, write_decision, write_effective,
+    )
     from tuner.domains.handoff import validate_domain_brief
     from tuner.domains.result import validate_domain_proposal
-    from tuner.state.artifacts import atomic_write_json
 
     parser = argparse.ArgumentParser(description="Export one verified OptiX best snapshot for Tuner")
     parser.add_argument("--brief", type=Path, required=True)
@@ -161,7 +166,15 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("invalid proposal: " + "; ".join(str(x) for x in errors))
         dest = workspace / "proposals" / "optix-best.json"
         dest.parent.mkdir(parents=True, exist_ok=True)
+        from tuner.state.artifacts import atomic_write_json
+
         atomic_write_json(dest, proposal)
+        receipt = build_selection_receipt(
+            brief, proposal, proposal_ref="proposals/optix-best.json",
+            proposal_sha256=hashlib.sha256(dest.read_bytes()).hexdigest())
+        write_decision(workspace, receipt)
+        write_effective(workspace, build_effective_resolved(brief, proposal, run_dir)
+                        if receipt["selected"] else None)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"OptiX delivery failed: {exc}", file=sys.stderr)
         return 2

@@ -253,13 +253,13 @@ brief／result 两条通道之外，KERNEL 的进程面另有两份**工作区�
 | `objective.maximize` | str | 主轴（缺省 `throughput_qps`） |
 | `objective.constraints.golden_pass_required` | bool | 精度门槛在不在 |
 | `objective.constraints.no_regression_axes` | [str] | 无回退轴（轴词 `ttft`/`tpot`/`itl`）——**相对**基线不许涨超 5% |
-| `objective.constraints.latency_slo` | obj | **v1.4**：延迟**绝对**上限 `{ttft?: ms, tpot?: ms}`；空对象＝未声明。轴词封闭（`ttft`/`tpot`），值须正数 |
+| `objective.constraints.latency_slo` | obj | **v1.4**：延迟**绝对**上限 `{ttft?: ms, tpot?: ms}`；空对象＝未声明。轴词封闭（`ttft`/`tpot`），值须正数。**只有 hyperparam 的 brief 会填充**（来源 `e2e_config.optix`）；kernel/quant 恒为空对象 |
 | `objective.constraints.forbidden_changes` | [str] | 禁改面（缺省含 `tp_degree`） |
 
-**两道延迟门并列**（都由脊柱判，agent 侧只需知道判据）：`no_regression_axes`
-比的是基线（相对，5% 带），`latency_slo` 比的是用户给的绝对数。基线本就踩着
-SLO 时「相对没涨」不等于合格；基线很快时涨 5% 也未必破 SLO。声明了 SLO 的轴
-会同时进 `no_regression_axes`（装配方合并，单源同一段 run 级声明）。
+**延迟 SLO 的作用域**：声明面在 `e2e_config.yaml` 的 `optix` 段，只作用于
+hyperparam（OptiX 服务参数寻优）；kernel/quant 不感知，`no_regression_axes`
+也不由其派生。**两道延迟门并列**（由拿到非空 `latency_slo` 的域评估器判）：
+`no_regression_axes` 比基线（相对，5% 带），`latency_slo` 比用户给的绝对数。
 
 ### 1.4 `workload`——什么负载
 

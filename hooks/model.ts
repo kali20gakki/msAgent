@@ -83,6 +83,7 @@ export type TaskCounts = { succeeded: number; failed: number; other: number }
  * estimating beside it.
  */
 export type PhaseProgress = {
+  aisbench?: true
   perf: number
   perfTotal: number
   golden: number
@@ -277,21 +278,139 @@ export type TokenBudgetAccount = {
 }
 
 /**
- * The phases the run walks, in order -- the pane's own map of the machine's
- * spine (`src/tuner/phases/model.py`). The engine retired PROFILE: BASELINE
- * hands straight to the kernel slot and the profiling work lives inside its
- * profile-agent, so no slot is spent on a phase a new run never stands in.
- * What follows the head slot is the domain chain the engine walks
- * (`SLOT_CHAIN_ORDER` in `src/tuner/domains/registry.py`): quant stands first
- * -- the quantized model is the base every later measurement stands on -- then
- * kernel, then hyperparam. Each domain stands in a slot of its own, drawn from
- * the start so the whole road is readable before the run walks it --
- * `QUANT ✓ KERNEL ●` says where it is, and any domain after it stays dark until
- * the run walks there. The last slot is CLOSE: the run's own end, so a closed
- * run says `… HYPERPARAM ✓ CLOSE ✓` instead of trailing off at the last domain
- * it happened to leave.
+ * The agent's own progress a ledger slot carries, read by the bridge out of
+ * the workspace state.json the slot's protocol writes: the stages walked,
+ * the step it stands on, its own words. A slot whose agent keeps no account
+ * (a non-protocol domain, an agent dead before its first move) carries none.
  */
+export type LedgerProgress = {
+  done: number
+  total: number
+  stage: string
+  status: string
+  message: string
+}
+
+/**
+ * One slot of the run's ledger (``state/agent-runtime.json``): the coarse
+ * phase the slot stands in (`running` / `delivered` / `failed`), the words
+ * its entry carries, and the agent's own progress beside them. This is the
+ * run's answer to "每个域 agent 怎么样了、退出时做到了哪一步" -- said by the
+ * executors themselves, not read back out of files by the pane.
+ */
+export type LedgerRow = {
+  slot: string
+  phase: string
+  attempt: number | null
+  agentStatus: string
+  detail: string
+  proposals: number | null
+  proposalsRejected: number | null
+  claimedE2eDeltaPct: number | null
+  claimedVs: string
+  errorClass: string
+  error: string
+  workspace: string
+  updatedAt: string
+  progress: LedgerProgress | null
+  /** Whether this row is a problem the pane must show: failed, or an agent
+   * that asked for a person (needs_input) instead of delivering. */
+  isProblem: boolean
+}
+
+/** Compatibility for bridge streams written before they carried the run's domain chain. */
 export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'QUANT', 'KERNEL', 'HYPERPARAM', 'FINAL_BENCH', 'CLOSE'] as const
+const PRELUDE = ['INIT', 'PREFLIGHT', 'BASELINE']
+
+type DomainChain = {
+  order: string[] | null
+  active: string
+  visited: string[]
+  completed: string[]
+  failed: string[]
+  skipped: string[]
+}
+
+type SpineStep = { name: string; status: 'done' | 'failed' | 'active' | 'blocked' | 'skipped' | 'pending' }
+
+function spineName(phase: string): string {
+  if (phase === 'E_PRIME_REPROFILE') {
+    return 'KERNEL'
+  }
+  return phase.startsWith('DOMAIN_') ? phase.slice(7) : phase
+}
+
+export function spineOf(state: PaneState): SpineStep[] {
+  const closed = state.stopped === 'closed'
+  const chain = state.domainChain
+  if (chain === null) {
+    return state.spine < 0 ? [] : SPINE.map((name, index): SpineStep => ({
+      name,
+      status: closed || index < state.spine ? 'done' : index === state.spine ? 'active' : 'pending',
+    }))
+  }
+
+  const blocked = state.phase === 'BLOCKED' || state.stopped === 'blocked'
+  const phase = state.phase === 'BLOCKED' ? chain.active || chain.visited.at(-1) || '' : state.phase
+  const visited = [...chain.visited, phase].filter(name => name !== '' && name !== 'BLOCKED')
+  if (visited.length === 0 && !closed) {
+    return []
+  }
+
+  const observed = visited.map(spineName)
+  const planned = (chain.order ?? []).map(slot => slot.toUpperCase())
+  const skipped = [...chain.skipped, ...state.skippedDomains].map(slot => slot.toUpperCase()).filter(slot =>
+    chain.order === null || planned.includes(slot),
+  )
+  const completed = new Set(chain.completed.map(spineName))
+  const failed = new Set(chain.failed.map(spineName))
+  const finalBench = observed.includes('FINAL_BENCH') ||
+    (!closed && state.phase !== 'CLOSE' && planned.some(slot => !skipped.includes(slot)))
+  const names = new Set([
+    ...PRELUDE,
+    ...planned,
+    ...observed.filter(name => name !== 'FINAL_BENCH' && name !== 'CLOSE'),
+    ...skipped,
+    ...(finalBench ? ['FINAL_BENCH'] : []),
+    'CLOSE',
+  ])
+  const current = spineName(phase)
+  return Array.from(names, (name): SpineStep => {
+    if (!closed && name === current) {
+      return { name, status: blocked ? 'blocked' : 'active' }
+    }
+    if (failed.has(name)) {
+      return { name, status: 'failed' }
+    }
+    if (name === 'CLOSE' ? closed : completed.has(name)) {
+      return { name, status: 'done' }
+    }
+    return { name, status: skipped.includes(name) ? 'skipped' : 'pending' }
+  })
+}
+
+/** Display domain phases in the run's order while keeping other stages in place. */
+export function orderedStepsOf(state: PaneState): readonly StepView[] {
+  const chain = state.domainChain
+  if (chain === null) {
+    return state.steps
+  }
+
+  const phases = new Set([
+    ...(chain.order ?? []).map(role => `DOMAIN_${role.toUpperCase()}`),
+    ...chain.visited.filter(phase => phase.startsWith('DOMAIN_')),
+  ])
+  const ranks = new Map(Array.from(phases, (phase, rank) => [phase, rank]))
+  const domainSteps = state.steps
+    .filter(step => ranks.has(step.phase))
+    .sort((left, right) => ranks.get(left.phase)! - ranks.get(right.phase)!)
+  if (domainSteps.length < 2) {
+    return state.steps
+  }
+
+  let nextDomain = 0
+  return state.steps.map(step => ranks.has(step.phase) ? domainSteps[nextDomain++] : step)
+}
 
 /**
  * Where a phase sits on the spine, or null when it does not move: BLOCKED is
@@ -369,6 +488,7 @@ export type PaneState = {
   outer: string
   /** Where the run stands on the spine: an index into `SPINE`, or -1 before it starts. */
   spine: number
+  domainChain: DomainChain | null
   /** The measure chains' counts, once the run's state has carried them. */
   progress: PhaseProgress | null
   /** The run's own account, once its progress file has been said: the steps in the order the file keeps. */
@@ -388,6 +508,11 @@ export type PaneState = {
   /** The quant agent's own account, the same deal in the chain's head slot: domains/quant/<cX-rY>/state.json. */
   quant: QuantAccount | null
   tokenBudget: TokenBudgetAccount | null
+  /** The run's slot ledger (state/agent-runtime.json), said whole on every change:
+   * one row per slot, the coarse phase it stands in and the agent's own progress. */
+  ledger: LedgerRow[]
+  quantFallback: string
+  skippedDomains: string[]
   stopped: string
   /** The tasks the run says are running, with the live count a bench round carries. */
   running: { taskId: string; taskKind: string; requests: number | null; total: number | null }[]
@@ -420,11 +545,27 @@ const count = (value: unknown): number => (typeof value === 'number' && Number.i
 const numberOrNull = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null
 
+function readDomainChain(value: unknown): DomainChain | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null
+  }
+  const chain = value as Record<string, unknown>
+  const names = (entry: unknown): string[] => Array.isArray(entry)
+    ? entry.filter((name): name is string => typeof name === 'string' && /^[a-zA-Z][a-zA-Z0-9_]*$/.test(name))
+    : []
+  return {
+    order: Array.isArray(chain.order) ? names(chain.order) : null,
+    active: text(chain.active),
+    visited: names(chain.visited),
+    completed: names(chain.completed),
+    failed: names(chain.failed),
+    skipped: names(chain.skipped),
+  }
+}
+
 /**
- * The steps out of a run's progress row, in the order the file keeps: the
- * writer moves a re-entered step to the end, so the order is the run's own --
- * what it did, then what it is doing. A row without a usable `steps` mapping
- * leaves the pane's account alone (an older run never says one).
+ * The steps out of a run's progress row, in the order the file keeps.
+ * A row without a usable `steps` mapping leaves the pane's account alone.
  */
 const readSteps = (row: Row): StepView[] => {
   const held = row.steps
@@ -724,6 +865,7 @@ const readProgress = (row: Row): PhaseProgress | null => {
   }
 
   return {
+    ...(bench.aisbench === true ? { aisbench: true } : {}),
     perf: count(bench.perf),
     perfTotal: count(bench.perfTotal),
     golden: count(bench.golden),
@@ -744,6 +886,7 @@ export function initialState(): PaneState {
     round: null,
     outer: '',
     spine: -1,
+    domainChain: null,
     progress: null,
     steps: [],
     step: null,
@@ -754,6 +897,9 @@ export function initialState(): PaneState {
     optix: null,
     quant: null,
     tokenBudget: null,
+    ledger: [],
+    quantFallback: '',
+    skippedDomains: [],
     stopped: '',
     running: [],
     done: { succeeded: 0, failed: 0, other: 0 },
@@ -793,6 +939,7 @@ export function resetRun(state: PaneState): void {
   state.round = null
   state.outer = ''
   state.spine = -1
+  state.domainChain = null
   state.progress = null
   state.steps = []
   state.step = null
@@ -802,6 +949,10 @@ export function resetRun(state: PaneState): void {
   state.kernel = null
   state.optix = null
   state.quant = null
+  state.tokenBudget = null
+  state.ledger = []
+  state.quantFallback = ''
+  state.skippedDomains = []
   state.stopped = ''
   state.running = []
   state.done = { succeeded: 0, failed: 0, other: 0 }
@@ -839,6 +990,7 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
 
   switch (row.kind) {
     case 'run_started':
+      if (state.runId && text(row.runId) && state.runId !== row.runId) resetRun(state)
       state.runId = text(row.runId) || state.runId
       state.runDir = text(row.runDir) || state.runDir
       state.attached = text(row.source) === 'attached'
@@ -856,12 +1008,16 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
       return state
 
     case 'run_state':
+      if (typeof row.quantFallback === 'string') state.quantFallback = row.quantFallback
+      if (Array.isArray(row.skippedDomains)) state.skippedDomains = row.skippedDomains.map(name => text(name))
+      if (row.phase === 'BLOCKED') state.spine = spineIndexOf(text(row.blockedFrom)) ?? state.spine
       state.phase = text(row.phase)
       state.stopped = text(row.stopped)
       state.reason = text(row.reason) || state.reason
       state.round = typeof row.round === 'number' ? row.round : state.round
       state.outer = text(row.outer) || state.outer
       state.spine = spineIndexOf(state.phase) ?? state.spine
+      state.domainChain = readDomainChain(row.domainChain) ?? state.domainChain
       state.progress = readProgress(row) ?? state.progress
       state.kernelNo = numberOrNull((row.kernel as Row | undefined)?.invocationNo) ?? state.kernelNo
       state.running = Array.isArray(row.running)
@@ -885,8 +1041,8 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
     case 'run_progress': {
       // The control plane's own account of where the run is, said whole on
       // every change: the pane keeps the last whole of it, never a mix of two
-      // reads. The current step is the one the file names -- which is also
-      // its last, the writer moves a re-entered step to the end.
+      // reads. The file names the current step independently of its position
+      // in the catalog. Older progress rows may omit that name.
       const steps = readSteps(row)
 
       if (steps.length === 0) {
@@ -973,7 +1129,58 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
       return state
     }
 
+    case 'runtime_ledger': {
+      // The run's slot ledger, said whole on every change: the pane keeps the
+      // last whole of it, and keeps the original order until it renders.
+      const held = row.slots
+
+      if (!Array.isArray(held)) {
+        return state
+      }
+
+      const rows: LedgerRow[] = []
+
+      for (const item of held) {
+        const entry = (item ?? {}) as Row
+        const heldProgress = entry.agentProgress
+        const progress =
+          heldProgress !== null && typeof heldProgress === 'object'
+            ? {
+                done: count((heldProgress as Row).done),
+                total: count((heldProgress as Row).total),
+                stage: text((heldProgress as Row).stage),
+                status: text((heldProgress as Row).status),
+                message: text((heldProgress as Row).message),
+              }
+            : null
+
+        rows.push({
+          slot: text(entry.slot),
+          phase: text(entry.phase),
+          attempt: numberOrNull(entry.attempt),
+          agentStatus: text(entry.agentStatus),
+          detail: text(entry.detail),
+          proposals: numberOrNull(entry.proposals),
+          proposalsRejected: numberOrNull(entry.proposalsRejected),
+          claimedE2eDeltaPct: numberOrNull(entry.claimedE2eDeltaPct),
+          claimedVs: text(entry.claimedVs),
+          errorClass: text(entry.errorClass),
+          error: text(entry.error),
+          workspace: text(entry.workspace),
+          updatedAt: text(entry.updatedAt),
+          progress: progress !== null && progress.total > 0 ? progress : null,
+          isProblem:
+            text(entry.phase) === 'failed' || ['failed', 'needs_input'].includes(text(entry.agentStatus)),
+        })
+      }
+
+      state.ledger = [...new Map(rows.map(slot => [slot.slot, slot])).values()]
+
+      return state
+    }
+
     case 'run_phase': {
+      if (row.phase === 'DOMAIN_QUANT' || row.quantFallback) state.quantFallback = text(row.quantFallback)
       state.phase = text(row.phase) || state.phase
       state.reason = text(row.reason)
       state.outer = text(row.outer) || state.outer
@@ -1799,12 +2006,8 @@ export function agentRolesOfDomain(domain: string): readonly string[] {
 }
 
 /**
- * The domain agent the phase's slot is running, as the pane's own tree holds it:
- * the agent whose role names the phase's domain -- under the chain's own word
- * or the slot's registered name (`optix` for hyperparam), a root in the runs the
- * machine makes, a subagent under the main one wherever the chain was built
- * that way -- or the first root still working when no role names it. Null when
- * the phase is no agent's.
+ * Prefer the latest live invocation matching the phase's role. Once it ends,
+ * keep the latest matching result visible. With no matching role, use a live root.
  */
 export function agentOfPhase(state: PaneState): AgentView | null {
   if (!isAgentPhase(state.phase)) {
@@ -1812,14 +2015,19 @@ export function agentOfPhase(state: PaneState): AgentView | null {
   }
 
   const roles = agentRolesOfDomain(domainWordOf(state.phase))
-  const rows = treeOf(state)
-  const named = rows.find(row => roles.includes(row.agent.role))
-
-  if (named !== undefined) {
-    return named.agent
+  let latest: AgentView | null = null
+  let latestLive: AgentView | null = null
+  for (const agent of state.agents.values()) {
+    if (!roles.includes(agent.role)) {
+      continue
+    }
+    latest = agent
+    if (agent.status === '') {
+      latestLive = agent
+    }
   }
 
-  return rows.find(row => row.depth === 0 && row.agent.status === '')?.agent ?? null
+  return latestLive ?? latest ?? treeOf(state).find(row => row.depth === 0 && row.agent.status === '')?.agent ?? null
 }
 
 /**
@@ -1896,6 +2104,8 @@ export type AgentStageView = {
   failed: boolean
   /** What the agent is running now, `Name(aim)`, one line; '' when nothing runs. */
   live: string
+  /** The active quant evaluation's count, when the benchmark reports one. */
+  sampleProgress?: string
 }
 
 /** What the agent is running now, `Name(aim)`, one line; '' when nothing runs. */
@@ -2027,7 +2237,13 @@ export function agentStageOf(
   }
 
   if (agent.role === 'quant') {
-    return accountStageOf(agent, quant, step)
+    const stage = accountStageOf(agent, quant, step)
+    const progress = quant?.stepProgress
+    if (stage.running && quant?.executionStatus === 'running' &&
+        (quant.stage === 'fp_eval' || quant.stage === 'evaluate') && progress?.unit === 'samples') {
+      return { ...stage, sampleProgress: `${progress.completed}/${progress.total} 题` }
+    }
+    return stage
   }
 
   const book = DOMAIN_BOOK
@@ -2139,9 +2355,9 @@ function metricDigest(metrics: Record<string, number | string> | null): string {
 /**
  * The quant slot's two numbers, as its own protocol account says them: the
  * accuracy baseline the FP run measured (基线精度) and the best score a
- * quantized round has reached (优化后精度). Either may arrive first, and an
- * account that has said neither is no reading at all -- the row then reads
- * like any other agent's. A run whose workspace state is gone keeps the two
+ * candidate round has measured (候选最高精度), independently of delivery.
+ * With neither measurement, the row reads like any other agent's.
+ * A run whose workspace state is gone keeps the two
  * numbers its close wrote into the step's own metrics (`quant_*_accuracy_pct`),
  * so a reloaded run reads the same numbers the live one did.
  */
@@ -2159,7 +2375,7 @@ function quantReadingOf(
   }
 
   if (isNumberish(best)) {
-    bits.push(`优化后精度 ${oneDecimal(best)}%`)
+    bits.push(`候选最高精度 ${oneDecimal(best)}%`)
   }
 
   return bits.join(' · ')
@@ -2187,7 +2403,7 @@ const isNumberish = (value: unknown): value is number | string =>
 export function measuresOf(state: PaneState): Measures {
   const rows: MeasureRow[] = []
 
-  for (const step of state.steps) {
+  for (const step of orderedStepsOf(state)) {
     // The quant slot's numbers are its own account's, said while it works: the
     // accuracy baseline its evaluation measured and the best a quantized round
     // has reached. They exist before the slot closes, so they are read before

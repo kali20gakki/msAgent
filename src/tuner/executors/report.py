@@ -105,12 +105,8 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "throughput_median": throughput,
         "bench_lock": bench_lock,
         "metric": "output_throughput",
-        # run 级延迟 SLO 声明（``ttft_limit_ms`` / ``tpot_limit_ms`` 上限，毫秒）。
-        # 声明面随基线读数同件落盘：brief 的判式与判卷都只认本段，缺段＝未声明。
-        # 只声明不实测——数字从 run 级参数抄来，不是量出来的。
-        # 派发方只给已声明键，故空字典＝本 run 未声明任何 SLO。
-        # （吞吐目标 ``goal_throughput_pct`` 随 --goal 下线，11-25 D5。）
-        "latency_slo": params.get("latency_slo") or {},
+        # 延迟 SLO 已收归 hyperparam 的 e2e_config.optix 段，不再随基线摘要落盘：
+        # baseline.json 不是 run 级延迟声明面，kernel/quant 也不读它。
         # 多指标聚合面（刀② (f)）：TTFT/TPOT/ITL 中位（跨轮取中位）随基线摘要
         # 落档——后续轮次与终报的延迟面参照；稳健带一并带出（判读注记的口径面）。
         # 三注记位常驻键、无事写 null（离群轮处置 / 布局口径桥 / 延迟锚降级理由）
@@ -667,6 +663,41 @@ def _quant_base_lines(run_dir: Path) -> list[str]:
     return []
 
 
+def _final_compose_lines(run_dir: Path) -> list[str]:
+    """Report which role deliveries FINAL_BENCH actually measured."""
+    path = run_dir / "final_bench" / "composition.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    roles = data.get("roles") or {}
+    lines = ["", "## FINAL_BENCH delivery composition (final_bench/composition.json)", ""]
+    for role in ("quant", "kernel", "hyperparam"):
+        entry = roles.get(role) or {}
+        status = entry.get("status") or "unknown"
+        detail = ""
+        if role == "quant" and entry.get("model_path"):
+            detail = f" model=`{entry['model_path']}` quantization={entry.get('quantization')}"
+        elif role == "kernel" and entry.get("receipt"):
+            detail = f" receipt=`{entry['receipt']}`"
+        elif role == "hyperparam" and entry.get("result"):
+            detail = f" result=`{entry['result']}` status={entry.get('status')}"
+        lines.append(f"- {role}: **{status}**{detail}")
+    warnings = data.get("warnings") or []
+    if warnings:
+        lines.append("")
+        lines.append("Warnings:")
+        lines.extend(f"- {item}" for item in warnings)
+    lines.append("")
+    lines.append(
+        "FINAL_BENCH measurements below use `final_bench/resolved.json`, which is "
+        "the composition of these role deliveries (not the frozen baseline config)."
+    )
+    return lines
+
+
 def _kernel_delivery_lines(
     run_dir: Path, deliveries: list[tuple[str, dict[str, Any]]]
 ) -> list[str]:
@@ -1005,6 +1036,7 @@ def write_final_report(
 
         lines += _kernel_delivery_lines(run_dir, kernel_deliveries)
         lines += _quant_base_lines(run_dir)
+        lines += _final_compose_lines(run_dir)
 
         # 刀⑤ 三段之二：N 路径告知（汇编 hotspots 的 non_operator 声明）与
         # 限制与 caveat（基线注记位＋采集注记）。数据源全在盘上，段常驻

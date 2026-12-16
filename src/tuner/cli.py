@@ -70,23 +70,6 @@ def add_tuner_parser(subparsers: Any) -> None:
         help="意图模式：完整循环",
     )
     run_parser.add_argument(
-        "--ttft-limit-ms",
-        type=float,
-        default=None,
-        help=(
-            "TTFT 上限（毫秒，SLO 硬约束）；缺省不设。声明即进任务书的"
-            "objective.constraints.latency_slo，候选超限＝判卷 REJECT"
-        ),
-    )
-    run_parser.add_argument(
-        "--tpot-limit-ms",
-        type=float,
-        default=None,
-        help=(
-            "TPOT 上限（毫秒，SLO 硬约束）；缺省不设。语义同 --ttft-limit-ms"
-        ),
-    )
-    run_parser.add_argument(
         "--budget-minutes",
         type=float,
         default=None,
@@ -125,7 +108,7 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--skip-domains",
         default=None,
         help=(
-            "跳过已接入的域 agent（逗号分隔；缺省全跑；kernel 不可跳过；"
+            "跳过已接入的域 agent（逗号分隔；缺省按部署域链运行；"
             "名单随 run 入库、resume 自动沿用）"
         ),
     )
@@ -523,16 +506,7 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         positive_int(token_budget, "--token-budget")
     intent = {
         "mode": args.mode,
-        # 延迟 SLO 段（11-25 D3 改名，原 `goal` 段）：两轴上限，缺省 None＝不设。
-        # 本段是 run 级延迟声明的**唯一来源**——BASELINE 相位把它原样落进
-        # baseline.json 的 `latency_slo` 段，brief 装配与判卷都从那里读。
-        # 吞吐目标（原 `target_gain_pct`）已随 --goal 一并下线（D5）。
-        "latency_slo": {
-            "ttft_limit_ms": getattr(args, "ttft_limit_ms", None),
-            "tpot_limit_ms": getattr(args, "tpot_limit_ms", None),
-        },
         "budget_minutes": args.budget_minutes,
-        "user_goal": _latency_text(args),
         "config": args.config,
         "custom_dataset_path": args.dataset,
         "npu_devices": args.npu_devices,
@@ -543,22 +517,6 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         "skip_domains": _parse_skip_domains(getattr(args, "skip_domains", None)),
     }
     return {"model": args.model, "intent": intent, **_expand_intent(intent)}
-
-
-def _latency_text(args: argparse.Namespace) -> str | None:
-    """出：延迟 SLO 的人话一行（落 intent.user_goal，供报告/交接面直读）。
-
-    两轴都没声明＝``None``（不写该键——「段在场但空」与「没声明」读侧同义，
-    不塞空串污染声明面）。"""
-    parts = [
-        f"{label} ≤ {value:g}ms"
-        for label, value in (
-            ("TTFT", getattr(args, "ttft_limit_ms", None)),
-            ("TPOT", getattr(args, "tpot_limit_ms", None)),
-        )
-        if value is not None
-    ]
-    return "，".join(parts) if parts else None
 
 
 def _parse_token_budget(raw: str) -> int:
@@ -616,14 +574,9 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
 
     展开而非让处理器逐层取值：处理器只认顶层键，意图的内部结构不应渗透到各阶段。
     """
-    latency = intent.get("latency_slo") or {}
     return {
         "intent_mode": intent.get("mode", "full_loop"),
         "budget_minutes": intent.get("budget_minutes"),
-        # 延迟 SLO 两键（毫秒上限；None＝不设）——BASELINE 相位派发摘要任务
-        # 时随 `latency_slo` 段落盘，之后 brief 装配与判卷从 baseline.json 读
-        "ttft_limit_ms": latency.get("ttft_limit_ms"),
-        "tpot_limit_ms": latency.get("tpot_limit_ms"),
         "config": intent.get("config", "e2e_config.yaml"),
         "custom_dataset_path": intent.get("custom_dataset_path"),
         "npu_devices": intent.get("npu_devices"),
@@ -680,8 +633,6 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
         ("--skip-domains", getattr(args, "skip_domains", None)),
         ("--config", args.config),
         ("--mode", args.mode),
-        ("--ttft-limit-ms", getattr(args, "ttft_limit_ms", None)),
-        ("--tpot-limit-ms", getattr(args, "tpot_limit_ms", None)),
         ("--budget-minutes", args.budget_minutes),
         ("--max-rounds", args.max_rounds),
         ("--total-rounds", getattr(args, "total_rounds", None)),
@@ -1471,8 +1422,8 @@ def _report(args: argparse.Namespace) -> int:
         chosen = rounds[-1]
     else:
         console.print_error(
-            "还没有任何报告产物。投射报告在每轮 E2E_VALIDATE 阶段生成"
-            f"（round-N/projection_report.md），终报在收口时生成（final_report.md）。"
+            "还没有任何报告产物。终报在收口时生成（final_report.md）；"
+            "轮级投射报告（round-N/projection_report.md）仅适用于旧流程。"
             f"当前：{run.get('current_phase')} 第 {run.get('round_no')} 轮"
         )
         return 1

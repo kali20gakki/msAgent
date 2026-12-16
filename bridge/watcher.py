@@ -29,6 +29,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,8 @@ from .protocol import MAX_TEXT, ClosedOutput, Emitter, clip
 # `crashed` joins the set with the engine's crash containment: the process is
 # gone (resume is a new one), so the pane must not keep waiting on it.
 TERMINAL_REASONS = {"closed", "failed", "stalled", "budget_exhausted", "tick_limit", "exited", "crashed"}
+RESUMABLE_STOPS = (TERMINAL_REASONS - {"closed"}) | {"stopped", "paused"}
+AISBENCH_BASELINE_TASKS = {"baseline.aisbench_perf", "baseline.aisbench_gpqa"}
 # How long a subagent's transcript may take to appear before its trace is used.
 TRANSCRIPT_GRACE_SECONDS = 8.0
 # A transcript tail is read from the start only for a run this bridge started.
@@ -80,6 +83,7 @@ PROFILE_PHASES = frozenset({"PROFILE", "E_PRIME_REPROFILE"})
 # perf rounds under perf/, golden rounds under accuracy/. AISBench's workdir is
 # the family's raw/ directory, one timestamped round inside it.
 BENCH_E2E_FAMILIES = {"bench.perf": "perf", "bench.golden": "accuracy"}
+AISBENCH_MODES = {"baseline.aisbench_perf": "perf", "baseline.aisbench_gpqa": "acc"}
 
 
 @dataclass
@@ -112,6 +116,56 @@ class Agent:
 
 
 @dataclass
+class DomainChain:
+    """The run's recorded route and the latest visit to each phase."""
+
+    order: list[str] | None = None
+    skipped: list[str] = field(default_factory=list)
+    visited: list[str] = field(default_factory=list)
+    completed: list[str] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+    active: str = ""
+
+    def transition(self, source: str, target: str, outcome: str | None = None) -> None:
+        if not target:
+            return
+        if source and source != "BLOCKED":
+            if source not in self.visited:
+                self.visited.append(source)
+            self.active = source
+            if target != "BLOCKED" and source != target and source not in self.completed:
+                self.completed.append(source)
+        if target == "BLOCKED":
+            if source in self.completed:
+                self.completed.remove(source)
+            return
+        if target not in self.visited:
+            self.visited.append(target)
+        if source.startswith("DOMAIN_") and source != target and outcome == "failed" and source not in self.failed:
+            self.failed.append(source)
+        if target in self.completed:
+            self.completed.remove(target)
+        if target in self.failed:
+            self.failed.remove(target)
+        self.active = target
+
+    def as_event(self) -> dict[str, Any]:
+        return {
+            "order": self.order, "skipped": self.skipped, "visited": self.visited,
+            "completed": self.completed, "active": self.active,
+            **({"failed": self.failed} if self.failed else {}),
+        }
+
+
+def _slot_names(value: Any) -> list[str] | None:
+    if not isinstance(value, list) or not all(
+        isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_]*", name) for name in value
+    ):
+        return None
+    return value if len(value) == len(set(value)) else None
+
+
+@dataclass
 class RunState:
     """The header's numbers, kept from the control plane alone."""
 
@@ -121,7 +175,10 @@ class RunState:
     round: int | None = None
     reason: str = ""
     stopped: str = ""
+    quant_fallback: str = ""
+    blocked_from: str = ""
     kernel: dict[str, Any] = field(default_factory=dict)
+    domain_chain: DomainChain = field(default_factory=DomainChain)
     running: dict[str, str] = field(default_factory=dict)
     succeeded: int = 0
     failed: int = 0
@@ -157,6 +214,9 @@ class RunState:
 
         return {
             "kind": "run_state",
+            "quantFallback": self.quant_fallback,
+            "skippedDomains": list(self.domain_chain.skipped),
+            "blockedFrom": self.blocked_from,
             "phase": self.phase,
             "outer": self.outer,
             "inner": self.inner,
@@ -164,9 +224,11 @@ class RunState:
             "stopped": self.stopped,
             "reason": self.reason,
             "kernel": self.kernel,
+            "domainChain": self.domain_chain.as_event(),
             "running": running,
             "done": {"succeeded": self.succeeded, "failed": self.failed, "other": self.other},
             "bench": {
+                **({"aisbench": True} if self.aisbench_baseline else {}),
                 "perf": self.perf_done,
                 "perfTotal": 1 if self.aisbench_baseline else PERF_ROUNDS,
                 "golden": self.golden_done,
@@ -188,6 +250,7 @@ class Watcher:
         poll_seconds: float = 0.35,
         transcript_grace: float = TRANSCRIPT_GRACE_SECONDS,
         stay: bool = False,
+        resume_started_at: datetime | None = None,
         clock=time.monotonic,
     ) -> None:
         self.run_dir = Path(run_dir).resolve()
@@ -196,6 +259,7 @@ class Watcher:
         self.poll_seconds = poll_seconds
         self.transcript_grace = transcript_grace
         self.stay = stay
+        self.resume_started_at = resume_started_at
         self.clock = clock
 
         self.state = RunState()
@@ -221,8 +285,12 @@ class Watcher:
         self._control_started_seq = 0
         self._is_control_seeded = False
         self._is_terminal = False
+        self._replayed_stop = False
         self._state_signature: tuple[Any, ...] | None = None
         self._last_heartbeat = self.clock()
+        self._read_skip_intent = False
+        self._saw_phase_event = False
+        self._phase_snapshot_stat: tuple[int, int] | None = None
 
         # The run's progress account: the control plane's own account of where
         # the run is, said whole whenever it changes. It lives at the run root's
@@ -264,11 +332,22 @@ class Watcher:
         self._quant_sent: dict[str, Any] | None = None
         self._quant_invocation: str | None = None
         self._token_sent: dict[str, Any] | None = None
+        self._quant_live_held: tuple[Path, int, dict[str, Any]] | None = None
+
+        # The run's slot ledger (``state/agent-runtime.json``, written by the
+        # executors' domain.spawn/domain.collect hooks): one entry per slot,
+        # the coarse three-phase word it stands in, and the agent's own
+        # progress read out of its workspace state.json. Said whole whenever
+        # the file changes -- one row per slot, the same discipline the
+        # progress account lives by. A run whose executors predate the ledger
+        # simply says nothing.
+        self._ledger_path = self.run_dir / "state" / "agent-runtime.json"
+        self._ledger_sent: dict[str, Any] | None = None
 
         # The last live count a poll really read, per task: AISBench rewrites
         # its status file in place, and a read that lands on half of it holds
         # the last whole count rather than dropping the line's number.
-        self._bench_live_held: dict[str, dict[str, Any]] = {}
+        self._bench_live_held: dict[str, tuple[str, Path, dict[str, Any]]] = {}
 
     # ------------------------------------------------------------------ loop
 
@@ -300,7 +379,7 @@ class Watcher:
                     reason = on_idle()
 
                     if reason:
-                        self.state.stopped = reason
+                        self.state.stopped = self.state.stopped or reason
                         self._is_terminal = True
                         self._poll()
 
@@ -323,6 +402,7 @@ class Watcher:
         self._emit_optix_state()
         self._emit_quant_state()
         self._emit_token_budget()
+        self._emit_runtime_ledger()
         self._refresh_agents()
         self._drain_traces()
         self._drain_transcripts()
@@ -333,12 +413,7 @@ class Watcher:
             self._drain_traces()
             self._drain_transcripts()
             self._emit_state(force=True)
-            # A run that ended writes its closing phase and the stop that names
-            # it at the very end, though the watch can learn the run is over
-            # first (the process goes, and the last save follows a beat later).
-            # Everything the closing pass would say is therefore said here, read
-            # until the run names CLOSE -- a finished run keeps its last step
-            # and its closing slot. Deduped like every other pass.
+            # The closing progress can land after the stop record.
             self._settle_end()
             self._emit_state(force=True)
             self.emitter.emit(
@@ -354,9 +429,18 @@ class Watcher:
 
     def _drain_control(self) -> None:
         read = self._control.read()
-
-        if read.is_missing:
-            return
+        if read.truncated:
+            # The replacement log is replayed from byte zero. Keep the frozen
+            # deployment order, then reconstruct visits and skips from this run.
+            self.state = RunState(domain_chain=DomainChain(order=self.state.domain_chain.order))
+            self._state_signature = None
+            self._control_started_seq = 0
+            self._saw_phase_event = False
+            self._phase_snapshot_stat = None
+            self._read_skip_intent = False
+            self._is_terminal = False
+            self._replayed_stop = False
+            self._bench_live_held.clear()
 
         # An attach reads a history it did not see happen: the state it took is
         # reported, the task lines that led to it are not replayed into a pane
@@ -374,7 +458,9 @@ class Watcher:
                 continue
 
             for row in rows:
-                self._absorb(row)
+                if row.get("kind") == "run_phase":
+                    self._saw_phase_event = True
+                self._absorb(row, event_at=record.get("ts"))
 
                 if self.is_fresh or int(row.get("seq") or 0) > watermark:
                     self.emitter.emit_record(row)
@@ -387,11 +473,25 @@ class Watcher:
 
         self._emit_state()
 
-    def _absorb(self, row: dict[str, Any]) -> None:
+    def _absorb(self, row: dict[str, Any], *, event_at: Any = None) -> None:
         kind = row.get("kind")
 
-        if kind == "run_phase":
-            self.state.phase = str(row.get("phase") or "")
+        if kind == "domain_skipped":
+            slot = row.get("slot")
+            if _slot_names([slot]) and slot not in self.state.domain_chain.skipped:
+                self.state.domain_chain.skipped.append(slot)
+        elif kind == "run_phase":
+            phase = str(row.get("phase") or "")
+            source = str(row.get("from") or row.get("blockedFrom") or self.state.phase)
+            if phase == "BLOCKED" and source == "BLOCKED":
+                source = self.state.blocked_from
+            self.state.blocked_from = source if phase == "BLOCKED" else ""
+            if phase == "DOMAIN_QUANT" or row.get("quantFallback"):
+                self.state.quant_fallback = str(row.get("quantFallback") or "")
+            if phase and phase != "BLOCKED" and self.state.stopped in RESUMABLE_STOPS:
+                self._mark_resumed()
+            self.state.domain_chain.transition(source, phase, row.get("roundOutcome"))
+            self.state.phase = phase
             self.state.outer = str(row.get("outer") or "")
             self.state.inner = str(row.get("inner") or "")
             self.state.reason = str(row.get("reason") or "")
@@ -400,15 +500,17 @@ class Watcher:
                 self.state.round = row["round"]
 
             self._restart_measure_lines(self.state.phase, self.state.round)
-
-            if self.state.phase == "CLOSE":
-                self.state.stopped = self.state.stopped or "closed"
-                self._is_terminal = self.stay or self.state.stopped in TERMINAL_REASONS
         elif kind == "task_started":
             task_id = str(row.get("taskId") or "")
+            task_kind = str(row.get("taskKind") or "")
 
             if task_id:
-                self.state.running[task_id] = str(row.get("taskKind") or "")
+                self.state.running[task_id] = task_kind
+            # A later dispatch also establishes a resume for drivers without a marker.
+            if task_id and self.state.stopped in RESUMABLE_STOPS and self.state.phase != "CLOSE":
+                self._mark_resumed()
+            if task_kind in AISBENCH_BASELINE_TASKS:
+                self.state.aisbench_baseline = True
         elif kind == "task_finished":
             task_id = str(row.get("taskId") or "")
             status = str(row.get("status") or "")
@@ -428,18 +530,34 @@ class Watcher:
                 self.state.other += 1
         elif kind == "run_stopped":
             self.state.stopped = str(row.get("reason") or "stopped")
-
-            if self.state.stopped in TERMINAL_REASONS or self.stay:
-                self._is_terminal = True
+            self._replayed_stop = not self._after_resume_launch(event_at)
+            self._is_terminal = not self._replayed_stop and (self.state.stopped in TERMINAL_REASONS or self.stay)
         elif kind == "run_resumed":
-            self.state.stopped = ""
-            self._is_terminal = False
+            self._mark_resumed()
         elif kind == "run_kernel":
             self.state.kernel = {
                 "workspace": row.get("workspace"),
                 "invocationNo": row.get("invocationNo"),
                 "macroCycle": row.get("macroCycle"),
             }
+
+    def _after_resume_launch(self, event_at: Any) -> bool:
+        if self.resume_started_at is None:
+            return True
+        # The previous attempt's stop is part of the replayed history. If the
+        # log has no timestamp, the child-exit check still ends this watch.
+        if not isinstance(event_at, str):
+            return False
+        try:
+            stamp = datetime.fromisoformat(event_at)
+        except ValueError:
+            return False
+        return stamp.utcoffset() is not None and stamp >= self.resume_started_at
+
+    def _mark_resumed(self) -> None:
+        self.state.stopped = ""
+        self._replayed_stop = False
+        self._is_terminal = False
 
     def _restart_measure_lines(self, phase: str, round_no: int | None) -> None:
         """Start a measure family's count over when its (phase, round) changed.
@@ -475,7 +593,7 @@ class Watcher:
         """
         state = self.state
 
-        if task_kind in {"baseline.aisbench_perf", "baseline.aisbench_gpqa"}:
+        if task_kind in AISBENCH_BASELINE_TASKS:
             state.aisbench_baseline = True
         if task_kind in {"bench.perf", "baseline.aisbench_perf"} and state.phase in {"BASELINE", "FINAL_BENCH"}:
             state.perf_done += 1
@@ -516,17 +634,32 @@ class Watcher:
         scope_dir = "final_bench" if state.phase == "FINAL_BENCH" else "baseline"
         for task_id, kind in state.running.items():
             family = BENCH_E2E_FAMILIES.get(kind)
-
-            if family is None:
+            mode = AISBENCH_MODES.get(kind)
+            if family is not None:
+                raw_root = self.run_dir / scope_dir / "e2e" / family / "raw"
+            elif mode is not None:
+                raw_root = self._aisbench_live_root(scope_dir, mode)
+            else:
                 continue
 
-            live = _bench_progress(self.run_dir / scope_dir / "e2e" / family / "raw")
-
+            held = self._bench_live_held.get(task_id)
+            if raw_root is None:
+                # AISBench may close the native task before its coordinator
+                # finishes collecting the result from the same attempt.
+                if held is not None and held[0] == scope_dir:
+                    state.bench_live[task_id] = held[2]
+                continue
+            try:
+                live = _bench_progress(raw_root)
+            except OSError:
+                live = None
             if live is not None:
                 state.bench_live[task_id] = live
-                self._bench_live_held[task_id] = live
-            elif task_id in self._bench_live_held:
-                state.bench_live[task_id] = self._bench_live_held[task_id]
+                self._bench_live_held[task_id] = (scope_dir, raw_root, live)
+            elif held is not None and held[:2] == (scope_dir, raw_root):
+                state.bench_live[task_id] = held[2]
+            else:
+                self._bench_live_held.pop(task_id, None)
 
         # A round that ended is not held for the next one: its count belonged
         # to its own task, and the fresh round says nothing until it has a
@@ -537,9 +670,26 @@ class Watcher:
             if task_id in state.running
         }
 
+    def _aisbench_live_root(self, scope: str, mode: str) -> Path | None:
+        """Read the benchmark runtime selected by the current baseline request."""
+        try:
+            run_dir = self.run_dir.resolve()
+            top_input = run_dir / scope / "aisbench" / mode / "top_input.json"
+            if top_input.resolve() != top_input:
+                return None
+            task = (self._read_json_object(top_input) or {}).get("task")
+            if not isinstance(task, dict) or task.get("eval_mode") != mode:
+                return None
+            return self._active_eval_raw_root(run_dir / "a", task.get("id"))
+        except (OSError, RuntimeError, ValueError):
+            return None
+
     def _emit_state(self, *, force: bool = False) -> None:
+        self._refresh_domain_chain()
         self._refresh_bench_live()
         state = self.state
+        if state.stopped == "closed" and state.phase == "CLOSE" and "CLOSE" not in state.domain_chain.completed:
+            state.domain_chain.completed.append("CLOSE")
         if state.phase in {"BASELINE", "FINAL_BENCH"} and not state.aisbench_baseline:
             intent = self._read_json_object(self.run_dir / "state" / "intent.json") or {}
             state.aisbench_baseline = intent.get("baseline_protocol") == "aisbench-subagent/v1"
@@ -549,6 +699,9 @@ class Watcher:
             state.inner,
             state.round,
             state.stopped,
+            state.quant_fallback,
+            state.blocked_from,
+            json.dumps(state.domain_chain.as_event()),
             len(state.running),
             tuple(sorted(state.running)),
             state.succeeded,
@@ -569,6 +722,56 @@ class Watcher:
 
         self._state_signature = signature
         self.emitter.emit_record(state.as_event())
+
+    def _refresh_domain_chain(self) -> None:
+        chain = self.state.domain_chain
+        directory = self.run_dir / "state"
+        if chain.order is None:
+            snapshot = self._read_json_object(directory / "domain_chain.json") or {}
+            chain.order = _slot_names(snapshot.get("chain_order")) or None
+        if not self._read_skip_intent:
+            intent = self._read_json_object(directory / "intent.json")
+            if intent is not None:
+                skipped = _slot_names(intent.get("skip_domains", []))
+                if skipped is not None:
+                    chain.skipped = list(dict.fromkeys([*skipped, *chain.skipped]))
+                    self._read_skip_intent = True
+        if self._saw_phase_event:
+            return
+        # An archived run may retain phase.json without its event stream.
+        # Read new atomic snapshots until the live stream takes over.
+        path = directory / "phase.json"
+        try:
+            stat = path.stat()
+        except OSError:
+            return
+        signature = (stat.st_size, stat.st_mtime_ns)
+        if signature == self._phase_snapshot_stat:
+            return
+        snapshot = self._read_json_object(path)
+        if snapshot is None or not isinstance(snapshot.get("history"), list):
+            return
+        self._phase_snapshot_stat = signature
+        self._restore_transitions(snapshot["history"])
+        phase = snapshot.get("phase")
+        if isinstance(phase, str) and phase:
+            self.state.phase = phase
+            self.state.blocked_from = str(snapshot.get("blocked_from") or chain.active) if phase == "BLOCKED" else ""
+            chain.transition(self.state.blocked_from, phase)
+            self.state.outer = str(snapshot.get("outer") or "")
+            self.state.inner = str(snapshot.get("inner") or "")
+            if isinstance(snapshot.get("round_no"), int):
+                self.state.round = snapshot["round_no"]
+
+    def _restore_transitions(self, history: list[Any]) -> None:
+        chain = self.state.domain_chain
+        chain.visited.clear()
+        chain.completed.clear()
+        chain.failed.clear()
+        chain.active = ""
+        for edge in history:
+            if isinstance(edge, dict):
+                chain.transition(str(edge.get("from") or ""), str(edge.get("to") or ""))
 
     def _emit_progress(self) -> None:
         """Say the run's progress account when it changed, said whole.
@@ -592,6 +795,29 @@ class Watcher:
 
         if not isinstance(doc.get("steps"), dict):
             return
+
+        if (
+            self._replayed_stop
+            and self.state.stopped in RESUMABLE_STOPS
+            and doc.get("status") == "running"
+            and self._after_resume_launch(doc.get("updated_at"))
+        ):
+            self._mark_resumed()
+            self._emit_state()
+
+        if (
+            doc.get("status") == "closed"
+            and doc.get("current_phase") == "close"
+            and "close" in doc["steps"]
+            and self.state.phase in {"", "CLOSE"}
+            and self.state.stopped in {"", "closed"}
+        ):
+            # An archive may keep the coordinator's completed progress only.
+            if self.state.phase == "":
+                self.state.domain_chain.transition("", "CLOSE")
+                self.state.phase = "CLOSE"
+            self.state.stopped = "closed"
+            self._is_terminal = True
 
         if doc == self._progress_sent:
             return
@@ -622,21 +848,15 @@ class Watcher:
     def _settle_end(self, attempts: int = 10, pause: float = 0.1) -> None:
         """Say the end once the run is over, giving the end its moment.
 
-        A closing run writes two things last: the CLOSE phase in the event log
-        and the CLOSE stage in the progress account. A watch can see the run
-        end before either has been read -- the process goes, the stop arrives
-        from elsewhere -- and the pass that ends the watch is the last chance to
-        read them, so it reads until the run names CLOSE in one of the two and
-        says what it found. Reading once is what lost a finished run's closing
-        step from the pane. Bounded, so a run that never names CLOSE (a blocked
-        stop) ends the watch as promptly as before.
+        The stop record and the completed CLOSE stage are written separately.
+        Give the latter time to land, with a bound for runs that stop elsewhere.
         """
         for _ in range(attempts):
             self._drain_control()
             doc = self._read_progress()
             steps = None if doc is None else doc.get("steps")
 
-            if self.state.phase == "CLOSE" or (isinstance(steps, dict) and "close" in steps):
+            if doc is not None and doc.get("status") == "closed" and isinstance(steps, dict) and "close" in steps:
                 self._settle_progress()
                 return
 
@@ -785,6 +1005,8 @@ class Watcher:
                 continue
             phase = str(stage.get("id") or "")
             mapping = self._PHASE_NAMES.get(phase)
+            if mapping is None and re.fullmatch(r"DOMAIN_[A-Z][A-Z0-9_]*", phase):
+                mapping = (phase.removeprefix("DOMAIN_").lower(), "")
             if mapping is None:
                 continue
             # The array holds all nine phases from the start (the account is
@@ -841,13 +1063,8 @@ class Watcher:
 
     def _read_json_object(self, path) -> dict[str, Any] | None:
         try:
-            text = path.read_text(encoding="utf-8")
-        except OSError:
-            return None
-
-        try:
-            doc = json.loads(text)
-        except ValueError:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             return None
 
         return doc if isinstance(doc, dict) else None
@@ -1044,6 +1261,145 @@ class Watcher:
             at=_iso(),
         )
 
+    def _with_live_quant_stage(self, path: Path, doc: dict[str, Any]) -> dict[str, Any]:
+        """Use AGFSM's stage and AISBench's eval count for the current attempt."""
+        held = self._quant_live_held
+        self._quant_live_held = None
+        if self.state.phase != "DOMAIN_QUANT" or doc.get("execution_status") != "running":
+            return doc
+        try:
+            workspace = path.parent.resolve()
+            reported = path.stat().st_mtime_ns
+            fsm_paths = sorted(
+                candidate
+                for runs_dir in ("runs", ".agfsm-runs")
+                for candidate in (workspace / runs_dir).glob("*/state.json")
+            )
+        except (OSError, RuntimeError, ValueError):
+            return doc
+
+        # Older reports without an absolute attempt start can only use newer writes.
+        earliest_native = reported + 1
+        try:
+            started_at = datetime.fromisoformat(str(doc.get("started_at") or ""))
+            if started_at.utcoffset() is not None:
+                epoch_seconds = int(started_at.replace(microsecond=0).timestamp())
+                earliest_native = epoch_seconds * 1_000_000_000 + started_at.microsecond * 1_000
+        except (OSError, OverflowError, ValueError):
+            pass
+
+        # AGFSM has its own run IDs. The invocation's directory is what binds
+        # these native states to the role, even when it selects a different ID.
+        latest = None
+        for fsm_path in fsm_paths:
+            try:
+                written = fsm_path.stat()
+                if written.st_mtime_ns < earliest_native or not fsm_path.resolve().is_relative_to(workspace):
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            fsm = self._read_json_object(fsm_path) or {}
+            if fsm.get("flow") != "model_quantization" or fsm.get("run_id") != fsm_path.parent.name:
+                continue
+            earliest_native = written.st_mtime_ns + 1
+            latest = (str(fsm.get("state") or "").lower(), written)
+
+        if latest is None:
+            return doc
+        stage, native_stat = latest
+        if stage not in self._QUANT_STAGE_LABELS:
+            return doc
+
+        if stage != doc.get("current_stage"):
+            # The role owns its metrics and verdict. AGFSM says which stage is
+            # running, including a repeat of an earlier stage.
+            step = {"goal": "prepare", "env_quant": "prepare", "fp_eval": "fp_baseline", "summary": "record"}
+            doc = {
+                **doc,
+                "current_stage": stage,
+                "current_step": step.get(stage, stage),
+                "updated_at": (
+                    datetime.fromtimestamp(native_stat.st_mtime, timezone.utc).isoformat()
+                    if native_stat.st_mtime_ns > reported else doc.get("updated_at")
+                ),
+                "message": None,
+                "step_progress": None,
+                "stages": [
+                    {**item, "status": "running"} if isinstance(item, dict) and item.get("id") == stage else item
+                    for item in doc["stages"]
+                ],
+            }
+
+        if stage not in {"fp_eval", "evaluate"}:
+            return doc
+
+        progress = None
+        try:
+            raw_root = self._quant_eval_raw_root(workspace, native_stat.st_mtime)
+            if raw_root is not None:
+                scope = (raw_root, native_stat.st_mtime_ns)
+                live = _bench_progress(raw_root)
+                if live is None and held is not None and held[:2] == scope:
+                    live = held[2]
+                if live is not None:
+                    self._quant_live_held = (*scope, live)
+                    progress = {"completed": live["requests"], "total": live["total"], "unit": "samples"}
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return doc if progress is None else {**doc, "step_progress": progress}
+
+    def _quant_eval_raw_root(self, workspace: Path, since: float) -> Path | None:
+        """Find the one active local eval from this AGFSM stage."""
+        active = set()
+        # The quant dispatch contract stores each eval_only request here and its
+        # task under workspace/a. Resolve locally so a mounted run can be
+        # watched from a different container path than its recorded allowed_root.
+        dispatch = workspace / "evidence/workflow/aisbench/dispatch"
+        for envelope in dispatch.glob("*/top_input.json"):
+            if envelope.resolve() != envelope:
+                continue
+            request = self._read_json_object(envelope) or {}
+            task = request.get("task")
+            if not isinstance(task, dict) or task.get("action") != "eval_only":
+                continue
+            raw_root = self._active_eval_raw_root(workspace / "a", task.get("id"), since=since)
+            if raw_root is not None:
+                active.add(raw_root)
+        return next(iter(active)) if len(active) == 1 else None
+
+    def _active_eval_raw_root(self, runtime: Path, task_id: Any, *, since: float | None = None) -> Path | None:
+        if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", task_id):
+            return None
+        root = runtime / task_id
+        state_path = root / "state.json"
+        index_path = root / "results/operation-index.json"
+        if state_path.resolve() != state_path or index_path.resolve() != index_path:
+            return None
+        state = self._read_json_object(state_path) or {}
+        operation_id = state.get("operation_id")
+        if state.get("task_id") != task_id or state.get("task_cancelled"):
+            return None
+        if not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+            return None
+        index = self._read_json_object(index_path) or {}
+        operations = index.get("operations")
+        if index.get("task_id") != task_id or not isinstance(operations, dict):
+            return None
+        operation = operations.get(operation_id)
+        if not isinstance(operation, dict) or operation.get("operation_id") != operation_id:
+            return None
+        if operation.get("kind") != "eval" or operation.get("status") != "RUNNING":
+            return None
+        if since is not None:
+            try:
+                accepted_at = datetime.fromisoformat(str(operation.get("time") or ""))
+                if accepted_at.utcoffset() is None or accepted_at.timestamp() < since:
+                    return None
+            except (OSError, OverflowError, ValueError):
+                return None
+        raw_root = root / "results" / operation_id / "benchmark/outputs"
+        return raw_root if raw_root.resolve() == raw_root else None
+
     def _emit_quant_state(self) -> None:
         """Say the quant agent's own account when it changed, whole.
 
@@ -1060,7 +1416,7 @@ class Watcher:
         slot closes. Missing, unreadable or wrongly-shaped is not an error: a
         run without quant work is watched exactly as before.
         """
-        candidates: list[tuple[str, str, dict[str, Any]]] = []
+        candidates: list[tuple[str, Path, dict[str, Any]]] = []
 
         try:
             paths = sorted(self._quant_dir.glob("*/state.json"))
@@ -1081,15 +1437,16 @@ class Watcher:
             if str(doc.get("workflow") or "") != "quant/v1":
                 continue
 
-            invocation = path.parent.name
-            candidates.append((str(doc.get("updated_at") or ""), invocation, doc))
+            candidates.append((str(doc.get("updated_at") or ""), path, doc))
 
         if not candidates:
             return
 
-        updated, invocation, doc = max(
-            candidates, key=lambda item: (item[0], item[1])
+        _, path, doc = max(
+            candidates, key=lambda item: (item[0], item[1].parent.name)
         )
+        invocation = path.parent.name
+        doc = self._with_live_quant_stage(path, doc)
 
         if doc == self._quant_sent and invocation == self._quant_invocation:
             return
@@ -1199,6 +1556,100 @@ class Watcher:
             perRole={str(k): v for k, v in per_role.items()},
             at=_iso(),
         )
+
+    def _emit_runtime_ledger(self) -> None:
+        """Say the run's slot ledger when it changed, one row per slot, whole.
+
+        The ledger (``state/agent-runtime.json``) is the executors' own account
+        of every domain slot: one entry each, the coarse phase it stands in
+        (running / delivered / failed), and -- when the slot's agent keeps an
+        account of its own -- the progress that account says, read here so the
+        pane shows "做到哪一步" without a second channel. Said whole on every
+        change, the same way the run's progress account is: the pane keeps the
+        last whole of it, never a mix of two reads. Missing, unreadable or
+        wrongly-shaped is not an error: a run whose executors predate the
+        ledger is watched exactly as before.
+        """
+        doc = self._read_json_object(self._ledger_path)
+
+        if doc is None or not isinstance(doc.get("slots"), dict):
+            return
+
+        slots: dict[str, Any] = {}
+        for name in sorted(doc.get("slots")):
+            entry = doc["slots"][name]
+            if not isinstance(entry, dict):
+                continue
+            slots[str(name)] = {
+                "slot": str(entry.get("slot") or name),
+                "phase": str(entry.get("phase") or ""),
+                "attempt": entry.get("attempt"),
+                "agentStatus": str(entry.get("agent_status") or "") or None,
+                "detail": str(entry.get("detail") or "") or None,
+                "proposals": entry.get("proposals"),
+                "proposalsRejected": entry.get("proposals_rejected"),
+                "claimedE2eDeltaPct": entry.get("claimed_e2e_delta_pct"),
+                "claimedVs": str(entry.get("claimed_vs") or "") or None,
+                "errorClass": str(entry.get("error_class") or "") or None,
+                "error": str(entry.get("error") or "") or None,
+                "workspace": str(entry.get("workspace") or "") or None,
+                "updatedAt": str(entry.get("updated_at") or "") or None,
+                "agentProgress": self._ledger_agent_progress(entry),
+            }
+
+        if not slots:
+            return
+
+        if doc == self._ledger_sent:
+            return
+
+        self._ledger_sent = doc
+        self.emitter.emit(
+            "runtime_ledger",
+            slots=[slots[name] for name in sorted(slots)],
+            updatedAt=str(doc.get("updated_at") or "") or None,
+            at=_iso(),
+        )
+
+    def _ledger_agent_progress(self, entry: dict[str, Any]) -> dict[str, Any] | None:
+        """The slot agent's own progress, read out of its workspace state.json
+        where the ledger points -- the same file the kernel/optix/quant
+        channels say whole. Only the summary a ledger row can carry: the
+        stages walked, the step it is on, its own message. Missing is the
+        ordinary shape (a non-protocol domain, a dead-before-init agent)."""
+        workspace = str(entry.get("workspace") or "")
+
+        if not workspace:
+            return None
+
+        doc = self._read_json_object(self.run_dir / workspace / "state.json")
+
+        if doc is None or not isinstance(doc.get("stages"), list):
+            return None
+
+        stages = doc["stages"]
+        done = sum(
+            1
+            for stage in stages
+            if isinstance(stage, dict) and stage.get("status") == "completed"
+        )
+        running = next(
+            (
+                str(stage.get("id"))
+                for stage in stages
+                if isinstance(stage, dict) and stage.get("status") == "running"
+            ),
+            None,
+        )
+        message = str(doc.get("message") or "").strip()
+
+        return {
+            "done": done,
+            "total": len(stages),
+            "stage": str(doc.get("current_stage") or "") or running,
+            "status": str(doc.get("execution_status") or "") or None,
+            "message": message or None,
+        }
 
     def _heartbeat(self) -> None:
         """Say the state again while a task runs, so a pane's clock keeps moving.
@@ -1873,13 +2324,11 @@ def _bench_progress(raw_root: Path) -> dict[str, Any] | None:
             finished = entry.get("finish_count")
             counted = entry.get("total_count")
 
-            if isinstance(finished, int) and isinstance(counted, int):
+            if type(finished) is int and type(counted) is int and 0 <= finished <= counted and counted > 0:
                 return {"requests": finished, "total": counted}
 
     return None
 
 
 def _iso() -> str:
-    from datetime import datetime, timezone
-
     return datetime.now(timezone.utc).isoformat(timespec="seconds")

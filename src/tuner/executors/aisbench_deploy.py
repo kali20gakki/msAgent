@@ -180,23 +180,6 @@ def _argv_pairs(argv: Any) -> list[tuple[str, str | None]]:
     return pairs
 
 
-def _profiler_arg(resolved: dict[str, Any]) -> dict[str, Any] | None:
-    """出：``--profiler-config`` 的对象形态；未启用时 None。
-
-    路径**原样透传**、不经 ``Path`` 归一：目标是 Linux 容器，控制面在 Windows
-    上跑时 ``str(Path(...))`` 会把分隔符翻成反斜杠。
-    """
-    if not resolved.get("with_profiler_config"):
-        return None
-    output_dir = str(resolved.get("profiler_output_dir") or "./model_profiler/e2e_pf")
-    return {
-        "profiler": "torch",
-        "torch_profiler_dir": output_dir,
-        "torch_profiler_with_stack": False,
-        "torch_profiler_with_memory": False,
-    }
-
-
 def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -> dict[str, Any]:
     """出：AISBench ``deploy_and_eval`` 的 ``top_input``（未含 evaluation 段）。
 
@@ -253,9 +236,6 @@ def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -
             "model.served_name 决定，请改用 e2e_config.yaml 的对应字段，不要写在 extra_serve_args 里"
         )
     args.update(extra)
-    profiler = _profiler_arg(resolved)
-    if profiler is not None:
-        args.setdefault("profiler-config", profiler)
     if "max-model-len" not in args and "max_model_len" not in args:
         raise TranslateError("起服参数缺 max-model-len：AISBench 用它校验上下文上限，不能省略")
 
@@ -368,6 +348,8 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
         if isinstance(key, str) and isinstance(value, str):
             launch_env[key] = value
 
+    # Role changes belong to vLLM only. Keep the tester's profile frozen.
+    launch_env.update(site.get("serving_env_delta") or {})
     instances = []
     for item in deployment["instances"]:
         role = item.get("role", "mixed")

@@ -15,6 +15,28 @@ from domain_agents.optix.pd_resources import port_allowed
 from tuner.domains.handoff import validate_domain_brief
 
 
+def _baseline_facts(brief: dict[str, Any]) -> dict[str, Any]:
+    """Authoritative baseline env and hardware facts shared by both modes."""
+    launch = brief["baseline_reference"]["launch"]
+    hardware = (brief.get("identity") or {}).get("hardware") or {}
+    nodes = hardware.get("nodes") if isinstance(hardware, dict) else None
+    memory_gb = None
+    for node in nodes or []:
+        if isinstance(node, dict):
+            value = node.get("memory_gb_per_card")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                memory_gb = float(value)
+                break
+    return {
+        "baseline_env": dict(launch.get("env") or {}),
+        "hardware": {
+            "topology": hardware.get("topology") if isinstance(hardware, dict) else None,
+            "nodes": nodes or [],
+            "single_card_memory_gb": memory_gb,
+        },
+    }
+
+
 def prepare(brief_path: Path) -> dict[str, Any]:
     brief = json.loads(brief_path.read_text(encoding="utf-8"))
     errors = validate_domain_brief(brief, path="brief")
@@ -27,7 +49,9 @@ def prepare(brief_path: Path) -> dict[str, Any]:
         from domain_agents.optix.pd_inputs import check_slo_feasibility, prepare_inputs
 
         check_slo_feasibility(brief)
-        return prepare_inputs(brief)
+        result = prepare_inputs(brief)
+        result.update(_baseline_facts(brief))
+        return result
 
     nodes = brief["resource_grant"]["nodes"]
     if len(nodes) != 1:
@@ -69,6 +93,7 @@ def prepare(brief_path: Path) -> dict[str, Any]:
         "benchmark": bench,
         "benchmark_perf": json.loads(raw)["perf"],
         "optix": settings,
+        **_baseline_facts(brief),
     }
 
 

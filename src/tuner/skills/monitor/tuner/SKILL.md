@@ -28,7 +28,7 @@ python src/run.py tuner run --model <模型名> --config <e2e_config.yaml> \
   --runs-root <run区> --json
 ```
 
-`--budget-minutes` 与 `--max-rounds` 默认不设；仅在任务明确要求时传入。`--skip-domains` 可跳过**可选**域，不能跳过 kernel。kernel 的角色配置随包分发，缺省零配置即可启动（要换 profile 才设 `TUNER_KERNEL_AGENT_CONFIG`）。run 的返回值只表示子进程已启动，不代表任务完成；随后用状态和事件核验。不要在这份技能里硬编码远端地址、容器名、端口或凭证。
+`--budget-minutes` 与 `--max-rounds` 默认不设，仅在任务明确要求时传入。域的执行顺序由 `domain_chain.yaml` 的 `chain_order` 决定，`--skip-domains` 可跳过配置中的域，基线结束后进入首个启用域。kernel 的角色配置随包分发，更换 profile 时才需设置 `TUNER_KERNEL_AGENT_CONFIG`。缺省后台模式下 run 的返回值只表示子进程已转投，不代表任务完成；随后用状态和事件核验。不要在这份技能里硬编码远端地址、容器名、端口或凭证。
 
 ## 观察与取证
 
