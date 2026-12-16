@@ -277,7 +277,8 @@ def prepare(root, resolved, payloads, connector, task):
                            'connections': connections, 'endpoint': {'instance': public['id'], 'port': 'http'}},
             'policy': {'idle_timeout_seconds': DEFAULT_IDLE_TIMEOUT_SEC, 'on_idle': 'keep_service',
                        'on_failure': 'release_owned'},
-            'execution': {'startup_timeout_seconds': int(recipe.get('health_timeout_seconds', DEFAULT_STARTUP_TIMEOUT_SEC)),
+            'execution': {'startup_timeout_seconds': int(recipe.get('health_timeout_seconds') or
+                          resolved.get('kernel', {}).get('health_timeout_sec') or DEFAULT_STARTUP_TIMEOUT_SEC),
                           'smoke_timeout_seconds': DEFAULT_SMOKE_TIMEOUT_SEC,
                           'dependency_timeout_seconds': DEFAULT_DEPENDENCY_TIMEOUT_SEC,
                           'proxy_start_after_models_healthy': True, 'enable_cache_reset_api': False, 'max_retries': 0}}

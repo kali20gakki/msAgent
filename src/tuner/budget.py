@@ -50,14 +50,14 @@ def ensure_plan(root, rounds, clock, registry, *, started_epoch=None, now=None):
             raise ValueError("budget configuration changed after plan freeze")
         for role, allocation in existing["allocations"].items():
             entry = registry.entry_for(role)
-            if entry is None or allocation["validator"] and (
+            if role not in registry.slots_in_order() or entry is None or allocation["validator"] and (
                     entry.round_protocol, entry.round_unit, entry.round_validator) != (
                     PROTOCOL, allocation["unit"], allocation["validator"]):
                 raise ValueError(f"{role}: frozen budget capability unavailable")
         if not (root / USAGE).exists():
             rebuild(root)
         return existing
-    roles = tuple(s for s in ORDER if s in registry.entries)
+    roles = registry.slots_in_order()
     explicit = set().union(*(set(c[k]) for c in cfg.values() for k in c if k in {"weights", "exact_rounds", "exact_minutes"}))
     if explicit - set(roles):
         raise ValueError(f"explicit allocation for unavailable/skipped role: {sorted(explicit - set(roles))}")
@@ -74,7 +74,7 @@ def ensure_plan(root, rounds, clock, registry, *, started_epoch=None, now=None):
     def without_zero(raw, exact):
         return {**raw, exact: {s: n for s, n in raw.get(exact, {}).items() if s not in explicit_zero},
                 "weights": {s: n for s, n in raw.get("weights", {}).items() if s not in explicit_zero}}
-    counts = distribute(without_zero(rounds or {}, "exact_rounds"), active)
+    counts = distribute(without_zero(rounds or {}, "exact_rounds"), active, order=roles)
     # Integer rounding can also assign zero business rounds; no role invocation.
     zero_rounds = {s for s, n in counts.items() if n == 0}
     if any(cfg["time"]["exact_minutes"].get(s, 0) > 0 for s in zero_rounds):
@@ -89,7 +89,7 @@ def ensure_plan(root, rounds, clock, registry, *, started_epoch=None, now=None):
     explicit_zero |= zero_rounds
     clock_raw = without_zero(clock or {}, "exact_minutes")
     try:
-        durations = distribute(clock_raw, active, time=True, pool=pool)
+        durations = distribute(clock_raw, active, time=True, pool=pool, order=roles)
     except ValueError as exc:
         raise BudgetInsufficient(str(exc)) from exc
     plan_id = "budget-" + digest({"root": str(root.resolve()), "config": cfg, "started": started})[:20]

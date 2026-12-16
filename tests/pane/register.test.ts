@@ -304,6 +304,35 @@ describe('the commands a session gets', () => {
     expect(argv[argv.indexOf('--run-dir') + 1]).toBe(RUN_DIR)
   })
 
+  for (const entry of ['msagent-tuner', 'msagent-watch'] as const) {
+    test(`${entry} renders the recorded domain order and the explicitly skipped domain`, async ($, on) => {
+      const watching = entry === 'msagent-watch'
+      const rows = [
+        { kind: 'run_started', runId: 'a', runDir: RUN_DIR, source: watching ? 'attached' : 'started' },
+        {
+          kind: 'run_state',
+          phase: 'DOMAIN_HYPERPARAM',
+          round: 3,
+          domainChain: {
+            order: ['kernel', 'quant', 'hyperparam'],
+            active: 'DOMAIN_HYPERPARAM',
+            visited: ['INIT', 'PREFLIGHT', 'BASELINE', 'DOMAIN_KERNEL', 'DOMAIN_HYPERPARAM'],
+            completed: ['INIT', 'PREFLIGHT', 'BASELINE', 'DOMAIN_KERNEL'],
+            skipped: ['quant'],
+          },
+        },
+      ].map(row => JSON.stringify({ schema: 'msagent-pane/v1', ...row }) + '\n')
+      const { clock } = await seated($, on, rows, [...CHECKOUT, RUN_DIR])
+
+      await $.command.run(command(entry, watching ? 'artifacts/runs/a' : '--model qwen'))
+      await clock.advance(500)
+
+      const pane = await drawnOf($)
+      expect(pane).toContain('KERNEL ✓  QUANT skip  HYPERPARAM ●  FINAL_BENCH ·  CLOSE ·')
+      expect(pane).not.toContain('SERVING')
+    })
+  }
+
   test('resuming a run that is not there is refused before anything starts', async ($, on) => {
     const { world } = await seated($, on)
 

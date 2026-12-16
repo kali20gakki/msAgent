@@ -370,11 +370,12 @@ def test_decide_next_phase_dispatches_to_the_kernel_agent_decider() -> None:
 
 
 def test_e_prime_reprofile_gained_handoff_and_close_edges() -> None:
-    """impl=agent 需要的三个新目标在表内；impl A 的既有自环/前进边不受影响。"""
+    """kernel 槽的出边＝部署链位置决定：前向到 hyperparam、回边到链首 quant；
+    终局三出口（FINAL_BENCH/CLOSE/BLOCKED）由编排器管理。宏周期回链首。"""
     targets = pm.TRANSITIONS[pm.DOMAIN_KERNEL]
     assert targets == frozenset(
         {
-            pm.DOMAIN_KERNEL,
+            pm.DOMAIN_QUANT,
             pm.DOMAIN_HYPERPARAM,
             pm.FINAL_BENCH,
             pm.CLOSE,

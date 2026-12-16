@@ -208,22 +208,26 @@ def test_eval_order_requires_docker(dispatch_inputs, monkeypatch):
         baseline._request(root, "perf", resolved, session, spec={})
 
 
-def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candidate(dispatch_inputs):
+@pytest.mark.parametrize("configured_cap", [None, 8192, 65536])
+def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candidate(dispatch_inputs, configured_cap):
     root, resolved, session = dispatch_inputs
     settings = resolved["aisbench_args"]
+    if configured_cap is not None:
+        settings["accuracy_max_out_len"] = configured_cap
+        resolved["serve_args"]["max_model_len"] = configured_cap + 8192
     spec = {"concurrency": 4}
 
     default = baseline._request(root, "acc", resolved, session, spec=spec)
     assert default["evaluation"]["dataset"]["scope"] == "full"
     frozen = default["evaluation"]["params"]
-    assert frozen["max_out_len"] == 512
+    assert frozen["max_out_len"] == (configured_cap or 512)
 
     settings["accuracy_max_out_len"] = 1024
     override = baseline._request(root, "acc", resolved, session, spec=spec)
     assert override["evaluation"]["params"]["max_out_len"] == 1024
     candidate = baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
-    assert candidate["evaluation"]["params"]["max_out_len"] == 512
-    for invalid in (True, 15, 39937):
+    assert candidate["evaluation"]["params"]["max_out_len"] == (configured_cap or 512)
+    for invalid in (True, 15, resolved["serve_args"]["max_model_len"] - 1024 + 1):
         settings["accuracy_max_out_len"] = invalid
         with pytest.raises(ValueError, match="aisbench.accuracy_max_out_len"):
             baseline._request(root, "acc", resolved, session, spec=spec)
@@ -548,7 +552,7 @@ def test_final_bench_isolates_task_id_delivery_and_service_record(dispatch_input
     monkeypatch.setattr(
         Path,
         "read_text",
-        lambda self, *a, **kw: ("0::/docker/" + "a" * 64 + "\n") if str(self) == "/proc/self/cgroup" else orig_read_text(self, *a, **kw),
+        lambda self, *a, **kw: ("0::/docker/" + "a" * 64 + "\n") if self == Path("/proc/self/cgroup") else orig_read_text(self, *a, **kw),
     )
     # Model the container paths even when running the test on Windows.
     from copy import deepcopy

@@ -17,10 +17,10 @@ def load_config(context):
     if not any(path == root or path.is_relative_to(root) for root in context.read_only):
         raise ContractError("Kernel recipe must be covered by read_only_paths")
     resolved = read_json(path)
-    if "kernel" in resolved and "tuning" in resolved:
-        raise ContractError("use kernel only; kernel and legacy tuning cannot coexist")
-    section = "kernel" if "kernel" in resolved else "tuning" if "tuning" in resolved else None
-    raw = resolved.get(section, {}) if section else {}
+    if "tuning" in resolved:
+        raise ContractError("legacy tuning is removed; migrate to kernel using the setup tool")
+    section = "kernel" if "kernel" in resolved else None
+    raw = resolved.get("kernel", {})
     if not isinstance(raw, dict):
         raise ContractError("kernel must be an object")
     options = {"goal_throughput_pct": None, "max_rounds": None,

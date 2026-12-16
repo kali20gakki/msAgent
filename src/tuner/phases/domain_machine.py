@@ -590,7 +590,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
        还有下一域）→ DOMAIN_<next>(SWITCH_DOMAIN)（链序前向不回跳；
        failed 也推进——链上其他域不该被一个坏插件扣住整条链）；
     6. 配额模式 → CLOSE(stop_round_budget_*)（已分配域链结束）；
-    7. 其余（链尾／非终局入口）→ **三闸**：全开 → DOMAIN_KERNEL
+    7. 其余（链尾／非终局入口）→ **三闸**：全开 → 本次运行的链首
        (RELOOP_SELF)（现役不可达：无实测增益→衰减门恒关）；关门时
        **链尾＋正结果 → CLOSE(STOP_CHAIN_COMPLETED)**（11-25 D6：活干完了），
        failed→CLOSE_WITH_ERROR、exhausted→STOP_EXHAUSTED，partial 才按首关闸
@@ -698,7 +698,8 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     )
     if all(gates.values()):
         return pm.Decision(
-            target=pm.DOMAIN_KERNEL,
+            # Historical frozen decisions predate entry_domain_phase and returned to kernel.
+            target=str(inputs.get("entry_domain_phase") or pm.DOMAIN_KERNEL),
             reason=pm.ExitReason.RELOOP_SELF,
             gate_results=gates,
             predicate_inputs=inputs,

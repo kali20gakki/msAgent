@@ -148,26 +148,33 @@ def test_production_caliber_warns_nothing_and_idempotent(monkeypatch, tmp_path):
     assert production["warnings"] == []
 
 
-def test_existing_stderr_warns_now_collected(monkeypatch, tmp_path):
-    """旧告警（bench/perfiling 族）经 _warn 改造后同样落 warnings——不丢失。"""
-    resolved = _run_resolve(
-        monkeypatch,
-        tmp_path,
-        "bench:\n  perf_rounds: 2\n  num_prompts: 32\nprofiling:\n  window_seconds: 10\n",
-    )
-    warnings = resolved["warnings"]
-    assert any("bench.perf_rounds=2 < 3" in w for w in warnings), warnings
-    assert any("bench.num_prompts=32 < 64" in w for w in warnings), warnings
-    assert any("profiling.window_seconds=10 < 30" in w for w in warnings), warnings
+@pytest.mark.parametrize("old", [
+    "bench: {perf_rounds: 2}\n", "profiling: {window_seconds: 10}\n",
+    "with_profiler_config: true\n", "profiler_output_dir: /old\n",
+    "aisbench: {golden_dataset: /old}\n", "aisbench: {work_dir: /old}\n",
+    "knowledge: {required: false}\n", "knowledge: {selfcheck: /old}\n",
+    "knowledge: {audit: /old}\n",
+])
+def test_removed_fields_are_rejected_before_filesystem_probes(monkeypatch, tmp_path, old):
+    _run_resolve(monkeypatch, tmp_path, old, expected_code=1)
 
 
-def test_orchestration_does_not_gate_on_role_owned_profiling(monkeypatch, tmp_path):
-    resolved = _run_resolve(
-        monkeypatch, tmp_path, "profiling:\n  window_seconds: 1000\n  loads: []\n", orchestration=True
-    )
-    assert resolved["serve_command"]
-    assert resolved["profiling"]["window_seconds"] == 1000
-    assert not any("profiling" in w for w in resolved["warnings"])
+def test_resolved_does_not_reintroduce_dead_defaults(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path, "", orchestration=True)
+    for key in ("bench", "profiling", "with_profiler_config", "profiler_output_dir"):
+        assert key not in resolved
+        assert key not in resolved["value_source"]
+    assert "--profiler-config" not in resolved["serve_command"]
+    assert resolved["aisbench_args"]["accuracy_max_out_len"] == 512
+
+
+def test_explicit_gpqa_settings_survive_yaml_resolution(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path,
+                            "aisbench:\n  accuracy_max_out_len: 8192\n"
+                            "  accuracy_generation_kwargs: {temperature: 0.7, top_p: 0.95}\n",
+                            orchestration=True)
+    assert resolved["aisbench_args"]["accuracy_max_out_len"] == 8192
+    assert resolved["aisbench_args"]["accuracy_generation_kwargs"] == {"temperature": 0.7, "top_p": 0.95}
 
 
 def test_defaults_are_production_caliber(monkeypatch, tmp_path):
@@ -184,15 +191,19 @@ def test_defaults_are_production_caliber(monkeypatch, tmp_path):
     assert resolved["kernel"]["max_rounds"] is None
     assert resolved["kernel"]["no_gain_rounds"] == 3
     assert "round_budget" not in resolved
-    assert resolved["kernel"]["baseline_max_age_hours"] is None
+    assert "baseline_max_age_hours" not in resolved["kernel"]
     assert resolved["warnings"] == []
 
 
-def test_baseline_max_age_explicit_value_passes_through(monkeypatch, tmp_path):
-    """显式正数原样透传并过校验——年龄门缺省关、要开门靠配置（11-07 候裁③）。"""
-    resolved = _run_resolve(monkeypatch, tmp_path, "kernel:\n  baseline_max_age_hours: 24\n")
-    assert resolved["kernel"]["baseline_max_age_hours"] == 24
-    assert resolved["warnings"] == []
+def test_kernel_startup_timeout_reaches_resolved(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path, "kernel: {health_timeout_sec: 3600}\n")
+    assert resolved["kernel"]["health_timeout_sec"] == 3600
+    _run_resolve(monkeypatch, tmp_path, "kernel: {health_timeout_sec: false}\n", expected_code=1)
+
+
+@pytest.mark.parametrize("field", ["baseline_max_age_hours", "env_tolerances", "op_gain_threshold_pct", "accuracy_suite_error_codes"])
+def test_unused_kernel_overrides_are_removed(monkeypatch, tmp_path, field):
+    _run_resolve(monkeypatch, tmp_path, f"kernel:\n  {field}: 24\n", expected_code=1)
 
 
 def test_explicit_null_max_rounds_passes_validation(monkeypatch, tmp_path):
@@ -224,11 +235,8 @@ def test_kernel_config_values_survive_resolution(monkeypatch, tmp_path):
     assert resolved["value_source"]["kernel"] == "file"
 
 
-def test_legacy_tuning_is_migrated_with_warning(monkeypatch, tmp_path):
-    resolved = _run_resolve(monkeypatch, tmp_path, "tuning:\n  max_rounds: 4\n")
-    assert resolved["kernel"]["max_rounds"] == 4
-    assert "tuning" not in resolved
-    assert any("kernel" in warning and "tuning" in warning for warning in resolved["warnings"])
+def test_legacy_tuning_is_rejected(monkeypatch, tmp_path):
+    _run_resolve(monkeypatch, tmp_path, "tuning:\n  max_rounds: 4\n", expected_code=1)
 
 
 def test_two_envs_are_the_only_declarations(monkeypatch, tmp_path):
@@ -297,28 +305,15 @@ def test_invalid_kernel_options_fail(monkeypatch, tmp_path, options):
         _run_resolve(monkeypatch, tmp_path, f"kernel:\n  {options}\n")
 
 
-# ------------------------------------------------- num_warmups 双段镜像(174249 雷)
+def test_num_warmups_defaults_without_legacy_bench(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path, "")
+    assert resolved["aisbench_args"]["perf"]["num_warmups"] == 3
+    assert "bench" not in resolved
 
 
-def test_num_warmups_mirrors_from_bench_into_aisbench_perf(monkeypatch, tmp_path):
-    """174249 雷定谳的断链修复:bench.num_warmups 与 aisbench_args.perf.num_warmups
-    是同一味药的两个落点——resolver 只往 bench 段写,§5b 渲染对账断言对任何
-    fresh run 100% 触发。镜像后 resolved 恒有值,断言回到「对账」本义。"""
-    resolved = _run_resolve(monkeypatch, tmp_path, "bench:\n  perf_rounds: 3\n")
-    bench_w = resolved["bench"]["num_warmups"]
-    perf_w = resolved["aisbench_args"]["perf"].get("num_warmups")
-    assert perf_w == bench_w, "镜像:perf 段缺席时从 bench 段同源取值"
-    assert perf_w is not None, "两段必须都有值(渲染对账断言的前提)"
-
-
-def test_num_warmups_explicit_aisbench_value_wins_over_mirror(monkeypatch, tmp_path):
-    """双向对照之一:aisbench.perf 显式值优先于 bench 镜像——两段各说各话是
-    明确写法,镜像只在缺席时补位。"""
-    resolved = _run_resolve(
-        monkeypatch, tmp_path,
-        "bench:\n  num_warmups: 3\naisbench:\n  perf:\n    num_warmups: 5\n")
+def test_num_warmups_explicit_aisbench_value_wins(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path, "aisbench:\n  perf:\n    num_warmups: 5\n")
     assert resolved["aisbench_args"]["perf"]["num_warmups"] == 5
-    assert resolved["bench"]["num_warmups"] == 3
 
 
 def test_num_warmups_explicit_zero_respected(monkeypatch, tmp_path):

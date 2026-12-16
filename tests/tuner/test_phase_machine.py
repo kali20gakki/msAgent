@@ -51,10 +51,9 @@ def test_kernel_entry_advances_round():
 @pytest.mark.parametrize(
     ("source", "target"),
     [
-        # 域链只剩两成员（11-19 后链序 kernel→hyperparam）：换域边与
-        # 链末 reloop 回边——两族换轮边各钉一条
+        # 默认链的前向换域与回链首各检查一条。
         (pm.DOMAIN_KERNEL, pm.DOMAIN_HYPERPARAM),
-        (pm.DOMAIN_HYPERPARAM, pm.DOMAIN_KERNEL),
+        (pm.DOMAIN_HYPERPARAM, pm.DOMAIN_CHAIN_ENTRY_PHASE),
     ],
 )
 def test_domain_invocation_advances_round_and_slot(source, target):

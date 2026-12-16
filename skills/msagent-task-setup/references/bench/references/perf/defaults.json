@@ -1,0 +1,16 @@
+{
+  "concurrency": {
+    "multiplier": 2,
+    "min": 4,
+    "max": 16,
+    "unknown_default": 8
+  },
+  "long_cot": {
+    "multiplier": 1,
+    "min": 2,
+    "max": 8,
+    "unknown_default": 4
+  },
+  "formal_requests_multiplier": 15,
+  "num_warmups_multiplier": 1
+}
