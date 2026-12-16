@@ -19,7 +19,7 @@ Kernel 直接消费现有 handoff 的 `identity.hardware.topology/nodes` 和 `re
 
 每个完成的多目标自测轮次都会发布控制端检查点。未确认各目标回滚成功的轮次不会发布完成状态。续跑先恢复控制端源码和证据，再按已测量的选中版本向全部目标重新分发源码、恢复二进制，并执行 effective／align／accuracy 校验。目标失联或运行态未确认时拒绝进入后续优化。目标路径始终在对应 SSH／Docker 命名空间解释，不能按控制端本地路径恢复。
 
-内置 `hyperparam` 槽位接入了 OptiX，现支持固定 P/D 部署图中的逐服务批处理超参寻优，详见[多机超参适配](../optix_multi_node.md)。非 P/D 多机拓扑尚未支持该槽位，可在新建 run 时加 `--skip-domains hyperparam`。单机继续使用原 OptiX 流程。
+内置 hyperparam 槽位支持单机混部、单机 PD 和双机 PD 的服务参数寻优，详见 [OptiX 接入说明](../optix_multi_node.md)。
 
 ## 目标计划
 

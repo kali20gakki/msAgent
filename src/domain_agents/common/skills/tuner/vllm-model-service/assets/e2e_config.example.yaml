@@ -101,7 +101,7 @@ aisbench:
 
 # OptiX (hyperparam 域) 内部策略
 optix:
-  search_trials: 15
+  # search_trials: 20  # 可选覆盖，缺省使用寻优执行器的默认值
   allow_concurrency_search: false
   forbidden_changes: []
 
