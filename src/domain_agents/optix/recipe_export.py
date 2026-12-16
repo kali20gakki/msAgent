@@ -14,11 +14,12 @@ import json
 from pathlib import Path
 from typing import Any
 
+from tuner.domains.handoff import PROTECTED_ENV
+
 DECISION_SCHEMA = "hyperparam-decision/v1"
 DECISION_REL = "evidence/workflow/decision.json"
 EFFECTIVE_RECIPE_NAME = "hyperparam-resolved.json"
 _GENERATED_ARGS = frozenset({"host", "port", "served-model-name", "kv-transfer-config", "tensor-parallel-size"})
-_PROTECTED_ENV = frozenset({"ASCEND_RT_VISIBLE_DEVICES", "NPU_VISIBLE_DEVICES"})
 
 
 def _number(value: Any) -> float | None:
@@ -166,10 +167,10 @@ def build_effective_resolved(brief: dict[str, Any], proposal: dict[str, Any],
     for source in (command.get("env") or {}, (proposal.get("change") or {}).get("env") or {}):
         if isinstance(source, dict):
             for key, value in source.items():
-                if isinstance(key, str) and isinstance(value, str) and key not in _PROTECTED_ENV:
+                if isinstance(key, str) and isinstance(value, str) and key not in PROTECTED_ENV:
                     env[key] = value
     effective["env"] = env
-    overrides = {k: v for k, v in env.items() if k not in _PROTECTED_ENV}
+    overrides = {k: v for k, v in env.items() if k not in PROTECTED_ENV}
     environment = effective.get("environment")
     if overrides and isinstance(environment, dict):
         profile = (environment.get("profiles") or {}).get("aisbench_env") or {}

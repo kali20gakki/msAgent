@@ -49,6 +49,19 @@ def test_config_snapshot_applies_candidate_without_mutating_recipe(tmp_path):
         target.load(tmp_path, tmp_path / "verify" / "work", frozen, 6000)
 
 
+def test_snapshot_keeps_device_and_network_bindings_while_tuning(caplog):
+    node = {"id": "local", "env": {"HCCL_IF_IP": "192.0.2.1"}}
+    service = {"node": "local", "argv": ["vllm", "serve", "/model"], "env": {"NPU_VISIBLE_DEVICES": "0"}}
+    base = {"serving_flags": {}, "env": {**node["env"], **service["env"]}}
+    candidate = {"serving_flags": {}, "env": {"HCCL_IF_IP": "192.0.2.2", "NPU_VISIBLE_DEVICES": "1",
+                                               "HCCL_BUFFSIZE": "512"}}
+    target._snapshot_plan({"nodes": [node], "services": [service], "endpoint": {"port": 8000}},
+                          {"baseline_reference": {"effective_config": base}}, candidate)
+    assert node["env"] == {"HCCL_IF_IP": "192.0.2.1"}
+    assert service["env"] == {"NPU_VISIBLE_DEVICES": "0", "HCCL_BUFFSIZE": "512"}
+    assert "HCCL_IF_IP" in caplog.text and "NPU_VISIBLE_DEVICES" in caplog.text
+
+
 def test_post_run_checks_installed_kernel_fingerprints(tmp_path, monkeypatch):
     from domain_agents.kernel import runtime_install
     from domain_agents.kernel.context import digest

@@ -105,7 +105,12 @@ def build_proposal(brief: dict[str, Any], run_dir: Path) -> dict[str, Any]:
     if not any(port_allowed(grant, host, int(flags.get("port", 0))) for host in grant["service_ports"]):
         raise ValueError("exported port not in resource grant")
     inherited_env = dict(brief["baseline_reference"]["launch"].get("env") or {})
-    inherited_env.update(cmd.get("env") or {})
+    candidate_env = cmd.get("env") or {}
+    if not isinstance(candidate_env, dict):
+        raise ValueError("exported env must be an object")
+    # Retain the observed values for auditing. Deployment owns device and
+    # network bindings and reports any differences against the frozen plan.
+    inherited_env.update(candidate_env)
     return {
         "id": "optix-best",
         "priority": 1,

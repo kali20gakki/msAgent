@@ -9,6 +9,7 @@
   ``vllm-ascend``/``CANN`` 归一成 schema 的 ``vllm_ascend``/``cann``）；
 * 基线读数/噪声带 ← 调起方传入（量具实测面，不在此重算）；
 * 生效面（flags/env/编辑栈）← 调起方传入或从 serve_command 解析。
+* 单机 Hyperparam 的网络绑定来自 baseline/aisbench/perf/deploy-plan.json。
 
 **v1.2 增量**（1112 档①③④＋五裁③）：
 
@@ -324,8 +325,48 @@ def serving_flags_from_command(serve_command: Any) -> dict[str, Any]:
     return flags
 
 
+def baseline_network_env(run_dir: Path, resolved: dict[str, Any]) -> dict[str, str]:
+    """Read only AISBench's measured single-service bindings, never the live shell.
+
+    Older runs can lack a plan. Ambiguous plans cannot attest a global binding,
+    especially for PD where addresses belong to individual services.
+    """
+    if resolved.get("deployment") is not None:
+        return {}
+    path = run_dir / "baseline/aisbench/perf/deploy-plan.json"
+    try:
+        plan = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    deployment = plan.get("deployment") if isinstance(plan, dict) else None
+    if not isinstance(deployment, dict) or deployment.get("topology") != "colocated":
+        return {}
+    instances = deployment.get("instances")
+    if not isinstance(instances, list) or len(instances) != 1:
+        return {}
+    instance = instances[0]
+    if not isinstance(instance, dict) or instance.get("role") != "mixed":
+        return {}
+    launch = instance.get("launch")
+    env = launch.get("env") if isinstance(launch, dict) else None
+    if not isinstance(env, dict):
+        return {}
+    return {k: v for k, v in env.items() if k in dhandoff.NETWORK_ENV and isinstance(v, str) and v.strip()}
+
+
+def baseline_bindings(run_dir: Path, resolved: dict[str, Any]) -> dict[str, str]:
+    """The single-service grant pins both device names in spawn_env_table."""
+    if resolved.get("deployment") is not None:
+        return {}
+    bindings = baseline_network_env(run_dir, resolved)
+    if resolved.get("npu_devices"):
+        pin = ",".join(map(str, _cards_from_resolved(resolved)))
+        bindings.update(dict.fromkeys(sorted(dhandoff.DEVICE_ENV), pin))
+    return bindings
+
+
 def serving_env_from_resolved(resolved: dict[str, Any]) -> dict[str, str]:
-    """Effective serving environment actually exported by the deploy compiler.
+    """Serving environment declared by the recipe, before site-specific bindings.
 
     AISBench/deploy promotion copies ``environment.profiles.aisbench_env.environment``
     (HCCL_*, OMP_*, TASK_QUEUE_ENABLE, ...) into the serving launch script and
@@ -514,6 +555,8 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         if sources.effective_env is not None
         else serving_env_from_resolved(resolved)
     )
+    if slot == "hyperparam":
+        effective_env = {**effective_env, **baseline_bindings(run_dir, resolved)}
 
     perf = dict((resolved.get("aisbench_args") or {}).get("perf") or {})
     # bench_protocol 两形：spec 冻结件在场＝引用形（量具口径单源外挂，各域
