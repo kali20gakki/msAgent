@@ -16,13 +16,43 @@ or remove service environment values (null removes), and cards for an authorized
 PD service placement. A DP run must use any required RPC port already reserved
 by the main deployment plan. Respect all brief prohibitions.
 
-Read the baseline recipe, brief objectives and read-only knowledge directory. Reference the relevant method cards and combination constraints in each candidate. Provide real paths and explain how the preceding trial informed each choice. Use a separate candidate JSON for each attempt.
+## Generate the next candidate from evidence
 
-    {"id":"base","phase":"baseline","changes":{}}
+1. Read the frozen baseline, objective, active SLOs, and latest trial receipt.
+   Compare with the best comparable prior trial at the same load. Record what
+   moved in throughput, TTFT and TPOT, and inspect available benchmark or
+   service evidence for queueing, KV pressure, prefill/decode interference, or
+   other relevant symptoms. Label the suspected bottleneck as a hypothesis
+   when those signals are missing. Use failed trials to rule out incompatible
+   combinations or inform recovery.
+2. Use the knowledge base's diagnosis and method routing to find a mechanism
+   that fits the observed symptom, model, topology and workload. Read the
+   applicable method cards and check their prerequisites and the knowledge
+   base's combination rules. Choose the highest-information experiment that
+   fits the remaining budget. Include a reversible switch only when there is
+   evidence or a specific diagnostic question that justifies testing it.
+3. Treat a candidate as one hypothesis. Group related changes when they must
+   work together or jointly address the same bottleneck. Explain what each
+   change contributes and where a regression may show up. Use a single-change
+   control when attribution would change the next decision. If a group wins,
+   isolate individual contributions only when needed for adoption or risk.
+4. Reuse the history. After a flat or negative result, change direction or
+   narrow the next test based on the observed signal. Revisit a losing
+   configuration only when the changed condition is part of a new hypothesis.
+   Keep service comparisons at the same client load. If concurrency search is
+   enabled, use load probes to assess capacity and SLO headroom. A throughput
+   increase at higher client concurrency is workload evidence.
 
-    {"id":"search-01","phase":"search","changes":{"decode":{"flags":{"max-num-seqs":{"op":"set","value":32}},"env":{"OMP_NUM_THREADS":"8"}}},"reason":"Describe the previous observation and hypothesis","method_cards":["path/to/applicable-card.md"]}
-
-Use the actual service IDs from deployment.services. A mixed deployment generated from a single-service configuration uses model. Use {"op":"remove"} to remove an option. Concurrency is an optional top-level integer on a search candidate when optix.allow_concurrency_search is enabled.
+For the baseline, use a candidate with phase baseline and empty changes.
+For each search attempt write a fresh candidate JSON with id, phase, changes,
+reason and method_cards. In reason cite the prior trial ID or baseline, its
+relevant readings, the bottleneck hypothesis, the rationale for each edit,
+and what outcome would support or reject it. In method_cards include the
+actual paths read from the knowledge base. Use the existing trial input
+contract for multiple edits in one candidate. Use the actual service IDs from
+deployment.services. A mixed deployment generated from a single-service
+configuration uses model. The operation remove removes an option. Concurrency
+is an optional top-level integer when optix.allow_concurrency_search is enabled.
 
 Run the baseline, then read each candidate receipt before proposing another.
 
