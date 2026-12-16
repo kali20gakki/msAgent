@@ -194,6 +194,123 @@ def _probe_hyperparam_env() -> dict[str, Any]:
     }
 
 
+CANNBOT_REPO_URL = "https://gitcode.com/cann/cannbot-skills.git"
+CANNBOT_CLONE_TIMEOUT_SEC = 600.0
+
+
+def _probe_cannbot_env(context: RunnerContext) -> dict[str, Any]:
+    """探测 kernel 域知识检索 MCP 的知识载荷（cannbot skills）是否就位。
+
+    MCP 服务器进程（``python -m domain_agents.common.cannbot_mcp``）随控制面
+    走，永远起得来——**缺的是知识载荷**：cannbot_mcp 按三级解析根目录
+    （``CANNBOT_SKILLS_DIR`` 环境变量 > 包内 ``domain_agents/common/
+    cannbot-skills/`` > 部署默认 ``/workspace/code/cannbot-skills``），源码
+    树形态下包内载荷不存在、部署默认目录不保证有，载荷缺席时 MCP 连接照常
+    成功而工具全部报「知识库缺失」——kernel agent 静默失去 CANN 知识检索
+    （算子调优的参考库），run 走完但质量劣化，是软失败里最难发现的一种。
+
+    判据与 cannbot_mcp._knowledge_error 同口径：根目录存在**且**至少含一个
+    SKILL.md。解析级别落盘（env/bundled/default/none），自愈与人工处置都
+    需要「现在指到哪」这个事实。
+
+    **缺席即自愈**（make-operations-idempotent）：探不到时当场
+    :func:`install_cannbot_skills` clone 到三级解析能吃到的位置，再按消费方
+    同口径复验——自愈成功，报告落的就是真实就位（cannbot_skills_ok=True、
+    cannbot_installed_this_run=True）；失败（无外网/超时/半 clone），报告保持缺失事实并附
+    install_error，门（PF-17）据此拦——自愈失败不掩盖原事实。自愈只属于
+    探针层（IO 归执行器），谓词保持纯判读（decide_next_phase 无 IO 契约）。
+    """
+    import domain_agents.common.cannbot_mcp as cannbot_mcp
+
+    root = Path(cannbot_mcp.ROOT)
+    has_payload = root.is_dir() and next(root.rglob("SKILL.md"), None) is not None
+    install_error: str | None = None
+
+    missing = not has_payload
+    if missing:
+        report = context.extra.get("step_progress")
+        if report is not None:
+            report(context.task.kind, "cannbot skills 缺失，正在下载…")
+        installed = install_cannbot_skills()
+        install_error = installed.get("error")
+        # 复验按消费方同口径：装完重新解析（ROOT 是模块级常量，但三级解析
+        # 的落点不变——clone 落在 DEFAULT_DIR 或 env 指向处，重新按判据查）
+        root = Path(cannbot_mcp.ROOT)
+        has_payload = root.is_dir() and next(root.rglob("SKILL.md"), None) is not None
+
+    if os.environ.get("CANNBOT_SKILLS_DIR", "").strip():
+        level = "env"
+    elif (Path(cannbot_mcp.BUNDLED_DIR)).is_dir():
+        level = "bundled"
+    elif root == Path(cannbot_mcp.DEFAULT_DIR):
+        level = "default" if has_payload else "none"
+    else:
+        level = "none"
+    return {
+        "cannbot_skills_ok": has_payload,
+        "cannbot_installed_this_run": missing and has_payload and install_error is None,
+        "cannbot_skills_root": str(root),
+        "cannbot_resolve_level": level,
+        "cannbot_skill_count": (len(list(root.rglob("SKILL.md"))) if has_payload else 0),
+        "cannbot_install_error": install_error,
+    }
+
+
+
+def install_cannbot_skills(target_dir: str | None = None) -> dict[str, Any]:
+    """预检自愈：cannbot 载荷缺失时从 gitcode 公有仓 clone 到位。出：结果面。
+
+    目标目录优先 ``target_dir``，其次 ``CANNBOT_SKILLS_DIR`` 已配置的值，
+    都没有才落部署默认 ``/workspace/code/cannbot-skills``——与 cannbot_mcp
+    的三级解析序一致，装完无需改任何配置即被解析到。
+
+    幂等（make-operations-idempotent）：目标已存在且非空目录时先 ``git pull``
+    （--ff-only，本地不动不炸）， Fresh clone 才走 ``git clone``；网络失败/
+    非零退出如实落 ``ok=False`` 与 stderr 尾部，调用方（preflight 门）据此
+    决定拦或不拦——自愈失败不掩盖原缺失事实。
+    """
+    import domain_agents.common.cannbot_mcp as cannbot_mcp
+
+    dest = Path(
+        target_dir
+        or os.environ.get("CANNBOT_SKILLS_DIR", "").strip()
+        or cannbot_mcp.DEFAULT_DIR
+    )
+    action = "clone"
+    # GIT_TERMINAL_PROMPT=0：凭据缺失时不弹交互（预检无人值守）；其余环境
+    # 原样继承（PATH/代理/已有 helper 都保留）
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        if (dest / ".git").is_dir():
+            result = subprocess.run(
+                ["git", "-C", str(dest), "pull", "--ff-only"],
+                capture_output=True, text=True,
+                timeout=CANNBOT_CLONE_TIMEOUT_SEC, check=False,
+                env=git_env,
+            )
+            action = "pull"
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            result = subprocess.run(
+                ["git", "clone", CANNBOT_REPO_URL, str(dest)],
+                capture_output=True, text=True,
+                timeout=CANNBOT_CLONE_TIMEOUT_SEC, check=False,
+                env=git_env,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "action": action,
+                "dest": str(dest), "error": f"{type(exc).__name__}: {exc}"}
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip()[-400:]
+        return {"ok": False, "action": action, "dest": str(dest),
+                "error": f"exit={result.returncode}: {tail}"}
+    # 装完按消费方同口径复验：有 SKILL.md 才算到位
+    has_payload = dest.is_dir() and next(dest.rglob("SKILL.md"), None) is not None
+    return {"ok": has_payload, "action": action, "dest": str(dest),
+            "error": None if has_payload else "clone/pull 成功但目录无 SKILL.md"}
+
+
+
 # agent 后端链预检必查的工具。逐项独立探测、缺失**全枚举**（PF-3 的
 # missing_tools 同款），任何一项探不到都不提前返回——「修一个烧一轮 BASELINE
 # 才撞下一个」的串行排雷形态就是提前返回养出来的。
@@ -405,6 +522,7 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                   "profiler_enabled": profiler_enabled(resolved),
                   **_probe_msprof_env(),
                   **_probe_hyperparam_env(),
+                  **_probe_cannbot_env(context),
                   **agent_runtime_facts()}
         output_path = deps.run_dir / PREFLIGHT_REPORT_REL_PATH
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -459,6 +577,7 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "torch_npu_probed": npu_probed,
         **_probe_msprof_env(),
         **_probe_hyperparam_env(),
+        **_probe_cannbot_env(context),
         **agent_runtime_facts(),
     }
 
