@@ -296,9 +296,19 @@ def _summarize_initialization(
 def _summarize_preflight(
     run_dir: Path, round_no: int | None
 ) -> tuple[str, dict[str, Any]]:
-    """出口读数：无量化指标，summary 带上配置解析的关键事实。"""
+    """出口读数：无量化指标，summary 带上配置解析与 cannbot 自愈的关键事实。"""
     resolved = _read_json(run_dir / "baseline" / "resolved.json") or {}
     parts: list[str] = []
+    report = _read_json(run_dir / "baseline" / "preflight_report.json") or {}
+    if isinstance(report, dict) and report.get("cannbot_install_error"):
+        first = str(report["cannbot_install_error"]).splitlines()[0].strip()
+        parts.append(f"cannbot 自愈失败：{first}")
+    elif isinstance(report, dict) and report.get("cannbot_resolve_level") == "installed":
+        count = report.get("cannbot_skill_count")
+        parts.append(f"cannbot 自愈 clone {int(count) if count is not None else '?'} skill")
+    elif isinstance(report, dict) and report.get("cannbot_skills_ok") is True:
+        count = report.get("cannbot_skill_count")
+        parts.append(f"cannbot {int(count) if count is not None else '?'} skill 在位")
     model = str(resolved.get("model_path") or "").strip()
     if model:
         # 路径可能很长，summary 里取 basename（pane 的行宽有限）；完整路径在
