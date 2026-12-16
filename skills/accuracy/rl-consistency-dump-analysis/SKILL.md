@@ -1,6 +1,6 @@
 ---
 name: rl-consistency-dump-analysis
-description: 通用训推一致性(prefill)的 dump 数据分析 skill。分析**已采集**的训推两侧 dump:探查 dump 结构 → 语义边界映射(不要求算子同名)→ 逐边界精确门禁比对 → 定位首差异 → ULP 量化区分舍入/逻辑级 → 追放大链 → 差异点隔离验证(打桩迭代:输出打桩指令给采集侧,等它用 msprobe `load` 覆盖边界再采后比下游,枚举所有独立差异点)→ 排除根因假设 → 输出整体结论 → 产出分析报告。与具体框架/硬件解耦,适用 msprobe PrecisionDebugger 或等价工具采的任何 dump。触发词:训推一致性分析、dump 数据分析、dump 已采好帮我分析、首差异定位、所有差异点、差异点隔离、打桩指令、对齐报告、训推不一致结论、比较两侧 tensor。采集与打桩再采由 rl-prefill-consistency-dump 负责,本 skill 只消费已落盘 dump、输出打桩指令驱动再采。
+description: 通用训推一致性(prefill)的 dump 数据分析 skill。分析**已采集**的训推两侧 dump:探查 dump 结构 → LayerNorm 快捷逐层对比(可选) → 语义边界映射(不要求算子同名)→ 逐边界精确门禁比对 → 定位首差异 → ULP 量化区分舍入/逻辑级 → 追放大链 → 差异点隔离验证(打桩迭代:输出打桩指令给采集侧,等它用 msprobe `load` 覆盖边界再采后比下游,枚举所有独立差异点)→ 排除根因假设 → 输出整体结论 → 产出分析报告。与具体框架/硬件解耦,适用 msprobe PrecisionDebugger 或等价工具采的任何 dump。触发词:训推一致性分析、dump 数据分析、dump 已采好帮我分析、首差异定位、所有差异点、差异点隔离、打桩指令、对齐报告、训推不一致结论、比较两侧 tensor。采集与打桩再采由 rl-prefill-consistency-dump 负责,本 skill 只消费已落盘 dump、输出打桩指令驱动再采。
 ---
 
 # 训推一致性 Dump 数据分析
@@ -50,6 +50,28 @@ description: 通用训推一致性(prefill)的 dump 数据分析 skill。分析*
 4. **抽查 shape/dtype**:任挑几个同语义算子两侧 tensor,记差异规律(前导 batch 维、中间广播维、逐 position vs 全量)。
 
 探查结论记入分析记录:两侧命名规律(前缀替换规则、融合算子清单)、需切片对齐的边界候选。字段与命名规则见 `references/dump-structure.md`。
+
+## 1.5 LayerNorm 快捷检查（可选，先定位“从哪层开始不一样”）
+
+如果只想先回答“从第几层的 LayerNorm 开始不一样”，不用先建完整语义映射，直接用：
+
+```bash
+python scripts/compare_layernorm.py \
+  --train /path/to/train_dump --infer /path/to/infer_dump \
+  --out layernorm_report.json
+```
+
+它会自动识别 `input_layernorm` / `post_attention_layernorm` / `final_layernorm` / `q/k_layernorm`，
+按层号对齐，输出 `EXACT/CLOSE/MISMATCH/MISSING/SHAPE_DIFF/NONFINITE`、cosine、max_abs、
+mean_abs 和 `first_divergence_layer`。两侧 key 命名不同可传 `--name-map`；要逐位严格加 `--exact`。
+
+它只比 LayerNorm 类节点，**不替代**阶段 2 的语义映射和阶段 3 的完整边界比对。快速结论：
+
+- LayerNorm 已出现 `MISMATCH`：从首个异常层继续走阶段 2~5，不用先看更下游；
+- LayerNorm 全 `EXACT/CLOSE`：差异在 LayerNorm 之外，直接进入完整语义边界分析；
+- `MISSING/EXTRA`：先补覆盖，不要把“没比到”当成“没差异”。
+
+详见 `references/layernorm-quick-check.md`。
 
 ## 2 语义边界映射
 
@@ -192,6 +214,7 @@ python3 scripts/generate_alignment_report.py --input report_source.json --output
 | 文件 | 内容 | 何时读 |
 |---|---|---|
 | `references/dump-structure.md` | msprobe/等价 dump 通用结构:dump.json/construct.json/stack.json/dump_tensor_data 字段与命名、两侧 shape/dtype 差异规律 | 阶段 1 探查前 |
+| `references/layernorm-quick-check.md` | LayerNorm 快捷逐层对比:自动识别层号/类型、判定状态、与完整语义映射的边界 | 阶段 1.5 快速定位 |
 | `references/semantic-mapping.md` | **语义边界映射方法论(架构无关)**:边界清单、融合算子切片对齐、权重边界、布局相关性扫描、evidence_missing 判定 | 阶段 2 |
 | `references/analysis.md` | 逐边界精确门禁、首差异定位、ULP 量化、放大链、排除假设、分类结论的详细方法与判定指纹 | 阶段 3-4、6 |
 | `references/stubbing-loop.md` | **差异点隔离验证(打桩迭代)方法论 + 打桩指令 JSON schema**:独立差异 vs 放大差异判定、指令格式、迭代停止条件、实战沉淀的判定方法论 | 阶段 5 |
