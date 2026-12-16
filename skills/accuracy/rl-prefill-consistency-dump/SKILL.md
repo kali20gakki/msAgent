@@ -1,6 +1,6 @@
 ---
 name: rl-prefill-consistency-dump
-description: 训推一致性(prefill)采集侧:为训练/推理两侧采集可比的 prefill dump(输入对齐 PROMPTS_ONLY → 参数对齐校验(dump 前前置:校验两侧 config 超参/结构/权重,不一致输出参数不一致点并对齐)→ msprobe 接入采集 → 采集验证 → 恢复代码)。按用户需求判断用法:① 仅采集 dump——用户只要 dump 数据,走采集主流程(0→7→9),直接产出两侧可比 dump;② 配合分析——用户要求找所有独立差异点/差异点隔离验证/配合 rl-consistency-dump-analysis 分析时,才按分析侧打桩指令用 msprobe `load` 覆盖边界二次采集(阶段 8)再恢复代码。差异分析、首差异定位、打桩指令、整体结论由 rl-consistency-dump-analysis 承担。触发词:训推一致、训推一致性、prefill 比对、msprobe dump/采集、精度比对数据采集、打桩二次采集、参数对齐校验、参数不一致点、mHC 配置不一致、权重不同步、清卡验环境后采数据;已采 dump 的分析转 rl-consistency-dump-analysis。
+description: 训推一致性(prefill)采集侧:为训练/推理两侧采集可比的 prefill dump(输入对齐 PROMPTS_ONLY → 参数对齐校验(dump 前前置:校验两侧 config 超参/结构/权重,不一致输出参数不一致点并对齐;并可从 Hydra/训练日志提取 actor/rollout 实际运行配置做对比)→ msprobe 接入采集 → 采集验证 → 恢复代码)。按用户需求判断用法:① 仅采集 dump——用户只要 dump 数据,走采集主流程(0→7→9),直接产出两侧可比 dump;② 配合分析——用户要求找所有独立差异点/差异点隔离验证/配合 rl-consistency-dump-analysis 分析时,才按分析侧打桩指令用 msprobe `load` 覆盖边界二次采集(阶段 8)再恢复代码。差异分析、首差异定位、打桩指令、整体结论由 rl-consistency-dump-analysis 承担。触发词:训推一致、训推一致性、prefill 比对、msprobe dump/采集、精度比对数据采集、打桩二次采集、参数对齐校验、参数不一致点、mHC 配置不一致、权重不同步、清卡验环境后采数据;已采 dump 的分析转 rl-consistency-dump-analysis。
 ---
 
 # Prefill 训推一致性数据采集
@@ -107,6 +107,11 @@ description: 训推一致性(prefill)采集侧:为训练/推理两侧采集可�
 目的:接入采集、跑 dump 前,先校验训练侧与推理侧模型的**配置参数、参数结构、权重**是否对齐;不一致则作为**参数不一致点**输出、打桩对齐后重建模型,再进阶段 6 采 dump。动机案例:mHC 配置不一致——训练侧 Megatron-Bridge 转换字段名写错(`enable_hyper_connections` 应为 `enable_mhc_connections`),`config.json` 的 mHC 开关/超参训练侧全落空,训练跑无 mHC 的退化模型而推理恒启用,两侧模型结构都不同,dump 天然对不上。这类**模型层不一致必须 dump 前解决**,不能等 tensor 比对才发现。**开关对齐 ≠ 参数对齐**:结构开关对齐后还要核该模块的 ② 配置参数(须是模块实际消费的字段,不是 bridge 写了就算)与 ③ 派生形状 vs checkpoint 权重(实例化模块核对);三要素清单见 `references/param-alignment.md` §1.5。完整手册见 `references/param-alignment.md`。
 
 1. **静态 config 比对**(必做):读训练侧**实际生效** config(provider/bridge 转换结果,不能只读原始 config.json——mHC 案例原始 config 有 `hc_mult` 但 bridge 没接住)+ 推理侧 `hf_config`,逐项比对。训练侧实际生效 config 获取:**已落盘** bridge/provider config 优先;没有则用 `scripts/param_align_provider_dump.py` 从训练侧实际 bridge 实例化 provider dump(`python3 scripts/param_align_provider_dump.py <hf模型目录> <out.json> --bridge <训练侧bridge类名>`,默认 `DeepSeekV4FlashBridge`,内部含 nvrx 环境适配;bridge 源码路径与默认容器布局 `/workspace/Megatron-Bridge/src`、`/workspace/MindSpeed-Bridge` 不符时,追加 `--bridge-src <源码根目录>` 指定)。通用比对脚本 `scripts/param_align_check.py`(**不绑定任何模型**):`--train-cfg <训练侧实际生效config> --infer-cfg <推理侧config.json> [--mapping <字段映射json>]`——传映射按语义逐项比(两侧字段名可不同,支持嵌套点分路径与结构断言 `infer_expected`,示例 `scripts/param_alignment_mapping.example.json` 复制改写);不传映射自动同名键比对兜底。结构开关(如 `enable_mhc_connections`)是最高优先级——一侧有模块另一侧没有,比数值不一致更严重。
+1b. **运行配置来源对比**(建议同时做):第 1 项比的是“训练模型 provider vs 推理 HF config”;如果还想确认同一次 RL 运行里 **actor(训练) 和 rollout(推理) 实际加载的运行配置**是否一致(dtype、并行方式、`max_model_len`、`enforce_eager`、量化开关等),用 `scripts/config_from_log.py`:
+   ```bash
+   python scripts/config_from_log.py --source <run目录或train.log> --out config_compare_report.json
+   ```
+   优先读 `.hydra/config.yaml`;没有则解析日志里打印的 `actor_rollout_ref` 配置树;也可用 `--train-config/--infer-config` 对比两份显式配置。字段名不同时传 `--mapping`。详见 `references/config-from-log.md`。它只比配置值,不替代第 1 项的 provider/结构/权重校验。
 2. **不一致 → 参数不一致点**:产出 `param_alignment_report.json`(逐项 `EXACT/DIFF/MISSING_SIDE` + `mismatch_points`),编号 P1/P2...
 3. **打桩对齐**:有 DIFF 时产出 `param_alignment_instruction.json`(模板 `references/templates/param_alignment_instruction.example.json`):`align_side`/`method`(`config/code`|`weight`)/`target`/`action`/`verify`。执行对齐(修 config/代码开关/统一权重)→ **重建模型** → 重跑校验,不一致点变 EXACT 才进采集。**msprobe `load` 只覆盖模块输入 tensor,不覆盖参数(`.parameters.weight.pt` 不参与),参数对齐不能靠 load**,走 config/code/weight。
 4. **动态结构/权重比对**(模型构建后、采集前):dump 两侧 `named_parameters()` 清单比结构(`train_only_keys`/`infer_only_keys`)+ 对应参数 `torch.equal` 比权重;不一致回第 3 步对齐。可复用 rl-consistency-dump-analysis 的语义映射方法论(`references/semantic-mapping.md`),本阶段只做参数/结构/权重层。
@@ -206,6 +211,7 @@ description: 训推一致性(prefill)采集侧:为训练/推理两侧采集可�
 | `references/vime.md` | vime(Megatron-Bridge + vLLM-ascend)适配:设备分配(base_gpu_id=ray 物理卡号,勿二次映射)、引擎起不来排查、训练侧接入、指标碰头点 | 识别到 vime |
 | `references/msprobe-config.md` | PrecisionDebugger 接口 + config 模板 + dump.json 字段 | 配置/验证时 |
 | `references/param-alignment.md` | 参数对齐校验(dump 前前置):三层校验(config 超参/结构/权重)、字段映射表、报告与对齐指令、执行流程、与 tensor 打桩的区别 | 阶段 5 必读 |
+| `references/config-from-log.md` | 从 Hydra/训练日志提取 actor/rollout 实际运行配置并对比;说明与 provider/HF config 校验的区别 | 阶段 5 运行配置对比 |
 | `references/stubbing.md` | 打桩二次采集(msprobe `load`)执行手册:官方要点、训推命名改造、config 写法、验证与坑 | 阶段 8 前必读 |
 | `references/templates/stub_instruction.example.json` | 打桩指令示例模板(算子名/路径/维度为占位符,以现场语义映射为准) | 阶段 8 接指令时对照 |
 | `references/prefill-logprob-diff.md` | prefill logprob_diff 通用步骤:训练循环内 `log_softmax` → 按 token 对齐(去 padding/末位)→ 逐 token 概率差 + mean/max/std → 打印训练日志 | 阶段 6 接入、阶段 7 验证 |
