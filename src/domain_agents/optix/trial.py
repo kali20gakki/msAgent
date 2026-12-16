@@ -32,6 +32,7 @@ FIXED = {
     "tokenizer", "tokenizer-config", "quantization", "load-format",
 }
 DEFAULT_SEARCH_TRIALS = 20
+BENCHMARK_RESULT = "benchmark/result.json"
 PHASES = {"baseline", "search", "verify_baseline", "verify_winner"}
 LOAD_FIELDS = ("input_tokens", "output_tokens", "formal_requests", "request_rate", "shared_prefix_ratio")
 
@@ -325,15 +326,25 @@ class Tuning:
                 save(folder / "trial.json", record)
         return record
 
+    def _search_progress(self, rows):
+        attempts = sum(row["phase"] == "search" and row["started"] for row in rows)
+        deadline = (self.brief["process"].get("budget_control") or {}).get("deadline_epoch")
+        closed = deadline is not None and time.time() >= deadline
+        return attempts, closed
+
+    def _require_search_finished(self, attempts, deadline_reached):
+        if attempts < self.limit and not deadline_reached:
+            raise ValueError(f"Search has started {attempts}/{self.limit} trials; continue before verification or delivery")
+
     def _measure(self, candidate, rows, folder, record):
         phase = candidate["phase"]
-        deadline = (self.brief["process"].get("budget_control") or {}).get("deadline_epoch")
-        if phase in {"search", "baseline"} and deadline is not None and time.time() >= deadline:
+        attempts, deadline_reached = self._search_progress(rows)
+        if phase in {"search", "baseline"} and deadline_reached:
             raise ValueError("search deadline reached")
+        if phase in {"verify_baseline", "verify_winner"}:
+            self._require_search_finished(attempts, deadline_reached)
         if phase == "search":
-            if sum(
-                row["started"] and row["phase"] == "search" for row in rows
-            ) >= self.limit:
+            if attempts >= self.limit:
                 raise ValueError("search trial budget exhausted")
             if not any(row["phase"] == "baseline" and row["status"] == "measured" for row in rows):
                 raise ValueError("complete the baseline before searching")
@@ -375,11 +386,12 @@ class Tuning:
                 raise ValueError("deployment did not become ready")
             record["session_id"] = state["session_id"]
             save(folder / "trial.json", record)
-            result = execute_external_case(plan, self.bindings, case["case_id"], folder, Event(),
+            result_path = folder / BENCHMARK_RESULT
+            result = execute_external_case(plan, self.bindings, case["case_id"], result_path.parent, Event(),
                                            verified_local_host=self.tester["host"])
             if result["performance_validity"] != "VERIFIED":
                 raise ValueError("AISBench performance evidence is unverified")
-            metrics, refs = _perf(result, folder / "result.json", case)
+            metrics, refs = _perf(result, result_path, case)
             record.update(status="measured", metrics=metrics, evidence=[str(ref) for ref in refs],
                           meets_slo=all(0 < metrics["latency"].get(f"{axis}_median_ms", float("inf")) <= limit
                                         for axis, limit in self.latency_limits.items()))
@@ -392,7 +404,7 @@ class Tuning:
                 raise ValueError("trial deployment cleanup is unconfirmed")
             record["cleanup"] = "stopped"
 
-    def summarize(self, stop_reason):
+    def summarize(self, stop_reason, *, for_delivery=False):
         with self.trial_lock.exclusive():
             state = self.manager.read()
             if state and state["state"] != "stopped":
@@ -400,6 +412,9 @@ class Tuning:
             rows = self.rows()
             if any(row["binding"] != self.binding for row in rows):
                 raise ValueError("frozen tuning inputs changed")
+            attempts, deadline_reached = self._search_progress(rows)
+            if for_delivery:
+                self._require_search_finished(attempts, deadline_reached)
             measured = [row for row in rows if row["status"] == "measured" and row["cleanup"] == "stopped"]
             required = 2 if self.baseline["mechanism"] == "pd_disaggregated" else 1
             baselines = [row for row in measured if row["phase"] == "verify_baseline" and row["meets_slo"]]
@@ -407,9 +422,9 @@ class Tuning:
             for row in measured:
                 if row["phase"] == "verify_winner" and row["meets_slo"]:
                     groups.setdefault(row["source_id"], []).append(row)
-            summary = {"search_target": self.limit, "attempts": sum(
-                row["phase"] == "search" and row["started"] for row in rows
-            ), "status": "verification_pending", "stop_reason": stop_reason}
+            summary = {"search_target": self.limit, "attempts": attempts,
+                       "search_budget_reached": attempts >= self.limit,
+                       "search_deadline_reached": deadline_reached, "status": "verification_pending", "stop_reason": stop_reason}
             if len(baselines) >= required:
                 summary["baseline"] = _summarize_side(baselines)
                 if any(row["phase"] == "verify_winner" for row in rows):

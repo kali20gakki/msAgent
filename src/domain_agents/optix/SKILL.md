@@ -28,7 +28,7 @@ Run the baseline, then read each candidate receipt before proposing another.
 
     "$TUNER_PYTHON" -m domain_agents.optix.trial --brief handoff_brief.json --inputs trials/inputs.json measure candidate.json
 
-Read trials/<id>/trial.json for measured metrics, failure reasons and cleanup status. A started search attempt counts even when it fails. Use search_trials from the prepared inputs as the target and cap. It already includes the default when optix.search_trials was omitted. Short-term convergence guides the next choice. Stop dispatching when cleanup is uncertain. Reconcile a leftover deployment using the owner's workspace:
+Read trials/<id>/trial.json for measured metrics, failure reasons and cleanup status. A started search attempt counts even when it fails. Complete the configured search_trials before independent verification or delivery. It already includes the default when optix.search_trials was omitted. Use convergence to choose another legal direction. If the Tuner search deadline has passed, finish the in-flight trial and proceed to verification and delivery with available evidence. Stop dispatching when cleanup is uncertain. Reconcile a leftover deployment using the owner's workspace:
 
     "$TUNER_PYTHON" -m domain_agents.optix.trial --brief handoff_brief.json cleanup
 

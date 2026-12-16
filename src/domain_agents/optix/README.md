@@ -24,8 +24,8 @@ value 接收数值、字符串或 JSON。switch 是单向开关。boolean 支持
 
 - 单机混部沿用主流程的服务和卡分配。单机和双机 PD 使用原有的显式部署配方。按服务 ID 提交 flags、env，以及需要时的 cards 差异。
 - TP、DP 调整遵守 brief 禁改项和授予卡。PD 单服务的 TP × DP 要等于该服务的配卡数。DP RPC 端口由主流程既有部署计划明确预留。服务 HTTP、KV、Router 等端口、网络绑定和租约按该计划校验。
-- optix.allow_concurrency_search 控制搜索中的客户端并发。基线与独立复测使用基线并发。未指定 optix.search_trials 或设为 null 时默认 20 次搜索候选。每次发起的候选均计入次数，包括已发起后失败的候选，基线与复测另计。
-- Agent 在 trials/ 下保留候选、部署计划、指标和清理回执。正式提案仍使用现有 config_snapshot 或 pd_parameter_delta。复测与最终合成都基于同一份候选差异重放。
+- optix.allow_concurrency_search 控制搜索中的客户端并发。基线与独立复测使用基线并发。未指定 optix.search_trials 或设为 null 时默认 20 次搜索候选。每次发起的候选均计入次数，包括已发起后失败的候选，基线与复测另计。正常流程达到配置轮数后进入复测和交付；Tuner 搜索截止后可用已完成的证据继续复测和交付。
+- Agent 在 trials/ 下保留候选、部署计划、指标和清理回执，AISBench 原始结果在 `trials/<id>/benchmark/`。正式提案仍使用现有 config_snapshot 或 pd_parameter_delta。复测与最终合成都基于同一份候选差异重放。
 
 设备联调先核对单机混部和单机 PD，再核对双机 PD 的跨机启动、数据传输和停服。重点验证 TP/DP 变化后的卡和 RPC 端口，环境变量重放，搜索并发及基线并发复测，以及验收使用的服务参数。此分支当前仅做静态核对。
 

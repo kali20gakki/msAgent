@@ -9,7 +9,7 @@ from tuner.executors.post_run_target import sha
 from tuner.final_compose import _flags_from_command
 
 from . import LEGACY_REPLAY_REF, REPLAY_REF
-from .trial import apply_changes, authorized, pd_execution_plan, read
+from .trial import BENCHMARK_RESULT, apply_changes, authorized, pd_execution_plan, read
 
 
 def _flags_delta(before, after):
@@ -99,7 +99,7 @@ def replay(baseline, brief, proposal, workspace, *, for_execution=False):
 
 
 def export(tuning, stop_reason):
-    summary = tuning.summarize(stop_reason)
+    summary = tuning.summarize(stop_reason, for_delivery=True)
     from .workload import RECOMMENDATION
 
     recommendation = summary["workload_recommendation"]
@@ -129,8 +129,9 @@ def export(tuning, stop_reason):
     refs = [REPLAY_REF, "trials/summary.json"]
     for trial_id in (*summary["baseline"]["repeat_ids"], *winner["repeat_ids"]):
         folder = tuning.output / trial_id
+        result_ref = BENCHMARK_RESULT if (folder / BENCHMARK_RESULT).is_file() else "result.json"
         refs.extend((folder / name).relative_to(tuning.workspace).as_posix()
-                    for name in ("trial.json", "result.json", "deployment.json", "execution-plan.json"))
+                    for name in ("trial.json", result_ref, "deployment.json", "execution-plan.json"))
     proposal = {
         "id": "optix-best", "priority": 1, "title": "OptiX service tuning",
         "kind": kind, "change": change, "rationale": "Matched-concurrency AISBench repeat measurement",
