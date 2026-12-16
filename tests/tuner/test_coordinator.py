@@ -1074,14 +1074,30 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path, monkeypatch):
         "model_defaulted_sonnet": False,
         "vllm_disable_usage_stats": False,
     })
-    # cannbot 知识面（PF-17）同款注入——并钉死探针不触发真 clone
-    monkeypatch.setattr(env_exec, "_probe_cannbot_env", lambda: {
-        "cannbot_skills_ok": True,
-        "cannbot_skills_root": "/workspace/code/cannbot-skills",
-        "cannbot_resolve_level": "default",
-        "cannbot_skill_count": 200,
-        "cannbot_install_error": None,
-    })
+    from domain_agents.common import cannbot_mcp
+
+    root = tmp_path / "cannbot-skills"
+    monkeypatch.delenv("CANNBOT_SKILLS_DIR", raising=False)
+    monkeypatch.setattr(cannbot_mcp, "ROOT", root)
+    monkeypatch.setattr(cannbot_mcp, "DEFAULT_DIR", root)
+    monkeypatch.setattr(cannbot_mcp, "BUNDLED_DIR", tmp_path / "bundled")
+
+    def preflight_stage():
+        stages = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))["stages"]
+        return next(stage for stage in stages if stage["id"] == "PREFLIGHT")
+
+    def preflight_step():
+        return next(step for step in preflight_stage()["steps"] if step["id"] == "env.preflight_check")
+
+    during_download = []
+
+    def install():
+        during_download.append(preflight_step())
+        root.mkdir()
+        (root / "SKILL.md").touch()
+        return {"ok": True, "action": "clone", "error": None}
+
+    monkeypatch.setattr(env_exec, "install_cannbot_skills", install)
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()
@@ -1116,6 +1132,14 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path, monkeypatch):
     )
     try:
         coordinator.run(max_ticks=6)
+        assert len(during_download) == 1
+        assert during_download[0]["status"] == "running"
+        assert during_download[0]["result"] == "cannbot skills 缺失，正在下载…"
+        step = preflight_step()
+        assert step["status"] == "done" and step["attempt"] == 1
+        assert step["metrics"]["cannbot_resolve_level"] == "default"
+        assert "下载完成" in step["result"]
+        assert "下载完成" in preflight_stage()["summary"]
         transitions = [(h["from"], h["to"]) for h in coordinator.machine.state.history]
         assert (pm.PREFLIGHT, pm.BASELINE) in transitions
         assert (run_dir / "baseline" / "preflight_report.json").is_file()
