@@ -31,6 +31,7 @@ from tuner.phases.model import (
     CLOSE,
     DOMAIN_HYPERPARAM,
     DOMAIN_KERNEL,
+    DOMAIN_PHASE_NAMES,
     DOMAIN_QUANT,
     FINAL_BENCH,
     INIT,
@@ -119,14 +120,14 @@ def freeze_predicate_inputs(
         # owner）——谓词层不读 config，只消费冻结输入；缺省开，调试期在 config
         # 关掉即放行
         inputs["readmission_ban_enabled"] = bool(
-            (resolved.get("kernel", resolved.get("tuning")) or {}).get("candidate_readmission_ban", True)
+            (resolved.get("kernel") or {}).get("candidate_readmission_ban", True)
         )
         # ② grant 停点的 config 冻结读点，同款单读点纪律。缺省
         # 只在源头 resolve_e2e_config——此处不补缺省：旧
         # resolved.json 字段缺失＝未预授权（与 skill 判定面「字段缺失走第 3 条」
         # 同口径），「新默认只对装后新 run 生效」＝缺省只在 config 源头实现
         inputs["cann_auto_clone"] = bool(
-            (resolved.get("kernel", resolved.get("tuning")) or {}).get("cann_auto_clone")
+            (resolved.get("kernel") or {}).get("cann_auto_clone")
         )
 
     # 环境事实（模型路径、工具、端口）由 env.preflight_check 查明后落盘，
@@ -369,9 +370,12 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         return None
 
     skip_domains = set(inputs.get("skip_domains") or ())
+    enabled = inputs.get("enabled_domains")
+    if enabled is not None:
+        skip_domains.update(set(DOMAIN_PHASE_NAMES) - set(enabled))
     msprof_mcp_raw = inputs.get("msprof_mcp_available")
     msprof_analyze_raw = inputs.get("msprof_analyze_available")
-    msprof_ok = (
+    msprof_ok = "kernel" in skip_domains or (
         (True if msprof_mcp_raw is None else bool(msprof_mcp_raw))
         and (True if msprof_analyze_raw is None else bool(msprof_analyze_raw))
     )

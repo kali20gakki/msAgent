@@ -1190,6 +1190,28 @@ def test_runtime_log_survives_a_spine_restart(tmp_path, monkeypatch):
     assert entry["phase"] == "delivered"
 
 
+def test_runtime_log_needs_input_carries_status_detail(tmp_path, monkeypatch):
+    """needs_input 交卷入账带具体因：result 的 status_detail（缺什么依赖/
+    卡占用…）入 error 字段——pane 问题行 ⎿ 行直接显示，用户不用开文件。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    result = _result_from_brief(brief)
+    result["status"] = "needs_input"
+    result["status_detail"] = "needs_input：量化流程引擎 agfsm 不可用，model_quantization 流无法启动"
+    result["proposals"] = []
+    (workspace / "result.json").write_text(
+        json.dumps(result, ensure_ascii=False), encoding="utf-8"
+    )
+    fresh_deps, _ = _deps(tmp_path)
+    out = _collect(fresh_deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert out.ok, out.error
+
+    entry = _runtime_entry(run_dir, "hyperparam")
+    assert entry["agent_status"] == "needs_input"
+    assert "agfsm 不可用" in entry["error"]
+
+
 def test_runtime_log_failed_entry_carries_agent_progress_scene(tmp_path, monkeypatch):
     """异常退出带 agent 内部死时现场：无卷退出时账面从工作区 ``state.json``
     （观察协议，agent 边干边写）读出死时做到第几段——「退出时 agent 做到了

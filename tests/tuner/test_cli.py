@@ -1118,7 +1118,8 @@ def test_report_without_any_reports_is_honest(tmp_path, capsys):
     assert dispatch(["tuner", "report", str(run_dir)]) == 1
     out = capsys.readouterr().out
     assert "还没有任何报告产物" in out
-    assert "round-N/projection_report.md" in out
+    assert "final_report.md" in out
+    assert "round-N/projection_report.md" in "".join(out.split())
 
 
 # ---------------------------------------------------------------- detach

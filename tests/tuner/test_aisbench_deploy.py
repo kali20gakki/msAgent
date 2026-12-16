@@ -116,11 +116,9 @@ def test_bad_site_facts_are_refused(key, bad):
 # ---------------------------------------------------------------- 参数翻译
 
 
-def test_profiler_dir_is_passed_through_verbatim():
-    """profiler 输出目录原样透传：目标是 Linux 容器，控制面在 Windows 上不得翻分隔符。"""
-    resolved = {**RESOLVED, "with_profiler_config": True, "profiler_output_dir": "/run/prof"}
-    args = deploy.translate(resolved, task_id="bd", site=SITE)["deployment"]["instances"][0]["args"]
-    assert args["profiler-config"]["torch_profiler_dir"] == "/run/prof"
+def test_baseline_has_no_profiler_switch_dependency():
+    args = deploy.translate(RESOLVED, task_id="bd", site=SITE)["deployment"]["instances"][0]["args"]
+    assert "profiler-config" not in args
 
 
 @pytest.mark.parametrize("extra,expected", [
@@ -273,7 +271,8 @@ def test_single_baseline_passes_native_freeze_and_readiness(tmp_path, monkeypatc
         "steady_state": True, "formal_requests": 40, "concurrency": 4,
         "input_tokens": 128, "output_tokens": 32, "num_warmups": 1, "timeout_seconds": 120,
     }}
-    plan, bindings = _deployment_inputs(order, SITE, None)
+    plan, bindings = _deployment_inputs(order, SITE, None, health_timeout_sec=3600)
+    assert plan["execution"]["startup_timeout_seconds"] == 3600
     archive = tmp_path / "runtime.zip"
     runtime_digest = publication.build_archive(Path(publication.__file__).parent, archive)["runtime_sha256"]
     review = {"schema_version": "1.0", "status": "APPROVED", "evidence_refs": ["offline-test"],

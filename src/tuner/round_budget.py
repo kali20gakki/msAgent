@@ -20,7 +20,8 @@ def digest(value):
 
 def allocate(raw, registry):
     from domain_agents.common.budget import distribute
-    return config(raw), distribute(raw, registry.entries)
+    roles = registry.slots_in_order()
+    return config(raw), distribute(raw, roles, order=roles)
 
 
 def read_plan(run_dir):

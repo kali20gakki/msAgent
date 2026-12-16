@@ -108,7 +108,7 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--skip-domains",
         default=None,
         help=(
-            "跳过已接入的域 agent（逗号分隔；缺省全跑；kernel 不可跳过；"
+            "跳过已接入的域 agent（逗号分隔；缺省按部署域链运行；"
             "名单随 run 入库、resume 自动沿用）"
         ),
     )
@@ -1374,8 +1374,8 @@ def _report(args: argparse.Namespace) -> int:
         chosen = rounds[-1]
     else:
         console.print_error(
-            "还没有任何报告产物。投射报告在每轮 E2E_VALIDATE 阶段生成"
-            f"（round-N/projection_report.md），终报在收口时生成（final_report.md）。"
+            "还没有任何报告产物。终报在收口时生成（final_report.md）；"
+            "轮级投射报告（round-N/projection_report.md）仅适用于旧流程。"
             f"当前：{run.get('current_phase')} 第 {run.get('round_no')} 轮"
         )
         return 1

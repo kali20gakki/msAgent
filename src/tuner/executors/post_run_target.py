@@ -4,10 +4,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path, PurePosixPath
 
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
+from tuner.domains.handoff import PROTECTED_ENV, binding_warnings
 
 
 def bound_path(root, name):
@@ -121,9 +123,14 @@ def _flag(key, value):
 
 def _snapshot_plan(plan, brief, change):
     base = brief["baseline_reference"]["effective_config"]
-    flags, env = change["serving_flags"], change["env"]
+    flags = change["serving_flags"]
+    for warning in binding_warnings(base["env"], change["env"], "后置验证"):
+        logging.getLogger(__name__).warning("%s", warning)
+    # Keep node-specific bindings in the plan even when a snapshot is sparse.
+    env = {k: v for k, v in change["env"].items() if k not in PROTECTED_ENV}
+    base_env = {k: v for k, v in base["env"].items() if k not in PROTECTED_ENV}
     if len(plan["services"]) != 1:
-        if flags != base["serving_flags"] or env != base["env"]:
+        if flags != base["serving_flags"] or env != base_env:
             raise ValueError("Multi-service config_snapshot needs explicit per-service changes")
         return
     service = plan["services"][0]
@@ -133,15 +140,10 @@ def _snapshot_plan(plan, brief, change):
             if key != "port" or str(flags[key]) != str(endpoint["port"]):
                 raise ValueError(f"Candidate changes frozen endpoint or model via --{key}")
     service["argv"] = _launch_flags(service["argv"], base["serving_flags"], flags)
-    protected = {"NPU_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES"}
-    if env != base["env"]:
-        for key in protected:
-            if key in env and env[key] != base["env"].get(key):
-                raise ValueError(f"Candidate changes device visibility: {key}")
+    if env != base_env:
         node = next(n for n in plan["nodes"] if n["id"] == service["node"])
-        node["env"] = {k: v for k, v in node.get("env", {}).items() if k not in base["env"]}
-        service["env"] = {**{k: v for k, v in service.get("env", {}).items() if k not in base["env"]},
-                          **{k: v for k, v in env.items() if k not in protected}}
+        node["env"] = {k: v for k, v in node.get("env", {}).items() if k not in base_env}
+        service["env"] = {**{k: v for k, v in service.get("env", {}).items() if k not in base_env}, **env}
 
 
 def _pd_script_resources(script, port, pool, allowed_ports):

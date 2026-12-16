@@ -34,8 +34,8 @@ TOOL = "aisbench"
 SPEC_REL = Path("bench_spec.json")
 
 # 请求总数缺省（上游口径）：稳态口径（steady_state 恒真、本 spec 锁定）按
-# 并发 ×10 起算，仅用户显式给了请求总数时不适用。冻结落盘后即为显式值。
-_FORMAL_REQUESTS_FACTOR = 10
+# 并发 ×15 起算，仅用户显式给了请求总数时不适用。冻结落盘后即为显式值。
+_FORMAL_REQUESTS_FACTOR = 15
 _GOLDEN_MAX_OUT_TOKENS = 512
 _GOLDEN_MODEL_TASK = "vllm_api_general"
 
@@ -106,7 +106,7 @@ def build_golden_section(aisbench: dict[str, Any], seed: int) -> dict[str, Any]:
     """出：golden 段（精度底座口径）。golden 未配置时 dataset=None（退 loss 级对比）。"""
     golden = aisbench.get("golden") if isinstance(aisbench.get("golden"), dict) else {}
     dataset: dict[str, Any] | None = None
-    configured = aisbench.get("golden_dataset")
+    configured = golden.get("dataset")
     if isinstance(configured, str) and configured.strip():
         path = Path(configured)
         if not path.is_file():

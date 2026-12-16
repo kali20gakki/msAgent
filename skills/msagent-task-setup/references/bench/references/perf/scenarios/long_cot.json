@@ -1,0 +1,10 @@
+{
+  "scenario": "long_cot",
+  "dataset_id": "synthetic",
+  "input_tokens": 128,
+  "output_tokens": 512,
+  "request_rate": 0,
+  "steady_state": true,
+  "reset_cache": false,
+  "timeout_seconds": 10800
+}

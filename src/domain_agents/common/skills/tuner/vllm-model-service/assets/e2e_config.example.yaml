@@ -48,14 +48,11 @@ model_path: /models/Qwen3-0.6B
 # serve_args:
 #   dtype: auto
 #   gpu_memory_utilization: 0.85
-#   max_model_len: 5120
+#   max_model_len: 12288
 #   max_num_batched_tokens: 8192
 #   max_num_seqs: 8
 #   block_size: 16
 
-# 【可选】是否在 serve 命令里附带 --profiler-config（默认 false；kernel 域已支持在派单中按需补充）
-# with_profiler_config: false
-# profiler_output_dir: ./model_profiler/e2e_pf
 
 # 【可选】vllm serve 任意附加参数透传（原样追加到 serve 命令尾部）
 # extra_serve_args:
@@ -70,14 +67,13 @@ aisbench:
   # 【推荐】GPQA-Diamond 全量数据集目录（含 gpqa_diamond.csv），预检 PF-8 必查
   gpqa_dataset_dir: /workspace/datasets/gpqa
   # 解释器统一取 envs.aisbench_env；aisbench 段不再声明 python / env_cmd。
-  # AISBench 输出根目录
-  # work_dir: ./aisbench_out
-  # accuracy_max_out_len: 16384  # optional; default 512
+  # accuracy_max_out_len: 8192  # 省略时为 512，向导按上下文容量核验后显式写入至少 8192
+  # accuracy_generation_kwargs: {temperature: 0}
   # performance_metric_stage: stable   # 可选：stable（默认）或 total
   # post_run_accuracy_timeout_seconds: 7200
   # post_run_performance_timeout_seconds: 1800
   perf:
-    num_prompts: 200      # 每轮请求总数（建议 >= 3-5 x batch_size，过小会告警）
+    num_prompts: 240      # 每轮请求总数（建议 >= 15 x batch_size，过小会告警）
     input_len: 128        # 合成数据集输入长度
     output_len: 32        # 合成数据集输出长度（强制 ignore_eos=True）
     batch_size: 16        # 请求并发数
@@ -101,8 +97,8 @@ aisbench:
 
 # OptiX (hyperparam 域) 内部策略
 optix:
-  # search_trials: 20  # 可选覆盖，缺省使用寻优执行器的默认值
-  allow_concurrency_search: false
+  search_trials: 12
+  allow_concurrency_search: true
   forbidden_changes: []
 
 # Kernel 域内部策略（以下为 resolve_e2e_config.py 默认值）
@@ -111,32 +107,5 @@ kernel:
   max_rounds: null                 # 算子优化任务上限；null = 不限（与 round_budget 互斥）
   no_gain_rounds: 3                # 连续 N 个算子任务无整网提升则结束；null = 禁用
   no_gain_pct: 2.0                 # 无提升阈值（%），实际取 max(此值, 冻结噪声带)
-  op_gain_threshold_pct: 0.0       # 单算子净收益 > 该值才回灌整网复测
   cann_auto_clone: true            # TOP1 为 CANN 算子时是否自动克隆配套源码
   candidate_readmission_ban: true  # 上一轮非构建原因被拒的算子是否禁止下一轮再选
-  # accuracy_suite_error_codes: [] # 精度套件自身报错退出码白名单
-  # health_timeout_sec: null       # 服务就绪等待窗口（秒）；null = 自校准（900–3600s）
-  # baseline_max_age_hours: null   # 基线新鲜度门（小时）；null = 不限制
-  # env_tolerances: {}             # 环境容差覆盖（npu_temp_max_c/host_loadavg_1m 等）
-
-# ==================== 5. 辅助口径（bench / profiling） ====================
-
-# bench:
-#   num_prompts: 64
-#   input_len: 128
-#   output_len: 128
-#   seed: 0
-#   max_concurrency: 8
-#   perf_rounds: 3
-#   num_warmups: 3
-
-# profiling:
-#   window_seconds: 60
-#   warmup_rounds: 3
-#   loads:
-#     - name: decode_128
-#       input_len: 128
-#       output_len: 128
-#     - name: prefill_2048
-#       input_len: 2048
-#       output_len: 512

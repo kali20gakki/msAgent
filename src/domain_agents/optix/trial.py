@@ -20,7 +20,7 @@ from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.plan_model import 
 from domain_agents.common.model_service.manager import DeploymentManager, save
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
 from .settings import latency_slo_source, optix_settings
-from tuner.domains.handoff import validate_domain_brief
+from tuner.domains.handoff import PROTECTED_ENV, validate_domain_brief
 from tuner.executors.aisbench_baseline_result import _perf
 
 FIXED = {
@@ -166,10 +166,8 @@ def apply_changes(baseline, changes, parameters, brief):
         env = service.setdefault("env", {})
         for name, value in (edits.get("env", {}) if structured else {}).items():
             if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name in forbidden
-                    or name in {"ASCEND_RT_VISIBLE_DEVICES", "NPU_VISIBLE_DEVICES", "PATH", "PYTHONPATH",
-                                "LD_PRELOAD", "LD_LIBRARY_PATH", "ASCEND_VISIBLE_DEVICES",
-                                "HCCL_IF_IP", "VLLM_HOST_IP", "GLOO_SOCKET_IFNAME",
-                                "TP_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME"}
+                    or name in PROTECTED_ENV
+                    or name in {"PATH", "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "ASCEND_VISIBLE_DEVICES"}
                     or name.endswith(("_PORT", "_PORTS"))):
                 raise ValueError(f"protected service environment variable: {name}")
             if value is None:

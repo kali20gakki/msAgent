@@ -456,7 +456,7 @@ def test_visited_slots_stop_at_the_macro_cycle_boundary(tmp_path):
         coordinator.machine.state.history.extend(
             [
                 {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_HYPERPARAM},
-                {"from": pm.DOMAIN_HYPERPARAM, "to": pm.DOMAIN_KERNEL},
+                {"from": pm.DOMAIN_HYPERPARAM, "to": pm.DOMAIN_KERNEL, "reason": pm.ExitReason.RELOOP_SELF},
             ]
         )
         # 上一周期的 hyperparam 不算本周期访位；kernel 的访位落在 reloop 边上
@@ -1060,7 +1060,7 @@ def test_domain_phase_skipped_slot_has_no_control_exit(tmp_path):
     """登记表时代：跳过的域槽位（skip_domains 含 hyperparam——本例 state
     的 slot 即它）没有注册条目＝域相位对它不存在——CONTROL 子态的冻结
     输入照读（盘上状态文件不因跳过而消失），无链推进终局时谓词按三闸
-    兜底收口 CLOSE，不停车不接手（改盘改行为的运行期面已随文件注册
+    兜底进入优化后复测，不停车不接手（改盘改行为的运行期面已随文件注册
     退役，登记表随代码版本走）。"""
     run_dir = seed_run(
         tmp_path,
@@ -1071,9 +1071,9 @@ def test_domain_phase_skipped_slot_has_no_control_exit(tmp_path):
     )
     try:
         decision = decide_next_phase(coordinator._freeze(pm.DOMAIN_HYPERPARAM, 1))  # noqa: SLF001
-        # 槽位被跳过＝CONTROL 无链推进终局，三闸兜底收口，不停车不接手
+        # 槽位被跳过＝CONTROL 无链推进终局，三闸兜底复测，不停车不接手
         assert decision is not None
-        assert decision.target == pm.CLOSE
+        assert decision.target == pm.FINAL_BENCH
     finally:
         coordinator.close()
 

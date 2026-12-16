@@ -54,15 +54,30 @@ def control_event(record: dict[str, Any]) -> list[dict[str, Any]]:
     round_no = record.get("round_no")
     seq = record.get("seq")
 
+    if rtype == "domain_agent_skipped" and payload.get("reason") in (None, "user_specified"):
+        return [{"kind": "domain_skipped", "slot": payload.get("slot"), "seq": seq}]
+
     if rtype == "phase_decision":
+        inputs = payload.get("predicate_inputs")
+        inputs = inputs if isinstance(inputs, dict) else {}
+        outcome = inputs.get("round_outcome")
+        fallback = (
+            payload.get("from") == "DOMAIN_QUANT"
+            and payload.get("reason") == "switch_domain"
+            and "needs_input" in (inputs.get("result_status"), outcome)
+        )
         return [
             {
                 "kind": "run_phase",
+                **({"quantFallback": payload.get("to")} if fallback else {}),
+                **({"blockedFrom": payload.get("from")} if payload.get("to") == "BLOCKED" else {}),
                 "phase": str(payload.get("to") or phase),
+                "from": payload.get("from"),
                 "outer": payload.get("outer"),
                 "inner": payload.get("inner"),
                 "round": round_no,
                 "reason": clip(payload.get("reason")),
+                **({"roundOutcome": outcome} if isinstance(outcome, str) else {}),
                 "seq": seq,
             }
         ]
@@ -87,6 +102,13 @@ def control_event(record: dict[str, Any]) -> list[dict[str, Any]]:
         # directory it wrote). The pane's phase line counts and the row's
         # tail read these, so a number is passed as a number or not at all.
         metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+        notices = metrics.get("warnings")
+        warnings = []
+        if payload.get("kind") == "final.compose" and isinstance(notices, list):
+            warnings = [
+                {"kind": "bridge_warning", "message": f"FINAL_BENCH {message}", "seq": seq}
+                for notice in notices if (message := clip(notice, 148))
+            ]
 
         return [
             {
@@ -105,7 +127,8 @@ def control_event(record: dict[str, Any]) -> list[dict[str, Any]]:
                 "truncationWarning": clip(metrics.get("truncation_warning"), 240),
                 "round": round_no,
                 "seq": seq,
-            }
+            },
+            *warnings,
         ]
 
     if rtype == "run_stopped":
@@ -120,7 +143,7 @@ def control_event(record: dict[str, Any]) -> list[dict[str, Any]]:
             }
         ]
 
-    if rtype == "run_unblocked":
+    if rtype in {"run_unblocked", "run_resumed"}:
         return [{"kind": "run_resumed", "phase": phase, "round": round_no, "seq": seq}]
 
     if rtype in ("agent_invoked", "agent_finished"):
