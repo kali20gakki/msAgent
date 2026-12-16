@@ -28,3 +28,5 @@ value 接收数值、字符串或 JSON。switch 是单向开关。boolean 支持
 - Agent 在 trials/ 下保留候选、部署计划、指标和清理回执。正式提案仍使用现有 config_snapshot 或 pd_parameter_delta。复测与最终合成都基于同一份候选差异重放。
 
 设备联调先核对单机混部和单机 PD，再核对双机 PD 的跨机启动、数据传输和停服。重点验证 TP/DP 变化后的卡和 RPC 端口，环境变量重放，搜索并发及基线并发复测，以及验收使用的服务参数。此分支当前仅做静态核对。
+
+启用并发探索时，若某轮改动并发后满足 SLO、且吞吐高于 OptiX 测得的搜索基线，交付时会在域目录写入 `workload-recommendation.json`。没有服务参数提案时也会保留。建议记录搜索轮的配置证据和实测指标。FINAL_BENCH 有有效建议时直接使用建议并发测一组，结果仍写入 `final_bench/e2e/perf_summary.json`，并记录实际并发及是否与初始基线同并发。没有建议时沿用冻结并发。服务参数收益仍由 OptiX 的同并发配对复测判断。

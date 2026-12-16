@@ -19,6 +19,7 @@ from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.plan_model import 
 )
 from domain_agents.common.model_service.manager import DeploymentManager, save
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
+from .workload import recommend
 from .settings import latency_slo_source, optix_settings
 from tuner.domains.handoff import PROTECTED_ENV, validate_domain_brief
 from tuner.executors.aisbench_baseline_result import _perf
@@ -420,6 +421,10 @@ class Tuning:
                     after = winner["metrics"]["throughput_median"]
                     summary.update(status="no_improvement" if after <= before else "improved",
                                    candidate=winner, output_token_gain_pct=(after / before - 1) * 100)
+            recommendation = recommend(measured, self.case, self.latency_limits, self.brief) if (
+                self.settings["allow_concurrency_search"]
+            ) else None
+            summary["workload_recommendation"] = recommendation
             save(self.output / "summary.json", summary)
             return summary
 

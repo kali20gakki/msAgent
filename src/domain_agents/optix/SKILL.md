@@ -36,7 +36,12 @@ Take the best measured, SLO-compliant search candidate with service changes for 
 
     "$TUNER_PYTHON" -m domain_agents.optix.trial --brief handoff_brief.json --inputs trials/inputs.json deliver --stop-reason "search target reached"
 
-The summary in trials/summary.json includes trial count and the verified candidate comparison where available.
+Always run deliver before returning a normal negative result too, even when no
+service candidate is eligible for verification or selection. When search found
+a different SLO-compliant concurrency with higher observed throughput,
+deliver writes workload-recommendation.json independently of the proposal.
+The summary in trials/summary.json includes trial count and the verified
+candidate comparison where available.
 
 Use the task's report_progress tool for preparation, baseline, search,
 verification, and delivery. If deliver returns a proposal, submit that single

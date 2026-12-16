@@ -100,8 +100,17 @@ def replay(baseline, brief, proposal, workspace, *, for_execution=False):
 
 def export(tuning, stop_reason):
     summary = tuning.summarize(stop_reason)
+    from .workload import RECOMMENDATION
+
+    recommendation = summary["workload_recommendation"]
+    path = tuning.workspace / RECOMMENDATION
+    if recommendation:
+        save(path, recommendation)
+    else:
+        path.unlink(missing_ok=True)
+    workload = {"workload_recommendation": RECOMMENDATION if recommendation else None}
     if summary["status"] != "improved":
-        return {"proposal": None, "status": summary["status"]}
+        return {"proposal": None, "status": summary["status"], **workload}
     winner = summary["candidate"]
     trial_dir = tuning.output / winner["id"]
     plan = apply_changes(tuning.baseline, winner["changes"], tuning.inputs["parameters"], tuning.brief)
@@ -150,4 +159,4 @@ def export(tuning, stop_reason):
     if caps and all(caps):
         recipe.setdefault("serve_args", {})["max_model_len"] = min(map(int, caps))
     write_effective(tuning.workspace, recipe if decision["selected"] else None)
-    return {"proposal": ref if decision["selected"] else None, "status": decision["directive"]}
+    return {"proposal": ref if decision["selected"] else None, "status": decision["directive"], **workload}

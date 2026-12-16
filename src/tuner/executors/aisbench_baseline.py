@@ -646,6 +646,11 @@ def execute(context, deps, mode):
     acc_path = f"{scope}/e2e/accuracy/gpqa.json" if is_final else ACCURACY_PATH
     rel = perf_path if mode == "perf" else acc_path
     try:
+        recommendation = None
+        if is_final and mode == "perf":
+            from tuner.executors.final_workload import recommendation_for
+
+            recommendation = recommendation_for(root)
         # 混部与 PD 都由 AISBench 部署并首测；后续 GPQA 复用同一服务。
         deploy_site, pd_order = None, None
         if mode == "perf" and not context.task.params.get("eval_only"):
@@ -662,12 +667,22 @@ def execute(context, deps, mode):
         else:
             session = _service_session(deps, resolved, root=root)
         if is_final:
+            perf_spec = None
+            if recommendation:
+                recommendation_ref, perf_spec = recommendation
+                frozen_params = (read(root / scope / "aisbench/perf/top_input.json") or {}).get(
+                    "evaluation", {}
+                ).get("params", {})
+                if frozen_params and frozen_params.get("concurrency") != perf_spec["concurrency"]:
+                    # A resumed run keeps the workload already dispatched.
+                    recommendation = perf_spec = None
             request = _request(
                 root,
                 mode,
                 resolved,
                 session,
                 task_id=session["id"] if deploy_site else ("fbp" if mode == "perf" else "fba"),
+                spec=perf_spec,
                 delivery=root / scope / "aisbench/delivery",
                 service_prefix="final-bench",
                 perf_path=perf_path,
@@ -807,6 +822,14 @@ def execute(context, deps, mode):
         atomic_write_json(summary_path, summary)
         refs = [p.relative_to(root).as_posix() for p in
                 (top, control_path, summary_path, *inputs, *evidence)]
+        if is_final and mode == "perf":
+            baseline_concurrency = read(root / "bench_spec.json")["perf"]["concurrency"]
+            concurrency = params["concurrency"]
+            metrics.update(concurrency=concurrency, baseline_concurrency=baseline_concurrency,
+                           same_concurrency_as_baseline=concurrency == baseline_concurrency)
+            if recommendation:
+                refs.append(recommendation_ref)
+                metrics["workload_recommendation"] = recommendation_ref
         metrics.update(service_session=session, baseline_protocol=PROTOCOL, evidence_refs=refs)
         atomic_write_json(root / rel, metrics)
         return succeeded(metrics=metrics, artifacts=[artifact(rel, "aisbench_baseline"),
