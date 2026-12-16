@@ -483,6 +483,19 @@ def test_a_matching_result_enters(tmp_path):
     assert verify_domain_result(brief, result) == []
 
 
+def test_collect_accepts_direct_snapshot_with_changed_network(tmp_path):
+    from pathlib import Path
+
+    brief = _brief_on_disk(tmp_path)
+    brief["baseline_reference"]["launch"]["env"]["VLLM_HOST_IP"] = "192.0.2.1"
+    result = _result_from_brief(brief)
+    path = Path(brief["process"]["workspace_dir"]) / result["proposals"][0]
+    proposal = json.loads(path.read_text(encoding="utf-8"))
+    proposal["change"]["env"]["VLLM_HOST_IP"] = "192.0.2.2"
+    path.write_text(json.dumps(proposal), encoding="utf-8")
+    assert verify_domain_result(brief, result) == []
+
+
 def test_brief_id_mismatch_is_tolerated_in_v1(tmp_path):
     """五裁⑤ 照录钉：brief_id 对账（非本次调起的产物——重试遗留/别 run/
     旧轮件）**挂 v2**——v1 不做输入/输出一致性校验，mismatch 不拒收。

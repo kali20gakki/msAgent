@@ -1,6 +1,7 @@
 """FINAL_BENCH delivery-stack composition executor."""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from tuner.executors.base import (
@@ -48,6 +49,8 @@ def run(context: Any, deps: ExecutorDeps) -> Any:
         )
 
     roles = composition.get("roles") or {}
+    for warning in composition["warnings"]:
+        logging.getLogger(__name__).warning("FINAL_BENCH %s", warning)
     return succeeded(
         artifacts=[
             artifact(COMPOSITION_REL.as_posix(), "final_composition"),

@@ -96,6 +96,7 @@ def _fixture(tmp_path):
 
 def test_build_effective_resolved_applies_winning_flags(tmp_path):
     case = _fixture(tmp_path)
+    case.proposal["change"]["env"]["VLLM_HOST_IP"] = "192.0.2.1"
     base_before = case.recipe_path.read_bytes()
     effective = export.build_effective_resolved(case.brief, case.proposal, case.optix_run)
     assert effective["serve_args"]["max_num_batched_tokens"] == 4096
@@ -105,6 +106,8 @@ def test_build_effective_resolved_applies_winning_flags(tmp_path):
     assert "--max-num-batched-tokens" not in effective["extra_serve_args"]
     assert "--async-scheduling" in effective["serve_command"]
     assert effective["env"]["HCCL_OP_EXPANSION_MODE"] == "AIV"
+    assert "VLLM_HOST_IP" not in effective["env"]
+    assert "VLLM_HOST_IP" not in effective["environment"]["profiles"]["aisbench_env"]["environment"]
     assert effective["environment"]["profiles"]["aisbench_env"]["environment"]["HCCL_OP_EXPANSION_MODE"] == "AIV"
     assert case.recipe_path.read_bytes() == base_before
 

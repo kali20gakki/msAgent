@@ -26,6 +26,8 @@ from typing import Any
 
 from domain_agents.common.model_service.inputs import bind_model
 from tuner import delivery
+from tuner.domains.brief import baseline_bindings, serving_env_from_resolved
+from tuner.domains.handoff import PROTECTED_ENV, binding_warnings
 from tuner.domains.result import load_result_proposals
 
 COMPOSITION_REL = Path("final_bench") / "composition.json"
@@ -45,18 +47,6 @@ _PROTECTED_FLAGS = frozenset(
         "quantization",
         "kv-transfer-config",
         "config",
-    }
-)
-_PROTECTED_ENV = frozenset(
-    {
-        "ASCEND_RT_VISIBLE_DEVICES",
-        "NPU_VISIBLE_DEVICES",
-        "VLLM_HOST_IP",
-        "HCCL_IF_BASE_PORT",
-        "HCCL_IF_IP",
-        "HCCL_SOCKET_IFNAME",
-        "GLOO_SOCKET_IFNAME",
-        "TP_SOCKET_IFNAME",
     }
 )
 _SERVE_ARG_FIELDS = {
@@ -217,17 +207,21 @@ def _merge_env(
     baseline_env: dict[str, Any],
     *,
     source: str,
+    run_dir: Path,
+    warnings: list[str],
 ) -> list[str]:
+    """Compare snapshot bindings with the frozen deployment, never replay them."""
     applied: list[str] = []
+    frozen = {**baseline_env, **serving_env_from_resolved(resolved)}
+    frozen.update(baseline_bindings(run_dir, resolved))
+    warnings.extend(binding_warnings(frozen, env, source))
     for key, value in env.items():
-        if _same(value, baseline_env.get(key)):
+        if key in PROTECTED_ENV:
             continue
-        if key in _PROTECTED_ENV:
-            raise FinalComposeError(
-                f"{source} attempted to change protected env {key}"
-            )
         if not isinstance(value, str):
             raise FinalComposeError(f"{source} requires a string value for env {key}")
+        if _same(value, baseline_env.get(key)):
+            continue
         resolved.setdefault("env", {})[key] = value
         if resolved.get("deployment") is None:
             resolved.setdefault("serving_env_delta", {})[key] = value
@@ -287,7 +281,8 @@ def _quant(resolved: dict, run_dir: Path, composition: dict, result_path: Path |
         keys = [k for k in change.get("changed_keys", flags) if k not in bound]
         _apply_delta(resolved, flags, _flags_from_command(resolved["serve_command"]),
                      source="quant", changed_keys=keys)
-        _merge_env(resolved, change["env"], resolved.get("env") or {}, source="quant")
+        _merge_env(resolved, change["env"], serving_env_from_resolved(resolved),
+                   source="quant", run_dir=run_dir, warnings=composition["warnings"])
 
     composition["roles"]["quant"] = {
         "status": "applied",
@@ -403,13 +398,15 @@ def _hyperparam(
         role.update(changed_keys=list(changes), env_keys=[])
         return
     brief = _read_json(workspace / "handoff_brief.json") or {}
-    base_config = (brief.get("baseline_reference") or {}).get("effective_config") or {}
+    reference = brief.get("baseline_reference") or {}
+    base_config = reference.get("effective_config") or {}
     baseline_flags = base_config.get("serving_flags")
     if not isinstance(baseline_flags, dict):
         baseline_flags = _flags_from_command(resolved["serve_command"])
-    baseline_env = base_config.get("env")
-    if not isinstance(baseline_env, dict):
-        baseline_env = resolved.get("env") or {}
+    baseline_env = serving_env_from_resolved(resolved)
+    for section in (base_config, reference.get("launch")):
+        if isinstance(section, dict) and isinstance(section.get("env"), dict):
+            baseline_env.update(section["env"])
 
     change = proposal.get("change") or {}
     flags = change.get("serving_flags") or {}
@@ -422,7 +419,8 @@ def _hyperparam(
         changed_keys=list(changed_keys) if isinstance(changed_keys, list) else None,
     )
     applied_env = _merge_env(
-        resolved, change.get("env") or {}, baseline_env, source="hyperparam"
+        resolved, change.get("env") or {}, baseline_env, source="hyperparam",
+        run_dir=run_dir, warnings=composition["warnings"],
     )
     role.update(changed_keys=applied_flags, env_keys=applied_env)
 
