@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import functools
 import inspect
-import os
 import sys
 import threading
 
@@ -40,6 +39,7 @@ from . import common, fault
 from .collectors import stage1_bridge_collector as stage1
 from .collectors import stage2_transfer_collector as stage2
 from .collectors import stage3_vllm_collector as stage3
+from .collectors import stage6_step_chain_collector as stage6
 
 _STATE = {
     "stage1_p0_done": False,
@@ -47,6 +47,7 @@ _STATE = {
     "installed_modules": set(),
     "warned_shard": False,
     "warned_shm": False,
+    "step6_captured": set(),
 }
 _LOCK = threading.RLock()
 
@@ -104,6 +105,25 @@ def _wrap_class_method(cls, name, builder):
     return _wrap_attr(cls, name, builder)
 
 
+def _wrap_method_any(cls, name, builder):
+    """Wrap a method even when it is inherited from a base class."""
+    original = getattr(cls, name, None)
+    if original is None or getattr(original, "_uwc_wrapped", False):
+        return False
+    try:
+        wrapped = builder(original)
+    except Exception:
+        return False
+    if wrapped is None:
+        return False
+    wrapped._uwc_wrapped = True  # type: ignore[attr-defined]
+    try:
+        setattr(cls, name, wrapped)
+    except Exception:
+        return False
+    return True
+
+
 def _log_exception(context, exc):
     try:
         common.log_warning(f"{context}: {exc}")
@@ -132,6 +152,60 @@ def _tensor_line(name, tensor):
 # ---------------------------------------------------------------------------
 # stage 1: Bridge load -> export
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# stage 6: training-step offload / resume weight chain
+# ---------------------------------------------------------------------------
+
+
+def _stage6_enabled():
+    return common.env_bool("UWC_STEP_CHAIN")
+
+
+def _stage6_capture(engine, point):
+    if not _stage6_enabled():
+        return
+    key = (point, common.get_step())
+    with _LOCK:
+        if key in _STATE["step6_captured"]:
+            return
+        _STATE["step6_captured"].add(key)
+    try:
+        stage6.collect(engine, point)
+    except Exception as exc:
+        _log_exception(f"stage6 {point} collect failed", exc)
+
+
+def _make_optimizer_step_wrapper(original):
+    @functools.wraps(original)
+    def wrapper(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        _stage6_capture(self, "A_pre_offload")
+        return result
+
+    return wrapper
+
+
+def _make_to_wrapper(original):
+    @functools.wraps(original)
+    def wrapper(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        target = args[0] if args else kwargs.get("device", kwargs.get("target"))
+        label = str(target).lower()
+        if "cpu" in label:
+            _stage6_capture(self, "A_offload")
+        elif "npu" in label or "cuda" in label:
+            _stage6_capture(self, "B_resume")
+        return result
+
+    return wrapper
+
+
+def _install_step_chain(module):
+    for cls in _classes_defined_in(module):
+        _wrap_method_any(cls, "optimizer_step", _make_optimizer_step_wrapper)
+        _wrap_method_any(cls, "to", _make_to_wrapper)
 
 
 def _engine_model_path(engine):
@@ -361,6 +435,8 @@ def _install_transformer_impl(module):
         _wrap_class_method(cls, "get_per_tensor_param", _wrap_per_tensor_param)
         _wrap_class_method(cls, "get_per_tensor_param_shard", _wrap_shard_param)
         _wrap_class_method(cls, "get_per_tensor_param_delta_shard", _wrap_shard_param)
+    if _stage6_enabled():
+        _install_step_chain(module)
 
 
 # ---------------------------------------------------------------------------

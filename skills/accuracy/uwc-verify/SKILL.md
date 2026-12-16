@@ -1,6 +1,6 @@
 ---
 name: uwc-verify
-description: 自动验证 veRL + Megatron-core + vLLM 训推权重转换一致性（UWC）的 5 项检查：Bridge P0/P2、传输 P2_sender/P5、data_ptr 覆盖、G0/G1 前向、dummy vs safetensors 差分。注入采集钩子、采集权重/指针/日志，生成 report.md / report.html / report.json。当用户要验证 RL 训练与推理权重同步、排查 rollout 输出乱码/漏同步、或复现《RL 权重一致性验证》文档时使用。
+description: 自动验证 veRL + Megatron-core + vLLM 训推权重转换一致性（UWC）的 5 项检查：Bridge P0/P2、传输 P2_sender/P5、data_ptr 覆盖、G0/G1 前向、dummy vs safetensors 差分；另可选检查训练 step 间 offload/resume 权重是否被改写。注入采集钩子、采集权重/指针/日志，生成 report.md / report.html / report.json。当用户要验证 RL 训练与推理权重同步、排查 rollout 输出乱码/漏同步、或复现《RL 权重一致性验证》文档时使用。
 ---
 
 # uwc-verify
@@ -71,6 +71,32 @@ python scripts/uwc_verify.py prepare --config uwc.yaml --restore
 - `UWC_LOAD_FORMAT=dummy|safetensors`：阶段 5 写入采集记录，差分时用来判断两次运行的加载格式是否真的不同。
 - `VERL_FORCE_USE_SHM=1`：强制走共享内存路径（会同时改写 `self.use_shm = ...`）。
 
+## 可选：训练 step 间 offload / resume 权重检查
+
+原五项检查覆盖“训练权重 → vLLM 推理”的同步链路，不覆盖训练 step 内部的权重换出/恢复。
+如果怀疑 `optimizer_step` 后把权重 offload 到 CPU、下一步再 resume 回 NPU 的过程中被改写，
+额外设置：
+
+```bash
+UWC_ENABLE=1 UWC_STEP_CHAIN=1 <正常训练命令>
+```
+
+会在 `<UWC_DUMP_DIR>/stage6_step_chain/` 下采三个点：
+
+- `A_pre_offload`：`optimizer_step` 返回后；
+- `A_offload`：`engine.to("cpu")` 返回后；
+- `B_resume`：`engine.to("npu"/"cuda")` 返回后。
+
+训练结束后离线比较：
+
+```bash
+python scripts/uwc_step_chain.py --dump-dir /path/to/uwc_dump --step 0
+```
+
+若要严格证明逐位无损，加 `--exact`。报告会给出 `optimizer_to_offload`、
+`offload_to_resume`、`optimizer_to_resume` 三组结论。详细说明见
+[references/step-chain.md](references/step-chain.md)。
+
 ### 故障注入（仅用于验证 skill 自身，默认关闭）
 
 以下变量只在做负向验证时显式设置，正常使用不要设置：
@@ -85,10 +111,12 @@ python scripts/uwc_verify.py prepare --config uwc.yaml --restore
 
 - `scripts/uwc_verify.py`：CLI（doctor/prepare/run/compare/report/all/demo）。
 - `runtime/uwc/hooks.py`：运行时埋点，按模块角色包装 Bridge load/export、`_update_weights`、bucket send、`generate_sequences`。
-- `runtime/uwc/collectors/`：P0/P2/P2_sender/P5/data_ptr/首步输出采集。
+- `runtime/uwc/collectors/`：P0/P2/P2_sender/P5/data_ptr/首步输出/step 间权重采集。
 - `runtime/uwc/offline/`：比对、2×2 差分、前向验证、报告渲染。
+- `scripts/uwc_step_chain.py`：比较训练 step 间 offload/resume 的三个权重快照。
 - `../../../tests/skills/uwc-verify/`：离线比对、钩子注入/恢复、demo 端到端测试。
 - [references/reference.md](references/reference.md)：dump 目录布局、各阶段环境变量、判定阈值与参数说明。
+- [references/step-chain.md](references/step-chain.md)：step 间 offload/resume 检查的采样点、命令和读法。
 
 ## 真实环境（Ascend + veRL 0.9.1）
 
