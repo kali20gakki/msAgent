@@ -10,8 +10,9 @@ def _res(metrics, status="succeeded", error=""):
 def test_installed_says_cloned():
     text = output_text("env.preflight_check", _res({
         "cannbot_skills_ok": True, "cannbot_skill_count": 240,
-        "cannbot_resolve_level": "installed", "cannbot_install_error": None}))
-    assert text == "核对完成；cannbot 自愈 clone 240 个 skill"
+        "cannbot_resolve_level": "default", "cannbot_installed_this_run": True,
+        "cannbot_install_error": None}))
+    assert text == "cannbot skills 下载完成（240 个）"
 
 
 def test_present_says_in_place():

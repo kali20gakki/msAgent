@@ -15,9 +15,10 @@ def _mk(tmp_path, resolved=None, report=None):
 def test_clone_says_self_healed(tmp_path):
     run = _mk(tmp_path, {"model_path": "/m/Qwen3-32B", "port": 8319}, {
         "cannbot_skills_ok": True, "cannbot_skill_count": 240,
-        "cannbot_resolve_level": "installed", "cannbot_install_error": None})
+        "cannbot_resolve_level": "default", "cannbot_installed_this_run": True,
+        "cannbot_install_error": None})
     text, _ = _summarize_preflight(run, None)
-    assert "cannbot 自愈 clone 240 skill" in text
+    assert "cannbot skills 下载完成（240 个）" in text
 
 
 def test_present_says_in_place(tmp_path):

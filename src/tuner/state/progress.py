@@ -305,9 +305,6 @@ def _summarize_preflight(
         parts.append(f"cannbot 自愈失败：{first}")
     elif isinstance(report, dict) and report.get("cannbot_installed_this_run"):
         parts.append(f"cannbot skills 下载完成（{report.get('cannbot_skill_count', '?')} 个）")
-    elif isinstance(report, dict) and report.get("cannbot_resolve_level") == "installed":
-        count = report.get("cannbot_skill_count")
-        parts.append(f"cannbot 自愈 clone {int(count) if count is not None else '?'} skill")
     elif isinstance(report, dict) and report.get("cannbot_skills_ok") is True:
         count = report.get("cannbot_skill_count")
         parts.append(f"cannbot {int(count) if count is not None else '?'} skill 在位")
@@ -799,8 +796,6 @@ def output_text(kind: str, result: Any, repeat: Any = None) -> str:
         count = int(count) if count is not None else None
         if metrics.get("cannbot_installed_this_run"):
             return f"cannbot skills 下载完成（{count if count is not None else '?'} 个）"
-        if metrics.get("cannbot_resolve_level") == "installed":
-            return f"核对完成；cannbot 自愈 clone {count if count is not None else '?'} 个 skill"
         if metrics.get("cannbot_skills_ok") is True:
             return f"核对完成；cannbot 在位（{count if count is not None else '?'} 个 skill）"
         return "核对完成"
