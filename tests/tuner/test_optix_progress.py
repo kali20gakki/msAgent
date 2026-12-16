@@ -19,53 +19,17 @@ def _brief(workspace):
     }
 
 
-def test_state_run_binding_and_stale_execution(tmp_path):
-    workspace = tmp_path / "run/domains/hyperparam/c0-r1"
-    workspace.mkdir(parents=True)
-    run = workspace / ".agent_optimizer/runs/run-1"
-    run.mkdir(parents=True)
-    brief = _brief(workspace)
-    first = create_store(brief, workspace, "first")
-    first.initialize()
-    first.lifecycle("running")
-    first.bind_run(run)
-    first.report({"action": "enter", "stage": "search", "message": "分析候选"})
-    state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
-    assert state["workflow"] == "optix/v1"
-    assert state["current_stage"] == "search"
-    assert state["stages"][2]["verification"] == "reported"
-    with pytest.raises(ContractError):
-        first.bind_run(tmp_path)
-    second = create_store(brief, workspace, "second")
-    second.initialize()
-    with pytest.raises(ContractError, match="stale"):
-        first.report({"action": "enter", "stage": "baseline"})
-    assert (workspace / "progress/attempts" / first.execution_id / "state.json").is_file()
-
-
-def test_existing_artifacts_preserve_purpose_slo_and_last_snapshot(tmp_path):
-    (tmp_path / "baseline.json").write_text(json.dumps({"performance": {"generate_speed": 90}}))
-    (tmp_path / "progress.round-7.json").write_text(json.dumps({
-        "round": 7, "status": "completed", "stage": "round_done", "completed": 1, "total": 1,
-        "trials": [{"candidate_id": "r7", "status": "done", "slo_violated": True,
-                    "performance": {"generate_speed": 100}}],
-        "timestamps": {"updated": "2026-01-01T00:00:00"},
-    }))
-    (tmp_path / "execution.round-7.attempt-2.json").write_text(json.dumps({
-        "round": 7, "attempt": 2, "candidate_id": "r7", "purpose": "search",
-    }))
-    (tmp_path / "results.round-7.json").write_text(json.dumps({
-        "trials": [{"candidate_id": "r7", "metadata": {"deployment_proposal": {"purpose": "verification_winner"}}}],
-    }))
-    (tmp_path / "best_result.json").write_text(json.dumps({"candidate_id": "r2"}))
-    result = observe(tmp_path)
-    assert result["baseline_available"]
-    assert result["last_round"]["purpose"] == "verification_winner"
-    assert result["last_round"]["purpose_source"] == "result"
-    assert result["last_round"]["slo_violated"] is True
-    assert result["best_candidate_id"] == "r2"
-    (tmp_path / "progress.round-8.json").write_text("{")
-    assert observe(tmp_path)["last_round"]["round"] == 7
+def test_observer_reads_trial_metrics(tmp_path):
+    folder = tmp_path / "trials" / "candidate"
+    folder.mkdir(parents=True)
+    (folder / "trial.json").write_text(json.dumps({
+        "id": "candidate", "phase": "search", "status": "measured", "started": True,
+        "metrics": {"throughput_median": 123, "latency": {}}, "meets_slo": False,
+    }), encoding="utf-8")
+    observation = observe(folder.parent)
+    assert observation["last_round"]["candidate_id"] == "candidate"
+    assert observation["last_round"]["performance"]["generate_speed"] == 123
+    assert observation["last_round"]["slo_violated"] is True
 
 
 def test_monitor_uses_registered_spawn_and_rejects_stale_attempt(tmp_path):

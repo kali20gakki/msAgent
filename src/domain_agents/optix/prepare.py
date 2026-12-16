@@ -1,114 +1,89 @@
-"""Provide frozen Tuner facts to the native OptiX Agent workflow."""
-
-from __future__ import annotations
-
-import argparse
-import json
-import sys
 from pathlib import Path
-from typing import Any
 
-from domain_agents.optix.benchmark_spec import install_named_configs
-from domain_agents.optix.delivery import _flags
-from domain_agents.optix.pd_inputs import latency_slo_source, optix_settings
-from domain_agents.optix.pd_resources import port_allowed
-from tuner.domains.handoff import validate_domain_brief
+from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments, stage_inputs
+from domain_agents.common.model_service.manager import save
+from domain_agents.common.model_service.plan import from_resolved, validate_plan
+from tuner.domains.sdk_entry import _load_brief, _run_root
+from tuner.executors.aisbench_baseline import _request
+
+from .trial import authorized, read, search_trial_limit
 
 
-def _baseline_facts(brief: dict[str, Any]) -> dict[str, Any]:
-    """Authoritative baseline env and hardware facts shared by both modes."""
-    launch = brief["baseline_reference"]["launch"]
-    hardware = (brief.get("identity") or {}).get("hardware") or {}
-    nodes = hardware.get("nodes") if isinstance(hardware, dict) else None
-    memory_gb = None
-    for node in nodes or []:
-        if isinstance(node, dict):
-            value = node.get("memory_gb_per_card")
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-                memory_gb = float(value)
-                break
-    return {
-        "baseline_env": dict(launch.get("env") or {}),
-        "hardware": {
-            "topology": hardware.get("topology") if isinstance(hardware, dict) else None,
-            "nodes": nodes or [],
-            "single_card_memory_gb": memory_gb,
-        },
+def prepare(brief_path, parameters):
+    """Build the native trial inputs using the same Tuner performance request as final verification."""
+    brief_path = Path(brief_path).resolve(strict=True)
+    brief = _load_brief(brief_path)
+    if brief.get("domain") != "hyperparam":
+        raise ValueError("native tuning requires a Hyperparam brief")
+    run_root = _run_root(brief_path, brief)
+    workspace = Path(brief["process"]["workspace_dir"]).resolve(strict=True)
+    if not workspace.is_relative_to(run_root) or brief_path.parent != workspace:
+        raise ValueError("brief is outside the tuning workspace")
+    recipe = read(authorized(brief, brief["baseline_reference"]["launch"]["recipe_ref"]))
+    grant = brief["resource_grant"]
+    output = workspace / "trials"
+    deployment = validate_plan(from_resolved(
+        recipe, host=grant["nodes"][0]["host"], workspace=(output / "nodes").as_posix(),
+    ), grant)
+    endpoint = deployment["endpoint"]
+    pd_nodes = None
+    if deployment["mechanism"] == "pd_disaggregated":
+        from tuner.executors.aisbench_baseline import _site
+        from tuner.executors.aisbench_pd import prepare as prepare_pd
+
+        recipe["deployment"] = deployment
+        site = _site(run_root, recipe, deliverables_dir=str(output / "pd-evidence"))
+        pd_request, _, _ = prepare_pd(recipe, site, "native-pd")
+        pd_nodes = pd_request["nodes"]
+    else:
+        recipe.pop("deployment", None)
+    recipe["aisbench_args"].update(host=endpoint["host"], port=endpoint["port"], model_name=endpoint["model"])
+    spec_ref = brief["measurement_protocol"]["bench_protocol"]["spec_file"]
+    spec_path = authorized(brief, spec_ref["path"])
+    from tuner.domains.bench_spec import sha256_of
+
+    if sha256_of(spec_path) != spec_ref["sha256"].lower():
+        raise ValueError("benchmark specification digest mismatch")
+    spec = read(spec_path)
+    request = _request(run_root, "perf", recipe, {"id": brief["brief_id"]}, task_id="native-perf",
+                       delivery=output / "aisbench", spec=spec["perf"], service_prefix="candidate")
+    evaluation = request["evaluation"]
+    case = {**evaluation["params"], "case_id": "perf", "dataset_id": "synthetic", "reset_cache": False}
+    preparation = {
+        "stage": "eval", "destination": str(output / "prepared"), "task_id": request["task"]["id"],
+        "service": evaluation["service"], "cases": [case],
+        "tester": environments.tester_binding(request.get("envs"), evaluation["tester"]),
     }
-
-
-def prepare(brief_path: Path) -> dict[str, Any]:
-    brief = json.loads(brief_path.read_text(encoding="utf-8"))
-    errors = validate_domain_brief(brief, path="brief")
-    if errors or brief.get("domain") != "hyperparam":
-        raise ValueError("invalid hyperparam brief: " + "; ".join(str(x) for x in errors))
-    workspace = Path(brief["process"]["workspace_dir"]).resolve()
-    if brief_path.resolve().parent != workspace:
-        raise ValueError("brief must be inside workspace")
-    if brief["baseline_reference"]["launch"].get("multi_node"):
-        from domain_agents.optix.pd_inputs import check_slo_feasibility, prepare_inputs
-
-        check_slo_feasibility(brief)
-        result = prepare_inputs(brief)
-        result.update(_baseline_facts(brief))
-        return result
-
-    nodes = brief["resource_grant"]["nodes"]
-    if len(nodes) != 1:
-        raise ValueError("single-service mode requires one resource node")
-    cards = nodes[0]["cards"]
-    if not cards or len(set(cards)) != len(cards):
-        raise ValueError("invalid granted devices")
-    launch = brief["baseline_reference"]["launch"]
-    argv = launch["argv"]
-    flags = _flags(argv)
-    model = brief["identity"]["model"]["path"]
-    if argv[2] != model:
-        raise ValueError("model path differs from launch")
-    host, port = flags.get("host"), flags.get("port")
-    if not isinstance(host, str) or not port_allowed(brief["resource_grant"], nodes[0]["host"], int(port)):
-        raise ValueError("service host or leased port is missing")
-
-    settings = optix_settings(brief)
-    spec_path = Path(brief["measurement_protocol"]["bench_protocol"]["spec_file"]["path"]).resolve()
-    allowed = {Path(path).resolve() for path in brief["process"]["read_only_paths"]}
-    if spec_path not in allowed:
-        raise ValueError("benchmark spec not authorized for reading")
-    raw = spec_path.read_bytes()
-    root = workspace / "configs"
-    for name in ("models", "datasets"):
-        (root / name).mkdir(parents=True, exist_ok=True)
-    bench = install_named_configs(brief, raw, root, allow_concurrency=settings["allow_concurrency_search"])
-    return {
-        "mode": "optix_agent_single_inputs",
-        "workspace": str(workspace),
-        "model": brief["identity"]["model"],
-        "baseline_launch": launch,
-        "baseline_flags": flags,
-        "resource_grant": brief["resource_grant"],
-        "constraints": brief["objective"]["constraints"],
-        # 延迟参照逐轴解析（声明 > 上一槽位交付实测 > 冻结基线实测；语义
-        # 同 PD 路径 pd_inputs.latency_slo_source）
-        "prior_delivered_latency": latency_slo_source(brief),
-        "benchmark": bench,
-        "benchmark_perf": json.loads(raw)["perf"],
-        "optix": settings,
-        **_baseline_facts(brief),
+    request_path = output / "prepare-inputs.json"
+    if request_path.is_file() and read(request_path) != preparation:
+        raise ValueError("frozen native AISBench preparation changed")
+    save(request_path, preparation)
+    destination = Path(preparation["destination"])
+    if not destination.exists():
+        stage_inputs.prepare(preparation)
+    path = output / "inputs.json"
+    if not isinstance(parameters, dict) or any(
+        kind not in {"value", "switch", "boolean"} for kind in parameters.values()
+    ):
+        raise ValueError("invalid backend parameter type table")
+    inputs = {
+        "plan": read(destination / "plan.json"), "bindings": read(destination / "bindings.json"),
+        "pd_nodes": pd_nodes,
+        "search_trials": search_trial_limit(brief),
+        "parameters": {**parameters, "tensor-parallel-size": "value",
+                       "data-parallel-size": "value", "data-parallel-size-local": "value"},
     }
+    if path.is_file() and read(path) != inputs:
+        raise ValueError("frozen native trial inputs changed")
+    save(path, inputs)
+    return path
 
+def missing_environment():
+    import os
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Prepare frozen Tuner inputs for OptiX")
-    parser.add_argument("--brief", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        result = prepare(args.brief)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(f"OptiX preparation failed: {exc}", file=sys.stderr)
-        return 2
-    print(json.dumps(result, ensure_ascii=False))
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    expected = {
+        "TUNER_OPTIX_KNOWLEDGE": Path.is_dir,
+        "TUNER_OPTIX_PARAMETERS": Path.is_file,
+    }
+    return [key for key, valid in expected.items()
+            if not os.environ.get(key) or not valid(Path(os.environ[key]))]

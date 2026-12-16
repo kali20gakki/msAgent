@@ -397,6 +397,19 @@ def _hyperparam(
         "result": _rel(run_dir, result_path),
         "proposal": proposal["id"],
     }
+    from domain_agents.optix import LEGACY_REPLAY_REF, REPLAY_REF
+
+    if any(ref in proposal["artifacts"] for ref in (REPLAY_REF, LEGACY_REPLAY_REF)):
+        from domain_agents.common.model_service.plan import from_resolved
+        from domain_agents.optix.delivery import replay, update_resolved
+
+        brief = _read_json(workspace / "handoff_brief.json")
+        plan = from_resolved(resolved, host=brief["resource_grant"]["nodes"][0]["host"])
+        candidate = replay(plan, brief, proposal, workspace)
+        update_resolved(resolved, plan, candidate)
+        changes = proposal["change"].get("pd_parameter_delta") or proposal["change"].get("changed_keys", [])
+        role.update(changed_keys=list(changes), env_keys=[])
+        return
     if proposal["kind"] == "pd_parameter_delta":
         changes = proposal["change"]["pd_parameter_delta"]
         _pd_delta(resolved, changes)

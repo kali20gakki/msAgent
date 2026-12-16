@@ -163,7 +163,7 @@ def test_completed_and_matching_delivery_exits_zero(
 def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeypatch):
     from tuner.domains.brief import build_domain_brief
     from domain_agents.common.model_service import manager
-    from domain_agents.optix import pd_guard
+    from domain_agents.optix import cleanup
 
     run_dir = tmp_path / "tuner-demo-run"
     brief = build_domain_brief(_sources(run_dir=str(run_dir), slot="hyperparam"))
@@ -176,10 +176,10 @@ def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeyp
     fake_sdk.answer = _FakeResult(data=dict(payload))
     monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
     monkeypatch.setattr(manager, "cleanup_workspace", lambda *_: None)
-    monkeypatch.setattr(pd_guard, "require_native_pd_cleanup", lambda *_: None)
+    monkeypatch.setattr(cleanup, "check_legacy_cleanup", lambda *_: None)
     assert entry.main(_argv(brief_path, role="optix")) == 0
     assert fake_sdk.calls[0]["tool_registry"].get("report_progress")
-    assert fake_sdk.calls[0]["tool_registry"].get("bind_optix_run")
+    assert fake_sdk.calls[0]["tool_registry"].get("bind_optix_run") is None
     state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
     assert state["workflow"] == "optix/v1"
     assert state["execution_status"] == "completed"
@@ -188,20 +188,19 @@ def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeyp
     assert state["domain_status"] is None
 
 
-def test_hyperparam_observes_bound_native_run_during_session(tmp_path, fake_sdk, monkeypatch):
+def test_hyperparam_observes_trial_records_during_session(tmp_path, fake_sdk, monkeypatch):
     import asyncio
     from tuner.domains.brief import build_domain_brief
     from domain_agents.common.model_service import manager
-    from domain_agents.optix import pd_guard
+    from domain_agents.optix import cleanup
 
     run_root = tmp_path / "tuner-demo-run"
     brief = build_domain_brief(_sources(run_dir=str(run_root), slot="hyperparam"))
     workspace = Path(brief["process"]["workspace_dir"])
-    run = workspace / ".agent_optimizer/runs/run-1"
+    run = workspace / "trials/candidate"
     run.mkdir(parents=True)
-    (run / "progress.round-1.json").write_text(json.dumps({
-        "round": 1, "status": "running", "stage": "trial_cold_start", "completed": 0, "total": 1,
-        "trials": [{"candidate_id": "candidate", "status": "running"}],
+    (run / "trial.json").write_text(json.dumps({
+        "id": "candidate", "phase": "search", "status": "interrupted", "started": True,
     }), encoding="utf-8")
     brief_path = workspace / "handoff_brief.json"
     brief_path.write_text(json.dumps(brief), encoding="utf-8")
@@ -209,14 +208,13 @@ def test_hyperparam_observes_bound_native_run_during_session(tmp_path, fake_sdk,
     Path(brief["process"]["result_path"]).write_text(json.dumps(payload), encoding="utf-8")
     async def invoke(self, role_id, **kwargs):
         registry = kwargs["tool_registry"]
-        assert (await registry.invoke("bind_optix_run", {"run_dir": str(run)}))["recorded"]
         assert (await registry.invoke("report_progress", {"action": "enter", "stage": "search"}))["recorded"]
         await asyncio.sleep(0.1)
         return _FakeResult(data=dict(payload))
     monkeypatch.setattr(fake_sdk, "run_role", invoke)
     monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
     monkeypatch.setattr(manager, "cleanup_workspace", lambda *_: None)
-    monkeypatch.setattr(pd_guard, "require_native_pd_cleanup", lambda *_: None)
+    monkeypatch.setattr(cleanup, "check_legacy_cleanup", lambda *_: None)
     assert entry.main(_argv(brief_path, role="optix")) == 0
     state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
     assert state["optix_observation"]["last_round"]["candidate_id"] == "candidate"
@@ -226,7 +224,7 @@ def test_hyperparam_observes_bound_native_run_during_session(tmp_path, fake_sdk,
 def test_hyperparam_progress_write_failure_does_not_block_delivery(tmp_path, fake_sdk, monkeypatch):
     from tuner.domains.brief import build_domain_brief
     from domain_agents.common.model_service import manager
-    from domain_agents.optix import pd_guard
+    from domain_agents.optix import cleanup
     from domain_agents.common import role_progress as progress
 
     run_dir = tmp_path / "tuner-demo-run"
@@ -240,7 +238,7 @@ def test_hyperparam_progress_write_failure_does_not_block_delivery(tmp_path, fak
     fake_sdk.answer = _FakeResult(data=dict(payload))
     monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
     monkeypatch.setattr(manager, "cleanup_workspace", lambda *_: None)
-    monkeypatch.setattr(pd_guard, "require_native_pd_cleanup", lambda *_: None)
+    monkeypatch.setattr(cleanup, "check_legacy_cleanup", lambda *_: None)
     def unavailable(*_args, **_kwargs):
         raise OSError("state unavailable")
     monkeypatch.setattr(progress, "atomic_json", unavailable)

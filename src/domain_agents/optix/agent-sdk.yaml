@@ -4,15 +4,12 @@ backends:
   claude: {}
 roles:
   optix:
-    post_run_accuracy_test: false
-    post_run_performance_test: false
+    post_run_accuracy_test: true
+    post_run_performance_test: true
     system_prompt:
-      files: [agent.md]
-    skills:
-    - id: optix-assistant
-      path: ${MSMODELING_ROOT}/.agents/skills/optix-assistant
+      files: [SKILL.md]
     tools:
       builtin: [read_file, search, write_file, edit_file, shell]
-      application: [report_progress, bind_optix_run]
+      application: [report_progress]
     limits: {}
     subagents: {}

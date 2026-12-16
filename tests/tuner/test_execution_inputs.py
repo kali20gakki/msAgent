@@ -41,7 +41,6 @@ def test_model_binding_preserves_tokenizer_and_replaces_conflicting_flags(argv):
 
 
 def test_pd_stage_recipe_is_shared_by_kernel_optix_and_measurement(tmp_path):
-    from domain_agents.optix.pd_baseline import load_pd_baseline
     resolved = {**copy.deepcopy(RESOLVED), "model_path": "/models/model", "deployment": pd_plan()}
     resolved["serve_command"] = resolved["deployment"]["services"][0]["argv"]
     model = {"model_path": "/delivered/quant", "quantization": "awq", "nodes": {
@@ -51,7 +50,6 @@ def test_pd_stage_recipe_is_shared_by_kernel_optix_and_measurement(tmp_path):
         model_base=model, recipe_ref=str(recipe), grant=lease_from_resolved(resolved)))
     assert json.loads(recipe.read_text(encoding="utf-8")) == effective
     assert from_brief(effective, brief)["deployment"] == effective["deployment"]
-    assert load_pd_baseline(brief) == effective["deployment"]
     assert effective["deployment"]["services"][-1]["argv"] == pd_plan()["services"][-1]["argv"]
     assert "/decode/quant" in effective["deployment"]["services"][1]["argv"]
     assert "/decode/tokenizer" in effective["deployment"]["services"][1]["argv"]

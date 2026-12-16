@@ -465,7 +465,7 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             "请确认控制面 venv 已安装并加入 PATH",
         )
     if blocking == ["PF-12"]:
-        missing_hp = ", ".join(inputs.get("hyperparam_missing") or []) or "MSMODELING_ROOT / OPTIX_PYTHON"
+        missing_hp = ", ".join(inputs.get("hyperparam_missing") or []) or "TUNER_OPTIX_KNOWLEDGE / TUNER_OPTIX_PARAMETERS"
         return _blocked(
             "BLOCKED_ENV",
             inputs,

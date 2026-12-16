@@ -2,7 +2,6 @@
 
 import json
 
-from domain_agents.optix.prepare import _baseline_facts
 from tuner.domains.brief import build_domain_brief, serving_env_from_resolved
 from tuner.executors.domain import _is_serving_env, spawn_env_table
 from tuner.phases.handlers import _memory_gb_per_card
@@ -95,27 +94,3 @@ def test_spawn_env_table_scrubs_serving_namespace_and_overlays_baseline():
     raw = spawn_env_table(self_stop_s=None, reap_mark="m", component="c", base=base)
     assert raw["OMP_NUM_THREADS"] == "10"
     assert raw["VLLM_ASCEND_ENABLE_FLASHCOMM1"] == "1"
-
-
-def test_prepare_baseline_facts_include_env_and_memory():
-    brief = {
-        "baseline_reference": {"launch": {"env": {"HCCL_OP_EXPANSION_MODE": "AIV", "OMP_NUM_THREADS": "1"}}},
-        "identity": {"hardware": {"topology": "single_node", "nodes": [
-            {"host": "npu", "cards": [0, 1], "memory_gb_per_card": 64.0},
-        ]}},
-    }
-    facts = _baseline_facts(brief)
-    assert facts["baseline_env"] == {"HCCL_OP_EXPANSION_MODE": "AIV", "OMP_NUM_THREADS": "1"}
-    assert facts["hardware"]["single_card_memory_gb"] == 64.0
-    assert facts["hardware"]["topology"] == "single_node"
-
-
-def test_memory_gb_per_card_reads_health_snapshot():
-    devices = [
-        {"id": 0, "hbm_total_mb": 65536},
-        {"id": 1, "hbm_total_mb": 65536},
-        {"id": 2, "hbm_total_mb": None},
-    ]
-    assert _memory_gb_per_card(devices) == 64.0
-    assert _memory_gb_per_card([]) is None
-    assert _memory_gb_per_card([{"hbm_total_mb": True}]) is None

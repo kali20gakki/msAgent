@@ -552,6 +552,17 @@ def _hyperparam_observed(workspace: Path) -> dict[str, Any]:
     量不到不冒充。native 的延迟口径是**秒**（引擎自己的 monitor 同口径），
     换算成毫秒是组装侧的事。
     """
+    summary = _read_json(workspace / "trials" / "summary.json") or {}
+    winner = summary.get("candidate") or {}
+    metrics = winner.get("metrics") or {}
+    if metrics.get("throughput_median") is not None:
+        performance = {"generate_speed": metrics["throughput_median"]}
+        for axis, field in (("ttft", "time_to_first_token"), ("tpot", "time_per_output_token")):
+            value = (metrics.get("latency") or {}).get(f"{axis}_median_ms")
+            if isinstance(value, (int, float)):
+                performance[field] = value / 1000
+        return performance
+
     state = _read_json(workspace / "state.json") or {}
     native = workspace / str(state.get("optix_run_dir") or "")
 

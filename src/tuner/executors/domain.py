@@ -1252,9 +1252,9 @@ def _stop_domain_services(brief, run_dir) -> dict | None:
         workspace = workspace if workspace.is_absolute() else Path(run_dir) / workspace
         cleanup_workspace(workspace, run_dir)
         if brief.get("domain") == "hyperparam":
-            from domain_agents.optix.pd_guard import require_native_pd_cleanup
+            from domain_agents.optix.cleanup import check_legacy_cleanup
 
-            require_native_pd_cleanup(workspace)
+            check_legacy_cleanup(workspace)
     except Exception as exc:  # noqa: BLE001 — 收账外设：清理失败降级为回执，不击穿收账
         # 真机实锤（gpt-oss run）：域末 collect 在"服务还活着"的释放路径上
         # 抛出非 (OSError, ValueError) 异常（AttributeError），异常穿透到
