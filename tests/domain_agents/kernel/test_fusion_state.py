@@ -7,8 +7,8 @@ import pytest
 
 from domain_agents.kernel.state_machine.fusion import SCRIPTS
 from test_state_machine import (
-    A_V2, SRC_A, SRC_B, cli, do_implement, do_setup, do_verify, ev, fill,
-    implement_sections, make_ws, plan_sections,
+    A_V2, B_V2, SRC_A, SRC_B, cli, do_implement, do_setup, do_verify, ev, fill,
+    implement_sections, make_ws, meta_of, plan_sections,
 )
 
 PLAN = "r01_plan.json"
@@ -99,7 +99,56 @@ def test_fusion_reuse_disjoint_change_set(tmp_path, capsys):
     assert receipt["reuse_disjoint"]["profiled_snapshot"] == "original"
     assert receipt["reuse_disjoint"]["changed_files"] == [SRC_A]
     assert receipt["reuse_disjoint"]["dependency_files"] == [SRC_B]
+    assert receipt["reuse_disjoint"]["working_fingerprint"] == meta_of(ws, R2_PLAN)["working_fingerprint"]
     assert cli(capsys, ws, "status", brief=brief)[0] == 0  # 收据重放一致
+
+
+def test_fusion_reuse_replay_survives_later_working_change(tmp_path, capsys):
+    """阻塞回归：r02 复用画像 plan 提交后继续 implement/verify 推进 working，
+    状态链重放 r02 plan 仍须通过（历史证明不随当前 working 快照改变）。"""
+    ws, brief = _kept_r01(capsys, tmp_path)
+    fill(ws, R2_PLAN, **_fusion_r02_sections(ws, dependency_files=[SRC_B]))
+    assert cli(capsys, ws, "next", "--to", "implement", brief=brief)[0] == 0
+    sections = implement_sections(
+        ws, "r02_implement.json", opp_id="H2", changes={SRC_B: B_V2},
+        outcome="ready_for_verify", next_state="verify")
+    perf = sections["results"]["local_performance"]
+    perf["paired_performance"] = "paired.json"
+    protocol = {"hardware": "910B4", "software": "CANN9.1", "shape": [8, 5120],
+                "dtype": "bf16", "stride": [8192, 1], "graph_mode": "graph",
+                "timing_method": "npu_event", "scope": "full chain", "warmup": 10,
+                "repeats": 100, "allocation": "capture", "synchronization": "same stream"}
+    spec = {"schema_version": 1, "candidate_id": "H2"}
+    for side in ("baseline", "candidate"):
+        value = perf[side + "_us"]
+        spec[side] = {"implementation": side, "protocol": dict(protocol),
+                      "samples_us": [value - 1, value + 1],
+                      "evidence_refs": [ev(ws / "evidence", side + ".log")]}
+    ev(ws, "evidence/paired.json", json.dumps(spec))
+    fill(ws, "r02_implement.json", **sections)
+    code, out = cli(capsys, ws, "next", "--to", "verify", brief=brief)
+    assert code == 0, out
+    code, out = cli(capsys, ws, "status", brief=brief)
+    assert code == 0, out
+    do_verify(capsys, ws, brief, "r02_verify.json", outcome="keep",
+              median=240.0, prev_median=232.0, covered=[2], opp_ids=("H2",),
+              next_state="deliver", stop_reason="candidates_exhausted")
+    code, out = cli(capsys, ws, "status", brief=brief)
+    assert code == 0, out
+    assert out["tip"] == "states/deliver.json" and out["tip_status"] == "draft"
+
+
+def test_fusion_reuse_replay_rejects_tampered_proof(tmp_path, capsys):
+    """重放仍 fail-closed：计划期快照未变时，篡改已落链 changed_files 被拒。"""
+    ws, brief = _kept_r01(capsys, tmp_path)
+    fill(ws, R2_PLAN, **_fusion_r02_sections(ws, dependency_files=[SRC_B]))
+    assert cli(capsys, ws, "next", "--to", "implement", brief=brief)[0] == 0
+    path = ws / "states" / R2_PLAN
+    data = json.loads(path.read_text())
+    data["results"]["fusion_receipt"]["reuse_disjoint"]["changed_files"] = ["vllm_ascend/fake.py"]
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    code, out = cli(capsys, ws, "status", brief=brief)
+    assert code == 2 and "快照 diff 不一致" in out["errors"][0]["location"], out
 
 
 def test_fusion_reuse_overlap_forces_reprofile(tmp_path, capsys):
