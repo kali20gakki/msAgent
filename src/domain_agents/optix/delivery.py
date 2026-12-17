@@ -131,7 +131,13 @@ def export(tuning, stop_reason):
         decision = build_selection_receipt(tuning.brief, evidence, proposal_ref=None, proposal_sha256=None)
         if decision["selected"]:
             deliver_workload()
-        return {"proposal": None, "status": "workload_selected" if decision["selected"] else "reject", **workload}
+        selected = workload["workload_recommendation"] is not None
+        return {
+            "proposal": None, "status": "exhausted", "proposals": [],
+            "status_detail": "Verified concurrency recommendation selected; no service proposal"
+            if selected else "No eligible concurrency or service proposal",
+            "workload_selected": selected, **workload,
+        }
 
     trial_dir = tuning.output / winner["id"]
     plan = apply_changes(tuning.baseline, winner["changes"], tuning.inputs["parameters"], tuning.brief)

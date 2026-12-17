@@ -71,7 +71,12 @@ candidate's original concurrency. For PD submit at least two valid measurements 
 Always run deliver before returning a normal negative result too, even when no
 service candidate is eligible for verification or selection. A verified and selected winner with a concurrency change writes
 workload-recommendation.json. Joint winners bind the recommendation to
-the service proposal. Concurrency-only winners deliver it independently.
+the service proposal. Concurrency-only winners deliver it independently. For a concurrency-only
+delivery, copy status=exhausted, proposals=[] and status_detail from deliver
+into the formal result.json and the SDK structured response. A selected
+workload recommendation is described in status_detail; it is not a service
+proposal or a completed/partial domain result. Leave claimed service proposal
+and gain empty. The workload file remains available to FINAL_BENCH.
 The summary in trials/summary.json includes trial count and the verified
 candidate comparison where available.
 

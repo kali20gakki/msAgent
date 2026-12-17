@@ -138,3 +138,57 @@ def test_final_workload_requires_applied_joint_proposal(tmp_path):
     write(root / "final_bench/composition.json", {"roles": {"hyperparam": {
         "status": "applied", "result": result_path.relative_to(root).as_posix()}}})
     assert recommendation_for(root)[1]["concurrency"] == 20
+
+def test_concurrency_only_delivery_is_valid_negative_result_and_reaches_final_bench(tmp_path):
+    from hashlib import sha256
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from domain_agents.optix.delivery import export
+    from tests.tuner.test_domain_brief_and_verify import _sources, _result_from_brief
+    from tuner.domains.brief import build_domain_brief
+    from tuner.domains.result import validate_domain_result
+    from tuner.executors.final_workload import recommendation_for
+    from tuner.final_compose import _hyperparam
+
+    root = tmp_path
+    case = {"concurrency": 16, "formal_requests": 960}
+    brief = build_domain_brief(_sources(run_dir=root, slot="hyperparam"))
+    bench = root / "bench_spec.json"
+    bench.write_text(json.dumps({"perf": case}), encoding="utf-8")
+    brief["measurement_protocol"]["bench_protocol"]["spec_file"] = {
+        "sha256": sha256(bench.read_bytes()).hexdigest()}
+    brief["objective"]["constraints"] = {"latency_slo": {"tpot": 21}}
+    brief["baseline_reference"]["noise_band_pct"] = 2
+    workspace = Path(brief["process"]["workspace_dir"])
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "handoff_brief.json").write_text(json.dumps(brief), encoding="utf-8")
+    winner = {"id": "verify-win", "concurrency": 20, "changes": {},
+              "metrics": {"throughput_median": 739, "latency": {"tpot_median_ms": 20.4}}}
+    baseline = {"concurrency": 16, "metrics": {"throughput_median": 638, "latency": {}}}
+    tuning = SimpleNamespace(workspace=workspace, case=case, brief=brief, latency_limits={"tpot": 21},
+                             summarize=lambda *_args, **_kwargs: {
+                                 "status": "improved", "candidate": winner, "baseline": baseline})
+    delivery = export(tuning, "search target reached")
+    assert delivery["status"] == "exhausted"
+    assert delivery["proposals"] == []
+    assert delivery["workload_selected"] is True
+    assert delivery["proposal"] is None
+
+    result = _result_from_brief(brief, status=delivery["status"])
+    result.update(proposals=delivery["proposals"], status_detail=delivery["status_detail"])
+    result["claimed_summary"].update(best_proposal_id=None, claimed_e2e_delta_pct=None)
+    assert validate_domain_result(result, path="result.json") == []
+    result_path = workspace / "result.json"
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+    composition = {"roles": {}}
+    _hyperparam({}, root.resolve(), composition, result_path.resolve())
+    assert composition["roles"]["hyperparam"]["status"] == "skipped"
+    assert recommendation_for(root.resolve())[1]["concurrency"] == 20
+
+    winner["metrics"]["throughput_median"] = 639
+    rejected = export(tuning, "search target reached")
+    assert rejected["status"] == "exhausted"
+    assert rejected["proposals"] == []
+    assert rejected["workload_selected"] is False
+    assert recommendation_for(root.resolve()) is None
