@@ -1506,7 +1506,8 @@ class Coordinator:
             self._refresh_workflow_state(dispatched_step=task.kind)
             deadline = getattr(self, "_run_deadline", None)
             result = self.dispatcher.execute(task, extra={"inputs": context.inputs, "run_id": self.run_id,
-                                                         "run_deadline": deadline})
+                                                         "run_deadline": deadline,
+                                                         "step_progress": self.progress.update_step})
             self._refresh_workflow_state()
             self._progress_note(
                 task.kind, result, repeat=task.params.get("repeat")

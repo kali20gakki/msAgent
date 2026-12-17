@@ -2273,6 +2273,17 @@ def test_a_run_with_no_quant_workspace_says_nothing(tmp_path: Path) -> None:
     assert _of(_watch_progress(tmp_path)[0], "quant_progress") == []
 
 
+def test_final_compose_warnings_reach_pane_without_marking_failure(tmp_path: Path) -> None:
+    rows = _watch_once(tmp_path, [
+        _task_done(1, "t1", "final.compose", warnings=["hyperparam：已忽略 HCCL_IF_IP", "quant：已忽略 NPU_VISIBLE_DEVICES"]),
+        _task_done(2, "t2", "final.compose", warnings=[]),
+    ])
+    assert [row["message"] for row in _of(rows, "bridge_warning")] == [
+        "FINAL_BENCH hyperparam：已忽略 HCCL_IF_IP", "FINAL_BENCH quant：已忽略 NPU_VISIBLE_DEVICES",
+    ]
+    assert [r["status"] for r in _of(rows, "task_finished")] == ["succeeded", "succeeded"]
+
+
 def test_accuracy_truncation_warning_emits_bridge_warning(tmp_path: Path) -> None:
     from bridge.projection import control_event
 

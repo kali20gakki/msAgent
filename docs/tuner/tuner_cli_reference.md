@@ -68,7 +68,7 @@
 
 ```bash
 python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
-  --runs-root /data1/xm/orch-smoke --detach --json
+  --runs-root /data1/xm/orch-smoke --json
 ```
 
 | 参数 | 必选？ | 缺省 | 语义 |
@@ -87,9 +87,16 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 | `--npu-devices <逗串>` | 可选 | 随配置解析 | 覆盖可见卡号 |
 | `--port <整数>` | 可选 | 随配置解析 | 覆盖服务端口 |
 | `--skip-domains <逗串>` | 可选 | 全跑 | 跳过已接入的可选域 agent，见下 |
-| `--dry-run` | 可选 | 关 | 只规划不执行，打印将派发的首步。**与 `--detach` 互斥** |
-| `--detach` | 可选 | 关 | 转后台进程执行并立即返回。**与 `--dry-run` 互斥** |
+| `--dry-run` | 可选 | 关 | 只规划不执行，前台直接打印将派发的首步（不转投——后台日志无人看） |
+| `--foreground` | 可选 | 关 | 前台跑：输出直打终端，Ctrl-C 即停。**缺省＝后台 detached**（会话拆线不连带杀驱动） |
 | `--json` | 可选 | 关 | 以 JSON 输出 |
+
+**缺省 detached（1209 死因刀）**：`run`/`resume` 不带 `--foreground` 时驱动进程
+经独立会话（`start_new_session=True`）起跑——终端退出、ssh 拆线、Ctrl-C 都不
+连带杀驱动。历史教训：前台跑在 `docker exec` 会话里，客户端拆线 → dockerd
+`broken pipe` → SIGHUP 连带杀驱动且任何进程内兜底都来不及落账（事件流戛然
+而止、死因只能事后翻 dockerd journal 取证）。盯画面/调试才用 `--foreground`；
+旧脚本里的 `--detach` 仍是合法旗标（隐藏兼容），语义与缺省一致。
 
 **目录落位解析序**：`--run-dir` 显式值 ＞ `--runs-root` 下生成 ＞ 当前目录下生成。
 新建要求目录为空（或不存在）；目录已非空＝拒绝创建、退出 1，续跑请用 `resume`。
@@ -137,8 +144,8 @@ kernel/quant 的 brief 该约束为空，kernel 评估器不会因延迟上限�
 判卷函数库仍保留可选的 goal 能力（skill 线 `tuner-workflow-controller` 的
 legacy 壳子仍以 `cli_params.goal_throughput_pct` 读它），但编排器从不传该键。
 
-**`--detach` 两段式**：父侧先探活（已有活进程即拒，防双驱动写同一控制态）→
-验空目录 → 建目录＋装 `/tuner` 监控壳 → spawn 子进程并立即返回。进度走
+**detached 两段式（缺省路径）**：父侧先探活（已有活进程即拒，防双驱动写同一
+控制态）→ 验空目录 → 建目录＋装 `/tuner` 监控壳 → spawn 子进程并立即返回。进度走
 `status`／`events`。子进程自带隐藏旗标 `--detached-child`（`argparse.SUPPRESS`，
 人不用给）跳过父侧已判过的空目录门——它是两段式起跑的内部接线，不属对外契约。
 
@@ -160,7 +167,7 @@ router 的显式 argv：模型用 `vllm serve`（含服务名、HTTP 端口、�
 ## 3. `resume`——续跑
 
 ```bash
-python src/run.py tuner resume <run_dir> --unblock --detach --json
+python src/run.py tuner resume <run_dir> --unblock --json
 ```
 
 | 参数 | 必选？ | 缺省 | 语义 |
@@ -170,7 +177,7 @@ python src/run.py tuner resume <run_dir> --unblock --detach --json
 | `--accept-artifact <相对路径>` | 可选（**可重复**） | 无 | 人工复核后按当前内容重登记产物摘要（配合 `--unblock`）。用于门禁报「产物已被改动」而改动确属授权修正的场合——**必须先人工核实** |
 | `--max-ticks <整数>` | 可选 | `1000` | tick 数上限 |
 | `--agent-max-turns <整数>` | 可选 | 随登记值 | 外部 kernel agent 单次调起的轮次预算 |
-| `--detach` | 可选 | 关 | 转后台执行并立即返回（起跑前探活，活进程在场即拒） |
+| `--foreground` | 可选 | 关 | 前台续跑（Ctrl-C 即停）。**缺省＝后台 detached**（起跑前探活，活进程在场即拒；会话拆线不连带杀驱动） |
 | `--json` | 可选 | 关 | 以 JSON 输出 |
 
 预算、轮次上限、跳过名单、配置路径等 run 级输入**按首次登记的 intent 重臂**，
@@ -262,7 +269,8 @@ python src/run.py tuner follow <run_dir> -- --model X --config e2e_config.yaml
 
 - run 目录须为**新的空目录**（非空＝退出 1，观察既有 run 请用 `--observe-only`）；
 - follow 会把该目录以**绝对路径**传给子进程，透传里给了不一致的 `--run-dir`＝退出 2；
-- 透传里带 `--detach` 或 `--dry-run`＝退出 2（后台/预览与看板语义冲突）。
+- 透传里带 `--foreground` 或 `--dry-run`＝退出 2（前台/预览与看板语义冲突；
+  后台已是缺省，无需透传）。
 
 子进程 stdout/stderr 写入与 run 目录同级的 `<run目录名>.follow.log`，不干扰画面。
 follow 等子进程结束并**返回其真实退出码**，退出前刷新最终状态。

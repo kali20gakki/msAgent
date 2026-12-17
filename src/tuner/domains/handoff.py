@@ -46,11 +46,39 @@ from tuner.state.schema import FieldError
 __all__ = [
     "BRIEF_SCHEMA_VERSION",
     "BRIEF_TOP_LEVEL",
+    "NETWORK_ENV",
+    "PROTECTED_ENV",
+    "DEVICE_ENV",
+    "binding_warnings",
     "validate_domain_brief",
 ]
 
 # 契约版本词表门：本脊柱只认这一版（更版＝契约变更，须过 schema 评审）
 BRIEF_SCHEMA_VERSION = "1.4"
+
+# These bindings describe the deployment site, not OptiX search parameters.
+NETWORK_ENV = frozenset({
+    "HCCL_IF_IP", "VLLM_HOST_IP", "HCCL_IF_BASE_PORT",
+    "HCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME",
+})
+DEVICE_ENV = frozenset({"ASCEND_RT_VISIBLE_DEVICES", "NPU_VISIBLE_DEVICES"})
+PROTECTED_ENV = NETWORK_ENV | DEVICE_ENV
+
+
+def binding_warnings(baseline: dict, candidate: dict, source: str) -> list[str]:
+    """Report differences without logging the values supplied by the agent."""
+    warnings = []
+    for keys, policy in ((DEVICE_ENV, "按分配卡号复测"), (NETWORK_ENV, "按部署网络配置复测")):
+        changed, unknown = [], []
+        for key in sorted(keys.intersection(candidate)):
+            if baseline.get(key) is None:
+                unknown.append(key)
+            elif candidate[key] != baseline[key]:
+                changed.append(key)
+        for names, reason in ((changed, "与基线不一致"), (unknown, "缺少基线记录")):
+            if names:
+                warnings.append(f"{source}：{reason}，已忽略提案值，{policy}。涉及 {', '.join(names)}")
+    return warnings
 
 # 顶层可选键（槽位化边界）：entry＝槽位调用形态（first/reloop）。域槽位
 # 的重入形态未落齐前缺席合法；KERNEL 槽位自入场即携带。

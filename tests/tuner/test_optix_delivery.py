@@ -42,6 +42,16 @@ def test_reject_unmeasured_or_changed_fixed_parameter(tmp_path):
         build_proposal(b, tmp_path)
 
 
+def test_delivery_keeps_observed_binding_for_final_bench_audit(tmp_path):
+    brief = setup_case(tmp_path)
+    launch = brief["baseline_reference"]["launch"]
+    launch["env"]["HCCL_IF_IP"] = "192.0.2.1"
+    command = {"argv": launch["argv"], "env": {"HCCL_IF_IP": "192.0.2.2"}}
+    (tmp_path / "serve_command.json").write_text(json.dumps(command))
+    assert build_proposal(brief, tmp_path)["change"]["env"]["HCCL_IF_IP"] == "192.0.2.2"
+    assert launch["env"]["HCCL_IF_IP"] == "192.0.2.1"
+
+
 def test_delivery_accepts_removed_unrestricted_flag(tmp_path):
     brief = setup_case(tmp_path)
     brief["baseline_reference"]["launch"]["argv"].append("--async-scheduling")

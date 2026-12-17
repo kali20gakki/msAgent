@@ -2,7 +2,10 @@
 
 > 适用：在 1.95 上手动发一车 0.5B 全域链 run（serving/quant/hyperparam/kernel 四槽全跑），
 > 目的是看 `agent_runtime.md` 的实时账面形态。
-> 前台＝不 `--detach`，输出直接打终端，Ctrl-C 即停（run 目录与产物保留，可 resume）。
+> 前台＝`--foreground`，输出直接打终端，Ctrl-C 即停（run 目录与产物保留，可 resume）。
+> **1209 起缺省即后台 detached**（会话拆线不连带杀驱动）；本 SOP 是前台调试场景，
+> 长跑一律走缺省（不加旗标）。前台跑在 docker exec 会话里被拆线 SIGHUP 杀驱动
+> 的实锤见 1209 案例（gpt-oss-120b-bf16-12111548）。
 
 ## 0. 前置认知（三坑，都会让你白发一车）
 
@@ -52,7 +55,7 @@ python3 src/run.py tuner run \
   --npu-devices 0,1 \
   --budget-minutes 240 \
   --agent-max-turns 10000
-# 后台跑则加 --detach；前台直接这样，Ctrl-C 停（产物保留可 resume）
+# 前台跑：加 --foreground，Ctrl-C 停（产物保留可 resume）；缺省（不加旗标）＝后台 detached
 ```
 
 预期时间线（单次顺利跑完 ≈ 80-100 分钟）：
@@ -86,8 +89,8 @@ tail -f /data1/xm/msagent/tuner-Qwen2.5-Coder-0.5B-<时间戳>/events/events.jso
 ```bash
 python3 src/run.py tuner status /data1/xm/msagent/tuner-...-<时间戳>   # 现状
 python3 src/run.py tuner events /data1/xm/msagent/tuner-...-<时间戳> --since <seq>  # 增量
-# blocked（needs_input/现场类）恢复：
-python3 src/run.py tuner resume /data1/xm/msagent/tuner-...-<时间戳> --unblock --detach
+# blocked（needs_input/现场类）恢复（缺省即后台，无需旗标）：
+python3 src/run.py tuner resume /data1/xm/msagent/tuner-...-<时间戳> --unblock
 ```
 
 注意：**改过 serve 口径（max_model_len 等）后不能 resume**——基线服务一致性门
