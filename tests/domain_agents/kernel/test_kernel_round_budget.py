@@ -33,7 +33,7 @@ def _defer_chain(capsys, tmp_path, *, assigned=5, deadline=None, cap=False):
     do_implement(capsys, ws, brief_path, "r01_implement.json", opp_id="op1",
                  outcome="local_accepted_defer_e2e", changes={SRC_A: A_V2}, next_state="plan")
     do_plan(capsys, ws, brief_path, "r02_plan.json", opp_id="op2", target=SRC_B,
-            profiling="reused_matching_verified_best")
+            profiling="reused_previous_profile")
     do_implement(capsys, ws, brief_path, "r02_implement.json", opp_id="op2",
                  outcome="ready_for_verify", changes={SRC_B: B_V2}, next_state="verify")
     do_verify(capsys, ws, brief_path, "r02_verify.json", outcome="keep",
@@ -107,7 +107,7 @@ def test_state_progress_view_counts_failed_attempts(capsys, tmp_path):
     do_implement(capsys, ws, brief_path, "r01_implement.json", opp_id="op1",
                  outcome="local_accepted_defer_e2e", changes={SRC_A: A_V2}, next_state="plan")
     do_plan(capsys, ws, brief_path, "r02_plan.json", opp_id="op2", target=SRC_B,
-            profiling="reused_matching_verified_best")
+            profiling="reused_previous_profile")
     do_implement(capsys, ws, brief_path, "r02_implement.json", opp_id="op2",
                  outcome="local_failed_rollback", changes=None, next_state="plan")
 

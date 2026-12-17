@@ -8,7 +8,7 @@ import pytest
 from domain_agents.kernel.state_machine.fusion import SCRIPTS
 from test_state_machine import (
     A_V2, B_V2, SRC_A, SRC_B, cli, do_implement, do_setup, do_verify, ev, fill,
-    implement_sections, make_ws, meta_of, plan_sections,
+    implement_sections, make_ws, plan_sections,
 )
 
 PLAN = "r01_plan.json"
@@ -61,10 +61,10 @@ def _kept_r01(capsys, tmp_path):
     return ws, brief
 
 
-def _fusion_r02_sections(ws, *, dependency_files):
+def _fusion_r02_sections(ws):
     """r02 复用 r01 画像选融合机会（融合证据锚定画像树 = original）。"""
     sections = plan_sections(ws, R2_PLAN, opp_id="H2", target=SRC_B,
-                             profiling="reused_matching_verified_best",
+                             profiling="reused_previous_profile",
                              next_state="implement")
     selected = sections["thinking"]["opportunities"][0]
     selected["category"] = "fusion"
@@ -84,30 +84,30 @@ def _fusion_r02_sections(ws, *, dependency_files):
         "chain": ev(root, "chain.json", json.dumps(chain)),
         "assessment": ev(root, "candidate.json", json.dumps(assessment)),
     }
-    if dependency_files is not None:
-        selected["pre_edit_analysis"]["dependency_files"] = dependency_files
     return sections
 
 
-def test_fusion_reuse_disjoint_change_set(tmp_path, capsys):
-    """keep 后复用首轮画像做融合：改动文件与依赖闭包不相交 → 放行并留不相交收据。"""
+def test_fusion_reuse_profile_follows_agent_decision(tmp_path, capsys):
+    """复用旧画像做融合由 Agent 决策说明，不要求 dependency_files 或引擎 diff 判定。"""
     ws, brief = _kept_r01(capsys, tmp_path)
-    fill(ws, R2_PLAN, **_fusion_r02_sections(ws, dependency_files=[SRC_B]))
+    fill(ws, R2_PLAN, **_fusion_r02_sections(ws))
     code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
     assert code == 0, out
-    receipt = json.loads((ws / "states" / R2_PLAN).read_text())["results"]["fusion_receipt"]
-    assert receipt["reuse_disjoint"]["profiled_snapshot"] == "original"
-    assert receipt["reuse_disjoint"]["changed_files"] == [SRC_A]
-    assert receipt["reuse_disjoint"]["dependency_files"] == [SRC_B]
-    assert receipt["reuse_disjoint"]["working_fingerprint"] == meta_of(ws, R2_PLAN)["working_fingerprint"]
-    assert cli(capsys, ws, "status", brief=brief)[0] == 0  # 收据重放一致
+    plan = json.loads((ws / "states" / R2_PLAN).read_text())
+    receipt = plan["results"]["fusion_receipt"]
+    assert receipt["decision"] == "measure-first"
+    assert set(receipt) == {"decision", "evidence_sha256"}
+    assert "reuse_disjoint" not in receipt
+    assert plan["thinking"]["profile_diagnosis"]["profile_decision"] == "reuse_previous_profile"
+    assert plan["thinking"]["profile_diagnosis"]["profile_decision_basis"]
+    assert cli(capsys, ws, "status", brief=brief)[0] == 0
 
 
 def test_fusion_reuse_replay_survives_later_working_change(tmp_path, capsys):
-    """阻塞回归：r02 复用画像 plan 提交后继续 implement/verify 推进 working，
-    状态链重放 r02 plan 仍须通过（历史证明不随当前 working 快照改变）。"""
+    """回归：r02 复用画像 plan 提交后继续 implement/verify 推进 working，
+    状态链重放 r02 plan 仍须通过。"""
     ws, brief = _kept_r01(capsys, tmp_path)
-    fill(ws, R2_PLAN, **_fusion_r02_sections(ws, dependency_files=[SRC_B]))
+    fill(ws, R2_PLAN, **_fusion_r02_sections(ws))
     assert cli(capsys, ws, "next", "--to", "implement", brief=brief)[0] == 0
     sections = implement_sections(
         ws, "r02_implement.json", opp_id="H2", changes={SRC_B: B_V2},
@@ -138,35 +138,14 @@ def test_fusion_reuse_replay_survives_later_working_change(tmp_path, capsys):
     assert out["tip"] == "states/deliver.json" and out["tip_status"] == "draft"
 
 
-def test_fusion_reuse_replay_rejects_tampered_proof(tmp_path, capsys):
-    """重放仍 fail-closed：计划期快照未变时，篡改已落链 changed_files 被拒。"""
+def test_fusion_reuse_receipt_replay_rejects_evidence_change(tmp_path, capsys):
+    """复用画像的融合收据重放仍校验证据哈希，篡改证据被拒。"""
     ws, brief = _kept_r01(capsys, tmp_path)
-    fill(ws, R2_PLAN, **_fusion_r02_sections(ws, dependency_files=[SRC_B]))
+    fill(ws, R2_PLAN, **_fusion_r02_sections(ws))
     assert cli(capsys, ws, "next", "--to", "implement", brief=brief)[0] == 0
-    path = ws / "states" / R2_PLAN
-    data = json.loads(path.read_text())
-    data["results"]["fusion_receipt"]["reuse_disjoint"]["changed_files"] = ["vllm_ascend/fake.py"]
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    ev(ws, "evidence/brief.md", "changed after commit")
     code, out = cli(capsys, ws, "status", brief=brief)
-    assert code == 2 and "快照 diff 不一致" in out["errors"][0]["location"], out
-
-
-def test_fusion_reuse_overlap_forces_reprofile(tmp_path, capsys):
-    """上轮改动触及依赖闭包（SRC_A）→ 拒，须重新采集。"""
-    ws, brief = _kept_r01(capsys, tmp_path)
-    fill(ws, R2_PLAN, **_fusion_r02_sections(ws, dependency_files=[SRC_A, SRC_B]))
-    code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
-    assert code == 1 and "须重新采集" in out["errors"][0]["location"], out
-    assert not (ws / "states/r02_implement.json").exists()
-
-
-def test_fusion_reuse_requires_dependency_files(tmp_path, capsys):
-    """复用过时画像做融合但不申报依赖闭包 → 拒。"""
-    ws, brief = _kept_r01(capsys, tmp_path)
-    fill(ws, R2_PLAN, **_fusion_r02_sections(ws, dependency_files=None))
-    code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
-    assert code == 1 and "dependency_files" in out["errors"][0]["location"], out
-    assert not (ws / "states/r02_implement.json").exists()
+    assert code == 2 and "哈希不一致" in out["errors"][0]["location"], out
 
 
 def test_non_fusion_plan_needs_no_assessment(tmp_path, capsys):
@@ -193,7 +172,7 @@ def test_fusion_requires_current_verified_evidence(tmp_path, capsys):
 
     rejected("pre_edit_analysis")
     selected["pre_edit_analysis"] = dict(analysis, implementation="stale")
-    rejected("working_fingerprint")
+    rejected("profiled_fingerprint")
     selected["pre_edit_analysis"] = dict(analysis, source_evidence="../brief.json")
     rejected("escapes")
     selected["pre_edit_analysis"] = analysis

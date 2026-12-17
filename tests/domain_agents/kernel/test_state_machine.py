@@ -130,7 +130,7 @@ def plan_sections(ws: Path, name: str, *, opp_id: str, target: str, profiling: s
                   profiled: str | None = None) -> dict:
     meta = meta_of(ws, name)
     if profiled is None:
-        if profiling == "reused_matching_verified_best":
+        if profiling == "reused_previous_profile":
             # 复用首轮归因：如实引用 r01 已提交 plan 的画像指纹
             profiled = json.loads((ws / "states/r01_plan.json").read_text())[
                 "results"]["profiled_fingerprint"]
@@ -139,10 +139,17 @@ def plan_sections(ws: Path, name: str, *, opp_id: str, target: str, profiling: s
     ev(ws, f"evidence/{name[:-5]}/op_statistic.csv")
     ev(ws, f"evidence/{name[:-5]}/release.log")
     ev(ws, f"evidence/{name[:-5]}/probe_hs02.log")
+    reuse = profiling == "reused_previous_profile"
     return {
         "thinking": {
-            "profile_diagnosis": {"summary": "通信占比 24.6% 为首要瓶颈",
-                                  "prefill_vs_decode_insight": "Decode 受通信限制更明显"},
+            "profile_diagnosis": {
+                "summary": "通信占比 24.6% 为首要瓶颈",
+                "prefill_vs_decode_insight": "Decode 受通信限制更明显",
+                "profile_decision": "reuse_previous_profile" if reuse else "fresh_profile",
+                "profile_decision_basis": (
+                    "代码改动未改变前序画像覆盖的热点与负载，沿用旧画像"
+                    if reuse else "本轮基于当前代码重新采集画像"),
+            },
             "exploration_sources": ["vllm_ascend 源码检视", "torch_npu API 探测"],
             "opportunities": [
                 {"opportunity_id": opp_id, "hotspot_id": "hs-01", "title": "AllReduce 融合",
@@ -451,7 +458,7 @@ def test_t1_defer_e2e_and_final_forced_verify(tmp_path, capsys):
     assert out["fingerprints"]["working"] != out["fingerprints"]["verified_best"]
 
     do_plan(capsys, ws, brief, "r02_plan.json", opp_id="op2", target=SRC_B,
-            profiling="reused_matching_verified_best")
+            profiling="reused_previous_profile")
     do_implement(capsys, ws, brief, "r02_implement.json", opp_id="op2",
                  outcome="ready_for_verify", changes={SRC_B: B_V2}, next_state="verify")
     do_verify(capsys, ws, brief, "r02_verify.json", outcome="keep",
@@ -485,7 +492,7 @@ def test_t2_plan_cannot_deliver_with_unverified_changes(tmp_path, capsys):
                  outcome="local_accepted_defer_e2e", changes={SRC_A: A_V2}, next_state="plan")
     # r02_plan：无新机会，试图直达 deliver → 被末轮 E2E 闸门硬拒
     out = do_plan(capsys, ws, brief, "r02_plan.json", opp_id="op2", target=SRC_B,
-                  profiling="reused_matching_verified_best", next_state="deliver",
+                  profiling="reused_previous_profile", next_state="deliver",
                   stop_reason="no_gain", selected_disposition="staged_in_working",
                   expect_fail=True)
     assert fields(out) == ["decision.next_state"]
@@ -516,11 +523,39 @@ def test_t3_keep_allows_traceable_profile_reuse(tmp_path, capsys):
     assert current != r01_profiled  # keep 后 working 已切到候选
     # 复用名义但指纹不指向任何前序 plan（伪装成新画像）→ 拒
     out = do_plan(capsys, ws, brief, "r02_plan.json", opp_id="op2", target=SRC_B,
-                  profiling="reused_matching_verified_best", profiled=current,
+                  profiling="reused_previous_profile", profiled=current,
                   expect_fail=True)
     assert "results.profiled_fingerprint" in fields(out)
     # 如实引用首轮画像 → 放行（keep 后无需重新 profile）
     fill(ws, "r02_plan.json", results={"profiled_fingerprint": r01_profiled})
+    code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
+    assert code == 0, out
+
+
+def test_plan_profile_decision_recorded_and_consistent(tmp_path, capsys):
+    """画像决策记录在 thinking.profile_diagnosis，状态机只校验字段和来源一致性。"""
+    ws, brief = make_ws(tmp_path)
+    do_setup(capsys, ws, brief)
+    sections = plan_sections(ws, "r01_plan.json", opp_id="op1", target=SRC_A,
+                             profiling="profile_agent", next_state="implement")
+    diagnosis = sections["thinking"]["profile_diagnosis"]
+    diagnosis["profile_decision"] = None
+    diagnosis["profile_decision_basis"] = " "
+    fill(ws, "r01_plan.json", **sections)
+    code, out = cli(capsys, ws, "check", brief=brief)
+    assert code == 1
+    assert "thinking.profile_diagnosis.profile_decision" in fields(out)
+    assert "thinking.profile_diagnosis.profile_decision_basis" in fields(out)
+    diagnosis["profile_decision"] = "reuse_previous_profile"
+    diagnosis["profile_decision_basis"] = "沿用前序画像"
+    fill(ws, "r01_plan.json", **sections)
+    code, out = cli(capsys, ws, "check", brief=brief)
+    assert code == 1
+    assert any(e["field"] == "thinking.profile_diagnosis.profile_decision"
+               and "profiling_source" in e["location"] for e in out["errors"])
+    diagnosis["profile_decision"] = "fresh_profile"
+    diagnosis["profile_decision_basis"] = "本轮基于当前代码重新采集画像"
+    fill(ws, "r01_plan.json", **sections)
     code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
     assert code == 0, out
 
@@ -535,7 +570,7 @@ def test_t4_local_failure_preserves_working(tmp_path, capsys):
     do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
                  outcome="local_accepted_defer_e2e", changes={SRC_A: A_V2}, next_state="plan")
     do_plan(capsys, ws, brief, "r02_plan.json", opp_id="op2", target=SRC_B,
-            profiling="reused_matching_verified_best")
+            profiling="reused_previous_profile")
     # Agent 改坏 B 后自行恢复（脚本逐文件核对），前序 A 的暂存原样保留
     mutate(ws, SRC_B, "# broken experiment\n")
     mutate(ws, SRC_B, B_V1)
@@ -559,7 +594,7 @@ def test_t5_multi_round_rollback_double_revert(tmp_path, capsys):
     do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
                  outcome="local_accepted_defer_e2e", changes={SRC_A: A_V2}, next_state="plan")
     do_plan(capsys, ws, brief, "r02_plan.json", opp_id="op2", target=SRC_B,
-            profiling="reused_matching_verified_best")
+            profiling="reused_previous_profile")
     do_implement(capsys, ws, brief, "r02_implement.json", opp_id="op2",
                  outcome="ready_for_verify", changes={SRC_B: B_V2}, next_state="verify")
     # rollback 前 Agent 须先把隔离源码恢复到 verified_best（原始态）
@@ -588,7 +623,7 @@ def test_t6_round_and_time_hard_limits(tmp_path, capsys):
     do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
                  outcome="local_accepted_defer_e2e", changes={SRC_A: A_V2}, next_state="plan")
     do_plan(capsys, ws, brief, "r02_plan.json", opp_id="op2", target=SRC_B,
-            profiling="reused_matching_verified_best")
+            profiling="reused_previous_profile")
     out = do_implement(capsys, ws, brief, "r02_implement.json", opp_id="op2",
                        outcome="local_accepted_defer_e2e", changes={SRC_B: B_V2},
                        next_state="plan", expect_fail=True)
@@ -734,7 +769,7 @@ def test_t8c_resume_implement_draft_restores_working(tmp_path, capsys):
     ws, brief = make_ws(tmp_path)
     _advance_to_r02_plan(capsys, ws, brief)
     do_plan(capsys, ws, brief, "r02_plan.json", opp_id="op2", target=SRC_B,
-            profiling="reused_matching_verified_best")
+            profiling="reused_previous_profile")
     mutate(ws, SRC_B, "# half-done broken change\n")
     code, out = cli(capsys, ws, "resume", brief=brief)
     digest = out["digest"]
@@ -750,7 +785,7 @@ def test_t8d_resume_verify_draft_restores_candidate(tmp_path, capsys):
     ws, brief = make_ws(tmp_path)
     _advance_to_r02_plan(capsys, ws, brief)
     do_plan(capsys, ws, brief, "r02_plan.json", opp_id="op2", target=SRC_B,
-            profiling="reused_matching_verified_best")
+            profiling="reused_previous_profile")
     do_implement(capsys, ws, brief, "r02_implement.json", opp_id="op2",
                  outcome="ready_for_verify", changes={SRC_B: B_V2}, next_state="verify")
     mutate(ws, SRC_B, "# accidental mess\n")
@@ -830,7 +865,7 @@ def test_t9a_candidates_exhausted_blocked_with_deferred_big_opp(tmp_path, capsys
     # r02：对 op-big 给出显式排除证据（rejected + rejection_basis + 证据文件）
     ev(ws, "evidence/r02_plan/probe_big.log")
     sections = plan_sections(ws, "r02_plan.json", opp_id="op-big", target=SRC_A,
-                             profiling="reused_matching_verified_best",
+                             profiling="reused_previous_profile",
                              next_state="deliver", stop_reason="candidates_exhausted")
     opp = _deferred_big_opp()
     opp["disposition"] = "rejected"
@@ -860,7 +895,7 @@ def test_t9b_deliver_gate_blocks_unresolved_big_opp(tmp_path, capsys):
     # r02_plan 回避 op-big（不引用、不证伪），直达 deliver；
     # hs-09 尾巴热点以零收益 rejected 显式排除（热点覆盖不设占比门槛）
     sections = plan_sections(ws, "r02_plan.json", opp_id="op-none", target=SRC_A,
-                             profiling="reused_matching_verified_best",
+                             profiling="reused_previous_profile",
                              next_state="deliver", stop_reason="candidates_exhausted")
     sections["thinking"]["opportunities"] = [
         {"opportunity_id": "op-tail", "hotspot_id": "hs-09", "title": "tail 小算子",
@@ -897,7 +932,7 @@ def test_t9c_rejected_sibling_on_same_hotspot_does_not_close_big_opp(tmp_path, c
               covered=[1], opp_ids=("op1",), next_state="plan", stop_reason=None)
     ev(ws, "evidence/r02_plan/probe_sibling.log")
     sections = plan_sections(ws, "r02_plan.json", opp_id="op-other", target=SRC_A,
-                             profiling="reused_matching_verified_best",
+                             profiling="reused_previous_profile",
                              next_state="deliver", stop_reason="candidates_exhausted")
     sections["thinking"]["opportunities"] = [
         {"opportunity_id": "op-other", "hotspot_id": "hs-03", "title": "同热点低收益机会",

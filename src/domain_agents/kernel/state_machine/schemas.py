@@ -16,7 +16,12 @@ BASELINE_SOURCE_MODES = ("reused_prelude", "measured_fresh")
 PLAN_NEXT = ("implement", "verify", "deliver")
 IMPLEMENT_NEXT = ("plan", "verify", "deliver")
 IMPLEMENT_OUTCOMES = ("local_accepted_defer_e2e", "ready_for_verify", "local_failed_rollback")
-PROFILING_SOURCES = ("profile_agent", "reused_matching_verified_best")
+PROFILING_SOURCES = ("profile_agent", "reused_previous_profile")
+PROFILING_DECISIONS = ("fresh_profile", "reuse_previous_profile")
+PROFILE_DECISION_BY_SOURCE = {
+    "profile_agent": "fresh_profile",
+    "reused_previous_profile": "reuse_previous_profile",
+}
 OPP_CATEGORIES = ("comm_overlap", "fusion", "kernel_opt", "layout_copy", "host_dispatch")
 OPP_DISPOSITIONS = ("selected", "deferred", "rejected", "staged_in_working")
 E2E_MODES = ("defer_to_final", "verify_this_round")
@@ -262,6 +267,9 @@ def validate_plan(data: dict) -> Errors:
     if isinstance(diagnosis, dict):
         _req_str(errors, diagnosis, "summary", "thinking.profile_diagnosis")
         _req_str(errors, diagnosis, "prefill_vs_decode_insight", "thinking.profile_diagnosis")
+        _req_enum(errors, diagnosis, "profile_decision", "thinking.profile_diagnosis",
+                  PROFILING_DECISIONS)
+        _req_str(errors, diagnosis, "profile_decision_basis", "thinking.profile_diagnosis")
     _req_str_list(errors, thinking, "exploration_sources", "thinking", non_empty=True)
     _req_str(errors, thinking, "selection_tradeoff", "thinking")
 

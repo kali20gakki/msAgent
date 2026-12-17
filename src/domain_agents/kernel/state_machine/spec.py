@@ -74,7 +74,12 @@ def draft_template(state: str) -> dict[str, Any]:
         },
         "plan": {
             "thinking": {
-                "profile_diagnosis": {"summary": "", "prefill_vs_decode_insight": ""},
+                "profile_diagnosis": {
+                    "summary": "",
+                    "prefill_vs_decode_insight": "",
+                    "profile_decision": None,
+                    "profile_decision_basis": "",
+                },
                 "exploration_sources": [],
                 "opportunities": [],
                 "selection_tradeoff": "",

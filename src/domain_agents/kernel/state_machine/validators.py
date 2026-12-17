@@ -12,6 +12,7 @@ from typing import Any
 
 from ..context import contained
 from ..contracts import ContractError, read_json
+from . import schemas
 from .snapshots import SnapshotStore, file_sha256, fingerprint_tree
 
 Errors = list[tuple[str, str]]
@@ -210,25 +211,27 @@ def check_plan(ctx: ValidateContext, data: dict, errors: Errors) -> None:
     decision = data.get("decision", {})
     ledger = ctx.ledger
 
-    # 指纹绑定与画像策略：仅首轮强制新鲜画像；后续轮复用首轮归因，但必须可追溯
+    # 画像决策由 Agent 在 thinking 中说明；这里只校验与指纹/来源的事实一致性
     profiled = results.get("profiled_fingerprint")
     source = results.get("profiling_source")
+    diagnosis = thinking.get("profile_diagnosis")
+    profile_decision = diagnosis.get("profile_decision") if isinstance(diagnosis, dict) else None
+    expected_decision = schemas.PROFILE_DECISION_BY_SOURCE.get(source)
+    if expected_decision and profile_decision and profile_decision != expected_decision:
+        _err(errors, "thinking.profile_diagnosis.profile_decision",
+             f"必须与 results.profiling_source={source} 一致，应为 {expected_decision}")
     if source == "profile_agent":
         if profiled and profiled not in (ledger.verified_best_fingerprint,
                                          ledger.working_fingerprint):
             _err(errors, "results.profiled_fingerprint",
                  "新鲜画像必须等于 meta.verified_best_fingerprint 或 meta.working_fingerprint")
-    elif source == "reused_matching_verified_best":
-        if ctx.round_no == 1:
-            _err(errors, "results.profiling_source",
-                 "首轮必须重新 profile（profile_agent），不可复用画像")
-        else:
-            prior = {plan.get("results", {}).get("profiled_fingerprint")
-                     for plan in ledger.plans.values() if isinstance(plan, dict)}
-            if profiled not in prior:
-                _err(errors, "results.profiled_fingerprint",
-                     "复用画像必须如实等于某个前序已提交 plan 的 profiled_fingerprint"
-                     "（可追溯复用，禁止伪装成新画像）")
+    elif source == "reused_previous_profile":
+        prior = {plan.get("results", {}).get("profiled_fingerprint")
+                 for plan in ledger.plans.values() if isinstance(plan, dict)}
+        if profiled not in prior:
+            _err(errors, "results.profiled_fingerprint",
+                 "复用画像必须如实等于某个前序已提交 plan 的 profiled_fingerprint"
+                 "（可追溯复用，禁止伪装成新画像）")
 
     # staged_in_working 只允许覆盖已暂存在未测轮次里的热点
     staged_hotspots: set[str] = set()
