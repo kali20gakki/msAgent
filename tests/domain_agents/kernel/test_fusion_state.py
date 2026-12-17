@@ -7,7 +7,8 @@ import pytest
 
 from domain_agents.kernel.state_machine.fusion import SCRIPTS
 from test_state_machine import (
-    A_V2, SRC_A, cli, do_setup, ev, fill, implement_sections, make_ws, plan_sections,
+    A_V2, SRC_A, SRC_B, cli, do_implement, do_setup, do_verify, ev, fill,
+    implement_sections, make_ws, plan_sections,
 )
 
 PLAN = "r01_plan.json"
@@ -40,6 +41,83 @@ def _plan(tmp_path, capsys, *, estimate=False):
     }
     fill(ws, PLAN, **sections)
     return ws, brief, sections
+
+
+R2_PLAN = "r02_plan.json"
+
+
+def _kept_r01(capsys, tmp_path):
+    """r01 非融合改 SRC_A 并 keep：working 前进到候选，original 快照留在原地。"""
+    ws, brief = make_ws(tmp_path)
+    do_setup(capsys, ws, brief)
+    sections = plan_sections(ws, PLAN, opp_id="op1", target=SRC_A,
+                             profiling="profile_agent", next_state="implement")
+    fill(ws, PLAN, **sections)
+    assert cli(capsys, ws, "next", "--to", "implement", brief=brief)[0] == 0
+    do_implement(capsys, ws, brief, IMPLEMENT, opp_id="op1",
+                 outcome="ready_for_verify", changes={SRC_A: A_V2}, next_state="verify")
+    do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep",
+              next_state="plan", stop_reason=None)
+    return ws, brief
+
+
+def _fusion_r02_sections(ws, *, dependency_files):
+    """r02 复用 r01 画像选融合机会（融合证据锚定画像树 = original）。"""
+    sections = plan_sections(ws, R2_PLAN, opp_id="H2", target=SRC_B,
+                             profiling="reused_matching_verified_best",
+                             next_state="implement")
+    selected = sections["thinking"]["opportunities"][0]
+    selected["category"] = "fusion"
+    root = ws / "evidence"
+    for name in ("baseline.json", "cost-model.md", "source-and-tiling-review.md"):
+        ev(root, f"example-only/{name}")
+    chain = json.loads((SCRIPTS.parent / "assets/chain.example.json").read_text(encoding="utf-8"))
+    chain.pop("estimate")
+    chain.pop("baseline")
+    evaluator = runpy.run_path(str(SCRIPTS / "fusion_candidate.py"))
+    assessment = evaluator["analyze"](chain)
+    assessment["evidence_files"] = evaluator["check_evidence_files"](chain, root)
+    selected["pre_edit_analysis"] = {
+        "route": "fusion", "implementation": sections["results"]["profiled_fingerprint"],
+        "source_evidence": "example-only/source-and-tiling-review.md",
+        "development_brief": ev(root, "brief.md"),
+        "chain": ev(root, "chain.json", json.dumps(chain)),
+        "assessment": ev(root, "candidate.json", json.dumps(assessment)),
+    }
+    if dependency_files is not None:
+        selected["pre_edit_analysis"]["dependency_files"] = dependency_files
+    return sections
+
+
+def test_fusion_reuse_disjoint_change_set(tmp_path, capsys):
+    """keep 后复用首轮画像做融合：改动文件与依赖闭包不相交 → 放行并留不相交收据。"""
+    ws, brief = _kept_r01(capsys, tmp_path)
+    fill(ws, R2_PLAN, **_fusion_r02_sections(ws, dependency_files=[SRC_B]))
+    code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
+    assert code == 0, out
+    receipt = json.loads((ws / "states" / R2_PLAN).read_text())["results"]["fusion_receipt"]
+    assert receipt["reuse_disjoint"]["profiled_snapshot"] == "original"
+    assert receipt["reuse_disjoint"]["changed_files"] == [SRC_A]
+    assert receipt["reuse_disjoint"]["dependency_files"] == [SRC_B]
+    assert cli(capsys, ws, "status", brief=brief)[0] == 0  # 收据重放一致
+
+
+def test_fusion_reuse_overlap_forces_reprofile(tmp_path, capsys):
+    """上轮改动触及依赖闭包（SRC_A）→ 拒，须重新采集。"""
+    ws, brief = _kept_r01(capsys, tmp_path)
+    fill(ws, R2_PLAN, **_fusion_r02_sections(ws, dependency_files=[SRC_A, SRC_B]))
+    code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
+    assert code == 1 and "须重新采集" in out["errors"][0]["location"], out
+    assert not (ws / "states/r02_implement.json").exists()
+
+
+def test_fusion_reuse_requires_dependency_files(tmp_path, capsys):
+    """复用过时画像做融合但不申报依赖闭包 → 拒。"""
+    ws, brief = _kept_r01(capsys, tmp_path)
+    fill(ws, R2_PLAN, **_fusion_r02_sections(ws, dependency_files=None))
+    code, out = cli(capsys, ws, "next", "--to", "implement", brief=brief)
+    assert code == 1 and "dependency_files" in out["errors"][0]["location"], out
+    assert not (ws / "states/r02_implement.json").exists()
 
 
 def test_non_fusion_plan_needs_no_assessment(tmp_path, capsys):

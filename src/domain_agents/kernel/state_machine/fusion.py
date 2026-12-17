@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ..context import contained
 from ..contracts import ContractError, read_json
-from .snapshots import file_sha256
+from .snapshots import SnapshotStore, file_sha256
 from .validators import Ledger
 
 SCRIPTS = (Path(__file__).resolve().parents[2] / "common/skills/tuner"
@@ -41,6 +41,47 @@ def _assessment(root: Path, analysis: dict, fingerprint: str) -> dict:
         raise ContractError(f"融合可行性未通过：{result['decision']}")
     return {"decision": result["decision"],
             "evidence_sha256": {analysis[key]: file_sha256(path) for key, path in paths.items()}}
+
+
+def _assessment_reused(workspace: Path, root: Path, analysis: dict, ledger: Ledger,
+                       profiled: str) -> dict:
+    """复用过时画像做融合：以逐文件快照 diff 证明上轮改动与融合链依赖闭包不相交。
+
+    指纹等式是过度保守的一刀切；此处把"agent 判断是否受影响"替换为引擎可机械
+    验证的不相交证明：changed(画像快照 vs 当前 working) ∩ dependency_files == ∅。
+    依赖闭包的完整性仍是 agent 申报责任（漏报由 skill 契约与精度/E2E 门禁兜底），
+    但已申报集合与真实改动集的关系由引擎裁定，agent 无法自我放行。
+    """
+    snapshots = SnapshotStore(Path(workspace) / "states")
+    tag = next((name for name in ("original", "verified_best")
+                if snapshots.exists(name) and snapshots.fingerprint(name) == profiled), None)
+    if tag is None:
+        raise ContractError("复用画像无对应代码快照（仅 original/verified_best 可比对），"
+                            "须对当前 working 重新采集")
+    base, current = snapshots.manifest(tag), snapshots.manifest("working")
+    changed = {k for k in set(base) | set(current) if base.get(k) != current.get(k)}
+    deps = analysis.get("dependency_files")
+    if (not isinstance(deps, list) or not deps
+            or not all(isinstance(d, str) and d.strip() for d in deps)):
+        raise ContractError("复用过时画像做融合须申报非空 dependency_files"
+                            "（融合链依赖闭包的全部源码文件）")
+    normalized: set[str] = set()
+    for dep in deps:
+        path = Path(dep)
+        if path.is_absolute() or ".." in path.parts:
+            raise ContractError(f"dependency_files 必须为仓库内相对路径: {dep}")
+        normalized.add(str(path))
+    unknown = sorted(normalized - set(base) - set(current))
+    if unknown:
+        raise ContractError(f"dependency_files 含代码树中不存在的文件: {unknown[:3]}")
+    overlap = sorted(changed & normalized)
+    if overlap:
+        raise ContractError(f"上轮改动已触及融合链依赖文件，须重新采集: {overlap}")
+    receipt = _assessment(root, analysis, profiled)
+    receipt["reuse_disjoint"] = {"profiled_snapshot": tag,
+                                 "changed_files": sorted(changed),
+                                 "dependency_files": sorted(normalized)}
+    return receipt
 
 
 def _measurement(root: Path, perf: dict, opportunity_id: str) -> dict:
@@ -82,9 +123,11 @@ def validate(workspace: Path, ledger: Ledger, state: str, round_no: int, data: d
     try:
         root = contained(workspace, "evidence")
         if state == "plan":
-            if results["profiled_fingerprint"] != ledger.working_fingerprint:
-                raise ContractError("融合画像必须匹配当前 working_fingerprint")
-            receipt = _assessment(root, analysis, ledger.working_fingerprint)
+            profiled = results["profiled_fingerprint"]
+            if profiled == ledger.working_fingerprint:
+                receipt = _assessment(root, analysis, ledger.working_fingerprint)
+            else:
+                receipt = _assessment_reused(workspace, root, analysis, ledger, profiled)
         else:
             perf = results["local_performance"]
             if not isinstance(perf, dict):

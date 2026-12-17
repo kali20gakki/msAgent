@@ -73,7 +73,7 @@ description: Compare elimination, caching and fusion for Ascend NPU hotspots wit
 
 在 msagent 模型流程中，从本轮热点归因的 `hotspots.json` 读取选中项及其 profiling 报告、实际数据路径、实现指纹和源码入口。画像由 Kernel E 阶段委托 profile-agent 提供，本 skill 不另行启动采集。核对画像与当前源码、负载匹配；需要补采时向 Kernel 列明缺少的指标或调用信息，由原采集流程处理。直接接受用户给定调用链时，缺失热点/画像只记待测，不编造整网占比。
 
-Kernel 状态机中，在 plan 的 `thinking.opportunities` 选中项填 `category: "fusion"`，并加入以下字段。将 implementation 替换为本轮 `meta.working_fingerprint`，`results.profiled_fingerprint` 必须相同。下列路径及 chain 内引用相对 `<workspace>/evidence/`，运行评估时显式将 `--evidence-root` 指向该目录。提交后按轮次保留证据，不能覆盖已提交文件。
+Kernel 状态机中，在 plan 的 `thinking.opportunities` 选中项填 `category: "fusion"`，并加入以下字段。新鲜画像时将 implementation 替换为本轮 `meta.working_fingerprint`，`results.profiled_fingerprint` 必须相同。复用前序过时画像（`profiling_source=reused_matching_verified_best`）时：implementation 与 `results.profiled_fingerprint` 填画像对应代码树的指纹，并必须额外申报 `dependency_files`——融合链依赖闭包（生产者、全部消费者、目标文件）的全部源码相对路径；引擎用快照逐文件 diff 裁定上轮改动与依赖闭包是否相交，相交、缺字段或画像树无快照可比即须重新采集。下列路径及 chain 内引用相对 `<workspace>/evidence/`，运行评估时显式将 `--evidence-root` 指向该目录。提交后按轮次保留证据，不能覆盖已提交文件。
 
 ```json
 {
@@ -83,7 +83,8 @@ Kernel 状态机中，在 plan 的 `thinking.opportunities` 选中项填 `catego
     "source_evidence": "r01/tuning/H1/source-evidence.md",
     "development_brief": "r01/tuning/H1/development-brief.md",
     "chain": "r01/tuning/H1/chain.json",
-    "assessment": "r01/tuning/H1/candidate.json"
+    "assessment": "r01/tuning/H1/candidate.json",
+    "dependency_files": ["vllm_ascend/ops/rotary_embedding.py"]
   }
 }
 ```

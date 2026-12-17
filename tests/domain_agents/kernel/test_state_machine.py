@@ -811,7 +811,7 @@ def _plan_with_big_opp(capsys, ws: Path, brief: Path) -> None:
 
 
 def test_t9a_candidates_exhausted_blocked_with_deferred_big_opp(tmp_path, capsys):
-    """T9a：剩余收益>5% 候选仅标 deferred 时，verify→deliver 禁止 candidates_exhausted；
+    """T9a：剩余收益为正的候选仅标 deferred 时，verify→deliver 禁止 candidates_exhausted；
     后续 plan 带证据 rejected 后放行（hotspot 级排除可追溯）。"""
     ws, brief = make_ws(tmp_path)
     do_setup(capsys, ws, brief)
@@ -857,11 +857,21 @@ def test_t9b_deliver_gate_blocks_unresolved_big_opp(tmp_path, capsys):
                  outcome="ready_for_verify", changes={SRC_A: A_V2}, next_state="verify")
     do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep",
               covered=[1], opp_ids=("op1",), next_state="plan", stop_reason=None)
-    # r02_plan 回避 op-big（不引用、不证伪），直达 deliver
+    # r02_plan 回避 op-big（不引用、不证伪），直达 deliver；
+    # hs-09 尾巴热点以零收益 rejected 显式排除（热点覆盖不设占比门槛）
     sections = plan_sections(ws, "r02_plan.json", opp_id="op-none", target=SRC_A,
                              profiling="reused_matching_verified_best",
                              next_state="deliver", stop_reason="candidates_exhausted")
-    sections["thinking"]["opportunities"] = []
+    sections["thinking"]["opportunities"] = [
+        {"opportunity_id": "op-tail", "hotspot_id": "hs-09", "title": "tail 小算子",
+         "category": "kernel_opt", "mechanism": "tail", "target_files": [SRC_B],
+         "benefit_estimation": {"hotspot_e2e_share_pct": 3.0,
+                                "estimated_op_speedup_range": [1.0, 1.01],
+                                "amdahl_e2e_gain_pct_range": [0.0, 0.0],
+                                "assumptions_and_limits": "收益为零"},
+         "disposition": "rejected", "rationale": "零收益",
+         "rejection_basis": "实测探测无收益",
+         "evidence_refs": ["evidence/r02_plan/op_statistic.csv"]}]
     sections["results"]["top_hotspots"] = [
         {"hotspot_id": "hs-09", "name": "tail", "category": "other",
          "device_time_pct": 3.0, "shapes_summary": "tail",

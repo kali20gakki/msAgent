@@ -19,10 +19,11 @@ Errors = list[tuple[str, str]]
 # 单算子层进整网强制门槛：局部加速比必须 > 1.05（收益 > 5%），fail-closed
 MIN_LOCAL_SPEEDUP_FOR_VERIFY = 1.05
 
-# candidates_exhausted 收工硬门槛：剩余整网收益上限 > 5% 的候选必须已被整网
+# candidates_exhausted 收工硬门槛：剩余整网收益上限为正（> 0%）的候选必须已被整网
 # 实测裁决（keep/rollback 均可，rollback 即实测证伪）或以 rejected 显式排除
-# （plan 层已强制 rejection_basis + 证据文件）——deferred/未触碰不等于耗尽
-EXHAUSTED_GAIN_MIN_PCT = 5.0
+# （plan 层已强制 rejection_basis + 证据文件）——deferred/未触碰不等于耗尽；
+# 只有申报收益上限为零/负的机会才允许不带证据跳过
+EXHAUSTED_GAIN_MIN_PCT = 0.0
 
 
 @dataclass
@@ -177,7 +178,7 @@ def _check_candidates_exhausted(ctx: ValidateContext, errors: Errors, field_: st
     for round_no, opp, gain_high in _unresolved_gainful_opportunities(ctx.ledger, inflight):
         _err(errors, field_,
              f"r{round_no:02d} 候选 {opp.get('opportunity_id')}（{opp.get('title')}）剩余整网收益上限 "
-             f"{gain_high}% > {EXHAUSTED_GAIN_MIN_PCT}%，既未经整网实测裁决（keep/rollback）也未带证据 "
+             f"{gain_high}% 为正（> {EXHAUSTED_GAIN_MIN_PCT}%），既未经整网实测裁决（keep/rollback）也未带证据 "
              "rejected——deferred 不等于耗尽，禁止以 candidates_exhausted 收工；须继续迭代，"
              "或在 plan 中以 disposition=rejected + rejection_basis + evidence_refs 给出显式排除证据")
 
