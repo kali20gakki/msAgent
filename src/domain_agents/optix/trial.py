@@ -19,7 +19,6 @@ from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.plan_model import 
 )
 from domain_agents.common.model_service.manager import DeploymentManager, save
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
-from .workload import recommend
 from .settings import latency_slo_source, optix_settings
 from tuner.domains.handoff import PROTECTED_ENV, validate_domain_brief
 from tuner.executors.aisbench_baseline_result import _perf
@@ -350,23 +349,30 @@ class Tuning:
                 raise ValueError("complete the baseline before searching")
         if phase == "verify_winner":
             source = next((row for row in rows if row["id"] == candidate.get("source_id")), None)
-            if not source or not source["changes"] or source["phase"] != "search" or source["status"] != "measured" or (
+            if not source or source["cleanup"] != "stopped" or source["phase"] != "search" or source["status"] != "measured" or (
                 source["changes"] != candidate["changes"]
             ):
-                raise ValueError("winner verification must reference a measured candidate with service changes")
+                raise ValueError("winner verification must reference an unchanged measured search candidate")
             record["source_id"] = source["id"]
         deployment = apply_changes(
             self.baseline, candidate["changes"], self.inputs["parameters"], self.brief,
         )
         plan = copy.deepcopy(self.plan)
         case = plan["cases"][0]
-        concurrency = candidate.get("concurrency", case["concurrency"])
+        if phase == "verify_winner":
+            concurrency = source["concurrency"]
+            if candidate.get("concurrency", concurrency) != concurrency:
+                raise ValueError("verification must use the search candidate concurrency")
+        else:
+            concurrency = candidate.get("concurrency", case["concurrency"])
         if type(concurrency) is not int or concurrency < 1:
             raise ValueError("concurrency must be a positive integer")
         if concurrency != case["concurrency"] and (
-            phase != "search" or not self.settings["allow_concurrency_search"]
+            phase not in {"search", "verify_winner"} or not self.settings["allow_concurrency_search"]
         ):
             raise ValueError("concurrency is frozen for this trial")
+        if concurrency != case["concurrency"] and concurrency > case["formal_requests"]:
+            raise ValueError("concurrency exceeds formal requests")
         case["concurrency"] = concurrency
         normalize_external_plan(plan)
         digest = fingerprint({"deployment": deployment, "case": case})
@@ -418,10 +424,13 @@ class Tuning:
             measured = [row for row in rows if row["status"] == "measured" and row["cleanup"] == "stopped"]
             required = 2 if self.baseline["mechanism"] == "pd_disaggregated" else 1
             baselines = [row for row in measured if row["phase"] == "verify_baseline" and row["meets_slo"]]
+            sources = {row["id"]: row for row in measured if row["phase"] == "search"}
             groups = {}
             for row in measured:
                 if row["phase"] == "verify_winner" and row["meets_slo"]:
-                    groups.setdefault(row["source_id"], []).append(row)
+                    source = sources.get(row.get("source_id"))
+                    if source and (source["concurrency"], source["changes"]) == (row["concurrency"], row["changes"]):
+                        groups.setdefault(row["source_id"], []).append(row)
             summary = {"search_target": self.limit, "attempts": attempts,
                        "search_budget_reached": attempts >= self.limit,
                        "search_deadline_reached": deadline_reached, "status": "verification_pending", "stop_reason": stop_reason}
@@ -436,10 +445,6 @@ class Tuning:
                     after = winner["metrics"]["throughput_median"]
                     summary.update(status="no_improvement" if after <= before else "improved",
                                    candidate=winner, output_token_gain_pct=(after / before - 1) * 100)
-            recommendation = recommend(measured, self.case, self.latency_limits, self.brief) if (
-                self.settings["allow_concurrency_search"]
-            ) else None
-            summary["workload_recommendation"] = recommendation
             save(self.output / "summary.json", summary)
             return summary
 

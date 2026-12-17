@@ -75,3 +75,66 @@ def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch):
     assert record["status"] == "measured"
     assert record["cleanup"] == "stopped"
     assert record["evidence"] == [str(folder / "benchmark" / "result.json")]
+
+def test_joint_summary_does_not_select_mismatched_verification(tmp_path):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from domain_agents.optix.trial import Tuning
+
+    tuning = object.__new__(Tuning)
+    tuning.brief = {"process": {}}
+    tuning.baseline = {"mechanism": "single"}
+    tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
+    tuning.manager = SimpleNamespace(read=lambda: None)
+    tuning.binding = "bound"
+    tuning.limit = 2
+    tuning.output = tmp_path
+    changes = {"model": {"flags": {"max-num-batched-tokens": {"op": "set", "value": 8192}}}}
+
+    def row(identity, phase, concurrency, throughput, edits, **extra):
+        return {"id": identity, "phase": phase, "concurrency": concurrency, "changes": edits,
+                "started": True, "binding": "bound", "status": "measured", "cleanup": "stopped",
+                "meets_slo": True, "metrics": {"throughput_median": throughput, "latency": {}}, **extra}
+
+    tuning.rows = lambda: [
+        row("joint", "search", 20, 739, changes),
+        row("other", "search", 22, 750, changes),
+        row("base-repeat", "verify_baseline", 16, 638, {}),
+        row("joint-repeat", "verify_winner", 20, 739, changes, source_id="joint"),
+        row("mismatch-repeat", "verify_winner", 16, 999, changes, source_id="other"),
+    ]
+    summary = tuning.summarize("search target reached", for_delivery=True)
+    assert summary["candidate"]["id"] == "joint-repeat"
+    assert summary["candidate"]["changes"] == changes
+    assert summary["candidate"]["concurrency"] == 20
+
+
+def test_final_workload_requires_applied_joint_proposal(tmp_path):
+    from hashlib import sha256
+    from domain_agents.optix.workload import recommend
+    from tuner.executors.final_workload import recommendation_for
+
+    def write(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return sha256(path.read_bytes()).hexdigest()
+
+    root = tmp_path
+    workspace = root / "domains/hyperparam/c0-r1"
+    case = {"concurrency": 16, "formal_requests": 960}
+    digest = write(root / "bench_spec.json", {"perf": case})
+    brief = {"brief_id": "brief", "measurement_protocol": {
+        "bench_protocol": {"spec_file": {"sha256": digest}}}}
+    write(workspace / "handoff_brief.json", brief)
+    proposal = {"internal_validation": {"observed": {"candidate_concurrency": 20}}}
+    proposal_hash = write(workspace / "proposals/optix-best.json", proposal)
+    result_path = workspace / "result.json"
+    write(result_path, {"proposals": ["proposals/optix-best.json"]})
+    winner = {"id": "joint-repeat", "concurrency": 20,
+              "metrics": {"throughput_median": 739, "latency": {"tpot_median_ms": 20.4}}}
+    write(workspace / "workload-recommendation.json",
+          recommend(winner, case, {"tpot": 21}, brief, proposal_sha256=proposal_hash))
+    assert recommendation_for(root) is None
+    write(root / "final_bench/composition.json", {"roles": {"hyperparam": {
+        "status": "applied", "result": result_path.relative_to(root).as_posix()}}})
+    assert recommendation_for(root)[1]["concurrency"] == 20

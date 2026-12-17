@@ -39,9 +39,9 @@ by the main deployment plan. Respect all brief prohibitions.
 4. Reuse the history. After a flat or negative result, change direction or
    narrow the next test based on the observed signal. Revisit a losing
    configuration only when the changed condition is part of a new hypothesis.
-   Keep service comparisons at the same client load. If concurrency search is
-   enabled, use load probes to assess capacity and SLO headroom. A throughput
-   increase at higher client concurrency is workload evidence.
+   When concurrency search is enabled, tune concurrency and service parameters
+   together. Compare whole configurations against the objective and SLO.
+   Use same-concurrency controls when needed to attribute a parameter's effect.
 
 For the baseline, use a candidate with phase baseline and empty changes.
 For each search attempt write a fresh candidate JSON with id, phase, changes,
@@ -62,14 +62,18 @@ Read trials/<id>/trial.json for measured metrics, failure reasons and cleanup st
 
     "$TUNER_PYTHON" -m domain_agents.optix.trial --brief handoff_brief.json cleanup
 
-Take the best measured, SLO-compliant search candidate with service changes for independent verification. A concurrency-only trial can inform search but cannot be exported as a deployment change. Submit verify_baseline with empty changes and verify_winner with the exact chosen service changes and source_id set to the search trial ID. Both use baseline concurrency. For PD submit at least two valid measurements of each side using fresh trial IDs. If the first pair cannot establish a valid comparison, report the evidence gap or perform another pair with fresh IDs when resources permit. Once the matched pair has completed, use deliver to create the proposal and the selection receipt.
+Take the best measured, SLO-compliant complete search candidate for independent
+verification, including a concurrency-only candidate. Submit verify_baseline
+with empty changes at baseline concurrency and verify_winner with the exact
+service changes and source_id of the search trial. The runner uses the
+candidate's original concurrency. For PD submit at least two valid measurements of each side using fresh trial IDs. If the first pair cannot establish a valid comparison, report the evidence gap or perform another pair with fresh IDs when resources permit. Once the matched pair has completed, use deliver to create the proposal and the selection receipt.
 
     "$TUNER_PYTHON" -m domain_agents.optix.trial --brief handoff_brief.json --inputs trials/inputs.json deliver --stop-reason "search target reached"
 
 Always run deliver before returning a normal negative result too, even when no
-service candidate is eligible for verification or selection. When search found
-a different SLO-compliant concurrency with higher observed throughput,
-deliver writes workload-recommendation.json independently of the proposal.
+service candidate is eligible for verification or selection. A verified and selected winner with a concurrency change writes
+workload-recommendation.json. Joint winners bind the recommendation to
+the service proposal. Concurrency-only winners deliver it independently.
 The summary in trials/summary.json includes trial count and the verified
 candidate comparison where available.
 

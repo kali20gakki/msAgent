@@ -319,6 +319,14 @@ def load(root, workspace, target, lease_seconds):
     if native:
         from tuner.final_compose import _flags_from_command
 
+        concurrency = (proposal["internal_validation"].get("observed") or {}).get("candidate_concurrency")
+        if concurrency is not None:
+            spec = document(root, "bench_spec.json")["perf"]
+            if type(concurrency) is not int or not 1 <= concurrency or (
+                concurrency != spec["concurrency"] and concurrency > spec["formal_requests"]
+            ):
+                raise ValueError("Invalid OptiX candidate concurrency")
+            resolved["optix_verification_concurrency"] = concurrency
         caps = [_flags_from_command(service["argv"]).get("max-model-len")
                 for service in plan["services"] if service["role"] in {"model", "prefill", "decode"}]
         if caps and all(caps):

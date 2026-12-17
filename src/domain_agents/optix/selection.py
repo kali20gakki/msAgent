@@ -23,7 +23,7 @@ def _latency_ms(observed: dict[str, Any], axis: str) -> float | None:
 
 
 def build_selection_receipt(brief: dict[str, Any], proposal: dict[str, Any],
-                            *, proposal_ref: str, proposal_sha256: str) -> dict[str, Any]:
+                            *, proposal_ref: str | None, proposal_sha256: str | None) -> dict[str, Any]:
     """Domain-side selection verdict against the brief objective (adopt or not)."""
     baseline_ref = brief.get("baseline_reference") or {}
     baseline = baseline_ref.get("metrics") or {}

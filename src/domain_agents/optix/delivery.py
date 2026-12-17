@@ -100,32 +100,44 @@ def replay(baseline, brief, proposal, workspace, *, for_execution=False):
 
 def export(tuning, stop_reason):
     summary = tuning.summarize(stop_reason, for_delivery=True)
-    from .workload import RECOMMENDATION
+    from .workload import RECOMMENDATION, recommend
 
-    recommendation = summary["workload_recommendation"]
-    path = tuning.workspace / RECOMMENDATION
-    if recommendation:
-        save(path, recommendation)
-    else:
-        path.unlink(missing_ok=True)
-    workload = {"workload_recommendation": RECOMMENDATION if recommendation else None}
+    workload_path = tuning.workspace / RECOMMENDATION
+    workload_path.unlink(missing_ok=True)
+    workload = {"workload_recommendation": None}
     if summary["status"] != "improved":
         return {"proposal": None, "status": summary["status"], **workload}
     winner = summary["candidate"]
-    trial_dir = tuning.output / winner["id"]
-    plan = apply_changes(tuning.baseline, winner["changes"], tuning.inputs["parameters"], tuning.brief)
-    if read(trial_dir / "deployment.json") != plan:
-        raise ValueError("winner replay differs from its measured deployment")
-    kind, change = _change(tuning.baseline, plan, tuning.brief)
-    throughput = winner["metrics"]["throughput_median"]
     observed = {
-        "output_tokens_per_second": throughput,
+        "output_tokens_per_second": winner["metrics"]["throughput_median"],
         "baseline_output_tokens_per_second": summary["baseline"]["metrics"]["throughput_median"],
+        "candidate_concurrency": winner["concurrency"],
+        "baseline_concurrency": summary["baseline"]["concurrency"],
     }
     for axis in ("ttft", "tpot"):
         key = f"{axis}_median_ms"
         if key in winner["metrics"]["latency"]:
             observed[f"{axis}_ms"] = winner["metrics"]["latency"][key]
+
+    def deliver_workload(proposal_sha256=None):
+        recommendation = recommend(winner, tuning.case, tuning.latency_limits, tuning.brief,
+                                   proposal_sha256=proposal_sha256)
+        if recommendation:
+            save(workload_path, recommendation)
+            workload["workload_recommendation"] = RECOMMENDATION
+
+    if not winner["changes"]:
+        evidence = {"id": winner["id"], "internal_validation": {"observed": observed}}
+        decision = build_selection_receipt(tuning.brief, evidence, proposal_ref=None, proposal_sha256=None)
+        if decision["selected"]:
+            deliver_workload()
+        return {"proposal": None, "status": "workload_selected" if decision["selected"] else "reject", **workload}
+
+    trial_dir = tuning.output / winner["id"]
+    plan = apply_changes(tuning.baseline, winner["changes"], tuning.inputs["parameters"], tuning.brief)
+    if read(trial_dir / "deployment.json") != plan:
+        raise ValueError("winner replay differs from its measured deployment")
+    kind, change = _change(tuning.baseline, plan, tuning.brief)
     refs = [REPLAY_REF, "trials/summary.json"]
     for trial_id in (*summary["baseline"]["repeat_ids"], *winner["repeat_ids"]):
         folder = tuning.output / trial_id
@@ -134,10 +146,10 @@ def export(tuning, stop_reason):
                     for name in ("trial.json", result_ref, "deployment.json", "execution-plan.json"))
     proposal = {
         "id": "optix-best", "priority": 1, "title": "OptiX service tuning",
-        "kind": kind, "change": change, "rationale": "Matched-concurrency AISBench repeat measurement",
+        "kind": kind, "change": change, "rationale": "AISBench repeat measurement at baseline and candidate concurrency",
         "evidence_refs": [], "artifacts": refs, "reversible": True,
         "expected_effect": {"metric": "output_tokens_per_second", "delta_pct": summary["output_token_gain_pct"],
-                            "confidence": "medium", "conditions": "Measured at the frozen baseline concurrency"},
+                            "confidence": "medium", "conditions": "Measured using baseline and candidate respective concurrency"},
         "internal_validation": {"self_tested": True, "protocol": "Tuner AISBench paired measurement",
                                 "observed": observed},
     }
@@ -151,7 +163,10 @@ def export(tuning, stop_reason):
         "pd_nodes": tuning.inputs["pd_nodes"],
     })
     save(path, proposal)
-    decision = build_selection_receipt(tuning.brief, proposal, proposal_ref=ref, proposal_sha256=sha(path))
+    proposal_sha256 = sha(path)
+    decision = build_selection_receipt(tuning.brief, proposal, proposal_ref=ref, proposal_sha256=proposal_sha256)
+    if decision["selected"]:
+        deliver_workload(proposal_sha256)
     write_decision(tuning.workspace, decision)
     recipe = read(authorized(tuning.brief, tuning.brief["baseline_reference"]["launch"]["recipe_ref"]))
     update_resolved(recipe, tuning.baseline, plan)
