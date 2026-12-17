@@ -1,6 +1,6 @@
 # 编排器停机收队统一化方案（SIGTERM 落账 + 子进程统一收队）
 
-状态：已实现。本文描述编排器收到停机信号（`tuner stop` / Ctrl+C）时的落账与子进程收队机制；使用方法见 `tuner stop`/`tuner run`/`tuner follow` 的 `--help`。
+状态：已实现。本文描述编排器收到停机信号（`tuner stop` / Ctrl+C）时的落账与子进程收队机制；使用方法见 `tuner stop`/`tuner run`/`tuner follow` 的 `--help`。（1209 补记：run/resume **缺省已 detached**——`--foreground` 才是前台；本文中「前台 run/resume」字样指 `--foreground` 形态。）
 
 ## 1. 设计结论
 

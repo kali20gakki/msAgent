@@ -29,7 +29,7 @@
 
 现役 kernel 条目通过 `kernel_agent_entry.py` 启动，**不需要任何环境变量**：角色配置与提示词随 kernel 包分发（`src/domain_agents/kernel/agent-sdk.yaml`），缺省直接用包内那份；editable 安装时解析到检出树那份，所以机器上对该文件做的部署面改动（如换 model）自动生效。要换 profile 才用覆盖口：`--config` 显式值 > `TUNER_KERNEL_AGENT_CONFIG` 环境变量 > 随包那份。`sdk_entry.py` 型域 agent 同一套解析序（覆盖口是 `TUNER_DOMAIN_AGENT_CONFIG`），登记表 `invocation` 写 `{python} -m tuner.domains.sdk_entry --role <角色> {brief}` 即可，表内不得出现机器绝对路径。
 
-覆盖口的两条运维纪律（真机实锤）：**设了就严格尊重**——哪怕指向不存在的文件也 fail-loud 点名该路径报错、绝不静默回退缺省；**撤口须显式 unset**——改过部署 env 脚本后，长命 shell 里已 `export` 的旧值不会被重新 `source` 撤掉，`--detach` 的子进程会原样继承它。换脚本后要么 `unset` 旧变量、要么开新窗发车。
+覆盖口的两条运维纪律（真机实锤）：**设了就严格尊重**——哪怕指向不存在的文件也 fail-loud 点名该路径报错、绝不静默回退缺省；**撤口须显式 unset**——改过部署 env 脚本后，长命 shell 里已 `export` 的旧值不会被重新 `source` 撤掉，后台 detached 的子进程会原样继承它。换脚本后要么 `unset` 旧变量、要么开新窗发车。
 
 ## 2. 接收任务书
 
@@ -49,16 +49,16 @@ kernel 的 `kernel_context/`（run 根下）是**可选的策展设施**，不�
 
 ## 3.1 被中断之后：报死因与续跑（目前只有 kernel 走这条）
 
-kernel 进程在工作区另写两份状态件：`kernel_exit.json`（每次尝试落一次运行态、终态原子改写，含 `reason`／`message`／`last_completed_round`）和 `.kernel-checkpoints/latest.json`（agent 自己调 `checkpoint` 命令发布的已完成轮次与该轮工作区快照）。它们不是契约输入输出，是「这次调起活着没有、走到哪了」的记账面。
+kernel 进程在工作区另写两份状态件：`kernel_exit.json`（每次尝试落一次运行态、终态原子改写，含 `reason`／`message`／`last_completed_round`）和 `states/*.json`（agent 经状态机提交的轮次链，`committed` 轮次即续跑接点，源码快照在 `states/snapshots/`）。它们不是契约输入输出，是「这次调起活着没有、走到哪了」的记账面。
 
-编排器据此决定重发、续跑还是停下来叫人：收账要等终态（result 写完也不算交卷，agent 可能死在 SDK 收尾上）；重试前核对冻结任务书与上次进程记账一字不差，有检查点就带 `--resume` 发车、agent 的工作区从检查点整体恢复并从下一轮接着跑；死因结构性不可自愈或与上次逐键一致时第一次失败就停泊，其余死因按既有上限自动重试。字段表、`reason` 词表与两条边界（没有已发布轮次＝续跑等于从零重做；要改任务书就不能续跑）见 [I/O 规约 §0.2](domain_agent_io_contract.md)。
+编排器据此决定重发、续跑还是停下来叫人：收账要等终态（result 写完也不算交卷，agent 可能死在 SDK 收尾上）；重试前核对冻结任务书与上次进程记账一字不差，有已提交轮次就带 `--resume` 发车、agent 从状态链恢复现场并接着跑；死因结构性不可自愈或与上次逐键一致时第一次失败就停泊，其余死因按既有上限自动重试。字段表、`reason` 词表与两条边界（没有已发布轮次＝续跑等于从零重做；要改任务书就不能续跑）见 [I/O 规约 §0.2](domain_agent_io_contract.md)。
 
 **其他域 agent 不写这两份件时行为零变化**，仍走无卷退出／租约到期两条既有路径——想要「中断后续跑」，前置条件与要实现的完整清单（含两份输出件的逐键格式）见 [I/O 规约 §0.3](domain_agent_io_contract.md)。
 
 ## 4. 参考实现和验证
 
 - `domains/serving_config_stub.py`：不调用模型的确定性参考实现，展示读 brief、写完整快照、原子交卷与负结果。它不是已经完成实际 NPU 实验的优化 agent。
-- `src/domain_agents/kernel/kernel_agent_entry.py`：kernel 外部 agent 的启动桥、独立验账和租借收尾；中断记账与续跑在同包的 `lifecycle.py`／`checkpoints.py`。
+- `src/domain_agents/kernel/kernel_agent_entry.py`：kernel 外部 agent 的启动桥、独立验账和租借收尾；中断记账与续跑在同包的 `lifecycle.py`／`state_machine/`。
 - `domains/sdk_entry.py`：通用 SDK 角色启动器；配置缺省用随包那份，`--config` 与 `TUNER_DOMAIN_AGENT_CONFIG` 是覆盖口。
 - `tests/tuner/test_domain_reference_plugin.py`：参考桩的真实子进程接入测试；`test_domain_handoff.py` 和 `test_domain_wiring.py` 检查字段验收及调起、回账接线。
 

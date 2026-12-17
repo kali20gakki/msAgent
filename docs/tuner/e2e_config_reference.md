@@ -136,10 +136,9 @@
 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `goal_throughput_pct` | `float \| null` | `null` | 吞吐提升目标（%）；`null` 沿用 run 级目标 |
 | `max_rounds` | `int \| null` | `null` | 算子优化任务数上限（`< 3` 会触发冒烟口径告警） |
 | `no_gain_rounds` | `int \| null` | `3` | 连续 N 个完成算子无整网收益则停止；`null` 禁用（`< 2` 告警） |
-| `no_gain_pct` | `float` | `2.0` | 判定有收益的最小净增量阈值（%） |
+| `no_gain_pct` | `float` | `0.0` | 判定有收益的最小净增量阈值（%） |
 | `health_timeout_sec` | `int \| null` | `null` | AISBench 服务就绪等待秒数，向导写入 3600。显式部署图超时优先，仍受全局预算限制。 |
 | `cann_auto_clone` | `bool` | `true` | 命中 CANN 算子时是否允许自动克隆配套源码 |
 | `candidate_readmission_ban` | `bool` | `true` | 是否禁止上一轮非构建原因被拒的算子在下一轮重入 |

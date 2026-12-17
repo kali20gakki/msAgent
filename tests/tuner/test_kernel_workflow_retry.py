@@ -21,16 +21,14 @@ DRIVER = """
 import sys
 from pathlib import Path
 from domain_agents.kernel import kernel_agent_entry as entry
-from domain_agents.kernel.checkpoints import begin_attempt
 from domain_agents.kernel.context import KernelContext
+from domain_agents.kernel.state_machine.engine import Engine
 
 def work(args, resume):
     ctx = KernelContext.load(Path(args.brief), Path(args.run_root))
-    begin_attempt(ctx, resume=resume)
+    Engine(ctx.workspace, ctx.brief).resume()
     if not resume:
-        (ctx.scratch / 'incomplete').write_text('unfinished')
         raise RuntimeError('gateway unavailable')
-    assert not (ctx.scratch / 'incomplete').exists()
     (ctx.workspace / 'retried').touch()
 
 entry._invoke = work
@@ -77,7 +75,7 @@ def test_existing_retry_resumes_only_dead_attempt_with_same_frozen_brief(tmp_pat
             proc = subprocess.Popen([sys.executable, "-c", DRIVER, *argv[3:]],
                                     stdout=out, stderr=err, cwd=cwd, env=env)
         procs.append(proc)
-        return proc.pid
+        return proc.pid, proc
 
     monkeypatch.setattr(domain, "_launch", launch)
     first = domain.spawn(_ctx("first", "domain.spawn", params, run_dir), deps)
@@ -358,7 +356,8 @@ def test_retry_spawn_reports_the_resume_point(tmp_path, monkeypatch):
     for sub in ("", "scratch", "evidence"):
         (workspace / sub).mkdir(parents=True, exist_ok=True)
     atomic_json(workspace / domain.BRIEF_FILE_NAME, brief)
-    atomic_json(workspace / ".kernel-checkpoints" / "latest.json", {"round": 3})
+    atomic_json(workspace / "states" / "r03_verify.json",
+                {"meta": {"state": "verify", "round": 3, "status": "committed"}})
     atomic_json(workspace / REPORT_NAME, {"state": "failed", "reason": "exception"})
     atomic_json(workspace / domain.SPAWN_FILE_NAME, {
         "pid": 4242, "reap_mark": "mark-prev", "kernel_exit_protocol": 1,

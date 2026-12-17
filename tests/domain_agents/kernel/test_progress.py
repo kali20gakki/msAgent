@@ -3,14 +3,12 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import pytest
-from jsonschema import ValidationError
 
 from domain_agents.kernel.context import KernelContext
 from domain_agents.kernel.contracts import ContractError, atomic_json, read_json
 from domain_agents.kernel.progress import RoleStateStore
-from domain_agents.kernel.progress import tool_registry
 from domain_agents.kernel.progress import execution_progress, finalizing
-from test_support import create_fixture
+from fixture_support import create_fixture
 
 
 @pytest.fixture
@@ -20,21 +18,6 @@ def progress(tmp_path):
     store = RoleStateStore(context, "execution-1")
     store.initialize()
     return store
-
-
-def test_tool_cannot_change_identity_or_claim_observed(progress):
-    registry = tool_registry(progress)
-    async def exercise():
-        await registry.invoke("report_progress", {"action": "enter", "stage": "analysis"})
-        for key, value in (("execution_id", "another"), ("verification", "observed"),
-                           ("execution_status", "completed"), ("best_candidate_id", "fake")):
-            with pytest.raises(ValidationError):
-                await registry.invoke("report_progress", {"action": "update", "stage": "analysis", key: value})
-    asyncio.run(exercise())
-    state = read_json(progress.path)
-    assert state["execution_id"] == "execution-1"
-    assert state["execution_status"] == "starting"
-    assert state["stages"][3]["verification"] == "reported"
 
 
 def test_retry_archives_and_rejects_late_updates(progress):
@@ -108,18 +91,20 @@ def test_receipt_keeps_execution_completion_separate_from_domain_status(progress
 
 def test_first_update_from_old_child_cannot_bind_to_replacement(progress, monkeypatch):
     from domain_agents.kernel.lifecycle import REPORT_NAME
-    from domain_agents.kernel.progress import runtime_step
+    from domain_agents.kernel.progress import model_operation
 
     replacement = RoleStateStore(progress.context, "execution-2")
     replacement.initialize()
     atomic_json(progress.context.workspace / REPORT_NAME,
                 {"state": "running", "attempt_id": "execution-2"})
     monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "execution-1")
-    runtime_step(progress.context, "optimization", "performance")
+    with model_operation(progress.context, "old child"):
+        pass
     assert read_json(replacement.path)["revision"] == 0
     monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "execution-2")
-    runtime_step(progress.context, "optimization", "performance")
-    assert read_json(replacement.path)["current_step"] == "performance"
+    with model_operation(progress.context, "new child"):
+        pass
+    assert read_json(replacement.path)["current_step"] == "model_start"
 
 
 def test_failed_delivery_check_is_explicit_after_successful_cleanup(progress):
@@ -136,25 +121,6 @@ def test_failed_delivery_check_is_explicit_after_successful_cleanup(progress):
     assert state["finalization"] == {"cleanup": "completed", "delivery_check": "failed"}
 
 
-def test_resume_model_best_comes_from_model_verdict_not_checkpoint_round(progress):
-    context = progress.context
-    directory = context.evidence / "workflow"
-    atomic_json(directory / "operator-attempts.json", {"attempts": [
-        {"attempt": 1, "candidate_id": "H1", "state": "completed", "model_rounds": [1, 2]}]})
-    verdict = {"action": "continue", "best_round": 2}
-    atomic_json(directory / "decision.json", verdict)
-    atomic_json(directory / "decision-receipt.json", {"verdict": verdict})
-    state = progress.resumed({"round": 7, "model_best_round": 5, "plan_ref": None,
-                              "evidence": "evidence/checkpoint.json"})
-    assert (state["iteration"], state["candidate_id"], state["best_candidate_id"]) == (1, "H1", "model-round-002")
-    assert state["current_step"] == "restore"
-    before = progress.path.read_bytes()
-    atomic_json(directory / "decision.json", {"action": "continue", "best_round": 99})
-    with pytest.raises(ContractError, match="differs from its receipt"):
-        progress.resumed({"round": 7, "plan_ref": None, "evidence": "evidence/checkpoint.json"})
-    assert progress.path.read_bytes() == before
-
-
 def test_forward_update_requires_explicit_enter_for_kernel(progress):
     """Kernel keeps the strict contract: a later stage needs an explicit enter."""
     progress.report({"action": "enter", "stage": "analysis"})
@@ -165,18 +131,3 @@ def test_kernel_enter_does_not_complete_previous_stage(progress):
     progress.report({"action": "enter", "stage": "analysis"})
     state = progress.report({"action": "enter", "stage": "optimization"})
     assert next(row for row in state["stages"] if row["id"] == "analysis")["status"] == "running"
-
-
-def test_report_progress_returns_cooperative_budget(progress, monkeypatch):
-    from domain_agents.kernel import round_budget
-
-    progress.context.brief["process"]["budget_control"] = {"enabled": True}
-    monkeypatch.setattr(round_budget, "state", lambda context: {
-        "completed_rounds": 2, "assigned_rounds": 6,
-    })
-    monkeypatch.setattr(type(progress.context), "remaining", lambda self, **kwargs: 123)
-    result = asyncio.run(tool_registry(progress).invoke(
-        "report_progress", {"action": "enter", "stage": "analysis"}))
-    assert result["budget"]["completed_rounds"] == 2
-    assert result["budget"]["max_rounds"] == 6
-    assert result["budget"]["remaining_s"] == 123

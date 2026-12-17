@@ -580,8 +580,13 @@ def _launch(
     cwd: Path,
     stdout_path: Path,
     stderr_path: Path,
-) -> int:
-    """起脱管子进程，出：pid。测试面注入的 seam（真面走 Popen）。
+) -> tuple[int, subprocess.Popen | None]:
+    """起脱管子进程，出：``(pid, Popen)``。测试面注入的 seam（真面走 Popen）。
+
+    Popen 是**收尸权**：POSIX 上只有生父能 ``wait()`` 掉子进程的退出状态
+    （waitpid 的 ECHILD 检查是内核硬规则），不持有它则杀完只能留 Z 等
+    PID 1 收尸。调用方（spawn 记账面）负责保存并在终态路径回收；第二元
+    为 ``None`` 仅出现在注入 seam，调用方按「无收尸权」降级。
 
     平台形态与 :func:`..process.spawn_detached` 同款：POSIX
     ``start_new_session=True`` 起新进程组（pid＝pgid，收队按 ``killpg``）；
@@ -613,7 +618,35 @@ def _launch(
                 env=env,
                 start_new_session=True,
             )
-    return proc.pid
+        return proc.pid, proc
+
+
+def _reap_killed(proc: subprocess.Popen | None, *, deadline_s: float = 5.0) -> int | None:
+    """收队后的收尸刀：等子进程退出状态并取走，出退出码（等不到为 None）。
+
+    杀（TERM/KILL）与收尸（waitpid）是两个权限：杀对任何活进程有效，
+    wait 只认生父——本函数只在调用方持有 :class:`subprocess.Popen`
+    （＝它就是生父）时有效。有界轮询 ``poll()``：正常收队里进程收到
+    KILL 后亚秒退出，5s 上限只是挂死现场的保险；超时不假报成功，
+    退出码记 None（僵尸留给 PID 1，与「无 Popen」同义）。
+
+    Windows ``Popen.poll()`` 走 ``GetExitCodeProcess``（句柄面），POSIX
+    走 ``waitpid(pid, WNOHANG)``（生父面）——平台不对称在 Popen 抽象内
+    已消化，调用方不需要分支。
+    """
+    if proc is None:
+        return None
+    deadline = time.monotonic() + max(0.0, deadline_s)
+    while True:
+        try:
+            code = proc.poll()
+        except Exception:  # noqa: BLE001 - 收尸是善后：句柄坏不拦收队主路径
+            return None
+        if code is not None:
+            return code
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
 
 
 def _signal_group(pid: int, sig: int) -> None:
@@ -647,6 +680,29 @@ def _final_kill_spawned(pid: int) -> None:
         _taskkill_tree(pid)
     else:
         _signal_group(pid, signal.SIGKILL)
+
+
+# 直属子进程收尸登记（进程内、非持久）：pid → Popen。**只补自己亲生的**
+# ——daemonize 孙进程与跨进程遗孤不在此列（wait 权只认生父，那些归
+# PID 1/容器 init）。条目随进程生命周期蒸发：驱动死了登记一起没了，
+# 收尸权自动移交 PID 1，与「从来没登记过」同义，不存在跨 run 复用。
+_CHILD_PROCS: dict[int, subprocess.Popen | None] = {}
+
+
+def _reap_direct_child(pid: int, *, deadline_s: float = 5.0) -> int | None:
+    """对一个**本进程亲生的**子进程执行收尸（wait 取走退出状态）。
+
+    入：``pid`` 子进程号（登记表里查 Popen）。出：退出码；查不到句柄
+    （恢复后接管的孩子、或登记失败）或等不到退出为 ``None``——退出码
+    未知 ≠ 清理失败，调用方按「收尸权不在手」记录即可，不重试不报错。
+    """
+    proc = _CHILD_PROCS.get(pid)
+    if proc is None:
+        return None
+    code = _reap_killed(proc, deadline_s=deadline_s)
+    if code is not None:
+        _CHILD_PROCS.pop(pid, None)
+    return code
 
 
 # ---------------------------------------------------------------- spawn
@@ -961,11 +1017,12 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         retry_state = {"previous_attempt_id": previous["reap_mark"],
                        "previous_kernel_exit": str(history),
                        "retry_reaped_pids": reap_by_mark(previous["reap_mark"])}
-        from domain_agents.kernel.checkpoints import LATEST_NAME, STORE_NAME
-
         # If the child never reached its entrypoint there is no state to restore.
         # A matching running/failed boot record is handled by the CLI itself.
-        resume_kernel = (workspace / STORE_NAME / LATEST_NAME).is_file()
+        # 续跑依据：states/ 状态链（含尚未 committed 的 setup draft）在场即可接。
+        from domain_agents.kernel.state_machine.engine import state_chain_exists
+
+        resume_kernel = state_chain_exists(workspace)
         if not resume_kernel:
             from domain_agents.kernel.lifecycle import REPORT_NAME
             try:
@@ -1126,7 +1183,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     try:
         if reopened_receipt:
             reopened_receipt[0].replace(reopened_receipt[1])
-        pid = _launch(
+        pid, proc = _launch(
             argv,
             env=env,
             cwd=workspace,
@@ -1139,6 +1196,10 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             f"{argv[0]!r}（核对注册件 invocation 的可执行面）",
             ERROR_SCRIPT,
         )
+    # 收尸权登记：进程内持有 Popen，本进程 kill 的孩子由本进程 wait 掉
+    # （POSIX wait 只认生父；跨进程收尸被内核 ECHILD 拒）。dict 键＝pid，
+    # 进程退出/崩溃随内存蒸发——那时收尸权一并移交 PID 1，与现状同义。
+    _CHILD_PROCS[pid] = proc
 
     record = {
         "pid": pid,
@@ -1309,25 +1370,15 @@ def _classify_exit_without_result(stderr_tail: str) -> str:
 
 
 def _published_round(workspace: Path) -> int | None:
-    """出：kernel 自己发布到第几轮（检查点 ``latest.json`` 的 ``round``）；
-    无检查点／读不出／尚未过基线（``-1``）＝None。
+    """出：kernel 自己发布到第几轮（states/ 状态链的最大 committed 轮号）；
+    无链／读不出／尚未过基线＝None。
 
-    只读 ``round`` 这一个数：校验与恢复是 kernel 包的事（见
-    ``checkpoints._read`` 的指纹与 checksum 门），编排器这边读它只为
-    「续跑从哪接」与盯守面的进度点名，读不出不挡任何判定。
+    只读这一个数：完整哈希链校验是 kernel 包的事（``state_machine.engine``），
+    编排器这边读它只为「续跑从哪接」与盯守面的进度点名，读不出不挡任何判定。
     """
-    from domain_agents.kernel.checkpoints import LATEST_NAME, STORE_NAME
+    from domain_agents.kernel.state_machine.engine import published_round
 
-    try:
-        state = json.loads(
-            (workspace / STORE_NAME / LATEST_NAME).read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return None
-    published = state.get("round") if isinstance(state, dict) else None
-    if isinstance(published, int) and not isinstance(published, bool) and published >= 0:
-        return published
-    return None
+    return published_round(workspace)
 
 
 def _kernel_exit(record, brief_path, deps):

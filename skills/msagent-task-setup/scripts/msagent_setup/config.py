@@ -304,8 +304,8 @@ def build(intent):
     apply({
         "serve_args": {},
         "aisbench": aisbench_defaults,
-        "kernel": {"max_rounds": None, "no_gain_rounds": 3, "no_gain_pct": 0.1,
-                   "goal_throughput_pct": 50, "cann_auto_clone": True, "health_timeout_sec": 3600},
+        "kernel": {"max_rounds": None, "no_gain_rounds": 3, "no_gain_pct": 0.0,
+                   "cann_auto_clone": True, "health_timeout_sec": 3600},
         "optix": {"search_trials": 15, "allow_concurrency_search": True},
     }, "default", "setup defaults")
     recipe_id = intent.get("recipe_id")

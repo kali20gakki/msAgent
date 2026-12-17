@@ -296,9 +296,18 @@ def _summarize_initialization(
 def _summarize_preflight(
     run_dir: Path, round_no: int | None
 ) -> tuple[str, dict[str, Any]]:
-    """出口读数：无量化指标，summary 带上配置解析的关键事实。"""
+    """出口读数：无量化指标，summary 带上配置解析与 cannbot 自愈的关键事实。"""
     resolved = _read_json(run_dir / "baseline" / "resolved.json") or {}
     parts: list[str] = []
+    report = _read_json(run_dir / "baseline" / "preflight_report.json") or {}
+    if isinstance(report, dict) and report.get("cannbot_install_error"):
+        first = str(report["cannbot_install_error"]).splitlines()[0].strip()
+        parts.append(f"cannbot 自愈失败：{first}")
+    elif isinstance(report, dict) and report.get("cannbot_installed_this_run"):
+        parts.append(f"cannbot skills 下载完成（{report.get('cannbot_skill_count', '?')} 个）")
+    elif isinstance(report, dict) and report.get("cannbot_skills_ok") is True:
+        count = report.get("cannbot_skill_count")
+        parts.append(f"cannbot {int(count) if count is not None else '?'} skill 在位")
     model = str(resolved.get("model_path") or "").strip()
     if model:
         # 路径可能很长，summary 里取 basename（pane 的行宽有限）；完整路径在
@@ -787,6 +796,20 @@ def output_text(kind: str, result: Any, repeat: Any = None) -> str:
     if kind == "profile.plan":
         loads = _num(metrics.get("loads"))
         return f"规划 {int(loads)} 个负载" if loads is not None else "画像规划完成"
+    if kind == "env.preflight_check":
+        # cannbot 自愈事实一行短文案（与 aisbench 的 `检查完成` 同格式）：
+        # clone 成功说装了几个，已在位说在位，失败给原因首行——pane 的
+        # 步骤行 tail 直接吃这段，不再织长句
+        if metrics.get("cannbot_install_error"):
+            first = str(metrics["cannbot_install_error"]).splitlines()[0].strip()
+            return f"核对完成；cannbot 自愈失败：{first}"
+        count = metrics.get("cannbot_skill_count")
+        count = int(count) if count is not None else None
+        if metrics.get("cannbot_installed_this_run"):
+            return f"cannbot skills 下载完成（{count if count is not None else '?'} 个）"
+        if metrics.get("cannbot_skills_ok") is True:
+            return f"核对完成；cannbot 在位（{count if count is not None else '?'} 个 skill）"
+        return "核对完成"
     if kind == "service.start":
         return "vLLM 服务已起"
     if kind == "bench.aggregate":
@@ -927,11 +950,20 @@ class RunProgress:
         item = _step_of(checklist, kind)
         _bump_attempt(item)
         item["status"] = "running"
+        item["result"] = None
         round_item = _round_of(item, round_no)
         if round_item is not None:
             _bump_attempt(round_item)
             round_item["status"] = "running"
         self._save()
+
+    def update_step(self, kind: str, text: str) -> None:
+        entry = self._current_entry()
+        for item in (entry or {}).get("steps") or []:
+            if item["id"] == kind and item["status"] == "running":
+                item["result"] = text
+                self._save()
+                return
 
     def finish_step(
         self,

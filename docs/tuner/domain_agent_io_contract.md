@@ -65,7 +65,7 @@ brief／result 两条通道之外，KERNEL 的进程面另有两份**工作区�
 | 件 | 写者 | 内容 |
 |---|---|---|
 | `kernel_exit.json` | kernel 进程（启动时落 `running`，终态原子改写） | `state`（running/succeeded/failed）、`reason`、`message`、`signal`、`exit_code`、`attempt_id`、`pid`、`last_completed_round`。脊柱显式停止主进程时另带 `stop_source`。若主进程已退出且显式停机实际清理了残留子进程，则保留原退出原因，并附 `orphan_cleanup`（`source` 和 `reaped_pids`）。 |
-| `.kernel-checkpoints/latest.json` | kernel 进程，经 `python -m domain_agents.kernel … checkpoint` 发布 | `round`（已完成轮号；`-1`＝尚未过基线）、`decision`（baseline/keep/rollback）、`best_round`、`evidence`，以及该轮工作区内容的内容寻址快照 |
+| `states/*.json` | kernel 进程，经 `python -m domain_agents.kernel.state next` 提交 | 状态链（`setup.json`、`r{NN}_{state}.json`、终态 `deliver.json`/`aborted.json`）；`meta.status: "committed"` 的已提交轮次即续跑接点，源码现场快照在 `states/snapshots/` |
 
 `reason` 词表：`invalid_brief`（brief 读不出或不合法）／`invalid_state`（开跑前
 的状态门拒收：检查点坏、工作区属于别的 brief、已交过终态回执）／`oom`／
@@ -79,8 +79,9 @@ brief／result 两条通道之外，KERNEL 的进程面另有两份**工作区�
 2. **重试即续跑**：第 N（>1）次发车前核对冻结 brief 与上次进程记账**一字
    不差**（不一致＝契约拒，机器不改冻结面）；归档上次死因到
    `kernel-exit-attempt-{N-1}.json`、按上次的收割标识清残留子孙、有检查点
-   就给 argv 追加 `--resume`。续跑时 agent 的 scratch／evidence／登记过的源码
-   目录从检查点整体恢复，半截 result 删除，提示词告知从第 `round+1` 轮开始。
+   就给 argv 追加 `--resume`。续跑时 agent 从 `states/` 状态链恢复现场
+   （kernel 由 `state_machine` 的 snapshots 换装隔离源码目录），半截
+   result 删除，提示词告知从已提交轮次之后继续。
 3. **一败即停 vs 自动重试**：死因结构性不可自愈（`invalid_brief`、
    `invalid_state`、检查点读不出）或与上次逐键一致时，第一次失败就停泊并
    点名判据；其余死因按既有失败上限自动重试（瞬时网关信号另走退避面）。
@@ -108,10 +109,10 @@ brief／result 两条通道之外，KERNEL 的进程面另有两份**工作区�
 `slot == "kernel" && spawn.json 的 kernel_exit_protocol == 1`
 （`executors/domain.py:1193`）。接入前须先把这两处泛化成登记表声明（例如给
 `DomainEntry` 加协议位），属于脊柱侧改动；泛化时两个文件名（`kernel_exit.json`、
-`.kernel-checkpoints/`）当前是脊柱的固定读点，不随槽位变。
+`states/`）当前是脊柱的固定读点，不随槽位变。
 
 以下三件为泛化后 agent 侧的义务（kernel 的现役实现可作参照：
-`domain_agents/kernel/lifecycle.py` 与 `checkpoints.py`）。
+`domain_agents/kernel/lifecycle.py` 与 `state_machine/engine.py`）。
 
 **件一：退出报告 `<workspace>/kernel_exit.json`**——每次尝试的生死记账。
 
@@ -147,60 +148,31 @@ brief／result 两条通道之外，KERNEL 的进程面另有两份**工作区�
 自愈）一败即停；其余 reason 两次相同才停。agent 不实现停泊，但要预期自己
 写的 reason 有这个后果。
 
-**件二：检查点 `<workspace>/.kernel-checkpoints/latest.json`**——已完成轮次
-与该轮工作区内容的快照。
+**件二：状态链 `<workspace>/states/*.json`**——agent 自己发布的轮次进度
+（已提交轮次＝续跑接点）。
 
-语义先说清：**发布＝轮边界**。续跑时脊柱把快照 `roots` 列的目录**整体换回**
-快照内容，快照之外的一切剪除——中断那一轮没发布就丢、该轮重做，这是设计。
-想要保住的中间状态，必须在轮末发布进检查点。格式（JSON，全键）：
+语义先说清：**提交＝轮边界**。每轮推进落一个状态文件，
+`meta.status: "committed"` 表示该轮已提交、可作续跑接点；`draft` 是写到
+一半的轮，不算数——中断在 draft 上的轮视为没发生过，续跑重做，这是设计。
+想要保住的中间状态，必须在轮末提交。脊柱只读「最大 committed 轮号」一个数
+（`state_machine.engine.published_round`，只读、容错、无链返回 `None`），
+不替 agent 校验链的完整性——哈希链校验与现场恢复是 agent 内部的事。
 
-```json
-{
-  "version": 1,
-  "brief_sha256": "<同退出报告>",
-  "round": -1,
-  "decision": "initial | baseline | keep | rollback",
-  "summary": "<非空人话：本轮结论、当前 best、下一步>",
-  "evidence": "<本轮证据文件，相对 evidence_dir 的路径>",
-  "best_round": null,
-  "model_best_round": null,
-  "plan_ref": null, "plan_sha256": null, "plan_paths": null,
-  "source_dirs": [],
-  "roots": ["evidence", "proposals", "scratch"],
-  "entries": { "<相对路径>": {"sha256": "<64位>", "mode": 420} },
-  "checksum": "<以上全部字段（除 checksum 自身）整体的 sha256>"
-}
-```
+kernel 的现役实现：`state_machine/spec.py` 的文件名规则（`setup.json`、
+`r{NN}_{state}.json`、终态 `deliver.json`/`aborted.json`）＋ `engine.py`
+的提交（`state next`）、哈希链校验与 `snapshots/` 三快照（original /
+verified_best / working）恢复。其他域可以用任意内部格式，只要提供等价的
+「已提交轮号」读法并登记进脊柱读点。
 
-- `round`：`-1`＝初始（尚未过基线），`0`＝基线，此后逐轮 +1、不许跳号；
-  `decision` 与 `round` 联动（`-1` 只能配 `initial`，`0` 只能配 `baseline`，
-  之后 `keep`/`rollback`）。`best_round` 记检查点所保留的实现轮号，基线和保留取本轮。
-  kernel 的证据 JSON 可选 `scope`，默认 `operator`，此时回退沿用当前最佳实现。
-  `scope: "model"` 表示模型外层判定，模型保留更新独立字段 `model_best_round`，
-  模型回退使用该轮作为目标。基线发布后模型最佳轮初始为 0。旧检查点及其他域可省略
-  `model_best_round`，kernel 读到缺省字段时以第 0 轮作为已知模型基线。
-- `entries` 是 `roots` 各目录的逐文件清单，三种条目形态：目录 `{"dir": true}`、
-  常规文件 `{"sha256": …, "mode": <权限位>}`、软链 `{"link": "<目标>",
-  "directory": <bool>}`。文件内容存在同目录 `objects/<sha256>`——内容寻址、
-  写后不可变（先写临时件、校验 hash 相符、再 `os.replace` 落位）。
-- `plan_ref`/`plan_sha256`/`plan_paths` 是 kernel 的隔离计划设施专用键，
-  其他域恒 `null` 即可；`source_dirs` 用于「默认三目录之外的可改源码目录」
-  登记（登记时机＝基线发布前），全在 scratch 内干活则恒空表。
-- 发布纪律：`evidence` 必须是 evidence_dir 内**已落盘且非空**的实文件；
-  写入走原子发布。建议开跑前先发一份 `round:-1` 的初始检查点（kernel 的
-  做法），让开场即死的尝试也有恢复基底。
-- 续跑时的工作区恢复由 agent 自己实现（参照 `checkpoints.py` 的 `_restore`：
-  全部先物化到临时目录校验、逐件核对 sha、再整根换装——中途被杀则快照仍是
-  权威、下次重做恢复）。
+**件三：argv 认 `--resume`**。脊柱判定有已提交轮次或上次进程记账时会给
+argv 追加该旗标：
 
-**件三：argv 认 `--resume`**。脊柱判定有检查点时会给 argv 追加该旗标：
-
-- 带 `--resume` 且检查点在场：恢复工作区、删除半截 result（一份旧 result
-  会被当成已交卷，必须清掉重新交）、从 `round+1` 继续、重置自己的预算时钟。
-- 带 `--resume` 但检查点不在场：如实报错退出（落退出报告，
+- 带 `--resume` 且状态链在场：恢复现场、删除半截 result（一份旧 result
+  会被当成已交卷，必须清掉重新交）、从已提交轮次之后继续、重置自己的预算时钟。
+- 带 `--resume` 但状态链不在场：如实报错退出（落退出报告，
   `reason` 用 `invalid_state` 形态），**不静默从零跑**——从零跑冒充续跑会
   把「已完成到第几轮」的账做乱。
-- 不带 `--resume` 而工作区已有检查点或终态报告：**拒收退出、一个字节不写**
+- 不带 `--resume` 而工作区已有状态链或终态报告：**拒收退出、一个字节不写**
   ——那是误发的车，写了会覆盖上一次尝试的真死因（历史不可复得）。
 
 脊柱侧已实现、agent 无需关心但要有预期的行为：收账等终态（result 写完不算
@@ -634,7 +606,7 @@ test_domain_brief_and_verify.py`（装配对账用例即活文档）。
   加键不动 result 形状。
   KERNEL 和其他域使用同一份契约；旧内置实现已退役。
 - **进程面状态件不占 schema 版本**：§0.2 的 `kernel_exit.json` 与
-  `.kernel-checkpoints/latest.json` 既不进 brief 也不进 result，加它们
+  `states/` 状态链既不进 brief 也不进 result，加它们
   不动两侧形状、不升版；不写它们的域 agent 行为零变化。
 - **加键/改语义＝契约变更**：先过 schema 评审（上游契约档更版），
   再动 `brief.py`/`result.py` 与本档——同 commit 落，不留漂移窗口。

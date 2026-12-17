@@ -179,8 +179,8 @@ def test_accuracy_first_and_fifteen_batches():
     assert result["config"]["aisbench"]["accuracy_max_out_len"] == 8192
     assert result["config"]["aisbench"]["perf"]["num_prompts"] == 960
     assert result["config"]["serve_args"]["max_model_len"] >= 8192 + 3000 + 1024
-    assert result["config"]["kernel"] == {"max_rounds": None, "no_gain_rounds": 3, "no_gain_pct": 0.1,
-                                        "goal_throughput_pct": 50, "cann_auto_clone": True, "health_timeout_sec": 3600}
+    assert result["config"]["kernel"] == {"max_rounds": None, "no_gain_rounds": 3, "no_gain_pct": 0.0,
+                                        "cann_auto_clone": True, "health_timeout_sec": 3600}
     assert result["config"]["optix"] == {"search_trials": 15, "allow_concurrency_search": True}
 
 
@@ -443,7 +443,7 @@ def test_setup_rejects_unsourced_defaults_and_undersized_pd_context():
 
 def test_setup_control_overrides():
     data = intent()
-    data["config"].update(kernel={"health_timeout_sec": 1300, "cann_auto_clone": False, "goal_throughput_pct": None},
+    data["config"].update(kernel={"health_timeout_sec": 1300, "cann_auto_clone": False},
                           optix={"allow_concurrency_search": False, "search_trials": 4})
     result = build(data)
     assert result["status"] == "ready_for_review"

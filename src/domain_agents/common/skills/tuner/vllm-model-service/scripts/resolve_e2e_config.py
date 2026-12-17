@@ -66,10 +66,9 @@ DEFAULT_SERVE_ARGS = {
 
 # Kernel 内部控制；冻结后由 Kernel 读取，不向其他 role 设置优化轮帽或目标。
 DEFAULT_KERNEL_ARGS = {
-    "goal_throughput_pct": None,    # Kernel 吞吐提升目标；None=使用 brief 的目标
     "max_rounds": None,             # 本次 Kernel 算子优化任务上限；None=不限制
     "no_gain_rounds": 3,            # 连续 N 个完成的算子任务无整网提升；null=不启用
-    "no_gain_pct": 2.0,             # 增量收益低于该 % 视为无进展
+    "no_gain_pct": 0.0,             # 增量收益低于该 % 视为无进展
     "cann_auto_clone": True,        # G 阶段 TOP1 为 CANN 候选时自动克隆配套源码（预授权，免询问）。
                                      # ② grant 停点（10-30 拍板）默认翻 True：默认形态走源码获取时序
                                      # 分支②直接克隆，无人值守不被 CANN 候选打断；置 false＝TOP1 撞
@@ -197,15 +196,11 @@ def _validate_kernel(tuning: dict) -> None:
         if value is not None and (type(value) is not int or value < 1):
             print(f"[ERROR] kernel.{key} must be a positive integer or null", file=sys.stderr)
             sys.exit(1)
-    for key in ("goal_throughput_pct", "no_gain_pct"):
-        value = tuning[key]
-        if value is None and key != "no_gain_pct":
-            continue
-        if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or not math.isfinite(value) or value < 0
-                or (key == "goal_throughput_pct" and value == 0)):
-            print(f"[ERROR] invalid kernel.{key}", file=sys.stderr)
-            sys.exit(1)
+    value = tuning["no_gain_pct"]
+    if value is None or (isinstance(value, bool) or not isinstance(value, (int, float))
+                         or not math.isfinite(value) or value < 0):
+        print("[ERROR] invalid kernel.no_gain_pct", file=sys.stderr)
+        sys.exit(1)
     # 冒烟口径照妖镜（11-06 刀）：0.5B 冒烟的 max_rounds: 1 被逐字复制进 27B/30B
     # 正式配置（1.95/115 两机七份 yaml 实锤），run 在首个 E2E 判定轮即 stop_max_rounds
     # 收口、机制未穷尽即关账。只照不拦：冒烟本身是合法用途，拦了连冒烟都跑不了。

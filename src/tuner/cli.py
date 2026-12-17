@@ -115,16 +115,25 @@ def add_tuner_parser(subparsers: Any) -> None:
     run_parser.add_argument(
         "--max-ticks", type=int, default=1000, help="tick 数上限（防御性）"
     )
-    run_mode = run_parser.add_mutually_exclusive_group()
-    run_mode.add_argument(
+    run_parser.add_argument(
         "--dry-run", action="store_true", help="只规划不执行，打印将派发的首步"
     )
-    run_mode.add_argument(
+    # --detach 是缺省行为的显式形态（1209 死因刀后缺省即 detached），保留
+    # 旗标只为旧脚本兼容；真正的开关是 --foreground（退出缺省后台）。
+    run_parser.add_argument(
         "--detach",
         action="store_true",
+        dest="detach",
+        help=argparse.SUPPRESS,
+    )
+    run_parser.add_argument(
+        "--foreground",
+        action="store_true",
         help=(
-            "转投后台进程执行并立即返回（与 --dry-run 互斥：预览是前台语义，"
-            "后台日志无人看）。进度走 status／events"
+            "前台跑：驱动进程挂在当前终端（Ctrl-C/会话拆线即死，run 仍可 "
+            "resume）。缺省＝后台 detached——进程独立会话起跑，终端退出/断线"
+            "不连带死驱动（1209 实锤：前台跑在 docker exec 会话里，拆线 "
+            "SIGHUP 连带杀驱动且来不及落账）。预览用 --dry-run"
         ),
     )
     run_parser.add_argument(
@@ -140,7 +149,9 @@ def add_tuner_parser(subparsers: Any) -> None:
     )
     # detach 续体标记：父进程 spawn 子进程时自带，人不用给（给了也只是跳过
     # 空目录门，不是权限面）。隐藏于 help——它是两段式起跑的内部接线，
-    # 不属对外命令契约
+    # 不属对外命令契约。缺省 False：父侧的空目录门与续体标记无关——
+    # detached 缺省由 ``--foreground`` 缺席驱动（_run/_resume 读它分流），
+    # 而空目录门只在「新建 run 真走到父侧」时判，dry-run/前台同理。
     run_parser.add_argument(
         "--detached-child",
         action="store_true",
@@ -200,12 +211,29 @@ def add_tuner_parser(subparsers: Any) -> None:
             "修订落地后拒发自动解除，续跑继续计量"
         ),
     )
+    # resume 的 --detach 是缺省行为的显式形态（1209 死因刀后缺省即
+    # detached），保留旗标只为旧脚本兼容；前台回退走 --foreground。
     resume_parser.add_argument(
         "--detach",
         action="store_true",
+        dest="detach",
+        help=argparse.SUPPRESS,
+    )
+    # resume 的续体标记：与 run 侧同接线的内部旗标（隐藏于 help）——
+    # 父侧 spawn 子进程时自带，子进程据此进前台驱动路径不再转投
+    # （缺了它＋转投分支不排除＝resume 无限自循环，1215 实机 26 代实锤）。
+    resume_parser.add_argument(
+        "--detached-child",
+        action="store_true",
+        dest="detached_child",
+        help=argparse.SUPPRESS,
+    )
+    resume_parser.add_argument(
+        "--foreground",
+        action="store_true",
         help=(
-            "转投后台进程执行并立即返回（起跑前探活：活进程在场即拒，"
-            "防双驱动写同一控制态）。进度走 status／events"
+            "前台续跑：驱动进程挂在当前终端（Ctrl-C/会话拆线即死）。缺省＝"
+            "后台 detached——独立会话起跑，终端退出/断线不连带杀驱动"
         ),
     )
     resume_parser.add_argument(
@@ -376,7 +404,13 @@ def _run(args: argparse.Namespace) -> int:
     入：``args`` run 子命令参数。出：退出码。
     循环为同步实现，本函数在主线程直调执行（步 0），故可直接阻塞。
 
-    ``--detach`` 的两段式：父侧验空→建目录→装监控壳→spawn 子进程，子进程带
+    **缺省 detached**（1209 死因刀）：不带 ``--foreground`` 时驱动进程经
+    ``spawn_detached``（``start_new_session=True``）独立会话起跑——终端
+    退出/ssh 拆线/Ctrl-C 都不连带杀驱动（前台跑在 docker exec 会话里，
+    拆线 SIGHUP 连带杀驱动且任何进程内兜底都来不及落账）。``--foreground``
+    回到旧前台语义（输出直打终端、Ctrl-C 即停），供盯画面与调试。
+
+    两段式：父侧验空→建目录→装监控壳→spawn 子进程，子进程带
     ``--detached-child`` 回到本函数把循环跑完。空目录门只在父侧判——父侧为
     了起子进程本就要往目录里写东西（监控壳、logs/、run.pid、run.proc.json），
     子进程再判一次必然看到非空而拒跑（真机 115 实锤：新建 detach run 100%
@@ -399,8 +433,15 @@ def _run(args: argparse.Namespace) -> int:
     # 监控壳 skill 装进 run 目录：人面 Claude 会话（cwd＝run 目录）即见
     # /tuner；幂等 fail-soft，缺席不拦起跑
     sc.materialize_monitor_skill(run_dir)
-    # detach：子进程跑同一条前台路径（只多一个续体标记），父侧起跑后即返回
-    if args.detach:
+    # 缺省（非 --foreground）且非预览：子进程跑同一条前台路径（只多一个
+    # 续体标记），父侧起跑后即返回。dry-run 是预览语义（前台直接打印），
+    # 不转投（v2 §5 同款理由：后台日志无人看）。续体标记排除在外——子
+    # 进程就是这条路径的终点，再转投＝无限自循环（1215 实机 2840 代实锤）。
+    if (
+        not getattr(args, "foreground", False)
+        and not args.dry_run
+        and not detached_child
+    ):
         return _detach(args, run_dir, _run_child_argv(args, run_dir))
 
     if args.agent_max_turns is not None:
@@ -612,10 +653,14 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
 def _resume_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
     """出：detach 子进程的 resume 子命令 argv（不含程序名前缀）。
 
-    ``--detach`` 剥离；其余旗标原样转递（unblock／accept-artifact 等语义
-    属子进程，父侧不解读）。
+    ``--detach``/``--foreground`` 剥离、换成 ``--detached-child``（子进程
+    据此进前台驱动路径，不再转投）；其余旗标原样转递（unblock／
+    accept-artifact 等语义属子进程，父侧不解读）。
     """
-    argv = ["tuner", "resume", str(run_dir.resolve()), "--max-ticks", str(args.max_ticks)]
+    argv = [
+        "tuner", "resume", str(run_dir.resolve()),
+        "--max-ticks", str(args.max_ticks), "--detached-child",
+    ]
     if args.unblock:
         argv.append("--unblock")
     for rel in args.accept_artifact or []:
@@ -1255,8 +1300,11 @@ def _follow(args: argparse.Namespace) -> int:
         if child_args.run_dir and Path(child_args.run_dir).resolve() != run_dir:
             console.print_error("follow 的目录与 --run-dir 不一致")
             return 2
-        if child_args.detach or child_args.dry_run:
-            console.print_error("follow 自启动模式不支持 --detach 或 --dry-run")
+        if child_args.dry_run or getattr(child_args, "foreground", False):
+            console.print_error(
+                "follow 自启动模式不支持 --dry-run 或 --foreground"
+                "（--detach 已是缺省，无需透传）"
+            )
             return 2
         run_args = _run_child_argv(child_args, run_dir)[2:]
         script = _launcher_root() / "src" / "run.py"
@@ -1475,8 +1523,13 @@ def _resume(args: argparse.Namespace) -> int:
             f"{amended['effective_tokens']:,}(第 {len(amended['amendments'])} 次修订,剩余"
             "由计量面刷新)"
         )
-    # detach：探活过后转投子进程，父侧即返回；子进程回前台路径拿驱动锁
-    if args.detach:
+    # 缺省（非 --foreground）：探活过后转投子进程，父侧即返回；子进程带
+    # 续体标记回前台路径拿驱动锁（1209 死因刀：缺省独立会话起跑，会话
+    # 拆线不再连带杀驱动）。续体标记排除在外——子进程就是这条路径的
+    # 终点，再转投＝无限自循环（1215 实机 26 代实锤）。
+    if not getattr(args, "foreground", False) and not getattr(
+        args, "detached_child", False
+    ):
         store.close()
         return _detach(args, run_dir, _resume_child_argv(args, run_dir))
     params = _params_from_run(run)

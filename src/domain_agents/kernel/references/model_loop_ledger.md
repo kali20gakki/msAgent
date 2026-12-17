@@ -26,25 +26,6 @@
 }
 ```
 
-融合候选在调用 `operator-start` 前将下列字段
-填入对应的候选项。路径相对 `evidence_dir`，`implementation` 与台账一致。
-
-```json
-"pre_edit_analysis": {
-  "route": "fusion",
-  "implementation": "sha256:actual-loaded-code-and-artifacts",
-  "source_evidence": "workflow/round-001/source-evidence.md",
-  "development_brief": "workflow/round-001/development-brief.md",
-  "chain": "workflow/round-001/chain.json",
-  "assessment": "workflow/round-001/candidate.json"
-}
-```
-
-生成评估时将 `--evidence-root` 指向 `evidence_dir`。`operator-start` 根据链条
-和引用文件重新计算并核对评估。融合可行性通过即可登记原型，收益分数用于排序。
-`measure-first` 在同一任务内补原链基线、验证原型正确性并实测对照。准入时的证据
-哈希写入该次算子任务。非融合候选沿用既有候选格式，不填写此字段。
-
 `trial.json` 示例（附带真实精度、性能、加载或失败记录）：
 
 ```json
@@ -107,5 +88,3 @@ correctness_ref 可以是单路径，也可以引用多个热点的正确性结�
 只有 ok/precision_pass 布尔值不足以放行。该适配不执行整网 golden，也不能从任意历史日志
 自动推断可信精度；旧产物缺少绑定时，应以固定补丁补测。真实 worker/rank 加载、无 fallback
 及集成正确性仍按 agent.md O 段取证，部署环境探针不能替代实际进程取证。
-
-融合任务的 gain/no_gain trial 另需 `paired_performance`，指向融合 skill 规定的双侧同口径测量 JSON，原始附件列入 artifacts。`operator-finish` 及最终 workflow-evaluate 校验当前候选 ID、shape/stride、环境、图模式、计时边界、预热、同步、样本和证据文件。未测不能写 no_gain；编译/精度失败使用对应失败 outcome。

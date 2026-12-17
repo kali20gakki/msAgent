@@ -511,26 +511,24 @@ class RunMonitor:
         """读本次调起的尝试号、已发布轮次与上次中断（③的监控面）。
 
         三件盘上事实此前面板一件都不认：``spawn.json`` 的 ``spawn_attempt``
-        （第几次发车）、检查点 ``latest.json`` 的 ``round``（agent 自己发布到
+        （第几次发车）、states/ 状态链的最大 committed 轮号（agent 自己发布到
         第几轮＝续跑的接点）、``kernel_exit.json``（上一次怎么死的）。少了它们，
         盯守面看一次重发与看一次续跑长得一模一样，中断理由也只能去翻 DB。
 
-        检查点只取 ``round``——校验归 kernel 包（指纹与 checksum 门在
-        ``checkpoints._read``）；监控是只读外挂，读不出就留空，不替判定说话。
+        轮号只取一个数——完整哈希链校验归 kernel 包（``state_machine.engine``）；
+        监控是只读外挂，读不出就留空，不替判定说话。
         """
-        from domain_agents.kernel.checkpoints import LATEST_NAME, STORE_NAME
         from domain_agents.kernel.lifecycle import REPORT_NAME
+        from domain_agents.kernel.state_machine.engine import published_round
 
         record = _load_json(workspace / "spawn.json")
         if isinstance(record, dict):
             attempt = record.get("spawn_attempt")
             if isinstance(attempt, int) and not isinstance(attempt, bool):
                 self._kernel.spawn_attempt = attempt
-        state = _load_json(workspace / STORE_NAME / LATEST_NAME)
-        if isinstance(state, dict):
-            published = state.get("round")
-            if isinstance(published, int) and not isinstance(published, bool):
-                self._kernel.published_round = published
+        round_no = published_round(workspace)
+        if round_no is not None:
+            self._kernel.published_round = round_no
         report = _load_json(workspace / REPORT_NAME)
         if isinstance(report, dict) and report.get("state") == "failed":
             self._kernel.interrupted = {

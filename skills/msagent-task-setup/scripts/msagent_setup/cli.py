@@ -108,7 +108,7 @@ def review(result, yaml_hash, intent, yaml_text):
               "| `aisbench.perf` | 指定输入输出长度、并发、请求数、预热次数、到达率和种子。 |",
               "| `aisbench.model_sync.mode`、`post_run_accuracy_timeout_seconds`、`post_run_performance_timeout_seconds` | 对端权重同步和收尾复测时限。 |",
               "| `kernel.max_rounds`、`no_gain_rounds`、`no_gain_pct` | 算子任务上限、连续无增益早停次数和增益阈值（%）。 |",
-              "| `kernel.goal_throughput_pct`、`health_timeout_sec` | Kernel 内部吞吐提升目标（%）和 AISBench 部署就绪等待秒数。 |",
+              "| `kernel.health_timeout_sec` | AISBench 部署就绪等待秒数。 |",
               "| `kernel.cann_auto_clone`、`candidate_readmission_ban` | 允许调优时自动获取 CANN 源码、限制拒绝过的候选再次入选。 |",
               "| `optix.search_trials`、`allow_concurrency_search`、`forbidden_changes` | 搜索次数、是否搜索并发、禁止调整的参数。 |",
               "| `optix.ttft_limit_ms`、`optix.tpot_limit_ms` | 首个 token 延迟和后续每个 token 的平均耗时上限（毫秒），仅用于 Hyperparam。可单独设置，默认不限。 |",

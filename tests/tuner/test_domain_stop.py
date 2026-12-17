@@ -99,6 +99,50 @@ def test_stop_domain_attempts_terminates_live_child(tmp_path):
         _terminate(child)
 
 
+def test_stop_domain_attempts_reaps_owned_direct_child(tmp_path):
+    """收尸刀双向对照（修前 fail / 修后 pass 的 bug-fix 用例）：
+
+    * **亲生＋已登记**：收队梯杀掉子进程后由本进程 wait 掉退出状态——
+      child.poll() 给出真实退出码（POSIX 上等价于 waitpid 已执行），报告带
+      ``exit_code``；没有收尸刀时退出状态无人取，子进程留 Z。
+    * **亲生但未登记**（恢复后接管的孩子）：无收尸权，报告不带
+      ``exit_code``——不假报、不报错，退出状态留给 PID 1/容器 init。
+
+    POSIX 分支是真收尸（本进程是生父）；Windows poll() 走句柄面，收尸权
+    语义等价（Popen 抽象内消化），同样断言。"""
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    from tuner.executors import domain as domain_exec
+
+    # 亲生＋登记：spawn 真面同款登记（Popen 塞进进程内登记表）
+    child, started = _spawn_child(workspace, "sweep-reap-mark", matching=True)
+    domain_exec._CHILD_PROCS[child.pid] = child
+    try:
+        _write_spawn_record(workspace, child.pid, "sweep-reap-mark", started_epoch=started)
+        reports = stop_domain_attempts(run_dir, source="单测")
+        entry = reports[0]
+        assert entry["state"] == "terminated"
+        assert child.poll() is not None
+        assert entry["exit_code"] == child.poll(), (
+            "亲生子须被 wait 收尸（退出码进报告）——修前此处 KeyError＝无收尸刀"
+        )
+        assert child.pid not in domain_exec._CHILD_PROCS, "收尸后登记条目须出表"
+    finally:
+        _terminate(child)
+        domain_exec._CHILD_PROCS.pop(child.pid, None)
+
+    # 亲生但未登记（接管的孤儿形态）：不报错、无 exit_code
+    orphan, started = _spawn_child(workspace, "sweep-orphan-mark", matching=True)
+    try:
+        _write_spawn_record(workspace, orphan.pid, "sweep-orphan-mark", started_epoch=started)
+        reports = stop_domain_attempts(run_dir, source="单测")
+        assert reports[0]["state"] == "terminated"
+        assert "exit_code" not in reports[0], "无收尸权不得假报退出码"
+        assert orphan.poll() is not None
+    finally:
+        _terminate(orphan)
+
+
 def test_stop_domain_attempts_refuses_recycled_pid(tmp_path):
     """归属复核：记账与现场不匹配（PID 复用形态）时拒杀主 pid——对方必须活。"""
     run_dir = tmp_path / "tuner-demo"

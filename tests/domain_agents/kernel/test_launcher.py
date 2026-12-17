@@ -1,251 +1,328 @@
-"""Standalone invocation lifecycle tests without a model or old Coordinator."""
+"""T9：外层编排契约冒烟——Mock SDK 驱动状态机全闭环（设计文档 §10.1）。
+
+FakeSDK 模拟 Agent 用 status/check/next 走完 setup→plan→implement(defer)
+→plan→implement(ready_for_verify)→verify(keep)→deliver，断言：
+kernel_result.json 过 verify_domain_result、state.json 监控投影、
+round_budget.verify_usage 独立验账一致、未达终态报 --resume 重入。
+"""
+
+from __future__ import annotations
 
 import asyncio
-import tempfile
-import unittest
-from pathlib import Path
+import json
 from types import SimpleNamespace
-from unittest.mock import patch
 
-from domain_agents.kernel.context import KernelContext
-from domain_agents.kernel.contracts import ContractError, atomic_json, read_json
-from domain_agents.kernel.delivery import negative_result
+import pytest
+
+from domain_agents.kernel.contracts import ContractError, read_json
 from domain_agents.kernel.launcher import invoke_kernel
-from test_support import create_fixture
+from domain_agents.kernel.round_budget import verify_usage
+from tuner.domains.verify import verify_domain_result
+
+from fixture_support import create_fixture
+from test_state_machine import (ISOLATED, SRC_A, SRC_B, A_V1, A_V2, B_V1, B_V2,
+                                cli, do_implement, do_plan, do_verify, ev, fill,
+                                meta_of, snap_manifest)
 
 
-class LauncherTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name).resolve()
-        self.brief, _ = create_fixture(self.root)
-        self.context = KernelContext.load(self.brief, self.root)
-        self.events = []
+def make_launcher_ws(tmp_path, *, assigned=5):
+    brief_path, _ = create_fixture(tmp_path)
+    ws = tmp_path / "domains/kernel/c0-r1"
+    isolated = ws / ISOLATED
+    (isolated / "vllm_ascend/ops").mkdir(parents=True)
+    (isolated / SRC_A).write_text(A_V1)
+    (isolated / SRC_B).write_text(B_V1)
+    (ws / "evidence").mkdir(parents=True, exist_ok=True)
+    brief = json.loads(brief_path.read_text())
+    brief["schema_version"] = "1.5"  # round_budget 授权要求 1.5
+    brief["resource_grant"] = {"nodes": [{"host": "localhost", "cards": [0]}],
+                               "service_ports": {"localhost": [8000]},
+                               "ownership": "leased", "release_terms": "stop services",
+                               "self_test": "none"}  # deliver 校验器要求租借凭证在场
+    brief["process"]["workspace_dir"] = str(ws)  # 生产为绝对路径；夹具对齐
+    brief["process"]["round_budget"] = {"plan_id": "p", "plan_sha256": "s",
+                                        "allocation_id": "a1", "unit": "kernel_operator_e2e/v1",
+                                        "assigned_rounds": assigned, "attempt_limit": 3}
+    brief_path.write_text(json.dumps(brief))
+    return ws, brief_path, brief
 
-    def sdk(self, *, status="completed", mismatch=False, crash=False, positive=False, record_source=True, measured=True):
-        owner = self
 
-        class FakeSDK:
-            async def run_role(self, role, **kwargs):
-                owner.events.append(kwargs)
-                owner.assertTrue((owner.context.workspace / ".kernel-local-session.json").is_file())
-                if crash:
-                    raise RuntimeError("native failure")
-                if positive:
-                    import hashlib
+def _setup_sections(ws):
+    return {"thinking": {"objective_understanding": "吞吐最大化，延迟 SLO 不破",
+                         "environment_assessment": "单机夹具，容器版本已核对",
+                         "baseline_strategy_rationale": "无 PRELUDE 基线，重新实测 3 样本"},
+            "results": {"brief_verified": True, "isolated_source_root": ISOLATED,
+                        "tracked_source_package": "vllm_ascend", "original_fingerprint": "",
+                        "baseline_source_mode": "measured_fresh",
+                        "baseline_metrics": {"throughput_qps_median": 218.5,
+                                             "throughput_samples": [217.9, 218.5, 219.1],
+                                             "ttft_ms_median": 42.3, "tpot_ms_median": 18.7,
+                                             "noise_band_pct": 2.0},
+                        "evidence_refs": [ev(ws, "evidence/setup/env.log"),
+                                          ev(ws, "evidence/setup/baseline.json")]},
+            "decision": {"next_state": "plan", "handoff_notes": "首轮关注通信占比"}}
 
-                    from domain_agents.kernel.delivery import result_object
-                    from domain_agents.kernel.source_git import SourceGit
-                    if record_source:
-                        history = SourceGit(owner.context, "source", ["kernel.py"])
-                        history.init()
-                        (history.source / "kernel.py").write_bytes(b"fixture")
-                        history.attempt("candidate-001")
-                        history.accept("candidate-001")
-                    proposal = {"id": "p1", "priority": 1, "title": "fixture", "kind": "files",
-                        "change": {"serving_flags": {}, "env": {}, "files": [{"path": "kernel.py", "sha256": hashlib.sha256(b"fixture").hexdigest(), "content": "fixture"}]},
-                        "rationale": "fixture", "evidence_refs": [], "expected_effect": {"metric": "latency", "delta_pct": -1, "confidence": "low", "conditions": "fixture"},
-                        "internal_validation": {"self_tested": False, "protocol": None, "observed": None}, "reversible": True, "artifacts": []}
-                    atomic_json(owner.context.workspace / "proposal.json", proposal)
-                    if measured:
-                        sha = hashlib.sha256(b"fixture").hexdigest()
-                        base = {"brief_id": owner.context.brief["brief_id"], "ok": True,
-                                "precision_pass": True, "plan_sha256": "plan", "measurement_protocol": {"repeat": 3},
-                                "kernel_avg_us": 10, "source_files": {"kernel.py": "original"}}
-                        atomic_json(owner.context.evidence / "tests/baseline/validation.json", base)
-                        directory = owner.context.evidence / "tests/candidate-001"
-                        atomic_json(directory / "validation.json", {**base, "label": "candidate-001",
-                                    "kernel_avg_us": 8, "source_files": {"kernel.py": sha}})
-                        (directory / "files").mkdir()
-                        (directory / "files/kernel.py").write_bytes(b"fixture")
-                        atomic_json(owner.context.evidence / "selection.json", {"best_label": "candidate-001"})
-                    data = result_object(owner.context, status="completed", detail="fixture", proposals=["proposal.json"], turns_used=0, runtime="fixture", budget_exhausted=False)
-                    atomic_json(owner.context.result_path, data)
-                else:
-                    data = negative_result(owner.context, status="needs_input", detail="fixture",
-                                           turns_used=0, runtime="fixture")
-                return SimpleNamespace(status=status, data={} if mismatch else data, error=None,
-                                       usage={"num_turns": 3}, invocation_id="fixture")
 
-        return FakeSDK()
+def _kernel_result(brief, *, completed, assigned):
+    identity = brief["identity"]
+    return {"schema_version": "1.4", "brief_id": brief["brief_id"], "status": "completed",
+            "status_detail": "2 轮累积 +6.18%，已整网验收",
+            "identity_echo": {"model_name": identity["model"]["name"],
+                              "framework_name": identity["framework"]["name"],
+                              "framework_version": identity["framework"]["versions"]["vllm_ascend"],
+                              "nodes": [{"host": n["host"], "cards": list(n["cards"])}
+                                        for n in identity["hardware"]["nodes"]]},
+            "proposals": ["proposals/final_snapshot.json"], "iteration_log": None,
+            "private_state": None,
+            "claimed_summary": {"best_proposal_id": "p1", "claimed_e2e_delta_pct": 6.18,
+                                "claimed_vs": "baseline"},
+            "provenance": {"agent": {"name": "kernel", "version": "0.1", "runtime": "test"},
+                           "timing": {"started": "2026-12-12T00:00:00Z",
+                                      "ended": "2026-12-12T00:10:00Z",
+                                      "wall_clock_s": 600, "turns_used": 7},
+                           "budget_exhausted": False},
+            "round_usage": {"allocation_id": "a1", "assigned_rounds": assigned,
+                            "completed_rounds": completed,
+                            "quota_status": "fulfilled" if completed == assigned else "unfulfilled",
+                            "shortfall_reason": None if completed == assigned else "candidates_exhausted",
+                            "state_ref": "states/"}}
 
-    def run_launcher(self, sdk, cleanup=None, review=None):
-        return asyncio.run(invoke_kernel(brief_path=self.brief, run_root=self.root,
-                          config_path=self.root / "explicit.yaml", run_dir=self.root / "run",
-                          cleanup=cleanup, review=review, sdk=sdk))
 
-    def test_positive_result_requires_independent_review(self):
-        with self.assertRaisesRegex(ContractError, "independent review"):
-            self.run_launcher(self.sdk(positive=True))
+def _drive_full(capsys, ws, brief_path, brief, *, assigned=5):
+    """模拟 Agent：setup(launcher 已 init draft) → 两轮迭代 → 末轮强制 E2E → deliver。"""
+    fill(ws, "setup.json", **_setup_sections(ws))
+    code, out = cli(capsys, ws, "next", "--to", "plan", brief=brief_path)
+    assert code == 0, out
+    do_plan(capsys, ws, brief_path, "r01_plan.json", opp_id="op1", target=SRC_A)
+    do_implement(capsys, ws, brief_path, "r01_implement.json", opp_id="op1",
+                 outcome="local_accepted_defer_e2e", changes={SRC_A: A_V2}, next_state="plan")
+    do_plan(capsys, ws, brief_path, "r02_plan.json", opp_id="op2", target=SRC_B,
+            profiling="reused_previous_profile")
+    do_implement(capsys, ws, brief_path, "r02_implement.json", opp_id="op2",
+                 outcome="ready_for_verify", changes={SRC_B: B_V2}, next_state="verify")
+    do_verify(capsys, ws, brief_path, "r02_verify.json", outcome="keep",
+              covered=[1, 2], opp_ids=("op1", "op2"))
+    # deliver（与 do_deliver 同构，identity/brief_id 取夹具真值）
+    meta = meta_of(ws, "deliver.json")
+    _, out = cli(capsys, ws, "status", brief=brief_path)
+    completed = out["ledger"]["completed_rounds"]
+    manifest = snap_manifest(ws, "verified_best")
+    ev(ws, "evidence/deliver/cleanup.log")
+    ev(ws, "evidence/final_report.md")
+    changed = [SRC_A, SRC_B]
+    proposal = {"id": "p1", "priority": 1, "title": "最终源码快照", "kind": "config_snapshot",
+                "change": {"serving_flags": {}, "env": {},
+                           "files": [{"path": rel, "sha256": manifest[rel]} for rel in changed]},
+                "rationale": "整网验收通过的累积改动",
+                "evidence_refs": ["evidence/final_report.md"],
+                "expected_effect": {"metric": "throughput_qps", "delta_pct": 6.18,
+                                    "confidence": "high", "conditions": ""},
+                "internal_validation": {"self_tested": True, "protocol": "AISBench 3 轮",
+                                        "observed": "+6.18%"},
+                "reversible": True, "artifacts": ["final_report.md"]}  # artifacts 相对 evidence/
+    ev(ws, "proposals/final_snapshot.json", json.dumps(proposal))
+    ev(ws, "kernel_result.json", json.dumps(
+        _kernel_result(brief, completed=completed, assigned=assigned)))
+    fill(ws, "deliver.json",
+         thinking={"executive_summary": "2 轮累积 +6.18%，已整网验收",
+                   "remaining_opportunities_for_other_domains": "量化空间未探索",
+                   "limitations_and_disclosures": ["仅单并发档实测"]},
+         results={"cleanup": {"services_released": True, "background_processes_stopped": True,
+                              "evidence_ref": "evidence/deliver/cleanup.log"},
+                  "final_fingerprint": meta["verified_best_fingerprint"],
+                  "final_e2e_verify_ref": "states/r02_verify.json",
+                  "has_retained_changes": True, "delivered_files": changed,
+                  "kernel_result_ref": "kernel_result.json",
+                  "proposal_ref": "proposals/final_snapshot.json",
+                  "final_report_ref": "evidence/final_report.md",
+                  "final_e2e_delta_vs_original_pct": 6.18},
+         decision={"domain_status": "completed", "stop_reason": "candidates_exhausted"})
+    code, out = cli(capsys, ws, "next", "--to", "deliver", brief=brief_path)
+    assert code == 0, out
+    return completed
 
-    def test_review_receives_evidence_without_transcript(self):
-        async def review(context, result, check):
-            self.assertEqual(check["readable_proposal_count"], 1)
-            self.assertNotIn("messages", result)
-            return {"verdict": "approve", "reason": "fixture review only"}
-        result = self.run_launcher(self.sdk(positive=True), review=review)
-        self.assertEqual(result.status, "completed")
 
-    def test_sdk_code_delivery_requires_measured_source(self):
-        with self.assertRaisesRegex(ContractError, "measured candidate"):
-            self.run_launcher(self.sdk(positive=True, record_source=False, measured=False), review=lambda *_: None)
+class FakeSDK:
+    """Mock AgentSDK：run_role 内以状态机 CLI 模拟 Agent 全程。"""
 
-    def test_missing_git_uses_measured_snapshot_and_delivers_partial(self):
-        async def review(*args):
-            return {"verdict": "approve"}
-        result = self.run_launcher(self.sdk(positive=True, record_source=False), review=review)
-        self.assertEqual(result.data["status"], "partial")
-        receipt = read_json(self.context.evidence / "invocation_receipt.json")
-        self.assertEqual(receipt["process_check"]["warnings"][0]["code"], "source_history_incomplete")
+    def __init__(self, capsys, ws, brief_path, brief, *, drive=None, turns=7):
+        self.drive = drive
+        self.prompts = []
+        self.max_turns = []
+        self._args = (capsys, ws, brief_path, brief)
+        self.turns = turns
 
-    def test_checkpoint_lag_does_not_prevent_install_of_verified_partial(self):
-        from domain_agents.kernel import runtime_install
-        sdk = self.sdk(positive=True, record_source=False)
-        run = sdk.run_role
-        async def deliver(*args, **kwargs):
-            result = await run(*args, **kwargs)
-            atomic_json(self.context.workspace / 'rounds.json', {'rounds': [{'round': 1}]})
-            result.data['iteration_log'] = 'rounds.json'
-            atomic_json(self.context.result_path, result.data)
-            return result
-        sdk.run_role = deliver
-        async def review(*args):
-            return {'verdict': 'approve'}
-        installed = []
-        def install(context, result, *, completion):
-            self.assertEqual(result['status'], 'partial')
-            self.assertEqual(read_json(context.result_path), result)
-            installed.append(completion)
-        with patch.object(runtime_install, 'install_best', install):
-            result = self.run_launcher(sdk, review=review)
-        self.assertEqual(result.data['status'], 'partial')
-        warnings = installed[0]['process_check']['warnings']
-        self.assertIn('checkpoint_incomplete', {row['code'] for row in warnings})
+    async def run_role(self, role, **kwargs):
+        assert role == "kernel"
+        self.prompts.append(kwargs["prompt"])
+        self.max_turns.append(kwargs.get("max_turns"))
+        if self.drive is not None:
+            self.drive(*self._args)
+        return SimpleNamespace(status="completed", error=None, data=None,
+                               usage={"num_turns": self.turns}, invocation_id="inv-t9")
 
-    def test_cancellation_still_calls_cleanup(self):
-        owner = self
-        class CancelSDK:
-            async def run_role(self, *args, **kwargs):
-                raise asyncio.CancelledError()
-        async def cleanup(context):
-            owner.events.append("cleanup")
-        with self.assertRaises(asyncio.CancelledError):
-            self.run_launcher(CancelSDK(), cleanup)
-        self.assertEqual(self.events, ["cleanup"])
+    async def aclose(self):
+        raise AssertionError("外部注入的 SDK 不应由 launcher 关闭")
 
-    def test_budget_starts_before_call_and_receipt_uses_actual_usage(self):
-        result = self.run_launcher(self.sdk())
-        call = self.events[0]
-        self.assertEqual(call["max_turns"], 10)
-        self.assertIsNone(call["timeout_sec"])
-        self.assertEqual(result.data, read_json(self.context.result_path))
-        self.assertEqual(read_json(self.context.evidence / "invocation_receipt.json")["turns_used"], 3)
 
-    def test_invalid_sdk_result_is_rejected_by_schema_after_cleanup(self):
-        async def cleanup(context):
-            self.events.append("cleanup")
-        with self.assertRaisesRegex(ContractError, "invalid domain delivery"):
-            self.run_launcher(self.sdk(mismatch=True), cleanup)
-        self.assertEqual(self.events[-1], "cleanup")
+async def _approve(context, result, check):
+    return {"verdict": "approve", "findings": []}
 
-    def test_cleanup_runs_when_sdk_raises(self):
-        async def cleanup(context):
-            self.events.append("cleanup")
-        with self.assertRaisesRegex(RuntimeError, "native failure"):
-            self.run_launcher(self.sdk(crash=True), cleanup)
-        self.assertEqual(self.events[-1], "cleanup")
 
-    def test_sdk_construction_failure_still_calls_cleanup(self):
-        async def cleanup(context):
-            self.events.append("cleanup")
-        with patch("domain_agents.common.agent_sdk.AgentSDK", side_effect=RuntimeError("bad configuration")):
-            with self.assertRaisesRegex(RuntimeError, "bad configuration"):
-                self.run_launcher(None, cleanup)
-        self.assertEqual(self.events, ["cleanup"])
+async def _noop_cleanup(context):
+    return None
 
-    def test_default_sdk_construction_leaves_budget_for_native_spawns(self):
-        """真机实锤（profile-agent 首验）：缺省构造面曾设 max_calls=1——
-        sdk._run 对根调用也扣一次预算，Agent 调用全部 "Subagent call
-        budget exhausted"、生产入口结构性调不起子代理。本钉锁缺省构造
-        面：max_depth=1 封顶不变，max_calls 必须为原生 spawn 留出预算。"""
-        owner = self
-        captured = {}
 
-        class FakeSDK:
-            def __init__(self, **kwargs):
-                captured.update(kwargs)
+def test_t9_full_loop_outer_contracts(tmp_path, capsys, monkeypatch):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    events = []
 
-            async def run_role(self, role, **kwargs):
-                data = negative_result(owner.context, status="needs_input", detail="fixture",
-                                       turns_used=0, runtime="fixture")
-                return SimpleNamespace(status="completed", data=data, error=None,
-                                       usage={"num_turns": 3}, invocation_id="fixture")
+    # runtime_install 的真机 RPC 面不在本冒烟范围；桩住并断言交付后置钩子被调用
+    def install_stub(context, result, *, completion=None):
+        events.append("install")
+        return completion
 
-            async def aclose(self):
-                pass
+    async def cleanup(context):
+        events.append("cleanup")
 
-        with patch("domain_agents.common.agent_sdk.AgentSDK", FakeSDK):
-            self.run_launcher(None)
-        self.assertEqual(captured["max_depth"], 1)
-        self.assertEqual(captured["max_calls"], 32)
+    async def approve(context, result, check):
+        events.append("review")
+        return {"verdict": "approve", "findings": []}
 
-    def test_sdk_failure_cannot_be_overridden_by_domain_status(self):
-        with self.assertRaisesRegex(ContractError, "did not complete"):
-            self.run_launcher(self.sdk(status="timed_out"))
+    monkeypatch.setattr("domain_agents.kernel.runtime_install.install_best", install_stub)
+    sdk = FakeSDK(capsys, ws, brief_path, brief, drive=lambda *a: _drive_full(*a))
+    result = asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                       config_path=None, run_dir=tmp_path, cleanup=cleanup,
+                                       sdk=sdk, review=approve))
+    assert result.status == "completed"
+    assert "状态机 Resume Digest" in sdk.prompts[0]
+    assert "Kernel 有效配置" in sdk.prompts[0]
+    effective = read_json(ws / "evidence/workflow/effective-kernel-config.json")
+    assert effective["options"]["no_gain_pct"] == 0
+    assert sdk.max_turns == [10]
+    # 交付纪律：agent → cleanup → 独立 review → install_best（顺序钉死）
+    assert events == ["cleanup", "review", "install"]
 
-    def test_leased_call_requires_cleanup_before_model_starts(self):
-        brief = read_json(self.brief)
-        brief["resource_grant"] = {"nodes": [{"host": "localhost", "cards": [0]}],
-            "service_ports": {"localhost": [8008]}, "lease_window_s": 60,
-            "ownership": "fixture", "release_terms": "fixture", "self_test": "claim"}
-        atomic_json(self.brief, brief)
-        with self.assertRaisesRegex(ContractError, "cleanup"):
-            self.run_launcher(self.sdk())
-        self.assertEqual(self.events, [])
+    # ① kernel_result.json（result_path）通过外层 tuner 正式验收
+    delivered = read_json(ws / "result.json")
+    assert delivered["status"] == "completed"
+    assert verify_domain_result(brief, delivered) == []
 
-    def _max_turns_sdk(self, *, num_turns=7):
-        class MaxTurnsSDK:
-            async def run_role(self, role, **kwargs):
-                return SimpleNamespace(
-                    status="failed", data=None,
-                    error={"code": "error_max_turns", "message": "Claude execution did not succeed"},
-                    usage={"num_turns": num_turns} if num_turns is not None else {},
-                    invocation_id="fixture-max-turns",
-                )
+    # ② round_budget.verify_usage 独立验账与申报一致（外层 registry 同签名）
+    assert verify_usage(brief, tmp_path, delivered["round_usage"]) == delivered["round_usage"]
 
-        return MaxTurnsSDK()
+    # ③ state.json 监控投影：delivery 收口 + 生命周期 completed
+    projection = read_json(ws / "state.json")
+    assert projection["current_stage"] == "delivery"
+    assert projection["execution_status"] == "completed"
+    assert projection["domain_status"] == "completed"
+    assert projection["stages"][-1]["status"] == "completed"
 
-    def test_max_turns_exhaustion_writes_an_exhausted_result_instead_of_crashing(self):
-        """B29 真机实锤：max_turns 硬截断不该看起来像进程崩溃——host 侧兜底
-        落一份 status=exhausted 的 result.json，collect 当成功交卷收账，
-        不进熔断计数。
-        """
-        result = self.run_launcher(self._max_turns_sdk(num_turns=7))
-        self.assertEqual(result.status, "failed")  # SDK 执行态如实保留
-        written = read_json(self.context.result_path)
-        self.assertEqual(written["status"], "exhausted")
-        self.assertEqual(written["provenance"]["timing"]["turns_used"], 7)
-        self.assertTrue(written["provenance"]["budget_exhausted"])
-        receipt = read_json(self.context.evidence / "invocation_receipt.json")
-        self.assertEqual(receipt["turns_used"], 7)
-        self.assertIsNone(receipt["independent_review"])
+    # ④ 状态链终态与宿主回执
+    deliver = read_json(ws / "states/deliver.json")
+    assert deliver["meta"]["status"] == "committed"
+    receipt = read_json(ws / "evidence/invocation_receipt.json")
+    assert receipt["domain_status"] == "completed"
 
-    def test_max_turns_exhaustion_falls_back_to_budget_when_usage_missing(self):
-        """运行时没给实际轮次时，不猜一个假数——退到预算上限（仍是已知量，
-        不是编造值）。
-        """
-        result = self.run_launcher(self._max_turns_sdk(num_turns=None))
-        self.assertEqual(result.status, "failed")
-        written = read_json(self.context.result_path)
-        self.assertEqual(written["provenance"]["timing"]["turns_used"], 10)  # 夹具 max_turns=10
 
-    def test_max_turns_exhaustion_does_not_overwrite_an_existing_result(self):
-        """负腿：模型其实已经落过卷（哪怕是别的负结果）——host 不代为覆盖，
-        仍走原有的 "did not complete" 失败路径（宁可失败响亮，不猜哪份数据
-        是对的）。
-        """
-        negative_result(self.context, status="needs_input", detail="fixture partial",
-                        turns_used=5, runtime="fixture")
-        with self.assertRaisesRegex(ContractError, "did not complete"):
-            self.run_launcher(self._max_turns_sdk(num_turns=10))
+def test_t9_non_terminal_exit_asks_resume(tmp_path, capsys):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    sdk = FakeSDK(capsys, ws, brief_path, brief)  # Agent 什么都没做
+    with pytest.raises(ContractError, match="--resume"):
+        asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                  config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                  sdk=sdk, review=_approve))
+    assert not (ws / "result.json").exists()
+
+
+def test_t9_review_rejection_blocks_delivery(tmp_path, capsys):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    sdk = FakeSDK(capsys, ws, brief_path, brief, drive=lambda *a: _drive_full(*a))
+
+    async def reject(context, result, check):
+        return {"verdict": "reject", "findings": ["proposal 与实测不符"]}
+
+    with pytest.raises(ContractError, match="independent review"):
+        asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                  config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                  sdk=sdk, review=reject))
+
+
+def test_t9_leased_invocation_requires_cleanup(tmp_path, capsys):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)  # 夹具自带 resource_grant
+    sdk = FakeSDK(capsys, ws, brief_path, brief)
+    with pytest.raises(ContractError, match="cleanup"):
+        asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                  config_path=None, run_dir=tmp_path, sdk=sdk))
+    assert sdk.prompts == []  # 闸门前置，SDK 未被拉起
+
+
+def test_t9_effective_kernel_config_reaches_prompt_and_evidence(tmp_path, capsys):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    brief["process"].pop("round_budget", None)  # 无全局配额时才允许 kernel 内部轮次/无增益旋钮
+    brief_path.write_text(json.dumps(brief))
+    (tmp_path / "inputs/resolved.json").write_text(json.dumps({
+        "fixture": True,
+        "kernel": {"max_rounds": 3, "no_gain_rounds": 2, "no_gain_pct": 0.5,
+                   "cann_auto_clone": True, "goal_throughput_pct": 50},
+    }), encoding="utf-8")
+    sdk = FakeSDK(capsys, ws, brief_path, brief)
+    with pytest.raises(ContractError, match="--resume"):
+        asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                  config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                  sdk=sdk, review=_approve))
+    config = read_json(ws / "evidence/workflow/effective-kernel-config.json")
+    assert config["options"]["max_rounds"] == 3
+    assert config["options"]["no_gain_rounds"] == 2
+    assert config["options"]["no_gain_pct"] == 0.5
+    assert "goal_throughput_pct" not in config["options"]
+    assert '"max_rounds": 3' in sdk.prompts[0]
+
+
+def test_t9_turn_budget_is_cumulative_across_resume(tmp_path, capsys, monkeypatch):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    from domain_agents.kernel.turn_usage import read_turns
+
+    monkeypatch.setattr("domain_agents.kernel.runtime_install.install_best",
+                        lambda context, result, *, completion=None: completion)
+    first = FakeSDK(capsys, ws, brief_path, brief, turns=6)
+    with pytest.raises(ContractError, match="--resume"):
+        asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                  config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                  sdk=first, review=_approve))
+    assert first.max_turns == [10]
+    assert read_turns(ws) == 6
+
+    second = FakeSDK(capsys, ws, brief_path, brief, drive=lambda *a: _drive_full(*a), turns=4)
+    result = asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                       config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                       sdk=second, review=_approve, resume=True))
+    assert result.status == "completed"
+    assert second.max_turns == [4]
+    assert read_turns(ws) == 10
+
+    third = FakeSDK(capsys, ws, brief_path, brief, turns=1)
+    with pytest.raises(ContractError, match="turn budget exhausted"):
+        asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                  config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                  sdk=third, review=_approve, resume=True))
+    assert third.prompts == []
+
+
+def test_t9_max_turns_fallback_writes_negative_result(tmp_path, capsys):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+
+    class TruncatedSDK(FakeSDK):
+        async def run_role(self, role, **kwargs):
+            return SimpleNamespace(status="failed", data=None, invocation_id="inv-t9b",
+                                   error={"code": "error_max_turns", "message": "cap"},
+                                   usage={"num_turns": 10, "total_tokens": 0})
+
+    result = asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                       config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                       sdk=TruncatedSDK(capsys, ws, brief_path, brief)))
+    assert result.status == "failed"
+    delivered = read_json(ws / "result.json")
+    assert delivered["status"] == "failed"
+    assert delivered["round_usage"]["completed_rounds"] == 0
+    assert verify_usage(brief, tmp_path, delivered["round_usage"]) == delivered["round_usage"]
