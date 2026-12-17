@@ -7,7 +7,7 @@ description: Compare elimination, caching and fusion for Ascend NPU hotspots wit
 
 这个 skill 用于识别候选、估算收益和选择实现路径。输入可以来自 profiler、算子调用代码或用户提供的算子链。简报交给 Kernel 工作流，进入原型、回灌和实测。
 
-**先完成分析检查点，再写候选实现。** 服务启动或画像等待期间可以查源码、准备原链参考和测量脚本；候选 kernel、wrapper 和接线（包括 scratch 原型）须等本页分析产物齐备且 operator-start 成功后再写。读取 skill 或检查脚本 --help 不等于已执行分析。
+**先完成分析检查点，再写候选实现。** 服务启动或画像等待期间可以查源码、准备原链参考和测量脚本；候选 kernel、wrapper 和接线（包括 scratch 原型）须等本页分析产物齐备且 `state next --to implement` 成功后再写。读取 skill 或检查脚本 --help 不等于已执行分析。
 
 ## 适用信号
 
@@ -65,13 +65,28 @@ description: Compare elimination, caching and fusion for Ascend NPU hotspots wit
 
 同一边界的不同实现是对照组，不是同一操作实例：original、historical、fused 等实验段分别保存线索，不合并进一个候选的 discovery_sources。报告中的“当前模型 kernel 数”必须有当前模型画像支持；源码与历史链条一致只能说明可能执行这些操作，无法确认当前图编译、dispatch 或布局下的设备组成。没有当前画像时，摘要、正文和最终交付都写 unknown，历史段数字注明历史，不在收尾改成确定结论。
 
-分析产物统一写本轮 tuning/<candidate-id>/：source-evidence.md、chain.json、candidate.json、development-brief.md。发现和评估命令可合写 run.log，记录命令、原始输出和退出码；不新增核查状态文件。通过框架候选账的 `pre_edit_analysis` 引用这些产物；现有热点工作账继续只记录热点归因信息。
+分析产物统一写本轮 evidence/rNN/tuning/<candidate-id>/：source-evidence.md、chain.json、candidate.json、development-brief.md。发现和评估命令可合写 run.log，记录命令、原始输出和退出码；不新增核查状态文件。通过plan 选中机会的 `pre_edit_analysis` 引用这些产物；现有热点工作账继续只记录热点归因信息。
 
-交付前若修改 chain.json 或它引用的证据文件，重新运行 fusion_candidate.py 并保留实际命令、输出和退出码，以刷新 candidate.json 的 evidence_files。分析任务也执行此步骤，不能仅依赖后续 operator-start 发现过期哈希；评估后不再改已引用证据，必须修改时再次评估。
+提交 plan 前若修改 chain.json 或它引用的证据文件，重新运行 fusion_candidate.py 并保留实际命令、输出和退出码，以刷新 candidate.json 的 evidence_files。分析任务也执行此步骤，不能仅依赖后续 plan 提交 发现过期哈希；评估后不再改已引用证据，必须修改时再次评估。
 
 ### 读取输入并建立证据
 
 在 msagent 模型流程中，从本轮热点归因的 `hotspots.json` 读取选中项及其 profiling 报告、实际数据路径、实现指纹和源码入口。画像由 Kernel E 阶段委托 profile-agent 提供，本 skill 不另行启动采集。核对画像与当前源码、负载匹配；需要补采时向 Kernel 列明缺少的指标或调用信息，由原采集流程处理。直接接受用户给定调用链时，缺失热点/画像只记待测，不编造整网占比。
+
+Kernel 状态机中，在 plan 的 `thinking.opportunities` 选中项填 `category: "fusion"`，并加入以下字段。`implementation` 填所用画像对应代码树的指纹，必须与 `results.profiled_fingerprint` 相同。是否复用前序画像（`profiling_source=reused_previous_profile`）由 Agent 在 plan 的画像决策中判断并说明理由，状态机不要求额外依赖列表或做快照 diff 判定。下列路径及 chain 内引用相对 `<workspace>/evidence/`，运行评估时显式将 `--evidence-root` 指向该目录。提交后按轮次保留证据，不能覆盖已提交文件。
+
+```json
+{
+  "pre_edit_analysis": {
+    "route": "fusion",
+    "implementation": "sha256:...",
+    "source_evidence": "r01/tuning/H1/source-evidence.md",
+    "development_brief": "r01/tuning/H1/development-brief.md",
+    "chain": "r01/tuning/H1/chain.json",
+    "assessment": "r01/tuning/H1/candidate.json"
+  }
+}
+```
 
 为该候选按 [source-evidence 模板](assets/source-evidence.template.md) 建立记录：
 
@@ -79,7 +94,7 @@ description: Compare elimination, caching and fusion for Ascend NPU hotspots wit
 2. 沿输出变量追踪参数传递、返回、对象字段、容器保存和原地修改；进入被调用函数检查实际读取和状态。view/slice/reshape 继续追踪，必要时在小输入原调用中记录 device、storage pointer、offset、shape、stride、element size 核对共享区域及生命周期。指针不同的 copy 仍有值依赖，不可漏掉。例如多行 packed 输入 split 后的切片可能非连续，reshape(-1) 会复制；记录实际 stride 和原调用的 storage 检查，不能因源码没有 clone 就当作 view。CPU 小输入可核查布局，但不能据此宣称 NPU kernel 数。
 3. 列逐区域的生产者、全部旧值/新值消费者、范围内外位置和保留写回；为候选列外部输入/输出。依赖路径离开候选后又返回时，不用普通单 kernel 跨过外部工作。自定义算子/图外状态未知时留缺口。
 4. bound 分类只在取得实机带宽、计算或等待证据后给出，记录来源及适用 shape/图模式；仅有耗时 CSV 时可记 unknown。不得从算子名称或 AI Core 总利用率直接判定。小 tensor、短耗时、bytes/duration 算出的低有效带宽也不能单独证明 launch-bound；还须检查 Host 下发、图回放及关键路径等待证据，否则记 unknown。确认 bound 不要求 simulator；需判互补时另写具体分块、执行单元、缓冲和同步。
-5. 实际运行评估脚本后，将证据及产物路径写入 `source-evidence.md` 和框架候选账的 `pre_edit_analysis`。unknown bound 不阻止证据充分的流量消除分析。
+5. 实际运行评估脚本后，将证据及产物路径写入 `source-evidence.md` 和plan 选中机会的 `pre_edit_analysis`。unknown bound 不阻止证据充分的流量消除分析。
 
 ### 判断范围及实验优先级
 
@@ -108,7 +123,7 @@ description: Compare elimination, caching and fusion for Ascend NPU hotspots wit
 
 检查点齐全且准入结论允许后，继续当前 Kernel 的算子改测和模型回灌。在隔离副本中实现选中方案，按简报执行真实调用对齐、算子计时、设备任务组成核对和整网对照。已有 API 替换直接验证实际接口和生效分支。仅分析任务以简报交付。保留或回退由 Kernel 的模型评测和判定流程负责。
 
-每个融合候选单独登记 operator-start，不借用缓存任务的 ID 修改另一条操作链。原型退化属于 tested/no_gain，不属于 out_of_scope。性能结论使用同一 harness 的双侧测量：同 shape/dtype/stride、设备/软件、图模式、计时范围、分配、预热和同步。msprof op 的 kernel replay 数字只能和同方式采集的原链比较，不能除以模型 trace 的几项平均耗时；eager 墙钟不代替生产图时间。配对 JSON 和 trial 字段见[配对性能记录](references/fusion-validation.md)。
+每轮 plan 只选一个融合候选，不借用缓存任务的 ID 修改另一条操作链。实测退化时走 local_failed_rollback，不属于 out_of_scope。性能结论使用同一 harness 的双侧测量：同 shape/dtype/stride、设备/软件、图模式、计时范围、分配、预热和同步。msprof op 的 kernel replay 数字只能和同方式采集的原链比较，不能除以模型 trace 的几项平均耗时；eager 墙钟不代替生产图时间。配对 JSON 和 implement 字段见[配对性能记录](references/fusion-validation.md)。
 
 ## 工作流
 

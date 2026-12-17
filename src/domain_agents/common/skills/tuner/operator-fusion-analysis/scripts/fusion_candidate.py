@@ -93,7 +93,7 @@ def provenance_gaps(spec: dict) -> dict[str, str]:
     return gaps
 
 
-def check_evidence_files(spec: dict, root: Path) -> dict[str, str]:
+def check_evidence_files(spec: dict, root: Path, *, confined: bool = False) -> dict[str, str]:
     """Check cited files exist before evaluation; snapshot hashes for review."""
     refs = list(spec.get("verification", {}).get("evidence_refs", []))
     if ref := spec.get("baseline", {}).get("evidence_ref"):
@@ -120,7 +120,10 @@ def check_evidence_files(spec: dict, root: Path) -> dict[str, str]:
     )
     hashes = {}
     for ref in refs:
-        path = (root / ref.split("#", 1)[0]).resolve()
+        relative = Path(ref.split("#", 1)[0])
+        path = (root / relative).resolve()
+        if confined and (relative.is_absolute() or not path.is_relative_to(root.resolve())):
+            raise ValueError(f"evidence path escapes evidence root: {ref}")
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"evidence file missing or empty before evaluation: {ref}")
         if str(path) not in hashes:

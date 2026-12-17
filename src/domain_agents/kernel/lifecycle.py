@@ -85,12 +85,12 @@ def _report(brief, pid, attempt_id):
 
 
 def _round(context, report):
-    from .checkpoints import last_completed_round
+    from .state_machine.engine import published_round
 
     try:
-        report["last_completed_round"] = last_completed_round(context)
+        report["last_completed_round"] = published_round(context.workspace)
     except (OSError, ValueError, KeyError) as exc:
-        # Checkpoint damage must not hide the cause of death.
+        # State-chain damage must not hide the cause of death.
         report["checkpoint_error"] = str(exc)
 
 
@@ -131,14 +131,31 @@ def _exception_failure(report, exc):
     report.update(state="failed", reason=reason, message=message[:4096], exit_code=1)
 
 
-def _resume_mode(context, resume, path):
-    from .checkpoints import validate_attempt
+def _has_state_chain(workspace):
+    from .state_machine.engine import state_chain_exists
+    return state_chain_exists(workspace)
 
+
+def _validate_attempt(context, *, resume):
+    """states/ 状态链的存在性门禁（原 checkpoints.validate_attempt 的等价判定）。"""
+    if not resume:
+        if _has_state_chain(context.workspace):
+            raise ContractError("kernel state chain already exists; resume the original brief with --resume")
+        session = context.workspace / ".kernel-local-session.json"
+        if session.exists() and read_json(session).get("brief_sha256") != digest(context.brief):
+            raise ContractError("workspace already belongs to a different brief")
+    elif not _has_state_chain(context.workspace):
+        raise ContractError("no kernel state chain for this brief; start a fresh attempt")
+    elif (context.evidence / "invocation_receipt.json").exists():
+        raise ContractError("kernel already delivered a final invocation receipt")
+
+
+def _resume_mode(context, resume, path):
     try:
-        validate_attempt(context, resume=resume)
+        _validate_attempt(context, resume=resume)
     except ContractError:
         # The entry can die between publishing "running" and creating the first
-        # checkpoint. Only that same frozen invocation may restart from zero.
+        # state. Only that same frozen invocation may restart from zero.
         if (not resume or not path.is_file() or context.result_path.exists()
                 or (context.evidence / "invocation_receipt.json").exists()):
             raise
@@ -146,7 +163,7 @@ def _resume_mode(context, resume, path):
         if (previous.get("brief_sha256") != digest(context.brief)
                 or previous.get("state") not in {"running", "failed"}):
             raise
-        validate_attempt(context, resume=False)
+        _validate_attempt(context, resume=False)
         # start() records the session before the first manifest is published.
         # Legacy invocations renew their lease. Quota invocations keep the original
         # deadline, including an interruption before initial checkpoint publication.
@@ -222,10 +239,20 @@ def _zombie_returncode(pid):
 def _delivery_committed(context, attempt_id):
     try:
         receipt = read_json(context.evidence / "invocation_receipt.json")
-        return (bool(attempt_id) and receipt.get("attempt_id") == attempt_id
-                and receipt.get("result_sha256") == digest(read_json(context.result_path)))
     except ContractError:
         return False
+    if "result_sha256" in receipt:
+        # 旧式回执：attempt_id 与逐字节结果哈希双重绑定。
+        try:
+            return (bool(attempt_id) and receipt.get("attempt_id") == attempt_id
+                    and receipt["result_sha256"] == digest(read_json(context.result_path)))
+        except ContractError:
+            return False
+    # 状态机 deliver 回执：committed 提交即事实，结果在场即可。
+    if receipt.get("state") == "deliver":
+        return context.result_path.exists()
+    # launcher 兜底回执：attempt_id 绑定，结果在场即可。
+    return bool(attempt_id) and receipt.get("attempt_id") == attempt_id and context.result_path.exists()
 
 
 def observe_exit(brief_path: Path, run_root: Path, *, pid: int, attempt_id: str | None = None,

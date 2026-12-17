@@ -7,7 +7,8 @@ agent 用本脚本评估是否继续，输入是结构化的轮次状态 JSON，
 ## 评估器（可插拔）
 
   --evaluator rules   默认。确定性规则后端，实现 SKILL.md Step 7 四条停止条件：
-                      ① goal_reached   达到目标（收益超噪声带达标）
+                      ① goal_reached   达到显式目标（仅 goal.goal_pct 声明时启用；
+                                       无目标不触发——默认持续优化，见下）
                       ② candidates_exhausted  候选耗尽（无剩余已验证候选机制）
                       ③ consecutive_no_gain   连续 N 轮（默认 2）无稳定收益
                       ④ hardware_limit_evidence     证据显示接近硬件上限
@@ -36,6 +37,12 @@ agent 用本脚本评估是否继续，输入是结构化的轮次状态 JSON，
 收益为负数：-32.6 表示耗时降了 32.6%，达标判据是 d <= -阈值。此前本示例写的是
 +32.6 并被当作收益，与下面 goal_reached 的实现相反——符号写反不会报错，只会让真实
 收益被判成无收益并据此收手。
+
+**有目标按目标优化，无目标默认一直优化。** goal.goal_pct 为 null（未声明）时
+① goal_reached 恒不命中：5% 是单算子「正向优化」认定线——改善方向收益 ≤5%
+不算正向优化（该轮按无稳定收益计入条件③、补丁不晋升 op_best 也不进整网验证），
+由 agent 按当前条件判断放弃转下一个算子或继续迭代；它不是达标线，不因首个
+超线收益判停。tuner 给了目标值（goal_pct 非 null）才按目标值判定达标。
 
 ## verdict JSON（输出）
 
@@ -71,7 +78,7 @@ DEFAULT_MAX_CONSEC_NO_GAIN = 2
 DEFAULT_TUNING_CONFIG = {
     "stop_conditions": {
         "max_consecutive_no_gain": 2,       # 连续 N 轮无稳定收益 → 终止（SKILL 条件③）
-        "noise_band_pct": 5.0,              # 噪声带（±% 内不算收益/劣化）
+        "noise_band_pct": 5.0,              # 已弃用（保留键仅为兼容旧配置）：收益硬线固定 5%，见 NOISE_BAND_PCT
         "hardware_limit_evidence": False,   # 是否采信硬件上限证据触发终止
         "max_rounds": None,                 # 硬轮次上限（null=不限制，仅靠条件③等判定）
     },
@@ -129,8 +136,10 @@ def _rule_hits(state: dict, cfg: dict) -> tuple[list[dict], str | None]:
     """rules 后端：逐条评估四条件 + 硬门禁。返回 (rule_hits, action_override)。"""
     rounds = state.get("rounds", [])
     stop_cfg = cfg.get("stop_conditions", {})
-    noise = float(state.get("goal", {}).get("noise_band_pct",
-                            stop_cfg.get("noise_band_pct", NOISE_BAND_PCT)))
+    # 收益硬线固定 5%：仅作条件③「无稳定收益」判定线（op_best 晋升线同理），
+    # 不再采信 state/配置中的 noise_band_pct 覆盖；不复用为 goal_reached 达标线——
+    # 达标线只认显式目标 goal.goal_pct（无目标时①恒不命中，默认持续优化）
+    noise = NOISE_BAND_PCT
     budget = state.get("budget", {}) or {}
     cand = state.get("candidates", {}) or {}
     hits: list[dict] = []
@@ -148,31 +157,35 @@ def _rule_hits(state: dict, cfg: dict) -> tuple[list[dict], str | None]:
         return hits, override
 
     # ① goal_reached：最近一轮收益达到目标阈值
-    # 阈值来源：goal.goal_pct（显式目标，如 50 表示收益须 ≥50%）> 噪声带（默认）
+    # 阈值只认显式目标 goal.goal_pct（如 50 表示收益须 ≥50%）。无目标时恒不命中：
+    # 此前缺省把 5% 噪声带复用为达标线，首个 >5% 收益即判 stop——与「无目标默认
+    # 一直优化（收益 >5% 的算子继续迭代）」的契约相反（SKILL.md 收益契约节）。
     last = rounds[-1]
     d = last.get("delta_pct")
     direction = state.get("goal", {}).get("direction", "lower")
     goal_pct = state.get("goal", {}).get("goal_pct")
-    if goal_pct is not None:
+    if goal_pct is None:
+        hits.append({"rule": "goal_reached", "hit": False,
+                     "detail": ("未声明目标（goal.goal_pct 为空）：不设达标线，默认持续优化——"
+                                f"{noise}% 为单算子正向优化认定线（≤则按无稳定收益计，条件③），"
+                                "不作达标线")})
+    else:
         threshold = abs(float(goal_pct))          # 显式目标阈值（正数语义：改善幅度）
         threshold_src = f"显式目标 {threshold}%"
-    else:
-        threshold = noise                          # 默认：噪声带即达标线
-        threshold_src = f"噪声带 ±{noise}%"
-    reached = d is not None and (
-        (direction == "lower" and d <= -threshold) or
-        (direction == "higher" and d >= threshold))
-    # 文案必须带方向（2026-10 真机 #28）：只写"delta 6.377%（达标线 5.0%）"时，
-    # -6.4% 的劣化与 6.4% 的改善在人眼与 agent 眼里都区分不开
-    improve_word = ("数值变小才是改善，达标需 delta ≤ -" if direction == "lower"
-                    else "数值变大才是改善，达标需 delta ≥ +")
-    speedup_note = ""
-    if isinstance(last.get("speedup_pct"), (int, float)):
-        speedup_note = f"；该轮 speedup {last['speedup_pct']}%（正数=改善）"
-    hits.append({"rule": "goal_reached",
-                 "hit": bool(reached and last.get("precision") == "pass"),
-                 "detail": (f"最近一轮 delta {d}%（方向 {direction}：{improve_word}"
-                            f"{threshold:.1f}%，来源: {threshold_src}{speedup_note}）")})
+        reached = d is not None and (
+            (direction == "lower" and d <= -threshold) or
+            (direction == "higher" and d >= threshold))
+        # 文案必须带方向（2026-10 真机 #28）：只写"delta 6.377%（达标线 5.0%）"时，
+        # -6.4% 的劣化与 6.4% 的改善在人眼与 agent 眼里都区分不开
+        improve_word = ("数值变小才是改善，达标需 delta ≤ -" if direction == "lower"
+                        else "数值变大才是改善，达标需 delta ≥ +")
+        speedup_note = ""
+        if isinstance(last.get("speedup_pct"), (int, float)):
+            speedup_note = f"；该轮 speedup {last['speedup_pct']}%（正数=改善）"
+        hits.append({"rule": "goal_reached",
+                     "hit": bool(reached and last.get("precision") == "pass"),
+                     "detail": (f"最近一轮 delta {d}%（方向 {direction}：{improve_word}"
+                                f"{threshold:.1f}%，来源: {threshold_src}{speedup_note}）")})
 
     # ② candidates_exhausted：无剩余候选机制。形态不符或键缺失时如实报（真机
     # 1.95：耗尽信息记在自由文本、remaining/exhausted 键形态不对，判读显示
@@ -250,7 +263,7 @@ def _rules_decide(state: dict, hits: list[dict], override: str | None) -> tuple[
     if override == "rollback_and_stop" or by.get("precision_gate", {}).get("hit"):
         return "rollback_and_stop", "精度门禁失败——按 Step 7 强制回滚并停止本轮机制"
     if by.get("goal_reached", {}).get("hit"):
-        return "stop", "达到目标收益（超出噪声带）——按 Step 7 停止并进入 Step 8 前后对比"
+        return "stop", "达到显式目标收益——按 Step 7 停止并进入 Step 8 前后对比"
     if by.get("hardware_limit_evidence", {}).get("hit"):
         return "stop", "存在接近硬件上限的证据——继续迭代无空间"
     if by.get("consecutive_no_gain", {}).get("hit"):

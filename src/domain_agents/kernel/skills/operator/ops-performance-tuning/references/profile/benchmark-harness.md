@@ -29,7 +29,7 @@ printf("[perf] kernel avg: %.2f us over %d iters (warmup %d)\n",
 
 - warmup 剔除冷跑（首跑含初始化/缓存预热，实测可差 25%）；稳态多轮取中位。
 - 通信/多 rank 算子：跨 rank 同步后再计时，报告每 rank 最大值与均值（通信性能由最慢 rank 决定）；e2e wall 含进程派生与 SHMEM 握手，与 kernel 耗时分开记录。
-- 进程级复跑（≥3 次）消除单次噪声；run 间噪声 >5% 时，小于噪声的收益不得归因。
+- 进程级复跑（≥3 次）取中位；收益幅度 ≤5% 按无稳定收益处理，不得归因。
 
 ## 何时允许用 profiler Task Duration 作基线
 

@@ -79,7 +79,7 @@ Kernel
         读取实际数据，按第 3 节定位源码与操作范围
 ```
 
-任务文件位于本轮 `evidence/workflow/round-N/profiling/profiling-task.json`；原始数据位置以采集报告为准。任务格式见 [profile-agent 协议](../../src/domain_agents/profile-agent/AGENT.md)，示例见 [collect](../../src/domain_agents/profile-agent/examples/profiling-task.collect.example.json) 和 [existing](../../src/domain_agents/profile-agent/examples/profiling-task.analyze.example.json)。
+任务文件位于本轮 `evidence/rNN/profiling/profiling-task.json`；原始数据位置以采集报告为准。任务格式见 [profile-agent 协议](../../src/domain_agents/profile-agent/AGENT.md)，示例见 [collect](../../src/domain_agents/profile-agent/examples/profiling-task.collect.example.json) 和 [existing](../../src/domain_agents/profile-agent/examples/profiling-task.analyze.example.json)。
 
 融合分析按问题读取实际存在的产物：
 
@@ -119,15 +119,15 @@ hotspots.json
         └─ development-brief.md   实现与验证方案
         │
         ▼
-在 candidates.json 登记 pre_edit_analysis
-通过 operator-start 校验后进入实现与验证
+在 rNN_plan.json 登记 pre_edit_analysis
+通过 state next --to implement 校验后进入实现与验证
 ```
 
-`hotspots.json` 是 Agent 的私有工作账，记录所有候选的实际调用名称、rank/阶段/stream、次数及总/均值/最大耗时、占比口径、shape/dtype/stride、画像引用、源码和加载链、可用优化机制，以及选中/拒绝/阻塞原因和尝试证据。缺失信息记录待确认，不编造数值。融合专属的操作范围、来源和路线核查记录在 `source-evidence.md`，四份分析产物由 `candidates.json` 的 `pre_edit_analysis` 引用；不扩展原有热点账，也不重复保存脚本结论。
+`hotspots.json` 是 Agent 的私有工作账，记录所有候选的实际调用名称、rank/阶段/stream、次数及总/均值/最大耗时、占比口径、shape/dtype/stride、画像引用、源码和加载链、可用优化机制，以及选中/拒绝/阻塞原因和尝试证据。缺失信息记录待确认，不编造数值。融合专属的操作范围、来源和路线核查记录在 `source-evidence.md`，四份分析产物由 `rNN_plan.json` 的 `pre_edit_analysis` 引用；不扩展原有热点账，也不重复保存脚本结论。
 
-该工作账不是框架 state schema，写入热点不自动触发 skill，也不单独决定采用。融合线索由 Agent 按角色指令核查；框架在 candidates.json 中通过 pre_edit_analysis 引用分析产物。画像与源码不匹配先补证，bound 未知但有明确流量消除机会时仍可分析。
+该工作账不是框架 state schema，写入热点不自动触发 skill，也不单独决定采用。融合线索由 Agent 按角色指令核查；框架在 rNN_plan.json 中通过 pre_edit_analysis 引用分析产物。画像与源码不匹配先补证，bound 未知但有明确流量消除机会时仍可分析。
 
-图中展示热点归因到实验登记的关系。`fusion_hints.json` 保存脚本发现的线索，`hotspots.json` 是 Agent 的热点工作账；`candidate.json` 是单项评估结果，`candidates.json` 是框架实验候选账。各文件的路径和维护者见第 2.3 节。
+图中展示热点归因到实验登记的关系。`fusion_hints.json` 保存脚本发现的线索，`hotspots.json` 是 Agent 的热点工作账；`candidate.json` 是单项评估结果，`rNN_plan.json` 是本轮计划状态文件。各文件的路径和维护者见第 2.3 节。
 
 ### 2.3 运行环境与产物位置
 
@@ -143,17 +143,17 @@ hotspots.json
 
 | 阶段 | 产物 | 写入位置（相对 workspace） | 由谁生成/维护 |
 | --- | --- | --- | --- |
-| 画像任务 | `profiling-task.json` | `evidence/workflow/round-N/profiling/` | Kernel 按 profile-agent 契约编写 |
+| 画像任务 | `profiling-task.json` | `evidence/rNN/profiling/` | Kernel 按 profile-agent 契约编写 |
 | 画像结果 | `report.md`、证据清单、逐 rank 原始文件及路径 | 任务指定的 `analysis_dir`、`profile_dir`；以报告实际返回路径为准 | profile-agent 采集/解析；Kernel 核对并引用 |
-| 发现输入 | `discovery-manifest.json` | `evidence/workflow/round-N/fusion-discovery/` | Kernel 按实际画像、源码和热点填写 |
+| 发现输入 | `discovery-manifest.json` | `evidence/rNN/fusion-discovery/` | Kernel 按实际画像、源码和热点填写 |
 | 发现结果 | `fusion_hints.json`、`summary.md`、命令/退出码记录 | 同一 `fusion-discovery/` 目录 | 发现脚本生成；Kernel Agent 复核线索 |
-| 热点工作账 | `hotspots.json` | `evidence/workflow/round-N/` | Kernel Agent 按热点归因指导维护 |
-| 源码与依赖分析 | `source-evidence.md`：调用链、张量消费者、保留输出、数值/同步和分块依据 | `evidence/workflow/round-N/tuning/<candidate>/` | Kernel Agent 根据源码、接口和运行证据编写 |
+| 热点工作账 | `hotspots.json` | `evidence/rNN/` | Kernel Agent 按热点归因指导维护 |
+| 源码与依赖分析 | `source-evidence.md`：调用链、张量消费者、保留输出、数值/同步和分块依据 | `evidence/rNN/tuning/<candidate>/` | Kernel Agent 根据源码、接口和运行证据编写 |
 | 收益评估 | `chain.json`：操作、张量区域、outputs/resources 和测量；`candidate.json`：可行性、收益分项及风险；`run.log`：执行记录 | 同一候选 `tuning/<candidate>/` | Agent 填评估输入；`fusion_candidate.py` 生成结果；日志记录命令、退出码 |
 | 实现交接 | `development-brief.md` | 同一候选 `tuning/<candidate>/` | Kernel Agent 编写；列实现、构建、测试和回退命令 |
-| 框架候选登记 | `candidates.json` | `evidence/workflow/` | Kernel Agent 填写候选与分析引用，`workflow-evaluate` / `operator-start` 校验并登记；任务账和回执由命令维护 |
+| 框架候选登记 | `rNN_plan.json` | `states/` | Kernel Agent 在 thinking.opportunities 选中项填写分析引用，提交 plan 时状态机校验并保存回执 |
 | 单算子瓶颈采集 | msOpProf 命令日志、`OpBasicInfo.csv` 及支持的 Pipe/Memory 指标 | 候选目录下明确指定的 profiling 输出目录，按原链/候选、shape 和采集模式分开保存 | Kernel 在目标设备环境执行 `msprof op`；版本/SoC 不支持的指标记录缺口 |
-| 实现和验证 | baseline、patch、tests、results、trial 与恢复记录 | 本轮隔离 tuning/workspace 及 `evidence/workflow/round-N/` | Kernel 调优流程维护；保留源码指纹、原始输出和结论 |
+| 实现和验证 | baseline、patch、tests、results、trial 与恢复记录 | 本轮隔离 tuning/workspace 及 `evidence/rNN/` | Kernel 调优流程维护；保留源码指纹、原始输出和结论 |
 
 以上是设计约定，不表示已有实验全部生成了这些文件。候选分析文件允许按现有工作区组织，但引用必须指向实际文件；分析文件统一保存在 tuning/<candidate-id>/；发现和评估执行记录可合写 run.log，三路核查直接记入热点项。缺少产物时，记录未生成原因和缺少的输入/步骤，不用同名历史文件冒充当前轮结果。已有画像只在实现指纹、负载、shape、分支和图模式匹配时复用。
 
@@ -502,9 +502,9 @@ python <operator-fusion-analysis目录>/scripts/fusion_candidate.py \
 | feasibility=verified / decision=measure-first | 可行性声明齐全；登记原型，补原链基线并实测净收益 |
 | high-priority / low-priority | 用于实验排序，低分也可试验；不代表最终采用 |
 
-Kernel 在融合候选的 candidates.json 对应项写 `pre_edit_analysis` 和当前实现指纹，随后调用 operator-start。[model_loop.py](../../src/domain_agents/kernel/model_loop.py) 重算评估并核对结果、引用文件及可行性。收益缺项或评分低不单独阻止可行候选登记。缓存和消除候选沿用原有候选流程，不要求填写融合专属字段。
+Kernel 在融合候选的 rNN_plan.json 对应项写 `pre_edit_analysis` 和当前实现指纹，随后执行 `state next --to implement`。[状态机融合校验](../../src/domain_agents/kernel/state_machine/fusion.py) 重算评估并核对结果、引用文件及可行性。收益缺项或评分低不单独阻止可行候选登记。缓存和消除候选沿用原有候选流程，不要求填写融合专属字段。
 
-登记前可读取源码、准备原链参考与测量脚本；候选 kernel、wrapper 和模型接线均在 operator-start 成功后编写，scratch 原型也遵守此顺序。当前命令核查登记材料，不拦截任意文件写入；执行顺序由角色和 skill 指令约束，不能将后补材料视为先分析。
+登记前可读取源码、准备原链参考与测量脚本；候选 kernel、wrapper 和模型接线均在 plan 提交成功后编写，scratch 原型也遵守此顺序。当前命令核查登记材料，不拦截任意文件写入；执行顺序由角色和 skill 指令约束，不能将后补材料视为先分析。
 
 这项校验检查已登记的分析输入与产物，不自动证明源码依赖；未声明分析字段的旧候选仍兼容。hotspots.json 中的证据索引不能代替实验登记。构建、正确性、计时、服务启动和模型测量命令必须在开发简报写出确定的程序路径、参数、环境和输出位置。
 
@@ -543,7 +543,7 @@ def run_chain(inputs, *, enabled):
 
 三种实现方式都须执行以下验证；已有 API 或 pass 不能免除精度、接入和收益检查。
 
-每次 operator-start 只对应一个改动范围，缓存和融合分别登记。融合任务通过精度后，用同一 harness 测原链与候选的完整边界；两侧环境、shape/stride、图模式、分配、预热、重复及同步保持一致。模型画像的 kernel 均值与独立 msprof op replay 不能直接比较，eager 墙钟也不能替代图回放结果。使用已有 trial 的 `paired_performance` 附件，按[配对性能记录](../../src/domain_agents/common/skills/tuner/operator-fusion-analysis/references/fusion-validation.md)填写，校验器位于融合 skill；operator-finish 和最终模型判定复核该文件。它检查声明和原始文件存在性，不自动证明测量真实有效。
+每轮 plan 只对应一个改动范围，缓存和融合分别登记。融合任务通过精度后，用同一 harness 测原链与候选的完整边界；两侧环境、shape/stride、图模式、分配、预热、重复及同步保持一致。模型画像的 kernel 均值与独立 msprof op replay 不能直接比较，eager 墙钟也不能替代图回放结果。使用 implement 的 `results.local_performance.paired_performance` 附件，按[配对性能记录](../../src/domain_agents/common/skills/tuner/operator-fusion-analysis/references/fusion-validation.md)填写，校验器位于融合 skill；implement 提交和状态链重放复核该文件。它检查声明和原始文件存在性，不自动证明测量真实有效。
 
 产物清单增加候选目录内的 `paired-performance.json` 及其引用的原始采样文件，作为 trial 附件，不增加新的状态账。真实微测退化按 tested/no_gain 收尾，不写 out_of_scope；编译/精度失败使用对应失败 outcome。
 
@@ -557,7 +557,7 @@ def run_chain(inputs, *, enabled):
 
 编译、预热及 profiling 不混入正式稳态计时；设备 busy time、整段 event 时间和 Host/wall time 分开报告。按正确性、模型噪声和退化要求决定保留或回退。仅算子变快不能宣称整网提升，未测项和环境阻塞单独记录。
 
-导出全部 kernel 新文件、wrapper、模型调用点及必要构建/注册改动，记录基线和候选 hash。回退时关闭融合或恢复原补丁、重启并重新核对加载与图捕获；沿用原 workflow-evaluate 保存保留/回退结论。
+导出全部 kernel 新文件、wrapper、模型调用点及必要构建/注册改动，记录基线和候选 hash。回退时关闭融合或恢复原补丁、重启并重新核对加载与图捕获；在 verify 状态中 保存保留/回退结论。
 
 ## 7. 示例：QKV 重排与 Q/K 归一化
 
@@ -656,7 +656,7 @@ emit_ranked_hints()  # 只产生线索；不设置 dependencies_verified
 
 ### A.3 输出与 skill 接线
 
-输出落在本轮 `evidence/workflow/round-N/fusion-discovery/`，包括 `fusion_hints.json` 和简短摘要。JSON 至少保存输入文件及指纹、解析器/规则版本、参数、覆盖情况、丢弃/未知事件统计，以及每个候选的：
+输出落在本轮 `evidence/rNN/fusion-discovery/`，包括 `fusion_hints.json` 和简短摘要。JSON 至少保存输入文件及指纹、解析器/规则版本、参数、覆盖情况、丢弃/未知事件统计，以及每个候选的：
 
 - 稳定 ID、顺序操作、代表 shape/dtype、上下文、具体 kernel 名称及前后边界。
 - 每队列的次数、各操作 duration 最小/最大/平均值与累计值、片段累计设备时间；明确分母和重叠限制，当前不输出 calls_per_step。

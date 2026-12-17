@@ -885,7 +885,8 @@ def test_kernel_attempt_facts_enter_the_frame(tmp_path: Path) -> None:
     )
     workspace = run_dir / workspace_rel
     _write(workspace / "spawn.json", {"pid": 4242, "spawn_attempt": 2})
-    _write(workspace / ".kernel-checkpoints" / "latest.json", {"round": 3, "decision": "keep"})
+    _write(workspace / "states" / "r03_verify.json",
+           {"meta": {"state": "verify", "round": 3, "status": "committed"}})
     _write(
         workspace / "kernel_exit.json",
         {

@@ -23,45 +23,44 @@ def load_config(context):
     raw = resolved.get("kernel", {})
     if not isinstance(raw, dict):
         raise ContractError("kernel must be an object")
-    options = {"goal_throughput_pct": None, "max_rounds": None,
-               "no_gain_rounds": None, "no_gain_pct": context.brief["baseline_reference"]["noise_band_pct"],
+    options = {"max_rounds": None,
+               "no_gain_rounds": None, "no_gain_pct": 0,
                "cann_auto_clone": False}
     options.update(raw)
+    # judge→goal 管道已拆：旧配置残留的 goal_throughput_pct 不再进入有效配置，
+    # 也不得让 Agent 误以为存在达标即停目标。
+    options.pop("goal_throughput_pct", None)
     knowledge = resolved.get("knowledge", {})
     if isinstance(knowledge, dict):
         default = os.environ.get("MSAGENT_KNOWLEDGE_ROOT") or str(Path(os.environ.get("USER_DATA_PATH", "~/.cache/msagent")) / "knowledge")
         knowledge = {"enabled": True, "root": default, **knowledge}
         knowledge["root"] = str(Path(knowledge["root"]).expanduser()) if isinstance(knowledge["root"], str) else knowledge["root"]
     options["knowledge"] = knowledge
-    if context.brief["process"].get("round_budget") is not None and not context.brief["process"].get("budget_control") and any(
-            options[k] is not None for k in ("max_rounds", "no_gain_rounds")):
-        raise ContractError("round_budget conflicts with kernel.max_rounds/no_gain_rounds")
+    if (context.brief["process"].get("round_budget") is not None
+            and not context.brief["process"].get("budget_control")
+            and options["max_rounds"] is not None):
+        raise ContractError("round_budget conflicts with kernel.max_rounds")
     for key in ("max_rounds", "no_gain_rounds"):
         value = options[key]
         if value is not None and (type(value) is not int or value < 1):
             raise ContractError(f"kernel.{key} must be a positive integer or null")
-    for key in ("goal_throughput_pct", "no_gain_pct"):
+    for key in ("no_gain_pct",):
         value = options[key]
         if value is not None:
             finite_number(value, f"kernel.{key}")
-            if value < 0 or (key == "goal_throughput_pct" and value == 0):
-                raise ContractError(f"kernel.{key} must be {'positive' if key.startswith('goal') else 'nonnegative'}")
+            if value < 0:
+                raise ContractError(f"kernel.{key} must be nonnegative")
         elif key == "no_gain_pct":
             raise ContractError("kernel.no_gain_pct cannot be null")
     if type(options["cann_auto_clone"]) is not bool:
         raise ContractError("kernel.cann_auto_clone must be boolean")
     brief = copy.deepcopy(context.brief)
-    goal = options["goal_throughput_pct"]
-    goal_source = "brief.measurement_protocol.judge"
-    if goal is not None:
-        baseline = finite_number(brief["baseline_reference"]["metrics"].get("throughput_qps"),
-                                 "throughput baseline", positive=True)
-        judge = {"metric": "throughput_qps", "op": ">=", "value": baseline * (1 + goal / 100)}
-        brief["measurement_protocol"]["judge"] = judge
-        goal_source = f"resolved.{section}.goal_throughput_pct"
+    # judge→goal 管道已拆（12-16）：judge 只是测量协议里每轮 keep/rollback
+    # 的量尺，不再折算成 kernel 的目标值——算子优化层的停止理由收敛为
+    # max_rounds/time_exhausted/candidates_exhausted/no_gain，不存在
+    # 「达标即停」。
     return {"options": options, "section": section, "recipe_ref": str(path),
-            "recipe_sha256": digest(resolved), "goal_source": goal_source,
-            "judge": brief["measurement_protocol"]["judge"], "brief": brief}
+            "recipe_sha256": digest(resolved), "brief": brief}
 
 
 def check_cann_source(context, repo, branch):

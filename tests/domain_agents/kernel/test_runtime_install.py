@@ -132,7 +132,7 @@ def test_installed_delivery_recovers_before_final_receipt_and_rejects_tampering(
     install.install_best(ctx, result, completion=completion)
     assert install.recover_install(ctx, attempt_id='attempt') == completion
     assert install.recover_install(ctx, attempt_id='attempt') == completion
-    from domain_agents.kernel import lifecycle, checkpoints
+    from domain_agents.kernel import lifecycle
     monkeypatch.setattr(lifecycle.KernelContext, 'load', lambda *_: ctx)
     observed = lifecycle.observe_exit(tmp_path / 'brief.json', tmp_path, pid=1234,
                                      attempt_id='attempt', returncode=-9)
@@ -142,9 +142,6 @@ def test_installed_delivery_recovers_before_final_receipt_and_rejects_tampering(
         assert lifecycle.observe_exit(tmp_path / 'brief.json', tmp_path, pid=1234,
                                       attempt_id='attempt')['state'] == 'succeeded'
     assert lifecycle.run_attempt(ctx, lambda _: pytest.fail('must not rerun model'), resume=True) == 0
-    ctx.scratch = ctx.workspace / 'scratch'
-    with pytest.raises(ContractError, match='collect instead'):
-        checkpoints.begin_attempt(ctx, resume=True)
     assert json.loads(ctx.result_path.read_text()) == result
     with pytest.raises(ContractError, match='matching successful invocation'):
         install.recover_install(ctx, attempt_id='other')
@@ -187,56 +184,3 @@ def test_interrupted_install_with_concurrent_edit_blocks_retry(tmp_path, monkeyp
     assert (roots['prefill'] / 'op.py').read_text() == 'VALUE = 99\n'
     with pytest.raises(ContractError, match='rollback failed'):
         install.recover_install(ctx)
-
-
-@pytest.mark.parametrize('approved', [True, False])
-def test_launcher_installs_only_after_cleanup_and_independent_approval(tmp_path, monkeypatch, approved):
-    import asyncio
-    from contextlib import asynccontextmanager
-    from domain_agents.kernel import launcher, config, progress
-    ctx, nodes, roots, result, rpc = setup_install(tmp_path, monkeypatch)
-    ctx.scratch = ctx.workspace / "scratch"
-    ctx.run_root = tmp_path
-    ctx.brief.update(run_id='run', process={'budget': {'max_turns': 20}}, baseline_reference={'effective_config': {'code_edits': []}})
-    result['provenance'] = {'timing': {'turns_used': 3}}
-    ctx.result_path = ctx.workspace/'result.json'
-    atomic_json(ctx.result_path, result)
-    brief = tmp_path/'brief.json'
-    atomic_json(brief, ctx.brief)
-    events = []
-    state = dict(round=0, decision='baseline', best_round=0, summary='', evidence=[])
-    monkeypatch.setattr(launcher.KernelContext, 'load', lambda *args: ctx)
-    monkeypatch.setattr(launcher, 'begin_attempt', lambda *args, **kwargs: state)
-    monkeypatch.setattr(config, 'load_config', lambda *args: {})
-    from domain_agents.kernel import artifacts
-    from domain_agents.kernel import delivery_checks
-    monkeypatch.setattr(delivery_checks, 'normalize_delivery', lambda context, data: (data, {'warnings': [], 'patch': {'files': {}}}))
-    monkeypatch.setattr(artifacts, 'verify_source_history', lambda *args, **kwargs: None)
-    monkeypatch.setattr(launcher, 'inspect_output', lambda *args: {'contract_validated': True, 'warnings': []})
-    class Store:
-        def safe(self, action): return None
-    @asynccontextmanager
-    async def observe(*args): yield Store()
-    monkeypatch.setattr(progress, 'execution_progress', observe)
-    async def run(*args):
-        events.append('agent')
-        return SimpleNamespace(status='completed', data=result, usage={'num_turns': 3},
-                               invocation_id='test'), []
-    monkeypatch.setattr(launcher, '_run_model_loop', run)
-    async def cleanup(context): events.append('cleanup')
-    async def review(*args):
-        events.append('review')
-        return {'verdict': 'approve' if approved else 'reject'}
-    def promote(context, delivery, *, completion=None):
-        assert events == ['agent', 'cleanup', 'review']
-        events.append('install')
-    monkeypatch.setattr(install, 'install_best', promote)
-    invoke = launcher.invoke_kernel(brief_path=brief, run_root=tmp_path, config_path=tmp_path/'unused',
-        run_dir=tmp_path, cleanup=cleanup, review=review, sdk=object())
-    if approved:
-        asyncio.run(invoke)
-        assert events[-1] == 'install'
-    else:
-        with pytest.raises(ContractError, match='independent review'):
-            asyncio.run(invoke)
-        assert events == ['agent', 'cleanup', 'review']

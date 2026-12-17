@@ -302,8 +302,12 @@ class DomainContractTests(unittest.TestCase):
         for path in (("identity", "hardware", "nodes"), ("identity", "hardware", "nodes", 0, "cards"),
                      ("baseline_reference", "launch", "argv")):
             self.reject_values(brief, validate_brief, path, [[], None, {}])
-        for path in (("baseline_reference", "metrics"), ("measurement_protocol", "bench_protocol")):
-            self.reject_values(brief, validate_brief, path, [{}, [], None])
+        # metrics 允许空表（上游未传基线时 domain 自测），但必须是对象
+        self.reject_values(brief, validate_brief, ("baseline_reference", "metrics"), [[], None])
+        data = brief()
+        data["baseline_reference"]["metrics"] = {}
+        self.assertIsNone(validate_brief(data))
+        self.reject_values(brief, validate_brief, ("measurement_protocol", "bench_protocol"), [{}, [], None])
         for path in (("shared_evidence", "prior_artifacts"), ("process", "read_only_paths"),
                      ("objective", "constraints", "no_regression_axes"), ("objective", "constraints", "forbidden_changes")):
             self.reject_values(brief, validate_brief, path, [[None], [1], [False], [""]])

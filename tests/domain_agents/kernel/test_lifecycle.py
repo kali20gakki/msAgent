@@ -16,7 +16,7 @@ from unittest.mock import patch
 from domain_agents.kernel.context import KernelContext, digest
 from domain_agents.kernel.contracts import atomic_json, read_json
 from domain_agents.kernel.lifecycle import REPORT_NAME, observe_exit
-from test_support import create_fixture
+from fixture_support import create_fixture
 
 
 # Replace only the SDK work. Arg parsing, locking, signal dispositions,
@@ -29,9 +29,10 @@ from domain_agents.kernel import kernel_agent_entry as entry
 operation, root, brief, *flags = sys.argv[1:]
 def invoke(args, resume):
     if operation == 'checkpoint':
-        from domain_agents.kernel.checkpoints import begin_attempt
         from domain_agents.kernel.context import KernelContext
-        begin_attempt(KernelContext.load(Path(brief), Path(root)), resume=resume)
+        from domain_agents.kernel.state_machine.engine import Engine
+        ctx = KernelContext.load(Path(brief), Path(root))
+        Engine(ctx.workspace, ctx.brief).resume()
         raise RuntimeError('checkpointed failure')
     if operation == 'bootstrap' and resume:
         raise RuntimeError('bootstrap was never initialized')

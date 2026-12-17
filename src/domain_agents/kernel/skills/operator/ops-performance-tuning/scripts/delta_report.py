@@ -108,9 +108,9 @@ def main() -> int:
         lines.append(f"性能提升 {speedup:.2f}x（{delta_pct:+.1f}%），可进入稳定性复测。")
     elif speedup >= 0.95:
         lines.append(
-            f"性能变化 {speedup:.2f}x（{delta_pct:+.1f}%）落在 ±5% 噪声带内："
-            "按 SKILL Step 7 规则应视为无稳定收益，增加采样轮次确认或回滚，"
-            "不要把噪声内变化当作优化收益。")
+            f"性能变化 {speedup:.2f}x（{delta_pct:+.1f}%）落在 ±5% 收益判定线内："
+            "按 SKILL Step 7 规则视为无稳定收益，补丁不得进整网，"
+            "换机制继续迭代或回滚，不要把 ≤5% 的变化当作优化收益。")
     else:
         lines.append(f"性能劣化 {speedup:.2f}x（{delta_pct:+.1f}%），应回滚该轮修改。")
 

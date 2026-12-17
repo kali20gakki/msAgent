@@ -1017,11 +1017,12 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         retry_state = {"previous_attempt_id": previous["reap_mark"],
                        "previous_kernel_exit": str(history),
                        "retry_reaped_pids": reap_by_mark(previous["reap_mark"])}
-        from domain_agents.kernel.checkpoints import LATEST_NAME, STORE_NAME
-
         # If the child never reached its entrypoint there is no state to restore.
         # A matching running/failed boot record is handled by the CLI itself.
-        resume_kernel = (workspace / STORE_NAME / LATEST_NAME).is_file()
+        # 续跑依据：states/ 状态链（含尚未 committed 的 setup draft）在场即可接。
+        from domain_agents.kernel.state_machine.engine import state_chain_exists
+
+        resume_kernel = state_chain_exists(workspace)
         if not resume_kernel:
             from domain_agents.kernel.lifecycle import REPORT_NAME
             try:
@@ -1369,25 +1370,15 @@ def _classify_exit_without_result(stderr_tail: str) -> str:
 
 
 def _published_round(workspace: Path) -> int | None:
-    """出：kernel 自己发布到第几轮（检查点 ``latest.json`` 的 ``round``）；
-    无检查点／读不出／尚未过基线（``-1``）＝None。
+    """出：kernel 自己发布到第几轮（states/ 状态链的最大 committed 轮号）；
+    无链／读不出／尚未过基线＝None。
 
-    只读 ``round`` 这一个数：校验与恢复是 kernel 包的事（见
-    ``checkpoints._read`` 的指纹与 checksum 门），编排器这边读它只为
-    「续跑从哪接」与盯守面的进度点名，读不出不挡任何判定。
+    只读这一个数：完整哈希链校验是 kernel 包的事（``state_machine.engine``），
+    编排器这边读它只为「续跑从哪接」与盯守面的进度点名，读不出不挡任何判定。
     """
-    from domain_agents.kernel.checkpoints import LATEST_NAME, STORE_NAME
+    from domain_agents.kernel.state_machine.engine import published_round
 
-    try:
-        state = json.loads(
-            (workspace / STORE_NAME / LATEST_NAME).read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return None
-    published = state.get("round") if isinstance(state, dict) else None
-    if isinstance(published, int) and not isinstance(published, bool) and published >= 0:
-        return published
-    return None
+    return published_round(workspace)
 
 
 def _kernel_exit(record, brief_path, deps):
