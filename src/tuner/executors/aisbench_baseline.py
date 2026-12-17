@@ -429,7 +429,25 @@ def _deployed_service(root, task_id):
     return owned_aisbench_service(root / "a" / task_id)
 
 
-def _relaunch_service(deps, resolved):
+def _relaunch_env(resolved, root):
+    """Rebuild the AISBench deployment launch env used by a fresh deploy.
+
+    ``ServiceManager.start_resolved`` only sees ``resolved['env']``, which
+    carries process env but not the network/HCCL bindings derived from the
+    AISBench site. Relaunching without those env vars makes TP>1 vLLM fail at
+    HCCL bootstrap, so reuse the same translation as the first deployment.
+    """
+    if root is None or resolved.get("deployment") is not None:
+        return {}
+    from tuner.executors import aisbench_deploy
+
+    site = _site(Path(root), resolved)
+    request = aisbench_deploy.translate(resolved, task_id="tuner-relaunch", site=site)
+    plan, _ = aisbench_deploy.to_plan(request, site)
+    return dict(plan["deployment"]["instances"][0]["launch"].get("env") or {})
+
+
+def _relaunch_service(deps, resolved, *, root=None):
     """按冻结配方重起基线服务，出：新会话身份；配方不在场或缺依赖时 None。
 
     服务释放（blocked 停车 ``service_released``）后 resume，基线 gpqa 无法
@@ -447,8 +465,12 @@ def _relaunch_service(deps, resolved):
     manager = deps.service_manager()
     from domain_agents.common.model_service import PlanError
 
+    request = dict(resolved)
     try:
-        result = manager.start_resolved(resolved)
+        launch_env = _relaunch_env(resolved, root)
+        if launch_env:
+            request["env"] = {**(resolved.get("env") or {}), **launch_env}
+        result = manager.start_resolved(request)
     except (PlanError, OSError, ValueError):
         return None
     port = int(resolved["aisbench_args"]["port"])
@@ -485,7 +507,7 @@ def _service_session(deps, resolved, *, root=None, relaunch=True):
     pid = deps.service_manager().read_pid()
     if not pid or not deps.service_ok(port):
         if relaunch:
-            relaunched = _relaunch_service(deps, resolved)
+            relaunched = _relaunch_service(deps, resolved, root=root)
             if relaunched is not None:
                 return relaunched
         raise ValueError("Original service is not healthy")
