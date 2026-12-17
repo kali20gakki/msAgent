@@ -325,7 +325,7 @@ python -m pytest tests/tuner/test_domain_handoff.py tests/tuner/test_domain_brie
 
 ```bash
 python src/run.py tuner code-id
-python src/run.py tuner run --model <模型名> --config <e2e_config.yaml> --detach
+python src/run.py tuner run --model <模型名> --config <e2e_config.yaml>
 python src/run.py tuner status <run_dir> --json
 python src/run.py tuner follow <run_dir> --observe-only
 ```

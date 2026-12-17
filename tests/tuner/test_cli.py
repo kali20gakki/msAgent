@@ -306,6 +306,7 @@ def test_run_with_budget_minutes_arms_deadline_window(tmp_path, monkeypatch):
             str(tmp_path / "r2"),
             "--budget-minutes",
             "60",
+            "--foreground",
         ]
     )
     t1 = time_mod.monotonic()
@@ -439,7 +440,7 @@ def test_resume_wires_the_registered_budget_into_the_run_deadline(
 
     monkeypatch.setattr(Coordinator, "run", fake_run)
     t0 = time_mod.monotonic()
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
+    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1", "--foreground"])
     t1 = time_mod.monotonic()
     deadline = captured.get("deadline")
     assert deadline is not None
@@ -471,9 +472,12 @@ def test_resume_without_a_registered_budget_keeps_deadline_none(tmp_path, monkey
 
 
 def test_resume_refuses_blocked_run_without_flag(tmp_path, capsys):
-    """阻塞态下未加 ``--unblock`` 时拒绝继续：须先排除阻塞原因。"""
+    """阻塞态下未加 ``--unblock`` 时拒绝继续：须先排除阻塞原因。
+
+    显式 --foreground 走真前台路径——缺省 detached 会转投子进程（阻塞
+    门在子进程内才判，父侧只报「已转投」），测不到本拒绝面。"""
     run_dir = seed_run(tmp_path, phase=pm.BLOCKED)
-    assert dispatch(["tuner", "resume", str(run_dir)]) == 1
+    assert dispatch(["tuner", "resume", str(run_dir), "--foreground"]) == 1
     out = capsys.readouterr().out
     assert "--unblock" in out
 
@@ -502,7 +506,7 @@ def test_resume_unblocks_back_to_blocked_phase(tmp_path, capsys):
     finally:
         coordinator.close()
 
-    dispatch(["tuner", "resume", str(run_dir), "--unblock", "--max-ticks", "1"])
+    dispatch(["tuner", "resume", str(run_dir), "--unblock", "--max-ticks", "1", "--foreground"])
     out = capsys.readouterr().out
     assert "已解除阻塞" in out
     assert pm.PREFLIGHT in out
@@ -584,9 +588,9 @@ def test_resume_ignores_own_pid_and_stale_pid(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Coordinator, "run", fake_run)
     (run_dir / "run.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
+    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1", "--foreground"])
     (run_dir / "run.pid").write_text("999999999\n", encoding="utf-8")
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
+    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1", "--foreground"])
     assert len(reached) == 2, "两种陈账形态都必须到达驱动循环"
 
 
@@ -1144,13 +1148,17 @@ class _FakeSpawn:
         )
 
 
-def test_run_detach_and_dry_run_are_mutually_exclusive():
-    """--detach 与 --dry-run 互斥＝用法错误 exit 2（预览是前台语义，
-    detach 后日志落文件没人看）。"""
+def test_run_dry_run_is_independent_of_default_detach():
+    """dry-run 是预览语义：缺省 detached 下它**不转投**、直接前台打印规划
+    （detach 后日志落文件没人看——v2 §5 同款理由，只是现在以分支排除而非
+    互斥组实现）。旧脚本兼容面：显式 --detach 旗标仍可解析（隐藏兼容）。"""
     parser = create_legacy_parser()
-    with pytest.raises(SystemExit) as excinfo:
-        parser.parse_args(["tuner", "run", "--model", "x", "--detach", "--dry-run"])
-    assert excinfo.value.code == 2
+    args = parser.parse_args(["tuner", "run", "--model", "x", "--dry-run"])
+    assert args.dry_run is True
+    args = parser.parse_args(["tuner", "run", "--model", "x", "--detach"])
+    assert args.detach is True
+    args = parser.parse_args(["tuner", "run", "--model", "x", "--foreground"])
+    assert args.foreground is True and args.detach is False
 
 
 def test_run_detach_spawns_the_foreground_path(tmp_path, capsys, monkeypatch):
@@ -1192,6 +1200,74 @@ def test_run_detach_spawns_the_foreground_path(tmp_path, capsys, monkeypatch):
     assert payload["run_dir"] == str(other)
     assert payload["log_path"].endswith("run.log")
     assert any("status" in step for step in payload["next_steps"])
+
+
+def test_run_child_argv_is_the_last_generation(tmp_path, capsys, monkeypatch):
+    """续体标记是转投链的终点（1215 实机 2840 代自循环定谳的行为钉）：
+    带 ``--detached-child`` 再进 run 子命令时**不再转投**——修前它会被
+    ``--detached-child`` 只豁免空目录门、转投分支照走再 spawn 一代（每代
+    start_new_session 扛断连，活着的是循环不是 run）；修后子进程直接走
+    前台驱动路径。双向对照：不带标记的缺省面照旧转投一次。
+    """
+    fake = _FakeSpawn()
+    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake)
+    run_dir = tmp_path / "tuner-child"
+    run_dir.mkdir()
+    # 复刻父侧动作把目录弄「脏」：续体标记同时豁免空目录门（旧坑面）
+    (run_dir / ".claude" / "skills" / "tuner").mkdir(parents=True)
+    reached: list[str] = []
+
+    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+        reached.append("drove")
+        return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
+
+    monkeypatch.setattr(Coordinator, "run", fake_run)
+    rc = dispatch(
+        [
+            "tuner", "run", "--model", "Qwen", "--run-dir", str(run_dir),
+            "--detached-child",
+        ]
+    )
+    assert rc == 0, "带续体标记的子进程必须直接进前台驱动路径（不再转投）"
+    assert reached == ["drove"], "子进程必须真驱动循环——它是转投链的终点"
+    assert fake.calls == [], "修前此处会再 spawn 一代＝自循环；修后一次都不许"
+
+
+def test_resume_child_argv_is_the_last_generation(tmp_path, capsys, monkeypatch):
+    """resume 腿同钉：缺省 resume 转投的子进程带续体标记回来时**不再转投**
+    （修前 ``_resume_child_argv`` 无标记、转投分支不排除——每代必再转投，
+    1215 实机 26 代实锤）；且子 argv 必须真带 ``--detached-child``。
+    """
+    fake = _FakeSpawn()
+    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake)
+    run_dir = seed_run(tmp_path)
+    rc = dispatch(["tuner", "resume", str(run_dir)])
+    assert rc == 0
+    (argv, _) = fake.calls[0]
+    assert "--detached-child" in argv, "子进程必须带续体标记，回前台路径拿驱动锁"
+    assert "--foreground" not in argv and "--detach" not in argv
+
+    # 子进程形态回放：带标记再进 resume＝前台驱动路径，零 spawn
+    fake2 = _FakeSpawn()
+    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake2)
+    reached: list[str] = []
+    monkeypatch.setattr(
+        Coordinator,
+        "run",
+        lambda self, *, max_ticks=1000, deadline=None: (
+            reached.append("droved"),
+            RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", ""),
+        )[1],
+    )
+    rc = dispatch(
+        [
+            "tuner", "resume", str(run_dir), "--max-ticks", "1",
+            "--detached-child",
+        ]
+    )
+    assert rc == 0
+    assert reached == ["droved"], "子进程必须真驱动循环——它是转投链的终点"
+    assert fake2.calls == [], "带续体标记的 resume 一次都不许再 spawn"
 
 
 def test_run_runs_root_places_the_run_under_the_given_root(tmp_path, monkeypatch):
@@ -1258,7 +1334,7 @@ def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
     rc = dispatch(
         [
             "tuner", "run", "--model", "Qwen", "--run-dir", str(run_dir),
-            "--json", "--max-ticks", "3",
+            "--json", "--max-ticks", "3", "--foreground",
         ]
     )
     assert rc == 1
@@ -1468,7 +1544,7 @@ def test_follow_observe_existing_run_does_not_spawn(tmp_path, monkeypatch) -> No
 
 
 @pytest.mark.parametrize("extra", [
-    ["--run-dir", "some-other-run"], ["--detach"], ["--dry-run"],
+    ["--run-dir", "some-other-run"], ["--foreground"], ["--dry-run"],
 ])
 def test_follow_rejects_conflicting_child_mode(tmp_path, monkeypatch, extra) -> None:
     import subprocess
