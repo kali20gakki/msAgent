@@ -230,6 +230,20 @@ def _same_physical_service(left, right):
             and bool(left_parts.port))
 
 
+def _matches_generation_kwargs(expected, actual, task):
+    if not isinstance(expected, dict) or not isinstance(actual, dict):
+        return expected == actual
+    if any(actual.get(key) != value for key, value in expected.items()):
+        return False
+    if all(key in expected for key in actual):
+        return True
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.tasks import SUPPORTED_TASKS
+
+    defaults = (SUPPORTED_TASKS.get(task) or {}).get("default_generation_kwargs") or {}
+    return all(key in expected or (key in defaults and value == defaults[key])
+               for key, value in actual.items())
+
+
 def _case_result(boundary, native_path, delivery, runtime, mode, task_id, service, params):
     """从 journal boundary + runtime 原生件验账（交付根外壳不参与）。
 
@@ -277,7 +291,13 @@ def _case_result(boundary, native_path, delivery, runtime, mode, task_id, servic
     load = native["actual_load"]
     if mode == "perf":
         load = load["planned"]
-    if any(load.get(key) != value for key, value in params.items()) or (mode == "acc" and "num_prompts" in load):
+    expected = {key: value for key, value in params.items() if key != "generation_kwargs"}
+    if any(load.get(key) != value for key, value in expected.items()) or (mode == "acc" and "num_prompts" in load):
         raise ValueError("AISBench changed the frozen workload")
+    if mode == "acc" and "generation_kwargs" in params:
+        accuracy = native.get("accuracy")
+        task = accuracy.get("task") if isinstance(accuracy, dict) else None
+        if not _matches_generation_kwargs(params["generation_kwargs"], load.get("generation_kwargs"), task):
+            raise ValueError("AISBench changed the frozen workload")
     metrics, artifacts = (_perf if mode == "perf" else _accuracy)(native, native_path, params)
     return metrics, [native_path, *artifacts]
