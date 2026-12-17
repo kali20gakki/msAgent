@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from domain_agents.kernel.contracts import check_brief
 from tuner.domains import kernel_slot
 from tuner.domains.brief import (
     domain_round_dir,
@@ -158,9 +159,9 @@ def test_kernel_brief_ignores_latency_slo_and_carries_time_budget(tmp_path: Path
         },
     )
     brief = json.loads(path.read_text(encoding="utf-8"))
-    # ① 无吞吐目标：brief 恒 declared=false，判式回落"打过基线读数"
+    # ① 无吞吐目标
     assert brief["objective"]["user_goal"] == {"declared": False}
-    assert brief["measurement_protocol"]["judge"]["value"] == pytest.approx(4012.3)
+    assert "judge" not in brief["measurement_protocol"]
     # ② kernel 不感知延迟 SLO（旧 baseline 残留也不进）
     constraints = brief["objective"]["constraints"]
     assert constraints["latency_slo"] == {}
@@ -370,35 +371,34 @@ def test_unreadable_kernel_perf_is_optional(tmp_path, raw):
     brief = json.loads(path.read_text(encoding="utf-8"))
     assert brief["baseline_reference"]["noise_band_pct"] == 2.0
     assert brief["baseline_reference"]["metrics"] == {}
-    assert brief["measurement_protocol"]["judge"]["value"] is None
+    assert "judge" not in brief["measurement_protocol"]
     assert not validate_domain_brief(brief, path=str(path))
-    brief["measurement_protocol"]["judge"]["value"] = 0
-    assert validate_domain_brief(brief, path=str(path))
+    check_brief(brief)
 
 
-def test_kernel_brief_goal_declaration_is_gone_after_d5(tmp_path: Path):
-    """11-25 D5：baseline.json 里残留的 ``goal_throughput_pct`` 不再折进判式——
-    brief 恒 declared=false、判式＝打过基线读数（无 +N% 折算）。"""
+@pytest.mark.parametrize(
+    "ttft, tpot, itl, expected_latency",
+    [
+        (-1, 8, 0, {"tpot_ms": 8, "itl_ms": 0}),
+        (42, -0.5, -1, {"ttft_ms": 42}),
+        (-1, -1, -1, {}),
+        (float("nan"), float("inf"), False, {}),
+    ],
+)
+def test_kernel_brief_omits_only_invalid_latency(tmp_path, ttft, tpot, itl, expected_latency):
     run_dir = _seed_run(tmp_path)
-    (run_dir / "baseline" / "baseline.json").write_text(
-        json.dumps({"user_goal": {"goal_throughput_pct": 5.0}}), encoding="utf-8"
+    latency = {"ttft_median_ms": ttft, "tpot_median_ms": tpot, "itl_median_ms": itl}
+    (run_dir / "baseline/e2e/perf_summary.json").write_text(
+        json.dumps({"throughput_median": 100, "latency": latency}), encoding="utf-8"
     )
     path = kernel_slot.materialize_kernel_brief(
-        run_dir=run_dir,
-        resolved=dict(_RESOLVED),
-        params={},
-        macro_cycle=0,
-        invocation_no=1,
-        entry="first",
-        code_id="x",
+        run_dir=run_dir, resolved=dict(_RESOLVED), params={}, macro_cycle=0,
+        invocation_no=1, entry="first", code_id="x", previous_phase=pm.BASELINE,
     )
     brief = json.loads(path.read_text(encoding="utf-8"))
-    assert brief["objective"]["user_goal"] == {"declared": False}
-    assert brief["measurement_protocol"]["judge"] == {
-        "metric": "throughput_qps",
-        "op": ">",
-        "value": pytest.approx(4012.3),
-    }
+    assert brief["baseline_reference"]["metrics"] == {"throughput_qps": 100, **expected_latency}
+    assert not validate_domain_brief(brief, path=str(path))
+    check_brief(brief)
 
 
 def test_entry_is_optional_for_domain_briefs_and_validated_when_present():
@@ -528,7 +528,8 @@ def test_kernel_reference_uses_actual_predecessor_after_unblock(tmp_path, prior,
         assert not validate_domain_brief(brief, path="kernel_brief.json")
         reference = brief["baseline_reference"]
         assert reference["metrics"] == ({} if expected is None else {"throughput_qps": expected})
-        assert brief["measurement_protocol"]["judge"]["value"] == expected
+        assert "judge" not in brief["measurement_protocol"]
+        check_brief(brief)
         assert reference["launch"]["recipe_ref"] == str(run / "baseline/resolved.json")
         if proposed is not None:
             decision.write_text("{}", encoding="utf-8")
@@ -620,7 +621,8 @@ def test_kernel_spawn_with_missing_performance(tmp_path: Path):
         assert [t.kind for t in tasks] == ["domain.spawn"]
         brief = tasks[0].params["brief"]
         assert brief["baseline_reference"]["metrics"] == {}
-        assert brief["measurement_protocol"]["judge"]["value"] is None
+        assert "judge" not in brief["measurement_protocol"]
+        check_brief(brief)
         assert not validate_domain_brief(brief, path="kernel_brief.json")
     finally:
         coordinator.close()

@@ -7,19 +7,19 @@
 `setup → plan → implement → verify → deliver`（异常终态 `aborted`）：
 
 - **setup**：核对 brief/环境，复制隔离源码到 `scratch/`，按 brief 是否带基线二选一：
-  - brief `baseline_reference.metrics` 非空（tuner 已测基线）：`baseline_source_mode=reused_prelude`，**直接复用、零补测**；`baseline_metrics` 照抄 brief 读数（`throughput_samples` 可留空），`evidence_refs` 必须指向 tuner 基线产物（如 PRELUDE 的 perf_summary）。
-  - brief 未带基线（metrics 为空，算子 Agent 独立使用场景）：`baseline_source_mode=measured_fresh`，本地起服实测 >=3 样本取中位数 + 噪声带。
+  - `baseline_reference.metrics` 有吞吐时使用 `reused_prelude`，直接复用、零补测。将 `throughput_qps` 和可用的 `ttft_ms`、`tpot_ms` 填入 `baseline_metrics` 对应的中位数字段，缺测的延迟轴留 `null`，`throughput_samples` 可为空数组。照抄 `baseline_reference.noise_band_pct`。在工作区 `evidence/` 下保存冻结任务书或前序基线的证据副本，`evidence_refs` 引用该副本。
+  - `metrics` 为空（如 Quant 之后或前序缺测）时使用 `measured_fresh`，按当前模型和冻结配置本地起服，实测至少 3 个样本，填写吞吐中位数、TTFT、TPOT 和噪声带。
 - **plan**：归因选机会。**每轮由你自行判断是否需要重新做整网 profiling 归因**（可委托 `profile-agent`），并在 `thinking.profile_diagnosis` 填写 `profile_decision`（`fresh_profile` / `reuse_previous_profile`）与 `profile_decision_basis` 说明判断依据；选择复用旧画像时，`results.profiling_source=reused_previous_profile` 且 `profiled_fingerprint` 必须如实等于某个前序已提交 plan 的画像指纹（禁止伪装成新画像）。列出机会前先做**计算/通信/搬运/Host/调度全局概览**（按 `bottleneck_breakdown` 五键分母），Host 侧开销是一等分析维度：`host_scheduling_pct` 显著（如 host self 占 stage ≥50% 且 device free <5%）即按流水线限速点对待，须用 hotspot-op-attribution 把 host 链（wrapper→aten 调用→dispatch，含 `aten::item` 读回等同步点）映射到源码并立项量化 host 段收益——host 与 device 时间重叠不等于无收益，消掉串行化 host 段会同时释放两侧时间；读数偏高时可加探针验证，不得仅以「profiler 开销可能虚高」贴现跳过。列出机会并做 Amdahl 理论收益评估，选定本轮 1 个机会。`top_hotspots` 列入的所有热点（不设最小占比门槛，含 host 侧，`category=host_dispatch`）都必须在 `thinking.opportunities` 中被覆盖；凡整网收益上限为正的机会，要么逐轮进 implement/verify 实测，要么以 `disposition=rejected` + 非空 `rejection_basis` + 真实探测证据显式排除——deferred 不等于耗尽，同热点其他机会的排除不能替它闭环；收益为正就继续迭代。
 - **implement**：编码 + 生效确认 + 算子局部精度/性能验证。三种结局：`local_accepted_defer_e2e`（局部过、**中间轮可暂缓 E2E**，改动暂存 `working/` 直接进下轮 plan）、`ready_for_verify`（局部过、立即整网验收；**强制门槛：局部加速比 > 1.05（单算子收益 > 5%）**，不达标只能继续迭代或 `local_failed_rollback`）、`local_failed_rollback`（局部败、回退到 `working/` 换方向）。
-- **verify**：对 `working/` 全部累积改动起服做 >=3 次整网实测（可委托 `aisbench-agent`），裁决 `keep`（升级为 `verified_best/`）或 `rollback`（双回退）。**整网层不设噪声带：实测增益 `delta_vs_prev_verified_best_pct > 0` 即 keep，非正一律 rollback。**
+- **verify**：TTFT、TPOT 仍须实测。上一已验证最佳结果（初始为 setup 基线）缺少某轴的正数参考值时，该轴变化率留 `null`。对 `working/` 全部累积改动起服做 >=3 次整网实测（可委托 `aisbench-agent`），裁决 `keep`（升级为 `verified_best/`）或 `rollback`（双回退）。**整网层不设噪声带：实测增益 `delta_vs_prev_verified_best_pct > 0` 即 keep，非正一律 rollback。**
 - **deliver**：**末轮强制 E2E 闸门**——存在未测累积改动（`has_unverified_changes`）时禁止直接交付；到最后一轮配额或时间收尾窗时禁止再 `defer_e2e`。清场、写 `kernel_result.json` 与最终提案后交付。
 
 ## 2. 四个命令
 
 ```bash
 python -m domain_agents.kernel.state status --workspace <ws>   # 当前状态/draft 路径/预算/允许迁移
-python -m domain_agents.kernel.state check  --workspace <ws>   # 只校验 draft，返回逐字段错误清单
-python -m domain_agents.kernel.state next   --workspace <ws> --to <目标态>  # 校验+提交+生成下一 draft
+python -m domain_agents.kernel.state check  --workspace <ws> --brief <冻结输入文件>  # 只校验 draft，返回逐字段错误清单
+python -m domain_agents.kernel.state next   --workspace <ws> --brief <冻结输入文件> --to <目标态>  # 校验+提交+生成下一 draft
 python -m domain_agents.kernel.state abort  --workspace <ws> --reason "<具体原因>"  # 不可恢复阻塞
 ```
 

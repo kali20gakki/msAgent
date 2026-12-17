@@ -28,7 +28,7 @@
 
 ## 编排与协议边界
 
-Coordinator 的 PRELUDE 只执行配置解析、环境核对和模型基线，随后进入 Kernel，再进入其他注册角色。编排层不采集或解析 profiling，不依赖画像交付件，也不自动授权历史画像目录；已有证据通过 brief 显式传递。角色内部按需组织画像。
+Coordinator 的 PRELUDE 只执行配置解析、环境核对和模型基线，随后按实际域链派发 Quant、Kernel 和 Hyperparam。编排层不采集或解析 profiling，不依赖画像交付件，也不自动授权历史画像目录；已有证据通过 brief 显式传递。角色内部按需组织画像。
 
 编排模型测试与 Kernel 使用同一 AISBench 技能，通过冻结 endpoint 测量整个多机服务。三轮性能 case 使用同一个服务身份，按 AISBench 原生结果核对有效性；控制机 tokenizer 路径与目标模型路径分别声明。
 

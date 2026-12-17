@@ -59,6 +59,31 @@ def test_delivery_accepts_removed_unrestricted_flag(tmp_path):
     assert "async-scheduling" not in proposal["change"]["serving_flags"]
 
 
+@pytest.mark.parametrize("ttft,tpot,selected", [(500, 50, True), (501, 50, False), (500, 51, False)])
+def test_optix_limits_and_selection_receipt_without_input_judge(ttft, tpot, selected):
+    from domain_agents.optix.recipe_export import build_selection_receipt
+    from tuner.domains.brief import build_domain_brief
+    from tuner.phases.handlers import _latency_slo_for
+    from test_domain_brief_and_verify import _sources
+
+    resolved = {"optix": {"ttft_limit_ms": 500, "tpot_limit_ms": 50}}
+    slo = _latency_slo_for("hyperparam", resolved)
+    brief = build_domain_brief(_sources(
+        slot="hyperparam", latency_slo=slo, no_regression_axes=tuple(sorted(slo)),
+        baseline_metrics={"throughput_qps": 100, "ttft_ms": 600, "tpot_ms": 60},
+    ))
+    assert "judge" not in brief["measurement_protocol"]
+    observed = {"generate_speed": 120, "ttft_ms": ttft, "tpot_ms": tpot, "success_rate": 1}
+    receipt = build_selection_receipt(
+        brief, {"internal_validation": {"observed": observed}},
+        proposal_ref="proposals/best.json", proposal_sha256="a" * 64,
+    )
+    assert receipt["checks"]["no_regression"] is True
+    assert receipt["checks"]["latency_slo"] is selected
+    assert receipt["selected"] is selected
+    assert receipt["judge"]["value"] == 120
+
+
 def test_delivery_cli_from_tuner_brief(tmp_path):
     from pathlib import Path
     from domain_agents.optix.delivery import main

@@ -707,9 +707,6 @@ def _domain_brief(
     if devices and isinstance(devices[0], dict) and devices[0].get("name"):
         npu_type = str(devices[0]["name"])
     memory_gb_per_card = _memory_gb_per_card(devices)
-    # 吞吐目标折算已随 --goal 下线（11-25 D5）：brief 的 objective.user_goal
-    # 恒写 ``{"declared": false}``，判式回落「打过基线读数」（maximize 轴）。
-    user_goal = None
     # 延迟 SLO 只作用于 hyperparam（OptiX）：声明面在 e2e_config 的 optix 段；
     # kernel/quant 不感知这两项，brief 的 constraints.latency_slo 为空。
     slot_name = str(inputs.get("slot") or "")
@@ -764,7 +761,6 @@ def _domain_brief(
                 ).get("code_id")
                 or ""
             ),
-            user_goal=user_goal,
             # 延迟 SLO（绝对上限）＋声明轴同作无回退轴（相对回归）：单源
             # 同一段 run 级声明，两道门在判卷侧各判各的
             latency_slo=latency_slo,

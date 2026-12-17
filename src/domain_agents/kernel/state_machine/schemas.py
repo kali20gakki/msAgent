@@ -185,15 +185,18 @@ def validate_setup(data: dict) -> Errors:
     _req_enum(errors, results, "baseline_source_mode", "results", BASELINE_SOURCE_MODES)
 
     metrics = _req(errors, results, "baseline_metrics", "results")
+    if metrics is not None and not isinstance(metrics, dict):
+        _err(errors, "results.baseline_metrics", "应为对象")
     if isinstance(metrics, dict):
         mode = results.get("baseline_source_mode")
-        # reused_prelude＝tuner 已给基线：直接复用零补测，samples 可为空；
-        # measured_fresh＝brief 未带基线（如算子 Agent 独立使用）：本地实测 >=3 样本。
-        _check_samples(errors, metrics, "results.baseline_metrics",
-                       min_len=0 if mode == "reused_prelude" else 3)
-        _req_num(errors, metrics, "ttft_ms_median", "results.baseline_metrics", nonneg=True)
-        _req_num(errors, metrics, "tpot_ms_median", "results.baseline_metrics", nonneg=True)
-        _req_num(errors, metrics, "noise_band_pct", "results.baseline_metrics", positive=True)
+        # 前序可能只提供吞吐。复用时保留缺测轴，不能编造延迟或补填旧模型读数。
+        reused = mode == "reused_prelude"
+        _check_samples(errors, metrics, "results.baseline_metrics", min_len=0 if reused else 3)
+        for key in ("ttft_ms_median", "tpot_ms_median"):
+            if not reused or metrics.get(key) is not None:
+                _req_num(errors, metrics, key, "results.baseline_metrics", nonneg=True)
+        # 实测样本相同或波动极小时，IQR/MAD 噪声带取两位小数后也可能为零。
+        _req_num(errors, metrics, "noise_band_pct", "results.baseline_metrics", nonneg=True)
 
     _req_str_list(errors, results, "evidence_refs", "results", non_empty=True)
 
@@ -483,9 +486,12 @@ def validate_verify(data: dict) -> Errors:
         _check_samples(errors, metrics, "results.metrics", min_len=3)
         for key in ("ttft_ms_median", "tpot_ms_median"):
             _req_num(errors, metrics, key, "results.metrics", nonneg=True)
-        for key in ("delta_vs_original_pct", "delta_vs_prev_verified_best_pct",
-                    "ttft_delta_vs_prev_verified_best_pct", "tpot_delta_vs_prev_verified_best_pct"):
+        for key in ("delta_vs_original_pct", "delta_vs_prev_verified_best_pct"):
             _req_num(errors, metrics, key, "results.metrics")
+        # 缺少延迟分母时无法计算变化率。是否有分母由 check_verify 根据历史判定。
+        for key in ("ttft_delta_vs_prev_verified_best_pct", "tpot_delta_vs_prev_verified_best_pct"):
+            if metrics.get(key) is not None:
+                _req_num(errors, metrics, key, "results.metrics")
 
     slo = _req(errors, results, "slo_check", "results")
     if isinstance(slo, dict):

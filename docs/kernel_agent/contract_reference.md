@@ -1,6 +1,6 @@
 # Kernel Agent 输入输出约定（v1.4）
 
-输入输出以本仓库 `src/tuner/domains/handoff.py`、`result.py`、`verify.py` 和 [域代理 I/O 规约](../tuner/domain_agent_io_contract.md) 为准。当前编排层完成环境检查与模型基线后进入 Kernel，再按注册链路进入其他角色；profiling 的采集、解析由各角色自行组织。运行时以本次冻结 brief 为唯一任务输入。
+输入输出以本仓库 `src/tuner/domains/handoff.py`、`result.py`、`verify.py` 和 [域代理 I/O 规约](../tuner/domain_agent_io_contract.md) 为准。当前编排层完成环境检查与模型基线后按注册链路进入各角色；profiling 的采集、解析由各角色自行组织。运行时以本次冻结 brief 为唯一任务输入。
 
 ## 输入
 
@@ -15,7 +15,8 @@ baseline_reference measurement_protocol resource_grant shared_evidence process
 - identity 含 model{name,path,...}、framework{name,versions{vllm,vllm_ascend,torch_npu,cann}}、hardware{topology,nodes[]}。node 必须有 host/role/npu/非空 cards。parallelism 采用实现词表 tp/ep/pp，而不是文档示例 tensor_parallel。
 - objective 包含 user_goal（未声明为 declared:false）、maximize 和 constraints 三项。workload 包含 isl/osl/conc。
 - baseline_reference 包含完整 effective_config、launch、metrics、noise_band_pct、artifacts_dir；launch_recipe 是冻结件路径，必须在读白名单内。
-- measurement_protocol 含 judge、scoring、warmup_runs、measure_runs、golden_check、bench_protocol。
+- Kernel 收到空 metrics 时在 setup 实测至少三个样本。复用已有吞吐时只填写上游提供的延迟轴，缺失的轴可留空。
+- measurement_protocol 含 scoring、warmup_runs、measure_runs、golden_check、bench_protocol。
 - resource_grant=null 是提议型，不得硬件测试；租借型有 nodes/service_ports/lease_window_s/ownership/release_terms/self_test。
 - shared_evidence.prior_artifacts 使用绝对路径，且外部证据必须落在 read_only_paths 白名单内；允许读取白名单之外内容不是 workspace cwd 自动授予的能力。
 - process.workspace_dir/result_path/read_only_paths/deadline_wall_clock_s/budget.max_turns 必填；scratch/evidence 可省略，默认为工作区下对应目录。

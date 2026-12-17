@@ -149,14 +149,11 @@ def _nodes(value, path: str, *, hardware: bool = False) -> None:
                 _optional_strings(container, "image name", where + ".container")
 
 
-def _judge(value, path: str, *, declared: bool = False) -> None:
-    if declared:
-        _object(value, "declared", "metric op value", path=path)
-        _bool(value["declared"], path + ".declared")
-        if value["declared"]:
-            _object(value, "declared metric op value", path=path)
-    else:
-        _object(value, "metric op value", path=path)
+def _validate_user_goal(value, path: str) -> None:
+    _object(value, "declared", "metric op value", path=path)
+    _bool(value["declared"], path + ".declared")
+    if value["declared"]:
+        _object(value, "declared metric op value", path=path)
     # Optional predicate fields still have types when declared=false.
     _optional_strings(value, "metric op", path)
     if "value" in value:
@@ -203,7 +200,7 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
         _optional_strings(interconnect, "hccl", "identity.hardware.interconnect", nullable=True)
 
     objective = _object(data["objective"], "user_goal maximize constraints", path="objective")
-    _judge(objective["user_goal"], "objective.user_goal", declared=True)
+    _validate_user_goal(objective["user_goal"], "objective.user_goal")
     _str(objective["maximize"], "objective.maximize")
     constraints = _object(objective["constraints"],
                           "golden_pass_required no_regression_axes forbidden_changes latency_slo",
@@ -248,9 +245,8 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
         _str(multi["mechanism"], "baseline_reference.launch.multi_node.mechanism")
         _list(multi["workers"], "baseline_reference.launch.multi_node.workers", nonempty=True)
 
-    protocol = _object(data["measurement_protocol"], "judge scoring warmup_runs measure_runs golden_check bench_protocol",
+    protocol = _object(data["measurement_protocol"], "scoring warmup_runs measure_runs golden_check bench_protocol",
                        "note", path="measurement_protocol")
-    _judge(protocol["judge"], "measurement_protocol.judge")
     _str(protocol["scoring"], "measurement_protocol.scoring")
     _int(protocol["warmup_runs"], "measurement_protocol.warmup_runs")
     _int(protocol["measure_runs"], "measurement_protocol.measure_runs", 1)

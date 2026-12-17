@@ -71,7 +71,7 @@ def create_fixture(root: Path) -> tuple[Path, str]:
                  "launch_recipe": str(resolved), "code_edits": []},
                  "launch": {"argv": ["fixture-only"], "env": {}, "recipe_ref": str(resolved), "multi_node": None},
                  "metrics": {"synthetic_fixture_axis": 1.0}, "noise_band_pct": 0, "artifacts_dir": str(root / "baseline")},
-             "measurement_protocol": {"judge": {"metric": "throughput_qps", "op": ">=", "value": 0},
+             "measurement_protocol": {
                  "scoring": "same-window same-machine pair, median of 3", "warmup_runs": 1,
                  "measure_runs": 3, "golden_check": True, "bench_protocol": {"tool": "synthetic-fixture"},
                  "note": "synthetic CPU fixture, not E2E/NPU"},

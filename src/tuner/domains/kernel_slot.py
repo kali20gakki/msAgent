@@ -83,7 +83,12 @@ def _kernel_metrics(
         if throughput is not None and throughput > 0:
             latency = perf.get("latency")
             if isinstance(latency, dict):
-                latency = {key: _number(value) for key, value in latency.items()}
+                # Kernel 复用时要求延迟非负。异常读数按缺测处理，保留吞吐和其他有效轴。
+                latency = {
+                    key: value
+                    for key, raw in latency.items()
+                    if (value := _number(raw)) is not None and value >= 0
+                }
             return dbrief.baseline_axes(throughput, latency)
     elif previous_phase == pm.DOMAIN_HYPERPARAM and previous_result:
         throughput = _optix_throughput(Path(previous_result))
@@ -139,9 +144,6 @@ def materialize_kernel_brief(
             if devices and isinstance(devices[0], dict) and devices[0].get("name"):
                 npu_type = str(devices[0]["name"])
 
-    # 吞吐目标折算已随 --goal 下线（11-25 D5）：brief 的 objective.user_goal
-    # 恒写 ``{"declared": false}``，判式回落「打过基线读数」。
-    user_goal = None
     # 延迟 SLO 只作用于 hyperparam（OptiX）：kernel 不感知 TTFT/TPOT 上限，
     # 也不派生无回退轴——kernel 只管吞吐与精度，服务参数约束归 hyperparam。
     latency_slo: dict[str, float] = {}
@@ -220,7 +222,6 @@ def materialize_kernel_brief(
         deadline_wall_clock_s=None,
         max_turns=int(params["agent_max_turns"]) if params.get("agent_max_turns") is not None else None,
         code_id=str(code_id or ""),
-        user_goal=user_goal,
         latency_slo=latency_slo,
         no_regression_axes=no_regression_axes,
         time_budget=time_budget,

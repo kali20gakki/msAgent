@@ -139,7 +139,6 @@ _LAUNCH_KEYS = frozenset({"argv", "env", "recipe_ref", "multi_node"})
 _MULTI_NODE_KEYS = frozenset({"mechanism", "workers"})
 _PROTOCOL_KEYS = frozenset(
     {
-        "judge",
         "scoring",
         "warmup_runs",
         "measure_runs",
@@ -148,7 +147,6 @@ _PROTOCOL_KEYS = frozenset(
         "note",
     }
 )
-_JUDGE_KEYS = frozenset({"metric", "op", "value"})
 _GRANT_KEYS = frozenset(
     {
         "nodes",
@@ -220,17 +218,15 @@ def validate_domain_brief(data: Any, *, path: str) -> list[FieldError]:
     _check_objective(data["objective"], path=path, errors=errors)
     _check_workload(data["workload"], path=path, errors=errors)
     baseline = data["baseline_reference"]
-    deferred = (
+    allow_empty_metrics = (
         data["domain"] == "kernel"
         and isinstance(baseline, dict)
         and baseline.get("metrics") == {}
         and isinstance(data["objective"], dict)
         and data["objective"].get("user_goal") == {"declared": False}
     )
-    _check_baseline_reference(baseline, path=path, errors=errors, deferred=deferred)
-    _check_measurement_protocol(
-        data["measurement_protocol"], path=path, errors=errors, deferred=deferred
-    )
+    _check_baseline_reference(baseline, path=path, errors=errors, allow_empty_metrics=allow_empty_metrics)
+    _check_measurement_protocol(data["measurement_protocol"], path=path, errors=errors)
     _check_resource_grant(data["resource_grant"], path=path, errors=errors)
     grant = data["resource_grant"]
     if isinstance(grant, dict) and "port_policy" in grant:
@@ -781,7 +777,7 @@ def _check_workload(group: Any, *, path: str, errors: list[FieldError]) -> None:
 
 
 def _check_baseline_reference(
-    group: Any, *, path: str, errors: list[FieldError], deferred: bool
+    group: Any, *, path: str, errors: list[FieldError], allow_empty_metrics: bool
 ) -> None:
     """baseline_reference：从调起者最优起步——完整生效面＋读数＋噪声带＋产物目录。
 
@@ -849,7 +845,7 @@ def _check_baseline_reference(
             errors=errors,
         )
 
-    _check_dict_at(group, "metrics", where="baseline_reference", errors=errors, allow_empty=deferred)
+    _check_dict_at(group, "metrics", where="baseline_reference", errors=errors, allow_empty=allow_empty_metrics)
     _check_num_at(
         group, "noise_band_pct", where="baseline_reference", errors=errors, low=0
     )
@@ -965,9 +961,9 @@ def _check_bench_protocol(value: Any, *, errors: list[FieldError]) -> None:
 
 
 def _check_measurement_protocol(
-    group: Any, *, path: str, errors: list[FieldError], deferred: bool
+    group: Any, *, path: str, errors: list[FieldError]
 ) -> None:
-    """measurement_protocol：度量主权——告知判法、不交判权（量具对齐传实物）。"""
+    """measurement_protocol：校验测量次数、统计方法和基准测试配置。"""
     if not isinstance(group, dict):
         _err(
             errors,
@@ -977,31 +973,6 @@ def _check_measurement_protocol(
         )
         return
     _reject_unknown(group, _PROTOCOL_KEYS, where="measurement_protocol", errors=errors)
-
-    judge = group.get("judge")
-    if not isinstance(judge, dict):
-        _err(errors, "measurement_protocol", "judge", "类型应为对象（终审判式）")
-    else:
-        _reject_unknown(
-            judge, _JUDGE_KEYS, where="measurement_protocol.judge", errors=errors
-        )
-        _require(
-            judge,
-            ("metric", "op", "value"),
-            where="measurement_protocol.judge",
-            errors=errors,
-        )
-        _check_str_at(
-            judge, "metric", where="measurement_protocol.judge", errors=errors
-        )
-        _check_str_at(judge, "op", where="measurement_protocol.judge", errors=errors)
-        if deferred:
-            if judge != {"metric": "throughput_qps", "op": ">", "value": None}:
-                _err(errors, "measurement_protocol", "judge", "Kernel 缺测时吞吐判式须待定")
-        else:
-            _check_num_at(
-                judge, "value", where="measurement_protocol.judge", errors=errors, low=0
-            )
 
     _check_str_at(group, "scoring", where="measurement_protocol", errors=errors)
     _check_int_at(

@@ -592,11 +592,8 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     if parallelism:
         model_section["parallelism"] = dict(parallelism)
 
-    # 判式：显式目标在场用显式目标；否则「打过基线读数」——增量目标语义
-    # （target_gain_pct）由调起方折算成轴判式后传入，生成器不猜。
     if sources.user_goal is not None:
         metric, op, value = sources.user_goal
-        judge = {"metric": metric, "op": op, "value": value}
         user_goal: dict[str, Any] = {
             "metric": metric,
             "op": op,
@@ -604,14 +601,6 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
             "declared": True,
         }
     else:
-        judge = {
-            "metric": sources.maximize,
-            "op": ">",
-            "value": (
-                None if slot == KERNEL_SLOT and not sources.baseline_metrics
-                else float(sources.baseline_metrics.get(sources.maximize, 0.0))
-            ),
-        }
         user_goal = {"declared": False}
 
     # 租借凭证（恒在场——所有 agent 都是租借型）：卡面翻 nodes[]＋
@@ -790,7 +779,6 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
             "artifacts_dir": baseline_dir,
         },
         "measurement_protocol": {
-            "judge": judge,
             "scoring": _SCORING,
             "warmup_runs": sources.warmup_runs,
             "measure_runs": sources.measure_runs,
