@@ -23,12 +23,14 @@ from .settings import latency_slo_source, optix_settings
 from tuner.domains.handoff import PROTECTED_ENV, validate_domain_brief
 from tuner.executors.aisbench_baseline_result import _perf
 
-FIXED = {
+PROTECTED_FLAGS = {
     "model", "host", "port", "served-model-name", "pipeline-parallel-size",
     "data-parallel-address", "data-parallel-rpc-port", "data-parallel-start-rank", "data-parallel-rank",
-    "device", "device-ids", "kv-transfer-config", "distributed-executor-backend", "enable-expert-parallel",
+    "device", "device-ids", "kv-transfer-config", "distributed-executor-backend",
     "worker-cls", "worker-extension-cls", "trust-remote-code", "config",
     "tokenizer", "tokenizer-config", "quantization", "load-format",
+    "api-key", "ssl-keyfile", "ssl-certfile", "ssl-ca-certs", "middleware",
+    "allowed-local-media-path", "allowed-media-domains", "help", "version", "headless",
 }
 DEFAULT_SEARCH_TRIALS = 20
 BENCHMARK_RESULT = "benchmark/result.json"
@@ -60,8 +62,8 @@ def patch_flags(argv, edits, policy, forbidden):
     if argv[:2] != ["vllm", "serve"] or "--" in argv:
         raise ValueError("native tuning requires an explicit vllm serve command")
     for flag, edit in edits.items():
-        if (not re.fullmatch(r"[a-z][a-z0-9-]*", flag) or flag in FIXED or flag in forbidden
-                or flag.startswith(("no-", "decode-context-parallel")) or (
+        if (not re.fullmatch(r"[a-z][a-z0-9-]*", flag) or flag in PROTECTED_FLAGS or flag in forbidden
+                or flag.startswith("no-") or flag.endswith(("-port", "-ports")) or (
                     flag.startswith("data-parallel") and flag not in {"data-parallel-size", "data-parallel-size-local"}
                 )):
             raise ValueError(f"fixed or invalid service parameter: {flag}")
@@ -156,7 +158,9 @@ def apply_changes(baseline, changes, parameters, brief):
         if structured and set(edits) - {"flags", "env", "cards"}:
             raise ValueError("service changes must contain flags, env or cards")
         flags = edits.get("flags", {}) if structured else edits
-        patch_flags(service["argv"], flags, parameters, forbidden)
+        # New inputs freeze capabilities by service. Existing replay records use a flat table.
+        policy = parameters.get(service_id, parameters)
+        patch_flags(service["argv"], flags, policy, forbidden)
         node = nodes[service["node"]]
         if "cards" in edits and structured:
             if "tp-degree" in forbidden or "cards" in forbidden:
@@ -182,7 +186,9 @@ def apply_changes(baseline, changes, parameters, brief):
                 env[name] = value
             else:
                 raise ValueError(f"invalid environment value: {name}")
-        dimensions = {"tensor-parallel-size", "data-parallel-size", "data-parallel-size-local"}
+        dimensions = {"tensor-parallel-size", "data-parallel-size", "data-parallel-size-local",
+                      "decode-context-parallel-size", "prefill-context-parallel-size", "cp-kv-cache-interleave-size",
+                      "block-size"}
         if dimensions & set(flags) or (structured and "cards" in edits):
             from tuner.final_compose import _flags_from_command
 
@@ -190,11 +196,21 @@ def apply_changes(baseline, changes, parameters, brief):
             tp = int(values.get("tensor-parallel-size", 1))
             dp = int(values.get("data-parallel-size", 1))
             local_dp = int(values.get("data-parallel-size-local", dp))
-            if min(tp, dp, local_dp) < 1 or local_dp > dp or tp * local_dp > len(service["cards"]):
+            dcp = int(values.get("decode-context-parallel-size", 1))
+            pcp = int(values.get("prefill-context-parallel-size", 1))
+            pp = int(values.get("pipeline-parallel-size", 1))
+            if dcp < 1 or tp % dcp:
+                raise ValueError("decode context parallel size must divide TP")
+            if min(tp, dp, local_dp, pcp, pp) < 1 or local_dp > dp or tp * pp * pcp * local_dp > len(service["cards"]):
                 raise ValueError("TP and local DP exceed the service's leased cards")
             if deployment["mechanism"] == "pd_disaggregated":
-                if local_dp != dp or tp * dp != len(service["cards"]):
-                    raise ValueError("explicit PD service requires TP × DP to match its assigned cards")
+                if local_dp != dp or tp * dp * pcp != len(service["cards"]):
+                    raise ValueError("explicit PD service requires TP × DP × PCP to match its assigned cards")
+                if dcp > 1:
+                    interleave = values.get("cp-kv-cache-interleave-size")
+                    block = values.get("block-size")
+                    if not interleave or str(interleave) != str(block):
+                        raise ValueError("PD DCP requires explicit matching KV interleave and block size")
                 if dp > 1 and int(values.get("data-parallel-rpc-port", 0)) not in service["ports"]:
                     raise ValueError("reserve the DP RPC port in Tuner's deployment plan before searching DP")
             if "tp-degree" in forbidden and "tensor-parallel-size" in flags:
@@ -466,7 +482,7 @@ def main():
     parser.add_argument("--brief", required=True, type=Path)
     parser.add_argument("--inputs", type=Path)
     command = parser.add_subparsers(dest="action", required=True)
-    command.add_parser("prepare").add_argument("parameters", type=Path)
+    command.add_parser("prepare")
     command.add_parser("measure").add_argument("candidate", type=Path)
     command.add_parser("summarize").add_argument("--stop-reason", required=True)
     command.add_parser("deliver").add_argument("--stop-reason", required=True)
@@ -475,7 +491,7 @@ def main():
     if args.action == "prepare":
         from .prepare import prepare
 
-        result = {"inputs": str(prepare(args.brief, read(args.parameters)))}
+        result = {"inputs": str(prepare(args.brief))}
     elif args.action == "cleanup":
         brief = read(args.brief)
         if validate_domain_brief(brief, path=str(args.brief)) or brief.get("domain") != "hyperparam":

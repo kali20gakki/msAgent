@@ -6,6 +6,7 @@ Hyperparam 通过同一个 OptiX 域入口启动。搜索执行由 Tuner 的 Dep
 | --- | --- |
 | `entry.py`、`agent-sdk.yaml`、`SKILL.md` | Hyperparam 入口、角色注册和候选生成流程 |
 | `prepare.py`、`settings.py` | 从 brief 和部署配方读取基线、压测口径及寻优配置 |
+| `capabilities.py` | 从各服务实际运行环境探测 vLLM 参数类型 |
 | `trial.py` | 应用候选差异，调用 Tuner 起停服务和 AISBench，记录搜索及复测结果 |
 | `delivery.py`、`selection.py` | 生成候选提案和选优凭据，供 Tuner 复测与最终配置重放 |
 | `progress.py` | 结合角色上报和 `trials/` 实测记录展示进度 |
@@ -14,16 +15,10 @@ Hyperparam 通过同一个 OptiX 域入口启动。搜索执行由 Tuner 的 Dep
 在运行 Tuner 的容器中设置以下路径，再使用现有 Tuner 命令和 YAML。
 
     export TUNER_OPTIX_KNOWLEDGE=/path/to/knowledge
-    export TUNER_OPTIX_PARAMETERS=/path/to/parameters.json
-
-参数表描述当前后端版本允许的服务参数类型。示例为格式说明。
-
-    {"max-num-seqs":"value","max-num-batched-tokens":"value","async-scheduling":"boolean"}
-
-value 接收数值、字符串或 JSON。switch 是单向开关。boolean 支持正反开关。TP、DP 和本机 DP 为数值类型，由入口提供。
+启动时按服务探测 `vllm serve --help=all` 支持的参数，将参数类型冻结进 `trials/inputs.json`。Agent 结合知识库和实测自主选择参数与取值。value 接收标量或 JSON，switch 是单向开关，boolean 支持正反开关。
 
 - 单机混部沿用主流程的服务和卡分配。单机和双机 PD 使用原有的显式部署配方。按服务 ID 提交 flags、env，以及需要时的 cards 差异。
-- TP、DP 调整遵守 brief 禁改项和授予卡。PD 单服务的 TP × DP 要等于该服务的配卡数。DP RPC 端口由主流程既有部署计划明确预留。服务 HTTP、KV、Router 等端口、网络绑定和租约按该计划校验。
+- TP、DP、PCP 调整遵守 brief 禁改项和授予卡。PD 单服务的 TP × DP × PCP 要等于该服务的配卡数。EP 由知识库确认模型与组合适用性；DCP 必须整除 TP，PD DCP 需要显式匹配 KV interleave 与 block size。PP 仍受现有 Tuner 部署能力限制。DP RPC 端口由主流程既有部署计划明确预留。服务 HTTP、KV、Router 等端口、网络绑定和租约按该计划校验。
 - optix.allow_concurrency_search 控制搜索中的客户端并发。基线复测使用原始并发，候选复测使用该候选的并发。未指定 optix.search_trials 或设为 null 时默认 20 次搜索候选。每次发起的候选均计入次数，包括已发起后失败的候选，基线与复测另计。正常流程达到配置轮数后进入复测和交付；Tuner 搜索截止后可用已完成的证据继续复测和交付。
 - Agent 在 trials/ 下保留候选、部署计划、指标和清理回执，AISBench 原始结果在 `trials/<id>/benchmark/`。正式提案仍使用现有 config_snapshot 或 pd_parameter_delta。复测与最终合成都基于同一份候选差异重放。
 

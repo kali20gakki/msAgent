@@ -11,7 +11,6 @@ from tuner.domains.registry import builtin_registry
 
 @pytest.fixture(autouse=True)
 def prepared_inputs(monkeypatch):
-    monkeypatch.setenv("TUNER_OPTIX_PARAMETERS", "parameters.json")
     monkeypatch.setattr(prepare, "missing_environment", lambda: [])
     monkeypatch.setattr(prepare, "prepare", lambda *_: None)
     monkeypatch.setattr(trial, "read", lambda *_: {})

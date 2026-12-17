@@ -6,10 +6,11 @@ from domain_agents.common.model_service.plan import from_resolved, validate_plan
 from tuner.domains.sdk_entry import _load_brief, _run_root
 from tuner.executors.aisbench_baseline import _request
 
+from .capabilities import discover
 from .trial import authorized, read, search_trial_limit
 
 
-def prepare(brief_path, parameters):
+def prepare(brief_path):
     """Build the native trial inputs using the same Tuner performance request as final verification."""
     brief_path = Path(brief_path).resolve(strict=True)
     brief = _load_brief(brief_path)
@@ -62,16 +63,13 @@ def prepare(brief_path, parameters):
     if not destination.exists():
         stage_inputs.prepare(preparation)
     path = output / "inputs.json"
-    if not isinstance(parameters, dict) or any(
-        kind not in {"value", "switch", "boolean"} for kind in parameters.values()
-    ):
-        raise ValueError("invalid backend parameter type table")
+    previous = read(path) if path.is_file() else None
+    parameters = previous["parameters"] if previous is not None else discover(deployment, grant, output)
     inputs = {
         "plan": read(destination / "plan.json"), "bindings": read(destination / "bindings.json"),
         "pd_nodes": pd_nodes,
         "search_trials": search_trial_limit(brief),
-        "parameters": {**parameters, "tensor-parallel-size": "value",
-                       "data-parallel-size": "value", "data-parallel-size-local": "value"},
+        "parameters": parameters,
     }
     if path.is_file() and read(path) != inputs:
         raise ValueError("frozen native trial inputs changed")
@@ -83,7 +81,6 @@ def missing_environment():
 
     expected = {
         "TUNER_OPTIX_KNOWLEDGE": Path.is_dir,
-        "TUNER_OPTIX_PARAMETERS": Path.is_file,
     }
     return [key for key, valid in expected.items()
             if not os.environ.get(key) or not valid(Path(os.environ[key]))]

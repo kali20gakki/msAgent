@@ -6,12 +6,10 @@ description: Run OptiX service tuning for authorized mixed and PD deployments wi
 Use the original handoff brief and active Hyperparam lease from the task prompt.
 Tuner has prepared trials/inputs.json in the task workspace. Use that exact
 file for every trial. Read the method cards and compatibility rules from the
-directory named by TUNER_OPTIX_KNOWLEDGE. Read the approved parameter types
-from the inputs document. The examples use workspace-relative paths.
+directory named by TUNER_OPTIX_KNOWLEDGE. Read the runtime-discovered parameter types for each service ID from the inputs document. Use the knowledge base to choose the relevant options and their values. The examples use workspace-relative paths.
 
-Map parameter names without their leading '--' to value, switch, or boolean. Use value for scalar and JSON options, switch for a presence-only flag, and boolean where the backend supports both the positive and '--no-' forms. Only include backend options approved for tuning service behavior. Keep the endpoint, routing,
-leased nodes, and all service ports as supplied by Tuner. Search TP and DP
-within the declared placement. Use flags to change service arguments, env to set
+Map parameter names without their leading '--' to value, switch, or boolean. Use value for scalar and JSON options, switch for a presence-only flag, and boolean where the backend supports both the positive and '--no-' forms. Use backend options available for that service. Select values and combinations from the current workload, method cards and measured behavior. Keep the endpoint, routing,
+leased nodes, and all service ports as supplied by Tuner. Search TP, DP, EP and DCP within the declared placement and backend/model constraints. DCP must divide TP; PD DCP requires matching explicit KV interleave and block size. PP changes remain blocked by the Tuner deployment contract. Use flags to change service arguments, env to set
 or remove service environment values (null removes), and cards for an authorized
 PD service placement. A DP run must use any required RPC port already reserved
 by the main deployment plan. Respect all brief prohibitions.

@@ -15,14 +15,12 @@ def main(argv: list[str] | None = None) -> int:
         return sdk_entry.main(["--config", str(Path(__file__).with_name("agent-sdk.yaml")),
                                "--role", "optix", *args], cooperative_budget=True)
     from domain_agents.optix.prepare import missing_environment, prepare
-    from domain_agents.optix.trial import read
 
     missing = missing_environment()
     if missing:
         print("OptiX Hyperparam requires: " + ", ".join(missing), file=sys.stderr)
         return 2
-    parameters = read(Path(os.environ["TUNER_OPTIX_PARAMETERS"]))
-    prepare(Path(args[-1]), parameters)
+    prepare(Path(args[-1]))
     config = os.environ.get("TUNER_DOMAIN_AGENT_CONFIG") or str(Path(__file__).with_name("agent-sdk.yaml"))
     previous_python = os.environ.get("TUNER_PYTHON")
     os.environ["TUNER_PYTHON"] = sys.executable
