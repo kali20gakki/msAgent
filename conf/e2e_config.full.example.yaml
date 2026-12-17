@@ -75,7 +75,7 @@ aisbench:
 kernel:
   max_rounds: null                                    # 不限，与全局 round_budget 的轮数上限互斥
   no_gain_rounds: 3                                   # null 禁用该早停阈值
-  no_gain_pct: 0.1
+  no_gain_pct: 0.0
   health_timeout_sec: 3600                            # AISBench 服务就绪等待秒数
   cann_auto_clone: true
   candidate_readmission_ban: true

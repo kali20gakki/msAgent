@@ -158,7 +158,6 @@ deployment:
 
 kernel:
   max_rounds: null
-  goal_throughput_pct: null
   no_gain_rounds: 3
-  no_gain_pct: 2.0
+  no_gain_pct: 0.0
   cann_auto_clone: true

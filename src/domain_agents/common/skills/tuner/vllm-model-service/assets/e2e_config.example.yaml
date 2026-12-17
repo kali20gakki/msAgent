@@ -103,9 +103,8 @@ optix:
 
 # Kernel 域内部策略（以下为 resolve_e2e_config.py 默认值）
 kernel:
-  goal_throughput_pct: null        # 整网吞吐提升目标（%）；null = 沿用 run 级目标
   max_rounds: null                 # 算子优化任务上限；null = 不限（与 round_budget 互斥）
   no_gain_rounds: 3                # 连续 N 个算子任务无整网提升则结束；null = 禁用
-  no_gain_pct: 2.0                 # 无提升阈值（%），实际取 max(此值, 冻结噪声带)
+  no_gain_pct: 0.0                 # 无提升阈值（%），实际取 max(此值, 冻结噪声带)
   cann_auto_clone: true            # TOP1 为 CANN 算子时是否自动克隆配套源码
   candidate_readmission_ban: true  # 上一轮非构建原因被拒的算子是否禁止下一轮再选

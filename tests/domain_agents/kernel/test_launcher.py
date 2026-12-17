@@ -148,12 +148,14 @@ class FakeSDK:
     def __init__(self, capsys, ws, brief_path, brief, *, drive=None, turns=7):
         self.drive = drive
         self.prompts = []
+        self.max_turns = []
         self._args = (capsys, ws, brief_path, brief)
         self.turns = turns
 
     async def run_role(self, role, **kwargs):
         assert role == "kernel"
         self.prompts.append(kwargs["prompt"])
+        self.max_turns.append(kwargs.get("max_turns"))
         if self.drive is not None:
             self.drive(*self._args)
         return SimpleNamespace(status="completed", error=None, data=None,
@@ -194,6 +196,10 @@ def test_t9_full_loop_outer_contracts(tmp_path, capsys, monkeypatch):
                                        sdk=sdk, review=approve))
     assert result.status == "completed"
     assert "状态机 Resume Digest" in sdk.prompts[0]
+    assert "Kernel 有效配置" in sdk.prompts[0]
+    effective = read_json(ws / "evidence/workflow/effective-kernel-config.json")
+    assert effective["options"]["no_gain_pct"] == 0
+    assert sdk.max_turns == [10]
     # 交付纪律：agent → cleanup → 独立 review → install_best（顺序钉死）
     assert events == ["cleanup", "review", "install"]
 
@@ -249,6 +255,58 @@ def test_t9_leased_invocation_requires_cleanup(tmp_path, capsys):
         asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
                                   config_path=None, run_dir=tmp_path, sdk=sdk))
     assert sdk.prompts == []  # 闸门前置，SDK 未被拉起
+
+
+def test_t9_effective_kernel_config_reaches_prompt_and_evidence(tmp_path, capsys):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    brief["process"].pop("round_budget", None)  # 无全局配额时才允许 kernel 内部轮次/无增益旋钮
+    brief_path.write_text(json.dumps(brief))
+    (tmp_path / "inputs/resolved.json").write_text(json.dumps({
+        "fixture": True,
+        "kernel": {"max_rounds": 3, "no_gain_rounds": 2, "no_gain_pct": 0.5,
+                   "cann_auto_clone": True, "goal_throughput_pct": 50},
+    }), encoding="utf-8")
+    sdk = FakeSDK(capsys, ws, brief_path, brief)
+    with pytest.raises(ContractError, match="--resume"):
+        asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                  config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                  sdk=sdk, review=_approve))
+    config = read_json(ws / "evidence/workflow/effective-kernel-config.json")
+    assert config["options"]["max_rounds"] == 3
+    assert config["options"]["no_gain_rounds"] == 2
+    assert config["options"]["no_gain_pct"] == 0.5
+    assert "goal_throughput_pct" not in config["options"]
+    assert '"max_rounds": 3' in sdk.prompts[0]
+
+
+def test_t9_turn_budget_is_cumulative_across_resume(tmp_path, capsys, monkeypatch):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    from domain_agents.kernel.turn_usage import read_turns
+
+    monkeypatch.setattr("domain_agents.kernel.runtime_install.install_best",
+                        lambda context, result, *, completion=None: completion)
+    first = FakeSDK(capsys, ws, brief_path, brief, turns=6)
+    with pytest.raises(ContractError, match="--resume"):
+        asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                  config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                  sdk=first, review=_approve))
+    assert first.max_turns == [10]
+    assert read_turns(ws) == 6
+
+    second = FakeSDK(capsys, ws, brief_path, brief, drive=lambda *a: _drive_full(*a), turns=4)
+    result = asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                       config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                       sdk=second, review=_approve, resume=True))
+    assert result.status == "completed"
+    assert second.max_turns == [4]
+    assert read_turns(ws) == 10
+
+    third = FakeSDK(capsys, ws, brief_path, brief, turns=1)
+    with pytest.raises(ContractError, match="turn budget exhausted"):
+        asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                  config_path=None, run_dir=tmp_path, cleanup=_noop_cleanup,
+                                  sdk=third, review=_approve, resume=True))
+    assert third.prompts == []
 
 
 def test_t9_max_turns_fallback_writes_negative_result(tmp_path, capsys):

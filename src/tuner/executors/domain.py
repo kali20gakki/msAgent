@@ -1019,10 +1019,10 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                        "retry_reaped_pids": reap_by_mark(previous["reap_mark"])}
         # If the child never reached its entrypoint there is no state to restore.
         # A matching running/failed boot record is handled by the CLI itself.
-        # 续跑依据：states/ 状态链（committed 轮次）在场即可接。
-        from domain_agents.kernel.state_machine.engine import published_round
+        # 续跑依据：states/ 状态链（含尚未 committed 的 setup draft）在场即可接。
+        from domain_agents.kernel.state_machine.engine import state_chain_exists
 
-        resume_kernel = published_round(workspace) is not None
+        resume_kernel = state_chain_exists(workspace)
         if not resume_kernel:
             from domain_agents.kernel.lifecycle import REPORT_NAME
             try:

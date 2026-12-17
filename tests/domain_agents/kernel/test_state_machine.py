@@ -884,3 +884,39 @@ def test_t9b_deliver_gate_blocks_unresolved_big_opp(tmp_path, capsys):
                      changed=[SRC_A], expect_fail=True)
     assert "decision.stop_reason" in fields(out)
     assert any("op-big" in e["location"] for e in out["errors"])
+
+
+def test_t9c_rejected_sibling_on_same_hotspot_does_not_close_big_opp(tmp_path, capsys):
+    """T9c：同 hotspot 的另一个机会 rejected 不能替遗留高收益机会 op-big 闭环。"""
+    ws, brief = make_ws(tmp_path)
+    do_setup(capsys, ws, brief)
+    _plan_with_big_opp(capsys, ws, brief)
+    do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
+                 outcome="ready_for_verify", changes={SRC_A: A_V2}, next_state="verify")
+    do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep",
+              covered=[1], opp_ids=("op1",), next_state="plan", stop_reason=None)
+    ev(ws, "evidence/r02_plan/probe_sibling.log")
+    sections = plan_sections(ws, "r02_plan.json", opp_id="op-other", target=SRC_A,
+                             profiling="reused_matching_verified_best",
+                             next_state="deliver", stop_reason="candidates_exhausted")
+    sections["thinking"]["opportunities"] = [
+        {"opportunity_id": "op-other", "hotspot_id": "hs-03", "title": "同热点低收益机会",
+         "category": "kernel_opt", "mechanism": "tiling", "target_files": [SRC_A],
+         "benefit_estimation": {"hotspot_e2e_share_pct": 26.6,
+                                "estimated_op_speedup_range": [1.0, 1.05],
+                                "amdahl_e2e_gain_pct_range": [0.1, 1.0],
+                                "assumptions_and_limits": "收益有限"},
+         "disposition": "rejected", "rationale": "实测无收益",
+         "rejection_basis": "同热点另一个机会探测无收益，不代表 op-big 已排除",
+         "evidence_refs": ["evidence/r02_plan/probe_sibling.log"]}]
+    sections["results"]["top_hotspots"] = [
+        {"hotspot_id": "hs-03", "name": "grouped_matmul", "category": "compute",
+         "device_time_pct": 26.6, "shapes_summary": "ep8",
+         "source_location": SRC_A, "evidence_ref": "evidence/r02_plan/op_statistic.csv"}]
+    fill(ws, "r02_plan.json", **sections)
+    code, out = cli(capsys, ws, "next", "--to", "deliver", brief=brief)
+    assert code == 0, out
+    out = do_deliver(capsys, ws, brief, verify_ref="states/r01_verify.json",
+                     changed=[SRC_A], expect_fail=True)
+    assert "decision.stop_reason" in fields(out)
+    assert any("op-big" in e["location"] for e in out["errors"])

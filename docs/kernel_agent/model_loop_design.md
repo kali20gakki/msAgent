@@ -1,6 +1,10 @@
-# Kernel 多热点循环设计
+# Kernel 多热点循环设计（历史设计存档）
 
-本文件面向开发与维护，不是 Agent 执行指令。运行流程由
+> **历史存档（2026-12-17）**：原检查点续跑与 `model_loop` 已由声明式状态机包
+> `src/domain_agents/kernel/state_machine/` 取代；文中 `goal_throughput_pct`、
+> `candidates.json` 与检查点台账不再属于现役实现，仅供历史设计参考。
+
+本文件面向开发与维护，不是 Agent 执行指令。现役运行流程由
 [agent.md](../../src/domain_agents/kernel/agent.md) 定义，台账格式见
 [执行参考](../../src/domain_agents/kernel/references/model_loop_ledger.md)。
 

@@ -54,10 +54,27 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
     frozen = json.dumps(context.brief, ensure_ascii=False, allow_nan=False)
     owned = sdk is None
     try:
+        from .config import load_config
+        from .turn_usage import read_turns, record_turns
+
+        kernel_config = {k: v for k, v in load_config(context).items() if k != "brief"}
+        atomic_json(context.writable(context.evidence / "workflow/effective-kernel-config.json"),
+                    kernel_config)
+        used_turns = read_turns(context.workspace)
+        cooperative = context.brief["process"].get("budget_control") is not None
+        budget = context.brief["process"].get("budget") or {}
+        max_turns = budget.get("max_turns")
+        if cooperative or max_turns is None:
+            maximum = None
+        else:
+            maximum = max_turns - used_turns
+            if maximum <= 0:
+                raise ContractError("shared Kernel turn budget exhausted")
         digest = Engine(context.workspace, context.brief).resume()["digest"]
         prompt = (
             f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n"
             f"支持命令的 Python 解释器：{sys.executable}\n"
+            f"Kernel 有效配置：{json.dumps(kernel_config['options'], ensure_ascii=False)}\n"
             f"状态机 Resume Digest：{json.dumps(digest, ensure_ascii=False)}\n"
             + ("本次为宿主续跑调用；凭 states/ 状态链接续，不要假设推理服务仍在线。\n" if resume else "")
             + frozen
@@ -67,8 +84,6 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             # max_depth=1：装配注册的原生子代理（profile-agent）；max_calls=32：
             # 根调用与每次原生 spawn 各扣一次，须给子代理留预算（真机实锤）。
             sdk = AgentSDK(config_path=config_path, max_depth=1, max_calls=32)
-        cooperative = context.brief["process"].get("budget_control") is not None
-        maximum = None if cooperative else context.brief["process"]["budget"]["max_turns"]
         remaining_s = context.remaining()
         kwargs = {"prompt": prompt, "workspace": context.workspace, "run_dir": run_dir,
                   "run_id": context.brief["run_id"],
@@ -88,6 +103,8 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             finally:
                 if owned and sdk is not None:
                     await sdk.aclose()
+    turns = result.usage.get("num_turns") if isinstance(result.usage, dict) else None
+    valid_turns = type(turns) is int and turns >= 0
     if result.status != "completed":
         if (
             result.error
@@ -97,13 +114,17 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             # SDK 硬截断在 Agent 落卷之前——不落账会被 collect 当进程崩溃（B29
             # 真机实锤）。host 侧兜底走契约已有的 exhausted 出口。
             from .delivery import result_object
-            max_turns = context.brief["process"]["budget"]["max_turns"]
-            turns_used = result.usage.get("num_turns")
-            if type(turns_used) is not int or turns_used < 0:
-                turns_used = max_turns
+            max_turns_value = (context.brief["process"].get("budget") or {}).get("max_turns")
+            if valid_turns:
+                turns_used = used_turns + turns
+            elif maximum is not None:
+                turns_used = used_turns + maximum
+            else:
+                turns_used = used_turns
+            record_turns(context.workspace, turns_used)
             exhausted = result_object(
                 context, status="failed" if context.brief["process"].get("round_budget") else "exhausted",
-                detail=f"轮数耗尽（max_turns={max_turns}）前未交付任何结构化结果——host 侧兜底落账",
+                detail=f"轮数耗尽（max_turns={max_turns_value}）前未交付任何结构化结果——host 侧兜底落账",
                 proposals=[], turns_used=turns_used, runtime="launcher:max_turns_exhausted",
                 budget_exhausted=True,
             )
@@ -115,12 +136,14 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
                 "framework_accepted": False,
             })
             return result
+        if valid_turns:
+            record_turns(context.workspace, used_turns + turns)
         raise SDKInvocationError(result.status, result.error)
-    turns = result.usage.get("num_turns")
-    if type(turns) is not int or turns < 0:
+    if not valid_turns:
         raise ContractError("runtime did not provide a valid actual turn count")
-    max_turns = context.brief["process"]["budget"]["max_turns"]
-    if not context.brief["process"].get("budget_control") and max_turns is not None and turns > max_turns:
+    total_turns = used_turns + turns
+    record_turns(context.workspace, total_turns)
+    if not cooperative and max_turns is not None and total_turns > max_turns:
         raise ContractError("runtime exceeded the turn budget")
 
     # 终态闸门：状态链必须停在 committed 的 deliver/aborted，否则提示重入续跑
@@ -158,6 +181,6 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             raise ContractError(f"independent review did not approve delivery: {review_result}")
         from .runtime_install import install_best
         install_best(context, result_data, completion={
-            "attempt_id": _attempt_id(context), "turns_used": turns,
+            "attempt_id": _attempt_id(context), "turns_used": total_turns,
             "independent_review": review_result})
     return result

@@ -27,15 +27,19 @@ def load_config(context):
                "no_gain_rounds": None, "no_gain_pct": 0,
                "cann_auto_clone": False}
     options.update(raw)
+    # judge→goal 管道已拆：旧配置残留的 goal_throughput_pct 不再进入有效配置，
+    # 也不得让 Agent 误以为存在达标即停目标。
+    options.pop("goal_throughput_pct", None)
     knowledge = resolved.get("knowledge", {})
     if isinstance(knowledge, dict):
         default = os.environ.get("MSAGENT_KNOWLEDGE_ROOT") or str(Path(os.environ.get("USER_DATA_PATH", "~/.cache/msagent")) / "knowledge")
         knowledge = {"enabled": True, "root": default, **knowledge}
         knowledge["root"] = str(Path(knowledge["root"]).expanduser()) if isinstance(knowledge["root"], str) else knowledge["root"]
     options["knowledge"] = knowledge
-    if context.brief["process"].get("round_budget") is not None and not context.brief["process"].get("budget_control") and any(
-            options[k] is not None for k in ("max_rounds", "no_gain_rounds")):
-        raise ContractError("round_budget conflicts with kernel.max_rounds/no_gain_rounds")
+    if (context.brief["process"].get("round_budget") is not None
+            and not context.brief["process"].get("budget_control")
+            and options["max_rounds"] is not None):
+        raise ContractError("round_budget conflicts with kernel.max_rounds")
     for key in ("max_rounds", "no_gain_rounds"):
         value = options[key]
         if value is not None and (type(value) is not int or value < 1):

@@ -123,6 +123,19 @@ def test_state_progress_view_counts_failed_attempts(capsys, tmp_path):
                              "attempts_started", "active_attempt", "turns_used"}
 
 
+def test_state_progress_view_reports_cumulative_turns(capsys, tmp_path):
+    from domain_agents.kernel.turn_usage import record_turns
+
+    ws, brief_path = _ready_chain(capsys, tmp_path)
+    record_turns(ws, 4)
+
+    class _Context:
+        workspace = ws
+        brief = _brief(brief_path)
+
+    assert state(_Context())["turns_used"] == 4
+
+
 def test_tampered_chain_fails_closed(capsys, tmp_path):
     ws, brief_path = _defer_chain(capsys, tmp_path)
     path = ws / "states" / "r01_implement.json"

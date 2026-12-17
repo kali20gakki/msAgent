@@ -201,7 +201,7 @@ def test_kernel_startup_timeout_reaches_resolved(monkeypatch, tmp_path):
     _run_resolve(monkeypatch, tmp_path, "kernel: {health_timeout_sec: false}\n", expected_code=1)
 
 
-@pytest.mark.parametrize("field", ["baseline_max_age_hours", "env_tolerances", "op_gain_threshold_pct", "accuracy_suite_error_codes"])
+@pytest.mark.parametrize("field", ["goal_throughput_pct", "baseline_max_age_hours", "env_tolerances", "op_gain_threshold_pct", "accuracy_suite_error_codes"])
 def test_unused_kernel_overrides_are_removed(monkeypatch, tmp_path, field):
     _run_resolve(monkeypatch, tmp_path, f"kernel:\n  {field}: 24\n", expected_code=1)
 
@@ -225,12 +225,11 @@ def test_kernel_config_values_survive_resolution(monkeypatch, tmp_path):
     resolved = _run_resolve(
         monkeypatch,
         tmp_path,
-        "kernel:\n  max_rounds: 5\n  goal_throughput_pct: 10\n"
-        "  no_gain_rounds: 4\n  no_gain_pct: 0\n  cann_auto_clone: false\n",
+        "kernel:\n  max_rounds: 5\n  no_gain_rounds: 4\n"
+        "  no_gain_pct: 0\n  cann_auto_clone: false\n",
     )
     assert "tuning" not in resolved
     assert resolved["kernel"]["max_rounds"] == 5
-    assert resolved["kernel"]["goal_throughput_pct"] == 10
     assert resolved["kernel"]["cann_auto_clone"] is False
     assert resolved["value_source"]["kernel"] == "file"
 
@@ -296,7 +295,6 @@ def test_conflicting_sections_fail(monkeypatch, tmp_path):
         "max_rounds: true",
         "no_gain_rounds: 1.5",
         "no_gain_pct: .nan",
-        "goal_throughput_pct: -1",
         "cann_auto_clone: 'false'",
     ],
 )

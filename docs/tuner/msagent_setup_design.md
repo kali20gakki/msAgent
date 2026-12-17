@@ -442,11 +442,10 @@ Setup 用只读轻量探测获取生成所需的事实，使用字段关系和 A
 
 | YAML 配置项 | 必需性／当前 resolver 默认值 | 含义、使用方式与约束 | 处理方式／补充说明（待填写） | 实现方案 |
 |---|---|---|---|---|
-| `kernel.goal_throughput_pct` | 向导写入 `50` | Kernel 内部吞吐提升目标百分比。 | 手写配置省略时沿用 brief 目标。 | |
 | `kernel.health_timeout_sec` | 向导写入 `3600` | AISBench 部署就绪等待秒数，正整数或 null。 | 显式部署图超时优先，仍受全局预算限制。 | |
 | `kernel.max_rounds` | 可省，默认 `null` | Kernel 算子任务上限，正整数；与全局业务轮数及 CLI 域轮数帽含义不同。 | | |
 | `kernel.no_gain_rounds` | 可省，默认 `3` | 连续完成算子任务无整网收益的早停轮数，null关闭；旧预算协议存在冲突限制。 | | |
-| `kernel.no_gain_pct` | 向导写入 `0.1` | 无增益判断的百分比阈值，须非负，结合冻结噪声口径。 | 手写配置省略时为 2.0。 | |
+| `kernel.no_gain_pct` | 向导写入 `0.0` | 无增益判断的百分比阈值，须非负，结合冻结噪声口径。 | 手写配置省略时为 0.0。 | |
 | `kernel.cann_auto_clone` | 可省，默认 `true` | 允许按冻结 CANN 版本获取对应算子源码的策略。 | | |
 | `kernel.candidate_readmission_ban` | 可省，默认 `true` | 非构建原因被拒候选禁止紧接下一轮重入；false主要用于调试。 | | |
 

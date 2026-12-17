@@ -132,8 +132,8 @@ def _exception_failure(report, exc):
 
 
 def _has_state_chain(workspace):
-    states = workspace / "states"
-    return states.is_dir() and any(states.glob("*.json"))
+    from .state_machine.engine import state_chain_exists
+    return state_chain_exists(workspace)
 
 
 def _validate_attempt(context, *, resume):

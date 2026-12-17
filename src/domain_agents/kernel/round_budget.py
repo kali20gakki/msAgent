@@ -17,6 +17,7 @@ from domain_agents.common.round_budget import validate_usage
 
 from .contracts import ContractError
 from .state_machine.engine import Engine
+from .turn_usage import read_turns
 
 STATE_REF = "states/"
 # 与 Engine 默认 e2e_reserve_s 一致：进入收尾窗口才允许申报 time_exhausted
@@ -38,7 +39,7 @@ def _progress(workspace, brief):
             "completed_rounds": ledger.completed_rounds,
             "attempts_started": ledger.attempts_started,
             "active_attempt": None,
-            "turns_used": 0}
+            "turns_used": read_turns(workspace)}
 
 
 def state(context):

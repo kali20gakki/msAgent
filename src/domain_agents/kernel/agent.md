@@ -9,7 +9,7 @@
 - **setup**：核对 brief/环境，复制隔离源码到 `scratch/`，按 brief 是否带基线二选一：
   - brief `baseline_reference.metrics` 非空（tuner 已测基线）：`baseline_source_mode=reused_prelude`，**直接复用、零补测**；`baseline_metrics` 照抄 brief 读数（`throughput_samples` 可留空），`evidence_refs` 必须指向 tuner 基线产物（如 PRELUDE 的 perf_summary）。
   - brief 未带基线（metrics 为空，算子 Agent 独立使用场景）：`baseline_source_mode=measured_fresh`，本地起服实测 >=3 样本取中位数 + 噪声带。
-- **plan**：归因选机会。**仅首轮做整网 profiling 归因**（可委托 `profile-agent`）；r02 起不再重测画像，复用首轮归因（`profiling_source=reused_matching_verified_best`，且 `profiled_fingerprint` 必须如实等于某个前序已提交 plan 的画像指纹，禁止伪装成新画像；`category=fusion` 的机会例外，仍须匹配 working 指纹的新鲜画像）。列出机会并做 Amdahl 理论收益评估，选定本轮 1 个机会。`top_hotspots` 列入的所有热点（不设最小占比门槛）都必须在 `thinking.opportunities` 中被覆盖；凡整网收益上限为正的机会，要么逐轮进 implement/verify 实测，要么以 `disposition=rejected` + 非空 `rejection_basis` + 真实探测证据显式排除——deferred 不等于耗尽，收益为正就继续迭代。
+- **plan**：归因选机会。**仅首轮做整网 profiling 归因**（可委托 `profile-agent`）；r02 起不再重测画像，复用首轮归因（`profiling_source=reused_matching_verified_best`，且 `profiled_fingerprint` 必须如实等于某个前序已提交 plan 的画像指纹，禁止伪装成新画像；`category=fusion` 的机会复用前序画像时须按下方“算子间融合”申报 `dependency_files` 并由引擎做不相交证明，相交/缺申报/无快照可比时须重新采集）。列出机会并做 Amdahl 理论收益评估，选定本轮 1 个机会。`top_hotspots` 列入的所有热点（不设最小占比门槛）都必须在 `thinking.opportunities` 中被覆盖；凡整网收益上限为正的机会，要么逐轮进 implement/verify 实测，要么以 `disposition=rejected` + 非空 `rejection_basis` + 真实探测证据显式排除——deferred 不等于耗尽，同热点其他机会的排除不能替它闭环；收益为正就继续迭代。
 - **implement**：编码 + 生效确认 + 算子局部精度/性能验证。三种结局：`local_accepted_defer_e2e`（局部过、**中间轮可暂缓 E2E**，改动暂存 `working/` 直接进下轮 plan）、`ready_for_verify`（局部过、立即整网验收；**强制门槛：局部加速比 > 1.05（单算子收益 > 5%）**，不达标只能继续迭代或 `local_failed_rollback`）、`local_failed_rollback`（局部败、回退到 `working/` 换方向）。
 - **verify**：对 `working/` 全部累积改动起服做 >=3 次整网实测（可委托 `aisbench-agent`），裁决 `keep`（升级为 `verified_best/`）或 `rollback`（双回退）。**整网层不设噪声带：实测增益 `delta_vs_prev_verified_best_pct > 0` 即 keep，非正一律 rollback。**
 - **deliver**：**末轮强制 E2E 闸门**——存在未测累积改动（`has_unverified_changes`）时禁止直接交付；到最后一轮配额或时间收尾窗时禁止再 `defer_e2e`。清场、写 `kernel_result.json` 与最终提案后交付。
@@ -45,6 +45,7 @@ kernel_result.json # 正式交付卷（v1.4，deliver 校验时过外层验收�
 - **子代理**：`profile-agent`（整网 profiling 采集分析）、`aisbench-agent`（起服/压测/释放，`deploy_and_eval` 派单）。
 - **Skills**：`role-skills:<id>` 原生插件装载（hotspot-op-attribution、ops-performance-tuning、vllm-operator-e2e-test、aisbench-model-benchmark 等），进入阶段先读对应 SKILL.md。
 - **MCP**：cannbot（CANN 知识）、msprof-mcp（profiling 数据查询）。
+- **Kernel 有效配置**：启动 Prompt 的“Kernel 有效配置”与 `evidence/workflow/effective-kernel-config.json` 来自冻结 recipe 的 `kernel` 段（`max_rounds`、`no_gain_rounds`、`no_gain_pct`、`cann_auto_clone`、`knowledge` 等）。停止决策须据此执行；`cann_auto_clone=false` 时不得自动下载 CANN 源码。
 - 可自由用 shell/Python 写探测、单测与微基准脚本；工具不锁定执行路径。
 
 ### 算子间融合

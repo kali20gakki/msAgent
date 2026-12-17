@@ -33,6 +33,13 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def state_chain_exists(workspace: Path | str) -> bool:
+    """只读：workspace 是否已有合法命名的状态文件（含尚未提交的 draft）。"""
+    states = Path(workspace) / "states"
+    return states.is_dir() and any(
+        parse_filename(path.name) is not None for path in states.glob("*.json"))
+
+
 def published_round(workspace: Path | str) -> int | None:
     """只读：已提交状态链的最大轮号；无链/读不出返回 None（不替校验说话）。
 

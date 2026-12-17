@@ -19,10 +19,10 @@ Errors = list[tuple[str, str]]
 # 单算子层进整网强制门槛：局部加速比必须 > 1.05（收益 > 5%），fail-closed
 MIN_LOCAL_SPEEDUP_FOR_VERIFY = 1.05
 
-# candidates_exhausted 收工硬门槛：剩余整网收益上限为正（> 0%）的候选必须已被整网
-# 实测裁决（keep/rollback 均可，rollback 即实测证伪）或以 rejected 显式排除
-# （plan 层已强制 rejection_basis + 证据文件）——deferred/未触碰不等于耗尽；
-# 只有申报收益上限为零/负的机会才允许不带证据跳过
+# 收工硬门槛：剩余整网收益上限为正（> 0%）的机会必须逐项闭环——被某轮 verify
+# 整网实测裁决（keep/rollback 均可，rollback 即实测证伪）或以 disposition=rejected
+# + rejection_basis + 证据文件显式排除；deferred/未触碰不等于耗尽，同热点其他
+# 机会的排除也不能替它闭环；只有申报收益上限为零/负的机会才允许跳过
 EXHAUSTED_GAIN_MIN_PCT = 0.0
 
 
@@ -111,45 +111,33 @@ def _isolated_diff(ctx: ValidateContext, snapshot: str, errors: Errors, field_: 
 
 def _unresolved_gainful_opportunities(ledger: Ledger,
                                       inflight: dict | None = None) -> list[tuple[int, dict, float]]:
-    """扫描已提交 plan 链，列出收益上限 >5% 且未闭环的机会（按 (轮次, opp, 收益上限) 返回）。
+    """扫描已提交 plan 链，列出收益上限 >0% 且未闭环的机会（按 (轮次, opp, 收益上限) 返回）。
 
     inflight：正在提交、尚未进入 ledger 的 verify draft（check_verify 时传入），
-    其 verified_opportunity_ids 与 keep 裁决一并计入闭环口径。
+    其 verified_opportunity_ids 一并计入闭环口径。
 
-    闭环口径（满足其一即视为已排除）：
+    闭环口径（满足其一即视为已排除，均按 opportunity_id 精确匹配，不跨机会外推）：
     - opportunity_id 已被某轮 verify 整网实测覆盖（keep 或 rollback——rollback 即实测证伪，
       证据在 verify 状态里），仅闭环该次尝试本身；
-    - 其 hotspot 已被某轮 keep 的 verify 覆盖（收益已落袋，同热点其余机会视为已闭环）；
     - 在某轮已提交 plan 中以 disposition=rejected 显式排除（plan 层已强制 rejection_basis+
-      证据文件，按 opportunity_id 与 hotspot_id 双键认定，允许后续轮重新画像后对同一热点补排除）。
+      证据文件），仅闭环被显式排除的那个机会；同热点其他机会仍须各自实测或举证排除。
     """
-    opp_hotspot: dict[str, str] = {}
     rejected_opps: set[str] = set()
-    rejected_hotspots: set[str] = set()
     for plan in ledger.plans.values():
         if not isinstance(plan, dict):
             continue
         for opp in plan.get("thinking", {}).get("opportunities", []):
             if not isinstance(opp, dict):
                 continue
-            if isinstance(opp.get("opportunity_id"), str) and isinstance(opp.get("hotspot_id"), str):
-                opp_hotspot[opp["opportunity_id"]] = opp["hotspot_id"]
-            if opp.get("disposition") == "rejected":
-                if isinstance(opp.get("opportunity_id"), str):
-                    rejected_opps.add(opp["opportunity_id"])
-                if isinstance(opp.get("hotspot_id"), str):
-                    rejected_hotspots.add(opp["hotspot_id"])
+            if opp.get("disposition") == "rejected" and isinstance(opp.get("opportunity_id"), str):
+                rejected_opps.add(opp["opportunity_id"])
     verified_ids: set[str] = set()
-    kept_hotspots: set[str] = set()
     verifies = list(ledger.verifies.values()) + ([inflight] if isinstance(inflight, dict) else [])
     for verify in verifies:
         if not isinstance(verify, dict):
             continue
         ids = verify.get("thinking", {}).get("verified_opportunity_ids")
-        ids = {i for i in (ids or []) if isinstance(i, str)}
-        verified_ids.update(ids)
-        if verify.get("decision", {}).get("round_outcome") == "keep":
-            kept_hotspots.update(h for i in ids if (h := opp_hotspot.get(i)))
+        verified_ids.update(i for i in (ids or []) if isinstance(i, str))
     unresolved: list[tuple[int, dict, float]] = []
     for round_no in sorted(ledger.plans):
         plan = ledger.plans[round_no]
@@ -158,16 +146,18 @@ def _unresolved_gainful_opportunities(ledger: Ledger,
         for opp in plan.get("thinking", {}).get("opportunities", []):
             if not isinstance(opp, dict):
                 continue
+            if opp.get("disposition") == "staged_in_working":
+                # 只是标明该热点已在未测轮次暂存实现（check_plan 已核对来源），
+                # 由覆盖该轮的 verify 闭环，不是新的待处置候选。
+                continue
             benefit = opp.get("benefit_estimation")
             gain_range = benefit.get("amdahl_e2e_gain_pct_range") if isinstance(benefit, dict) else None
             gains = [g for g in (gain_range or [])
                      if isinstance(g, (int, float)) and not isinstance(g, bool)]
             if not gains or max(gains) <= EXHAUSTED_GAIN_MIN_PCT:
                 continue
-            if (opp.get("opportunity_id") in verified_ids
-                    or opp.get("opportunity_id") in rejected_opps
-                    or opp.get("hotspot_id") in rejected_hotspots
-                    or opp.get("hotspot_id") in kept_hotspots):
+            opp_id = opp.get("opportunity_id")
+            if opp_id in verified_ids or opp_id in rejected_opps:
                 continue
             unresolved.append((round_no, opp, max(gains)))
     return unresolved
