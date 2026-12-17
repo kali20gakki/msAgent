@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
 from tuner.domains.handoff import PROTECTED_ENV, binding_warnings
+from tuner.domains.registry import builtin_registry
 
 
 def bound_path(root, name):
@@ -46,12 +47,10 @@ def freeze(root, brief_path, result_path):
         evidence = bound_path(workspace, str(bound_path(root, brief["process"]["evidence_dir"])))
         receipt = bound_path(evidence, "workflow/runtime-install.json")
         refs[receipt.relative_to(root).as_posix()] = sha(receipt)
-    from domain_agents.optix import LEGACY_REPLAY_REF, REPLAY_REF
-
     extras = []
-    native = any(ref in proposal["artifacts"] for ref in (REPLAY_REF, LEGACY_REPLAY_REF)) and brief.get("domain") == "hyperparam"
-    if native:
-        extras = [bound_path(workspace, ref) for ref in proposal["artifacts"]]
+    adapter = builtin_registry().delivery_adapter_for(brief.get("domain"), proposal)
+    if adapter is not None:
+        extras = [bound_path(workspace, ref) for ref in adapter.verification_artifacts(proposal)]
         refs.update({path.relative_to(root).as_posix(): sha(path) for path in extras})
     elif proposal["kind"] == "pd_parameter_delta":
         summary = next(ref for ref in proposal["artifacts"] if Path(ref).name == "pd_search_summary.json")
@@ -292,14 +291,10 @@ def load(root, workspace, target, lease_seconds):
     grant["lease_window_s"] = None
     plan = from_resolved(resolved, host=grant["nodes"][0]["host"], workspace=str(workspace / "nodes"),
                          lease_seconds=lease_seconds)
-    from domain_agents.optix import LEGACY_REPLAY_REF, REPLAY_REF
-
     payloads = {}
-    native = any(ref in proposal["artifacts"] for ref in (REPLAY_REF, LEGACY_REPLAY_REF)) and brief.get("domain") == "hyperparam"
-    if native:
-        from domain_agents.optix.delivery import replay
-
-        plan = replay(plan, brief, proposal, agent_workspace, for_execution=True)
+    adapter = builtin_registry().delivery_adapter_for(brief.get("domain"), proposal)
+    if adapter is not None:
+        plan = adapter.verification_plan(root, resolved, plan, brief, proposal, agent_workspace)
     elif proposal["kind"] == "config_snapshot":
         _snapshot_plan(plan, brief, proposal["change"])
         if proposal["change"]["files"]:
@@ -316,22 +311,7 @@ def load(root, workspace, target, lease_seconds):
         raise ValueError(f"Unsupported verification delivery: {proposal['kind']}")
     plan = validate_plan(plan, grant)
     resolved["deployment"] = plan
-    if native:
-        from tuner.final_compose import _flags_from_command
-
-        concurrency = (proposal["internal_validation"].get("observed") or {}).get("candidate_concurrency")
-        if concurrency is not None:
-            spec = document(root, "bench_spec.json")["perf"]
-            if type(concurrency) is not int or not 1 <= concurrency or (
-                concurrency != spec["concurrency"] and concurrency > spec["formal_requests"]
-            ):
-                raise ValueError("Invalid OptiX candidate concurrency")
-            resolved["optix_verification_concurrency"] = concurrency
-        caps = [_flags_from_command(service["argv"]).get("max-model-len")
-                for service in plan["services"] if service["role"] in {"model", "prefill", "decode"}]
-        if caps and all(caps):
-            resolved["serve_args"]["max_model_len"] = min(map(int, caps))
-    elif proposal["kind"] == "pd_parameter_delta":
+    if adapter is None and proposal["kind"] == "pd_parameter_delta":
         # Archived argv is a shell payload, not a vLLM argv. Recover any explicit
         # output capacity from the exact rendered command, clamped by the recipe.
         caps = [int(n) for files in payloads.values() for name, content in files.items() if name.endswith(".sh")

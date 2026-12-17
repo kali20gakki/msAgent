@@ -49,8 +49,8 @@ def prepare(root, workspace, book, item, resolved, state, deadline):
     else:
         spec = document(root, "bench_spec.json")["perf"]
         acc = None
-        if mode == "perf" and "optix_verification_concurrency" in resolved:
-            spec = {**spec, "concurrency": resolved["optix_verification_concurrency"]}
+        if mode == "perf" and "verification_concurrency" in resolved:
+            spec = {**spec, "concurrency": resolved["verification_concurrency"]}
         if mode == "acc":
             baseline = ais.read(root / ais.ACCURACY_PATH)
             acc = {"concurrency": int(spec["concurrency"])}

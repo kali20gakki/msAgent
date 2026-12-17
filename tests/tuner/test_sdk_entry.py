@@ -179,7 +179,8 @@ def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeyp
     monkeypatch.setattr(cleanup, "check_legacy_cleanup", lambda *_: None)
     assert entry.main(_argv(brief_path, role="optix")) == 0
     assert fake_sdk.calls[0]["tool_registry"].get("report_progress")
-    assert fake_sdk.calls[0]["tool_registry"].get("bind_optix_run") is None
+    with pytest.raises(ValueError, match="Application tool is not registered"):
+        fake_sdk.calls[0]["tool_registry"].get("bind_optix_run")
     state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
     assert state["workflow"] == "optix/v1"
     assert state["execution_status"] == "completed"

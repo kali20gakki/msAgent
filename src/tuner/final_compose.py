@@ -392,25 +392,18 @@ def _hyperparam(
         "result": _rel(run_dir, result_path),
         "proposal": proposal["id"],
     }
-    from domain_agents.optix import LEGACY_REPLAY_REF, REPLAY_REF
+    from tuner.domains.registry import builtin_registry
 
-    if any(ref in proposal["artifacts"] for ref in (REPLAY_REF, LEGACY_REPLAY_REF)):
-        from domain_agents.common.model_service.plan import from_resolved
-        from domain_agents.optix.delivery import replay, update_resolved
-
-        brief = _read_json(workspace / "handoff_brief.json")
-        plan = from_resolved(resolved, host=brief["resource_grant"]["nodes"][0]["host"])
-        candidate = replay(plan, brief, proposal, workspace)
-        update_resolved(resolved, plan, candidate)
-        changes = proposal["change"].get("pd_parameter_delta") or proposal["change"].get("changed_keys", [])
-        role.update(changed_keys=list(changes), env_keys=[])
+    brief = _read_json(workspace / "handoff_brief.json") or {}
+    adapter = builtin_registry().delivery_adapter_for(brief.get("domain"), proposal)
+    if adapter is not None:
+        role.update(adapter.compose_delivery(resolved, brief, proposal, workspace))
         return
     if proposal["kind"] == "pd_parameter_delta":
         changes = proposal["change"]["pd_parameter_delta"]
         _pd_delta(resolved, changes)
         role.update(changed_keys=list(changes), env_keys=[])
         return
-    brief = _read_json(workspace / "handoff_brief.json") or {}
     reference = brief.get("baseline_reference") or {}
     base_config = reference.get("effective_config") or {}
     baseline_flags = base_config.get("serving_flags")

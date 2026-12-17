@@ -417,3 +417,63 @@ def test_cleanup_uses_only_native_task_result(tmp_path, monkeypatch, behavior):
         with pytest.raises(ValueError, match="still active|not been confirmed|verified cleanup receipt"):
             ais.cleanup(tmp_path, request)
         assert commands == (["get-status", "cancel"] if behavior in {"cancel_pending", "unverified"} else ["get-status"])
+
+def test_registered_delivery_adapter_isolated_and_replays_joint_candidate(tmp_path):
+    import copy
+
+    from domain_agents.common.model_service.plan import from_resolved
+    from domain_agents.optix import REPLAY_REF, delivery
+    from domain_agents.optix.trial import apply_changes
+    from tuner.domains.registry import builtin_registry
+    from tuner.final_compose import _hyperparam
+
+    _, proposal_path = _candidate(tmp_path)
+    workspace = proposal_path.parent
+    brief_path = workspace / "handoff_brief.json"
+    result_path = workspace / "result.json"
+    recipe_path = tmp_path / "baseline/resolved.json"
+    recipe = target.document(tmp_path, "baseline/resolved.json")
+    brief = target.document(workspace, "handoff_brief.json")
+    brief.update(domain="hyperparam", objective={"constraints": {}},
+                 process={"read_only_paths": [str(recipe_path)]})
+    atomic_write_json(brief_path, brief)
+    atomic_write_json(tmp_path / "bench_spec.json", {"perf": {"concurrency": 4, "formal_requests": 32}})
+    baseline = from_resolved(recipe)
+    changes = {"model": {"flags": {"max-num-seqs": {"op": "set", "value": 16}}}}
+    parameters = {"model": {"max-num-seqs": "value"}}
+    candidate = apply_changes(baseline, changes, parameters, brief)
+    kind, change = delivery._change(baseline, candidate, brief)
+    atomic_write_json(workspace / REPLAY_REF, {"changes": changes, "parameters": parameters, "pd_nodes": None})
+    proposal = {
+        "id": "optimized", "kind": kind, "priority": 1, "title": "joint candidate", "change": change,
+        "rationale": "measured", "evidence_refs": [], "artifacts": [REPLAY_REF],
+        "expected_effect": {"metric": "output_tokens_per_second", "delta_pct": 5.0,
+                            "confidence": "medium", "conditions": "verified"},
+        "internal_validation": {"self_tested": True, "protocol": "AISBench",
+                                "observed": {"candidate_concurrency": 8}},
+        "reversible": True,
+    }
+    atomic_write_json(proposal_path, proposal)
+    registry = builtin_registry()
+    assert registry.delivery_adapter_for("hyperparam", proposal) is delivery
+    assert registry.delivery_adapter_for("kernel", proposal) is None
+    assert registry.delivery_adapter_for("quant", proposal) is None
+    assert registry.delivery_adapter_for("hyperparam", {"artifacts": []}) is None
+
+    frozen = target.freeze(tmp_path, brief_path, result_path)
+    assert (workspace / REPLAY_REF).relative_to(tmp_path).as_posix() in frozen["files"]
+    resolved, _, _, _, _ = target.load(tmp_path, tmp_path / "verify/work", frozen, 6000)
+    assert "--max-num-seqs=16" in resolved["deployment"]["services"][0]["argv"]
+    assert resolved["verification_concurrency"] == 8
+
+    final = copy.deepcopy(recipe)
+    composition = {"roles": {}, "warnings": []}
+    _hyperparam(final, tmp_path, composition, result_path)
+    assert composition["roles"]["hyperparam"]["status"] == "applied"
+    assert "--max-num-seqs=16" in final["deployment"]["services"][0]["argv"]
+
+    # A different registered domain must not interpret private OptiX artifacts.
+    brief["domain"] = "kernel"
+    atomic_write_json(brief_path, brief)
+    standard = target.freeze(tmp_path, brief_path, result_path)
+    assert (workspace / REPLAY_REF).relative_to(tmp_path).as_posix() not in standard["files"]
