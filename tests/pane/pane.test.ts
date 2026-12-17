@@ -1236,6 +1236,24 @@ describe('the phase’s predefined plan', () => {
       ...rows,
     ])
 
+  test('preflight shows the download while the environment check is running', () => {
+    const state = stateOf(lines([
+      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+      {
+        kind: 'run_progress', currentPhase: 'preflight', status: 'running',
+        steps: {
+          preflight: {
+            phase: 'PREFLIGHT', title: '环境预检', status: 'running',
+            checklist: [item({ key: 'env.preflight_check', title: '核对环境', intro: '',
+              status: 'running', result: 'cannbot skills 缺失，正在下载…' })],
+          },
+        },
+      },
+    ]))
+    const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
+    expect(text).toContain('▶ 核对环境 · cannbot skills 缺失，正在下载…')
+  })
+
   test('one line a step: what is done, what is running, what comes next', () => {
     const state = stateOf(
       withPlan([

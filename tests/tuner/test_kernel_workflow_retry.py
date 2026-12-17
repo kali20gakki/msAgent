@@ -75,7 +75,7 @@ def test_existing_retry_resumes_only_dead_attempt_with_same_frozen_brief(tmp_pat
             proc = subprocess.Popen([sys.executable, "-c", DRIVER, *argv[3:]],
                                     stdout=out, stderr=err, cwd=cwd, env=env)
         procs.append(proc)
-        return proc.pid
+        return proc.pid, proc
 
     monkeypatch.setattr(domain, "_launch", launch)
     first = domain.spawn(_ctx("first", "domain.spawn", params, run_dir), deps)

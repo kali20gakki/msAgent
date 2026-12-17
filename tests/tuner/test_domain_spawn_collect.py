@@ -142,7 +142,10 @@ def _sources(run_dir: Path, **overrides) -> DomainBriefSources:
 
 
 class _FakeLaunch:
-    """_launch seam：不真起进程，记录调用面、返回固定 pid。"""
+    """_launch seam：不真起进程，记录调用面、返回 ``(pid, None)``。
+
+    第二元＝Popen 收尸句柄（真面由 _launch 返回，本 seam 无真进程故为
+    None——spawn 侧按「无收尸权」降级登记）。"""
 
     def __init__(self, pid: int = 424242) -> None:
         self.pid = pid
@@ -156,7 +159,7 @@ class _FakeLaunch:
         cwd: Path,
         stdout_path: Path,
         stderr_path: Path,
-    ) -> int:
+    ) -> tuple[int, Any]:
         self.calls.append(
             {
                 "argv": list(argv),
@@ -166,7 +169,7 @@ class _FakeLaunch:
                 "stderr": stderr_path,
             }
         )
-        return self.pid
+        return self.pid, None
 
 
 def _fake_scripts(smi_text: str | None = None, rc: int = 0) -> ScriptRunner:

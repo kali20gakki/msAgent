@@ -51,6 +51,24 @@ def test_brief_exposes_profile_serving_env(tmp_path):
         assert section["ASCEND_RT_VISIBLE_DEVICES"] == "4,5,6,7"
 
 
+def test_single_service_brief_includes_only_frozen_network_bindings(tmp_path):
+    from test_domain_reference_plugin import RESOLVED_BOTH_AXES, _sources
+    from tuner.domains.brief import baseline_network_env
+
+    path = tmp_path / "baseline/aisbench/perf/deploy-plan.json"
+    path.parent.mkdir(parents=True)
+    env = {"HCCL_IF_IP": "192.0.2.1", "HCCL_IF_BASE_PORT": "64023", "UNRELATED": "value"}
+    instance = {"role": "mixed", "launch": {"env": env}}
+    path.write_text(json.dumps({"deployment": {"topology": "colocated", "instances": [instance]}}))
+    brief = build_domain_brief(_sources(tmp_path, RESOLVED_BOTH_AXES))
+    for section in ("launch", "effective_config"):
+        exposed = brief["baseline_reference"][section]["env"]
+        assert exposed["HCCL_IF_IP"] == "192.0.2.1"
+        assert exposed["HCCL_IF_BASE_PORT"] == "64023"
+        assert "UNRELATED" not in exposed
+    assert baseline_network_env(tmp_path, {"deployment": {"mechanism": "pd_disaggregated"}}) == {}
+
+
 def test_spawn_env_table_scrubs_serving_namespace_and_overlays_baseline():
     base = {
         "PATH": "/usr/bin",

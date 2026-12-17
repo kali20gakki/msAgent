@@ -239,7 +239,18 @@ def test_final_delivery_reaches_compiled_aisbench_launch(tmp_path, quant):
     )
     base["serve_command"] += ["--trust-remote-code", "--reasoning-parser", "openai_gptoss"]
     model = _quant(run, tmp_path) if quant else Path(base["model_path"])
-    _hyper(run, base)
+    # A legacy brief omitted the network values present in the OptiX snapshot.
+    old_site = dict(ip="192.0.2.1", interface="eth1", cli_runtime_python="/bin/python3",
+                    aisbench_python="/bin/python3", work_root="/work", guard_root="/guard",
+                    machine_id="a" * 32, deliverables_dir="/delivery")
+    original = {**base, "model_path": "/models/base"}
+    request = aisbench_deploy.translate(original, task_id="base", site=old_site)
+    baseline_plan, _ = aisbench_deploy.to_plan(request, old_site)
+    _write(run / "baseline/aisbench/perf/deploy-plan.json", baseline_plan)
+    bindings_env = baseline_plan["deployment"]["instances"][0]["launch"]["env"]
+    proposal = _proposal()
+    proposal["change"]["env"].update(bindings_env, HCCL_BUFFSIZE="1024", NPU_VISIBLE_DEVICES=base["npu_devices"])
+    _hyper(run, base, proposal)
     workspace = run / "domains/hyperparam/c0-r1"
     brief = json.loads((workspace / "handoff_brief.json").read_text())
     brief["baseline_reference"]["effective_config"]["env"] = {}
@@ -247,10 +258,12 @@ def test_final_delivery_reaches_compiled_aisbench_launch(tmp_path, quant):
     result = json.loads((workspace / "result.json").read_text())
     _write(workspace / "result.json", {**result, "status": "partial"})
 
-    resolved, _ = compose_final_resolved(run, base)
-    site = dict(ip="192.0.2.10", interface="eth0", cli_runtime_python="/bin/python3",
-                aisbench_python="/bin/python3", work_root="/work", guard_root="/guard",
-                machine_id="a" * 32, deliverables_dir="/delivery",
+    resolved, composition = compose_final_resolved(run, base)
+    assert composition["warnings"] == []
+    assert set(composition["roles"]["hyperparam"]["env_keys"]) == {"HCCL_OP_EXPANSION_MODE", "HCCL_BUFFSIZE"}
+    assert bindings_env.keys().isdisjoint(resolved["env"])
+    assert bindings_env.keys().isdisjoint(resolved["serving_env_delta"])
+    site = dict(old_site, ip="192.0.2.10", interface="eth0",
                 serving_env_delta=resolved["serving_env_delta"])
     # The compiler expects POSIX paths even on a Windows test host.
     resolved["model_path"] = "/models/" + model.name
@@ -266,6 +279,9 @@ def test_final_delivery_reaches_compiled_aisbench_launch(tmp_path, quant):
     assert flags["trust-remote-code"] is True
     assert flags["reasoning-parser"] == "openai_gptoss"
     assert command["env"]["HCCL_OP_EXPANSION_MODE"] == "AIV"
+    assert command["env"]["HCCL_BUFFSIZE"] == "1024"
+    assert command["env"]["HCCL_IF_IP"] == command["env"]["VLLM_HOST_IP"] == site["ip"]
+    assert command["env"]["HCCL_SOCKET_IFNAME"] == site["interface"]
     if quant:
         assert flags["quantization"] == "ascend"
         assert flags["tokenizer"] == base["tokenizer"]
@@ -318,6 +334,62 @@ def test_hyperparam_same_protected_env_is_ignored(tmp_path: Path) -> None:
     proposal_path.write_text(json.dumps(proposal), encoding="utf-8")
     _, composition = compose_final_resolved(run, baseline)
     assert composition["roles"]["hyperparam"]["status"] == "applied"
+
+
+@pytest.mark.parametrize("key,original,changed", [
+    ("HCCL_IF_BASE_PORT", "64023", "64024"),
+    ("HCCL_SOCKET_IFNAME", "eth0", "eth1"),
+    ("VLLM_HOST_IP", "192.0.2.1", "192.0.2.2"),
+    ("ASCEND_RT_VISIBLE_DEVICES", "0,1", "2,3"),
+])
+def test_protected_change_warns_and_keeps_tuning(tmp_path, key, original, changed, caplog):
+    from types import SimpleNamespace
+    from tuner.executors.final_compose import run
+    from tuner.executors.report import _final_compose_lines
+
+    base = _baseline(tmp_path)
+    base["env"] = {"ASCEND_RT_VISIBLE_DEVICES": "0,1"}
+    instance = {"role": "mixed", "launch": {"env": {key: original}}}
+    _write(tmp_path / "baseline/aisbench/perf/deploy-plan.json",
+           {"deployment": {"topology": "colocated", "instances": [instance]}})
+    proposal = _proposal()
+    proposal["change"]["env"] = {key: changed, "HCCL_BUFFSIZE": "1024"}
+    _hyper(tmp_path, base, proposal)
+    _write(tmp_path / "domains/hyperparam/c0-r1/handoff_brief.json",
+           {"baseline_reference": {"launch": {"env": {key: changed}}}})
+    task = SimpleNamespace(params={"resolved": base})
+    result = run(SimpleNamespace(task=task), SimpleNamespace(run_dir=tmp_path))
+    assert result.ok
+    warning, = result.metrics["warnings"]
+    assert key in warning and "与基线不一致" in warning and warning in caplog.text
+    assert warning in "\n".join(_final_compose_lines(tmp_path))
+    resolved = json.loads((tmp_path / "final_bench/resolved.json").read_text(encoding="utf-8"))
+    assert resolved["serving_env_delta"] == {"HCCL_BUFFSIZE": "1024"}
+    assert resolved["env"].get(key) == base["env"].get(key)
+    assert resolved["serve_args"]["max_num_batched_tokens"] == 4096
+
+
+def test_missing_or_ambiguous_network_evidence_never_uses_shell(tmp_path, monkeypatch):
+    base = _baseline(tmp_path)
+    monkeypatch.setenv("HCCL_IF_IP", "192.0.2.1")
+    proposal = _proposal()
+    proposal["change"]["env"] = {"HCCL_IF_IP": "192.0.2.1"}
+    _hyper(tmp_path, base, proposal)
+    path = tmp_path / "baseline/aisbench/perf/deploy-plan.json"
+    instance = {"role": "mixed", "launch": {"env": proposal["change"]["env"]}}
+    for instances in (None, [instance, instance]):
+        if instances:
+            _write(path, {"deployment": {"topology": "colocated", "instances": instances}})
+        resolved, composition = compose_final_resolved(tmp_path, base)
+        warning, = composition["warnings"]
+        assert "缺少基线记录" in warning and "HCCL_IF_IP" in warning
+        assert "serving_env_delta" not in resolved
+    # A legacy run with only launch.env is still verifiable.
+    _write(tmp_path / "domains/hyperparam/c0-r1/handoff_brief.json",
+           {"baseline_reference": {"launch": {"env": proposal["change"]["env"]}}})
+    resolved, composition = compose_final_resolved(tmp_path, base)
+    assert composition["warnings"] == []
+    assert "serving_env_delta" not in resolved
 
 
 def test_quant_result_without_delivery_fails_closed(tmp_path: Path) -> None:

@@ -1119,7 +1119,7 @@ function checklistBodyOf(
       tail = isPending
         ? ` · ×${item.rounds}`
         : ` · ${item.roundsDone}/${item.rounds}`
-    } else if (item.result !== '' && !isRunning && !isPending && !isSkipped) {
+    } else if (item.result !== '' && !isPending && !isSkipped) {
       tail = ` · ${item.result}`
     }
 

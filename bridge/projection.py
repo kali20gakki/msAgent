@@ -102,6 +102,13 @@ def control_event(record: dict[str, Any]) -> list[dict[str, Any]]:
         # directory it wrote). The pane's phase line counts and the row's
         # tail read these, so a number is passed as a number or not at all.
         metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+        notices = metrics.get("warnings")
+        warnings = []
+        if payload.get("kind") == "final.compose" and isinstance(notices, list):
+            warnings = [
+                {"kind": "bridge_warning", "message": f"FINAL_BENCH {message}", "seq": seq}
+                for notice in notices if (message := clip(notice, 148))
+            ]
 
         return [
             {
@@ -120,7 +127,8 @@ def control_event(record: dict[str, Any]) -> list[dict[str, Any]]:
                 "truncationWarning": clip(metrics.get("truncation_warning"), 240),
                 "round": round_no,
                 "seq": seq,
-            }
+            },
+            *warnings,
         ]
 
     if rtype == "run_stopped":
