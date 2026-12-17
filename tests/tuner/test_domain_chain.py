@@ -249,6 +249,10 @@ def _exercise_deployment(run: Path, slots: list[str], skip: list[str]) -> None:
         phase.advance(pm.Decision(target=next_phase or pm.CLOSE, reason=pm.ExitReason.BASELINE_READY))
         for index, slot in enumerate(chain):
             assert phase.phase == expected[index]
+            if slot == "kernel":
+                coordinator._ensure_domain_state(phase.round_no, phase.phase)
+                inputs = coordinator._freeze(phase.phase, phase.round_no)
+                assert inputs["kernel_previous_phase"] == (expected[index - 1] if index else pm.BASELINE)
             decision = control_decision({
                 "next_domain_phase": coordinator._domain_next_phase(registry, slot),
                 "entry_domain_phase": coordinator._entry_domain_phase(registry),
@@ -306,7 +310,8 @@ def test_deployment_order_across_processes_and_resume(tmp_path):
 
     first_run = tmp_path / "run-0"
     for index, slots in enumerate((
-        ["quant", "kernel", "hyperparam"], ["kernel", "quant", "hyperparam"], ["quant"],
+        ["quant", "kernel", "hyperparam"], ["kernel", "quant", "hyperparam"],
+        ["quant", "hyperparam", "kernel"], ["quant"],
     )):
         # JSON is valid YAML; the implementation reads this package-local file.
         path = install / "tuner/phases/domain_chain.yaml"

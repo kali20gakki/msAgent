@@ -607,7 +607,10 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         judge = {
             "metric": sources.maximize,
             "op": ">",
-            "value": float(sources.baseline_metrics.get(sources.maximize, 0.0)),
+            "value": (
+                None if slot == KERNEL_SLOT and not sources.baseline_metrics
+                else float(sources.baseline_metrics.get(sources.maximize, 0.0))
+            ),
         }
         user_goal = {"declared": False}
 

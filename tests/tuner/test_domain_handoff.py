@@ -328,6 +328,18 @@ def test_an_undeclared_goal_walks_maximize():
     assert validate_domain_brief(brief, path=BRIEF_PATH) == []
 
 
+def test_deferred_throughput_only_for_kernel_without_metrics():
+    brief = _brief()
+    brief["objective"]["user_goal"] = {"declared": False}
+    brief["measurement_protocol"]["judge"] = {"metric": "throughput_qps", "op": ">", "value": None}
+    brief["baseline_reference"]["metrics"] = {}
+    assert validate_domain_brief(brief, path=BRIEF_PATH)
+    brief["domain"] = "kernel"
+    assert not validate_domain_brief(brief, path=BRIEF_PATH)
+    brief["baseline_reference"]["metrics"] = {"throughput_qps": 100}
+    assert validate_domain_brief(brief, path=BRIEF_PATH)
+
+
 def test_effective_config_requires_all_four_faces():
     """起步面四面全必填（§1 十段语义 4）：flags/env/launch_recipe/code_edits
     缺一＝把调起者做过的搜索扔给域重爬一遍。"""

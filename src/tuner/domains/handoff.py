@@ -219,9 +219,17 @@ def validate_domain_brief(data: Any, *, path: str) -> list[FieldError]:
     _check_identity(data["identity"], path=path, errors=errors)
     _check_objective(data["objective"], path=path, errors=errors)
     _check_workload(data["workload"], path=path, errors=errors)
-    _check_baseline_reference(data["baseline_reference"], path=path, errors=errors)
+    baseline = data["baseline_reference"]
+    deferred = (
+        data["domain"] == "kernel"
+        and isinstance(baseline, dict)
+        and baseline.get("metrics") == {}
+        and isinstance(data["objective"], dict)
+        and data["objective"].get("user_goal") == {"declared": False}
+    )
+    _check_baseline_reference(baseline, path=path, errors=errors, deferred=deferred)
     _check_measurement_protocol(
-        data["measurement_protocol"], path=path, errors=errors
+        data["measurement_protocol"], path=path, errors=errors, deferred=deferred
     )
     _check_resource_grant(data["resource_grant"], path=path, errors=errors)
     grant = data["resource_grant"]
@@ -773,7 +781,7 @@ def _check_workload(group: Any, *, path: str, errors: list[FieldError]) -> None:
 
 
 def _check_baseline_reference(
-    group: Any, *, path: str, errors: list[FieldError]
+    group: Any, *, path: str, errors: list[FieldError], deferred: bool
 ) -> None:
     """baseline_reference：从调起者最优起步——完整生效面＋读数＋噪声带＋产物目录。
 
@@ -841,7 +849,7 @@ def _check_baseline_reference(
             errors=errors,
         )
 
-    _check_dict_at(group, "metrics", where="baseline_reference", errors=errors)
+    _check_dict_at(group, "metrics", where="baseline_reference", errors=errors, allow_empty=deferred)
     _check_num_at(
         group, "noise_band_pct", where="baseline_reference", errors=errors, low=0
     )
@@ -957,7 +965,7 @@ def _check_bench_protocol(value: Any, *, errors: list[FieldError]) -> None:
 
 
 def _check_measurement_protocol(
-    group: Any, *, path: str, errors: list[FieldError]
+    group: Any, *, path: str, errors: list[FieldError], deferred: bool
 ) -> None:
     """measurement_protocol：度量主权——告知判法、不交判权（量具对齐传实物）。"""
     if not isinstance(group, dict):
@@ -987,9 +995,13 @@ def _check_measurement_protocol(
             judge, "metric", where="measurement_protocol.judge", errors=errors
         )
         _check_str_at(judge, "op", where="measurement_protocol.judge", errors=errors)
-        _check_num_at(
-            judge, "value", where="measurement_protocol.judge", errors=errors, low=0
-        )
+        if deferred:
+            if judge != {"metric": "throughput_qps", "op": ">", "value": None}:
+                _err(errors, "measurement_protocol", "judge", "Kernel 缺测时吞吐判式须待定")
+        else:
+            _check_num_at(
+                judge, "value", where="measurement_protocol.judge", errors=errors, low=0
+            )
 
     _check_str_at(group, "scoring", where="measurement_protocol", errors=errors)
     _check_int_at(

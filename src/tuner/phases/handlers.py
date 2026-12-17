@@ -852,6 +852,8 @@ def _kernel_brief_at_plan(context: PlanContext) -> dict[str, Any]:
         run_dir=run_dir,
         resolved=context.resolved or {},
         params=context.params,
+        previous_phase=inputs.get("kernel_previous_phase"),
+        previous_result=inputs.get("prior_slot_result_path"),
         macro_cycle=macro_cycle,
         invocation_no=invocation_no,
         # 首入＝本槧位第一次调用；此后（reloop/再调起）都算 reloop 形

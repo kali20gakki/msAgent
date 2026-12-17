@@ -255,6 +255,8 @@ hyperparam（OptiX 服务参数寻优）；kernel/quant 不感知，`no_regressi
 | `.noise_band_pct` | float | 噪声带——增益判读的门槛 |
 | `.artifacts_dir` | str | 基线量具目录 |
 
+Kernel 的 `metrics` 取自实际紧邻的前序阶段。首个角色为 Kernel 时沿用 BASELINE 的吞吐和可用延迟，紧跟 Hyperparam 时取已选中方案的输出吞吐（`throughput_qps`，单位 token/s）。仅传递读数，不代表启动参数已随之改变。紧跟 Quant 或前序缺测时，编排层发送 `metrics={}` 和 `judge={"metric":"throughput_qps","op":">","value":null}`，等待 Kernel 建立起点。此组合仅适用于未声明用户目标的 Kernel；上线前需配套支持该组合的 Kernel。
+
 ### 1.6 `measurement_protocol`——怎么算数
 
 | 路径 | 型 | 语义 |

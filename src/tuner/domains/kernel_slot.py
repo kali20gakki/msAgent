@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 from pathlib import Path
 from typing import Any
 
 from tuner.domains import brief as dbrief
+from tuner.phases import model as pm
 
 __all__ = [
     "KERNEL_RESULT_NAME",
@@ -16,12 +19,78 @@ __all__ = [
 KERNEL_RESULT_NAME = "kernel_result.json"
 
 
-def _json_or_none(path: Path) -> Any:
+def _json_or_none(path: Path) -> dict[str, Any] | None:
     """出：JSON 解析结果；文件缺席/坏件＝None（装配层按缺关键面处置）。"""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
         return None
+    return data if isinstance(data, dict) else None
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def _optix_throughput(result_path: Path) -> float | None:
+    """只读本次交付。被拒绝的候选也有 judge.value，不能当成胜选读数。"""
+    result = _json_or_none(result_path) or {}
+    proposals = result.get("proposals")
+    if result.get("status") not in ("completed", "partial") or not isinstance(proposals, list) or not proposals:
+        return None
+    workspace = result_path.parent
+    decision = _json_or_none(workspace / "evidence/workflow/decision.json") or {}
+    if decision.get("selected") is not True:
+        return None
+    ref = decision.get("proposal")
+    if ref is None and len(proposals) == 1:
+        ref = proposals[0]
+    if not isinstance(ref, str) or ref not in proposals:
+        return None
+    judge = decision.get("judge")
+    value = _number(judge.get("value")) if isinstance(judge, dict) else None
+    if value is not None and value > 0:
+        return value
+
+    # 回执缺读数时，只取同一提案的输出 token/s，不能用请求吞吐 throughput。
+    try:
+        path = (workspace / ref).resolve()
+        if not path.is_relative_to(workspace.resolve()):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    proposal = _json_or_none(path) or {}
+    validation = proposal.get("internal_validation")
+    observed = validation.get("observed") if isinstance(validation, dict) else None
+    if isinstance(observed, dict):
+        for key in ("generate_speed", "winner"):
+            value = _number(observed.get(key))
+            if value is not None and value > 0:
+                return value
+    return None
+
+
+def _kernel_metrics(
+    previous_phase: str | None, previous_result: str | None, perf: dict[str, Any]
+) -> dict[str, float]:
+    if previous_phase == pm.BASELINE:
+        throughput = _number(perf.get("throughput_median"))
+        if throughput is not None and throughput > 0:
+            latency = perf.get("latency")
+            if isinstance(latency, dict):
+                latency = {key: _number(value) for key, value in latency.items()}
+            return dbrief.baseline_axes(throughput, latency)
+    elif previous_phase == pm.DOMAIN_HYPERPARAM and previous_result:
+        throughput = _optix_throughput(Path(previous_result))
+        if throughput is not None:
+            return {dbrief.DEFAULT_MAXIMIZE_AXIS: throughput}
+    # Quant 只测精度。缺测或前序不明时不回填原始模型的读数。
+    return {}
 
 
 def materialize_kernel_brief(
@@ -33,6 +102,8 @@ def materialize_kernel_brief(
     invocation_no: int,
     entry: str,
     code_id: str,
+    previous_phase: str | None = pm.BASELINE,
+    previous_result: str | None = None,
     time_budget: dict[str, float] | None = None,
     prior_artifacts: tuple[str, ...] = (),
     prior_state: str | None = None,
@@ -45,26 +116,17 @@ def materialize_kernel_brief(
     指纹、``time_budget`` run 级时间账（None＝不设预算墙）。
     出：kernel brief 落盘路径。
 
-    装配 fail-closed：基线读数/噪声带/模型身份等单源缺关键面时
-    :class:`ValueError`（与域槽位 brief 同款——校验器会拒的件，生成器
-    就不该吐出来）；调用方据此具名停车。
+    前序性能可缺省。previous_result 只指向前序角色，prior_state 还可能
+    指向 Kernel 自己上一次调用的结果，不能混用。
     """
     run_dir = Path(run_dir)
     perf = _json_or_none(run_dir / "baseline" / "e2e" / "perf_summary.json") or {}
-    baseline_median = perf.get("throughput_median")
-    noise_band = 2.0 if perf.get("baseline_protocol") == "aisbench-subagent/v1" else perf.get("noise_band_pct")
-    if not isinstance(baseline_median, (int, float)) or isinstance(
-        baseline_median, bool
-    ):
-        raise ValueError(
-            "baseline/e2e/perf_summary.json 缺 throughput_median——KERNEL brief 的"
-            "基线读数单源不齐，量具参照系不能装糊涂"
-        )
-    if not isinstance(noise_band, (int, float)) or isinstance(noise_band, bool):
-        raise ValueError(
-            "baseline/e2e/perf_summary.json 缺 noise_band_pct——KERNEL brief 的"
-            "噪声带单源不齐"
-        )
+    metrics = _kernel_metrics(previous_phase, previous_result, perf)
+    if not metrics and previous_phase != pm.DOMAIN_QUANT:
+        logging.getLogger(__name__).warning("Kernel 前序 %s 无可用整网吞吐，传空指标", previous_phase)
+    noise_band = _number(perf.get("noise_band_pct"))
+    if perf.get("baseline_protocol") == "aisbench-subagent/v1" or noise_band is None or noise_band < 0:
+        noise_band = 2.0
 
     # 硬件面：健康快照的设备名（与域槽位同源同款；快照缺席＝unknown）
     npu_type = "unknown"
@@ -153,7 +215,7 @@ def materialize_kernel_brief(
         resolved=resolved,
         env_versions=_json_or_none(run_dir / "baseline" / "env_versions.json") or {},
         npu_type=npu_type,
-        baseline_metrics=dbrief.baseline_axes(baseline_median, perf.get("latency")),
+        baseline_metrics=metrics,
         noise_band_pct=float(noise_band),
         deadline_wall_clock_s=None,
         max_turns=int(params["agent_max_turns"]) if params.get("agent_max_turns") is not None else None,
