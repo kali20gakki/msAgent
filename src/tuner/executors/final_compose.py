@@ -14,7 +14,6 @@ from tuner.executors.base import (
 from tuner.final_compose import (
     COMPOSITION_REL,
     RESOLVED_REL,
-    FinalComposeError,
     compose_final_resolved,
 )
 from tuner.state.artifacts import atomic_write_json
@@ -30,7 +29,7 @@ def run(context: Any, deps: ExecutorDeps) -> Any:
         resolved, composition = compose_final_resolved(
             deps.run_dir, baseline, accepted=params.get("accepted")
         )
-    except (FinalComposeError, OSError, ValueError, TypeError, KeyError) as exc:
+    except ValueError as exc:
         return failed(
             f"FINAL_BENCH delivery-stack composition failed: {exc}",
             ERROR_CONTRACT,

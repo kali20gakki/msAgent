@@ -42,7 +42,7 @@ def test_final_bench_only_hands_off_collected_deliveries(tmp_path):
         "poll": {"still_running": True},
     }[task]
     assert _final_bench(ctx)[0]["params"]["accepted"] == {
-        "hyperparam": {"path": "winner/result.json", "sha256": "winner"}
+        "hyperparam": {"path": "winner/result.json"}
     }
 
 
@@ -57,6 +57,34 @@ def test_final_bench_uses_composed_resolved(tmp_path):
     assert tasks[0]["params"]["resolved"] == composed
 
 
+def test_final_bench_uses_collect_decision_when_one_proposal_was_rejected(tmp_path):
+    import json
+    from tuner.executors.final_compose import run
+
+    ctx = _Ctx(tmp_path, {"serve_command": ["vllm", "serve", "/m", "--max-model-len", "8192"]})
+    ctx.store.all_artifacts = lambda: [
+        dict(type="domain_result", produced_by_task="collect", path="result.json")
+    ]
+    ctx.store.tasks_by_state = lambda _: [
+        dict(task_id="collect", kind="domain.collect", params_json={"slot": "hyperparam"})
+    ]
+    ctx.store.task_metrics = lambda _: {
+        "status": "completed", "proposals": 1, "proposals_rejected": [{"path": "bad.json"}],
+    }
+    (tmp_path / "result.json").write_text(json.dumps({
+        "proposals": ["bad.json", "good.json"], "claimed_summary": {"best_proposal_id": "bad"},
+    }))
+    for name, size in (("bad", 9), ("good", 64)):
+        (tmp_path / f"{name}.json").write_text(json.dumps({
+            "id": name, "kind": "config_snapshot", "change": {"serving_flags": {"max-num-seqs": size}},
+        }))
+    task = SimpleNamespace(**_final_bench(ctx)[0])
+    assert run(SimpleNamespace(task=task), SimpleNamespace(run_dir=tmp_path)).ok
+    ctx._done.add("final.compose")
+    perf, = _final_bench(ctx)
+    assert perf["params"]["resolved"]["serve_args"]["max_num_seqs"] == 64
+
+
 def test_final_bench_legacy_does_not_retrofit(tmp_path):
     legacy = tmp_path / "final_bench" / "e2e" / "perf_summary.json"
     legacy.parent.mkdir(parents=True)
@@ -66,3 +94,25 @@ def test_final_bench_legacy_does_not_retrofit(tmp_path):
     tasks = _final_bench(ctx)
     assert tasks[0]["kind"] == "baseline.aisbench_perf"
     assert tasks[0]["params"]["resolved"] == baseline
+
+
+def test_final_bench_missing_registration_and_lost_resolved_still_dispatch(tmp_path, caplog):
+    from tuner.executors.final_compose import run
+
+    base = {"serve_command": ["vllm", "serve", "/m"]}
+    ctx = _Ctx(tmp_path, base)
+    ctx.store.tasks_by_state = lambda _: [
+        dict(task_id=slot, kind="domain.collect", params_json={"slot": slot})
+        for slot in ("kernel", "hyperparam")
+    ]
+    ctx.store.task_metrics = lambda _: {"status": "completed", "proposals": 1}
+    task = SimpleNamespace(**_final_bench(ctx)[0])
+    result = run(SimpleNamespace(task=task), SimpleNamespace(run_dir=tmp_path))
+    assert result.ok and "hyperparam" in str(result.metrics["warnings"])
+    assert result.metrics["roles"]["kernel"] == "collected"
+    ctx._done.add("final.compose")
+    (tmp_path / "final_bench/resolved.json").write_text("{")
+    perf, = _final_bench(ctx)
+    assert perf["kind"] == "baseline.aisbench_perf"
+    assert perf["params"]["resolved"] == base
+    assert "重新合成" in caplog.text

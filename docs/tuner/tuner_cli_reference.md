@@ -236,6 +236,12 @@ python src/run.py tuner replay <run_dir> --json
 
 尚无任何报告＝退出 1。
 
+FINAL_BENCH 使用 `final_bench/resolved.json` 中的起服配置复测。量化模型取自
+`state/delivered-model.json`，启动参数和环境变量按已收账的提案合并。
+Kernel 的 `collected` 表示已收账，复测直接使用当前运行环境，不重新核验安装源码。
+缺失或无法应用的优化项会跳过，其他可用配置继续生效。可在
+`final_bench/composition.json` 的 `warnings` 及最终报告中查看具体原因。
+
 ### `replay`
 
 | 参数 | 必选？ | 语义 |

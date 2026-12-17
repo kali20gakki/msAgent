@@ -1,26 +1,16 @@
-"""Compose the FINAL_BENCH delivery stack from accepted role outputs.
+"""Compose FINAL_BENCH launch parameters from collected model and serving changes.
 
-FINAL_BENCH must measure the delivered stack, not the frozen baseline:
-
-* quant: ``state/delivered-model.json`` model path + quantization;
-* kernel: verify ``kernel/*/evidence/workflow/runtime-install.json``;
-* hyperparam: apply the accepted ``config_snapshot`` flags/env.
-
-Order is quant -> kernel verification -> hyperparam delta. Later steps only
-apply deltas against the baseline, so earlier role additions are preserved.
-
-Compatibility:
-
-* absent role artifact => skipped, no error;
-* present but invalid artifact => fail closed, never silently fall back;
-* an existing composition is not recomputed by this module (the caller owns
-  resume/idempotence and must reuse ``final_bench/resolved.json``).
+Kernel patches are already installed by the role. The benchmark uses the current
+runtime without loading the Kernel contract or probing installation targets.
 """
+
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +18,6 @@ from domain_agents.common.model_service.inputs import bind_model
 from tuner import delivery
 from tuner.domains.brief import baseline_bindings, serving_env_from_resolved
 from tuner.domains.handoff import PROTECTED_ENV, binding_warnings
-from tuner.domains.result import load_result_proposals
 
 COMPOSITION_REL = Path("final_bench") / "composition.json"
 RESOLVED_REL = Path("final_bench") / "resolved.json"
@@ -41,7 +30,7 @@ _PROTECTED_FLAGS = frozenset(
         "model",
         "served-model-name",
         "tensor-parallel-size",
-        "tp_degree",
+        "tp-degree",
         "tokenizer",
         "tokenizer-path",
         "quantization",
@@ -60,18 +49,13 @@ _SERVE_ARG_FIELDS = {
 }
 
 
-class FinalComposeError(ValueError):
-    """Raised when the final delivery stack cannot be composed safely."""
-
-
-def _sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+_CONFIG_ERRORS = (OSError, KeyError, ValueError, TypeError, IndexError, AttributeError, OverflowError, RecursionError)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -88,21 +72,49 @@ def _rel(run_dir: Path, path: Path) -> str:
         return str(path)
 
 
-def _result_path(run_dir: Path, slot: str, accepted: dict | None) -> Path | None:
+def _result_path(run_dir: Path, slot: str, accepted: dict | None, warnings: list[str]) -> Path | None:
     if accepted is None:
-        # Standalone inspection of an unambiguous single-round workspace.
-        pattern = "kernel/*/kernel_result.json" if slot == "kernel" else f"domains/{slot}/*/result.json"
-        paths = list(run_dir.glob(pattern))
+        # Standalone inspection has no collect order.
+        paths = list(run_dir.glob(f"domains/{slot}/*/result.json"))
         if len(paths) > 1:
-            raise FinalComposeError(f"multiple {slot} results require a collect record")
-        return paths[0] if paths else None
+            warnings.append(f"{slot} 有多轮结果，缺少收账顺序，跳过提案")
+        return paths[0] if len(paths) == 1 else None
     entry = accepted.get(slot)
-    if not entry:
+    path = entry.get("path") if isinstance(entry, dict) else None
+    if not isinstance(path, str) or not path:
+        if slot in accepted:
+            warnings.append(f"{slot} 缺少结果登记，跳过提案")
         return None
-    path = run_dir / entry["path"]
-    if not path.is_file() or _sha(path) != entry["sha256"]:
-        raise FinalComposeError(f"accepted {slot} result missing or changed: {path}")
-    return path
+    return run_dir / path
+
+
+def _proposal(path: Path, source: str, warnings: list[str], rejected: list[str]) -> tuple[dict, dict]:
+    """Read the launch delta only. Domain contracts were checked at collect."""
+    result = _read_json(path) or {}
+    refs = result.get("proposals")
+    candidates = []
+    for ref in refs if isinstance(refs, list) else ():
+        if not isinstance(ref, str) or ref in rejected:
+            continue
+        file = path.parent / ref
+        try:
+            if not file.resolve().is_relative_to(path.parent.resolve()):
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        proposal = _read_json(file) or {}
+        if isinstance(proposal.get("change"), dict):
+            candidates.append(proposal)
+    if len(candidates) == 1:
+        return result, candidates[0]
+    summary = result.get("claimed_summary")
+    best = summary.get("best_proposal_id") if isinstance(summary, dict) else None
+    if best:
+        for proposal in candidates:
+            if proposal.get("id") == best:
+                return result, proposal
+    warnings.append(f"{source} 无法确定可用提案，沿用已有启动参数")
+    return result, {}
 
 
 def _render(value: Any) -> str:
@@ -166,32 +178,53 @@ def _same(left: Any, right: Any) -> bool:
     return str(left) == str(right)
 
 
+def _usable_flag(key: str, value: Any) -> bool:
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", key):
+        return False
+    if value is None:
+        return key != "max-model-len"
+    if isinstance(value, str) and ("\x00" in value or value.startswith("--")):
+        return False
+    if key not in _SERVE_ARG_FIELDS:
+        return True
+    if key == "dtype":
+        return isinstance(value, str) and bool(value.strip())
+    try:
+        number = _SERVE_ARG_FIELDS[key][1](str(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return number > 0 and (key != "gpu-memory-utilization" or number <= 1)
+
+
 def _apply_delta(
     resolved: dict,
     flags: dict[str, Any],
     baseline_flags: dict[str, Any],
     *,
     source: str,
-    changed_keys: list[str] | None = None,
+    changed_keys: list[str],
+    warnings: list[str],
 ) -> list[str]:
     """Apply only flags that differ from the baseline; keep earlier additions."""
-    keys = changed_keys if changed_keys is not None else [
-        key for key, value in flags.items() if not _same(value, baseline_flags.get(key))
-    ]
     commands = [resolved["serve_command"]]
     if resolved.get("deployment") is not None:
         commands = [service["argv"] for service in resolved["deployment"]["services"]
                     if service["role"] in {"prefill", "decode"}]
     applied: list[str] = []
-    for key in keys:
+    for key in changed_keys:
+        if not isinstance(key, str):
+            warnings.append(f"{source} 启动参数名无效，已跳过")
+            continue
         # OptiX includes removed flags in changed_keys only.
         value = flags.get(key)
         if _same(value, baseline_flags.get(key)):
             continue
-        if key.replace("_", "-") in _PROTECTED_FLAGS or key == "tp_degree":
-            raise FinalComposeError(
-                f"{source} attempted to change frozen launch flag --{key}"
-            )
+        if key.replace("_", "-").removeprefix("no-") in _PROTECTED_FLAGS:
+            warnings.append(f"{source} 忽略对 --{key} 的修改，保留部署配置")
+            continue
+        if not _usable_flag(key, value):
+            warnings.append(f"{source} 启动参数 --{key} 无效，保留原值")
+            continue
         for command in commands:
             if value is not None:
                 opposite = key[3:] if key.startswith("no-") else f"no-{key}"
@@ -213,13 +246,17 @@ def _merge_env(
     """Compare snapshot bindings with the frozen deployment, never replay them."""
     applied: list[str] = []
     frozen = {**baseline_env, **serving_env_from_resolved(resolved)}
-    frozen.update(baseline_bindings(run_dir, resolved))
+    try:
+        frozen.update(baseline_bindings(run_dir, resolved))
+    except ValueError:
+        warnings.append(f"{source} 设备绑定信息无法解析，沿用部署绑定")
     warnings.extend(binding_warnings(frozen, env, source))
     for key, value in env.items():
         if key in PROTECTED_ENV:
             continue
-        if not isinstance(value, str):
-            raise FinalComposeError(f"{source} requires a string value for env {key}")
+        if not isinstance(value, str) or "\x00" in value or not key or "=" in key or "\x00" in key:
+            warnings.append(f"{source} 环境变量 {key} 无效，已跳过")
+            continue
         if _same(value, baseline_env.get(key)):
             continue
         resolved.setdefault("env", {})[key] = value
@@ -234,229 +271,155 @@ def _merge_env(
 
 
 def _quant(resolved: dict, run_dir: Path, composition: dict, result_path: Path | None) -> None:
-    record = delivery.load_base(run_dir)
-    if record is None:
-        if result_path is not None:
-            result = _read_json(result_path) or {}
-            if result.get("status") in {"completed", "partial"}:
-                raise FinalComposeError(
-                    "quant has a result but state/delivered-model.json is invalid: "
-                    f"{_rel(run_dir, result_path)}"
-                )
-        composition["roles"]["quant"] = {
-            "status": "skipped",
-            "reason": "no delivered-model",
-        }
+    record = delivery.read_base_record(run_dir)
+    if not record or not record.get("model_path"):
+        if result_path or delivery.record_path(run_dir).exists():
+            composition["warnings"].append("quant 模型记录不可用，沿用基线模型")
         return
-
-    raw_model_path = str(record.get("model_path") or "").strip()
-    if not raw_model_path:
-        raise FinalComposeError("quant delivered-model has no model_path")
-    model_path = str(Path(raw_model_path).resolve())
-    if not Path(model_path).is_dir():
-        raise FinalComposeError(f"quant model path does not exist: {model_path!r}")
-    # AISBench's tester model_path is the frozen tokenizer directory.
-    resolved.update(bind_model(resolved, {**record, "model_path": model_path}))
-    quantization = record.get("quantization")
-
-    if result_path is not None:
-        result = _read_json(result_path) or {}
-        origin_id = (record.get("origin") or {}).get("brief_id")
-        if origin_id and origin_id != result.get("brief_id"):
-            raise FinalComposeError("quant model and accepted result reference different briefs")
-        workspace = result_path.parent
-        good, rejected = load_result_proposals(workspace, result)
-        if rejected:
-            composition["warnings"].append(
-                f"quant: {len(rejected)} proposal(s) rejected by validation"
-            )
-        proposal = next(
-            (item for item in good if item.get("kind") == "config_snapshot"), None
-        )
-        if not proposal:
-            raise FinalComposeError("quant delivery has no usable config_snapshot")
-        change = proposal["change"]
-        bound = {"model", "served-model-name", "quantization", "tokenizer", "tokenizer-path"}
-        flags = {k: v for k, v in change["serving_flags"].items() if k not in bound}
-        keys = [k for k in change.get("changed_keys", flags) if k not in bound]
-        _apply_delta(resolved, flags, _flags_from_command(resolved["serve_command"]),
-                     source="quant", changed_keys=keys)
-        _merge_env(resolved, change["env"], serving_env_from_resolved(resolved),
-                   source="quant", run_dir=run_dir, warnings=composition["warnings"])
-
+    # Paths belong to the serving environment. Do not inspect weights here.
+    if isinstance(record.get("model_path_rel"), str) and record["model_path_rel"].strip():
+        record["model_path"] = os.path.abspath(record["model_path"])
+    resolved.update(bind_model(resolved, record))
     composition["roles"]["quant"] = {
         "status": "applied",
         "record": "state/delivered-model.json",
-        "model_path": model_path,
-        "quantization": quantization,
+        "model_path": resolved["model_path"],
+        "quantization": record.get("quantization"),
     }
 
 
-def _kernel(run_dir: Path, composition: dict, result_path: Path | None) -> None:
-    if result_path is None:
-        composition["roles"]["kernel"] = {
-            "status": "skipped",
-            "reason": "no runtime-install",
-        }
-        return
-
-    from domain_agents.kernel.context import KernelContext
-    from tuner.executors.post_run_target import _verify_installed_delivery
-
-    workspace = result_path.parent
-    result = _read_json(result_path) or {}
-    proposals, rejected = load_result_proposals(workspace, result)
-    if rejected or len(proposals) != 1:
-        raise FinalComposeError("kernel requires one verified delivery")
-    proposal = proposals[0]
-    if not proposal["change"]["files"]:
-        composition["roles"]["kernel"] = {"status": "skipped", "reason": "no runtime files"}
-        return
-    context = KernelContext.load(workspace / "handoff_brief.json", run_dir)
-    receipt_path = context.evidence / "workflow/runtime-install.json"
-    _verify_installed_delivery(context, result, proposal)
-    receipt = _read_json(receipt_path) or {}
-    if receipt.get("state") != "installed":
-        raise FinalComposeError(
-            f"kernel runtime receipt state is not installed: {receipt.get('state')!r}"
-        )
-    nodes = receipt.get("nodes")
-    if not isinstance(nodes, dict) or not nodes:
-        raise FinalComposeError("kernel runtime receipt has no nodes")
-    composition["roles"]["kernel"] = {
-        "status": "applied",
-        "receipt": _rel(run_dir, receipt_path),
-        "files": next(iter(nodes.values()))["files"],
-        "nodes": sorted(nodes),
-    }
-
-
-def _pd_delta(resolved: dict, changes: dict) -> None:
-    """Only apply explicit per-role vLLM flags on the frozen PD topology."""
+def _pd_delta(resolved: dict, changes: dict, warnings: list[str]) -> list[str]:
+    """Only apply explicit per-role flags on the existing PD topology."""
     plan = resolved.get("deployment") or {}
     if plan.get("mechanism") != "pd_disaggregated":
-        raise FinalComposeError("PD delivery requires a frozen PD deployment")
+        warnings.append("hyperparam 缺少 PD 部署，跳过 PD 参数")
+        return []
+    applied = []
     for name, pair in changes.items():
         param, _, role = name.rpartition("_")
         flag = param.lower().replace("_", "-")
-        if role not in {"prefill", "decode"} or flag not in {
-            "max-num-seqs", "max-num-batched-tokens", "gpu-memory-utilization",
-            "block-size", "max-model-len", "async-scheduling", "enable-chunked-prefill",
-        }:
-            raise FinalComposeError(f"unsupported PD delivery parameter: {name}")
         targets = [s for s in plan["services"] if s["role"] == role]
-        if len(targets) != 1:
-            raise FinalComposeError(f"ambiguous PD service for {name}")
+        if (role not in {"prefill", "decode"} or len(targets) != 1
+                or flag not in {"max-num-seqs", "max-num-batched-tokens", "gpu-memory-utilization",
+                                "block-size", "max-model-len", "async-scheduling", "enable-chunked-prefill"}
+                or not isinstance(pair, dict) or "winner" not in pair):
+            warnings.append(f"hyperparam 无法应用 PD 参数 {name}，已跳过")
+            continue
         argv = targets[0]["argv"]
         current = _flags_from_command(argv)
         if flag in current and not _same(current[flag], pair.get("baseline")):
-            raise FinalComposeError(f"PD delivery baseline differs for {name}")
-        value = pair.get("winner")
+            warnings.append(f"hyperparam PD 参数 {name} 基线不一致，保留原值")
+            continue
+        value = pair["winner"]
+        if value is None or not _usable_flag(flag, value):
+            warnings.append(f"hyperparam PD 参数 {name} 无效，保留原值")
+            continue
         _set_flag(argv, f"no-{flag}", True if value is False else None)
         _set_flag(argv, flag, value)
+        applied.append(name)
+    return applied
 
 
-def _hyperparam(
-    resolved: dict, run_dir: Path, composition: dict, result_path: Path | None
+def _apply_proposal(
+    resolved: dict, run_dir: Path, composition: dict, source: str, path: Path, rejected: list[str],
 ) -> None:
-    if result_path is None:
-        composition["roles"]["hyperparam"] = {
-            "status": "skipped",
-            "reason": "no result",
-        }
+    warnings = composition["warnings"]
+    result, proposal = _proposal(path, source, warnings, rejected)
+    if not proposal:
         return
-    result = _read_json(result_path) or {}
-    status = result.get("status")
-    if status not in {"completed", "partial"}:
-        composition["roles"]["hyperparam"] = {
-            "status": "skipped",
-            "reason": f"status={status}",
-            "result": _rel(run_dir, result_path),
-        }
+    change = proposal["change"]
+    role = composition["roles"][source]
+    if source == "hyperparam":
+        role.update(result=_rel(run_dir, path), proposal=proposal.get("id"))
+        if proposal.get("kind") == "pd_parameter_delta":
+            keys = _pd_delta(resolved, change["pd_parameter_delta"], warnings)
+            if keys:
+                status = "partial" if result.get("status") == "partial" else "applied"
+                role.update(status=status, changed_keys=keys, env_keys=[])
+            return
+    if proposal.get("kind") != "config_snapshot":
+        warnings.append(f"{source} 提案没有启动参数快照，已跳过")
         return
-    workspace = result_path.parent
-    good, rejected = load_result_proposals(workspace, result)
-    if len(good) != 1 or good[0]["kind"] not in {"config_snapshot", "pd_parameter_delta"}:
-        raise FinalComposeError(
-            f"hyperparam status {status} requires one usable config_snapshot or PD delta: "
-            f"{_rel(run_dir, result_path)}"
-        )
-    proposal = good[0]
-    if rejected:
-        composition["warnings"].append(
-            f"hyperparam: {len(rejected)} proposal(s) rejected by validation"
-        )
-
-    role = composition["roles"]["hyperparam"] = {
-        "status": "applied" if status == "completed" else "partial",
-        "result": _rel(run_dir, result_path),
-        "proposal": proposal["id"],
-    }
-    if proposal["kind"] == "pd_parameter_delta":
-        changes = proposal["change"]["pd_parameter_delta"]
-        _pd_delta(resolved, changes)
-        role.update(changed_keys=list(changes), env_keys=[])
-        return
-    brief = _read_json(workspace / "handoff_brief.json") or {}
-    reference = brief.get("baseline_reference") or {}
-    base_config = reference.get("effective_config") or {}
-    baseline_flags = base_config.get("serving_flags")
-    if not isinstance(baseline_flags, dict):
-        baseline_flags = _flags_from_command(resolved["serve_command"])
+    baseline_flags = _flags_from_command(resolved["serve_command"])
     baseline_env = serving_env_from_resolved(resolved)
-    for section in (base_config, reference.get("launch")):
-        if isinstance(section, dict) and isinstance(section.get("env"), dict):
-            baseline_env.update(section["env"])
+    if source == "hyperparam":
+        brief = _read_json(path.parent / "handoff_brief.json") or {}
+        reference = brief.get("baseline_reference")
+        if not isinstance(reference, dict):
+            warnings.append("hyperparam 缺少任务书基线，使用当前启动参数计算差异")
+            reference = {}
+        base_config = reference.get("effective_config")
+        if not isinstance(base_config, dict):
+            base_config = {}
+        if isinstance(base_config.get("serving_flags"), dict):
+            baseline_flags = base_config["serving_flags"]
+        for section in (base_config, reference.get("launch")):
+            if isinstance(section, dict) and isinstance(section.get("env"), dict):
+                baseline_env.update(section["env"])
 
-    change = proposal.get("change") or {}
-    flags = change.get("serving_flags") or {}
-    changed_keys = change.get("changed_keys")
-    applied_flags = _apply_delta(
-        resolved,
-        flags,
-        baseline_flags,
-        source="hyperparam",
-        changed_keys=list(changed_keys) if isinstance(changed_keys, list) else None,
-    )
+    flags = change.get("serving_flags", {})
+    keys = change.get("changed_keys")
+    if not isinstance(flags, dict):
+        warnings.append(f"{source} 启动参数格式错误，保留原值")
+        flags, keys = {}, []
+    if not isinstance(keys, list):
+        keys = list(flags)
+    if source == "quant":
+        # bind_model already selected the model, tokenizer and quantization.
+        bound = {"model", "served-model-name", "quantization", "tokenizer", "tokenizer-path"}
+        keys = [k for k in keys if isinstance(k, str) and k not in bound]
+    applied = _apply_delta(resolved, flags, baseline_flags, source=source, changed_keys=keys, warnings=warnings)
+    env = change.get("env", {})
+    if not isinstance(env, dict):
+        warnings.append(f"{source} 环境变量格式错误，保留原值")
+        env = {}
     applied_env = _merge_env(
-        resolved, change.get("env") or {}, baseline_env, source="hyperparam",
-        run_dir=run_dir, warnings=composition["warnings"],
+        resolved, env, baseline_env, source=source, run_dir=run_dir, warnings=warnings,
     )
-    role.update(changed_keys=applied_flags, env_keys=applied_env)
+    if source == "hyperparam":
+        if applied or applied_env:
+            role["status"] = "partial" if result.get("status") == "partial" else "applied"
+        role.update(changed_keys=applied, env_keys=applied_env)
 
 
-def _sync_serve_args(resolved: dict[str, Any], original: dict[str, Any]) -> None:
+def _sync_serve_args(resolved: dict[str, Any], original: dict[str, Any], warnings: list[str]) -> None:
     """Project the final argv into the two inputs used by AISBench translate()."""
     if resolved.get("deployment") is not None:
         services = [s for s in resolved["deployment"]["services"] if s["role"] in {"prefill", "decode"}]
         if not services:
-            raise FinalComposeError("missing PD compute services")
+            warnings.append("未找到 PD 计算服务，沿用原启动参数")
+            return
         resolved["serve_command"] = list(services[0]["argv"])
         caps = [_flags_from_command(s["argv"]).get("max-model-len") for s in services]
         if all(caps):
-            resolved.setdefault("serve_args", {})["max_model_len"] = min(map(int, caps))
+            try:
+                resolved.setdefault("serve_args", {})["max_model_len"] = min(map(int, caps))
+            except (ValueError, TypeError, OverflowError):
+                warnings.append("PD 上下文长度无法解析，保留已有配置")
         return
     command = resolved.get("serve_command")
     if not isinstance(command, list):
-        raise FinalComposeError("resolved.serve_command is not a list")
-    if command == original["serve_command"] and isinstance(resolved.get("serve_args"), dict):
+        warnings.append("无法同步启动命令，沿用已有 serve_args")
+        return
+    if command == original.get("serve_command") and isinstance(resolved.get("serve_args"), dict):
         return
     flags = _flags_from_command(command)
     args = resolved.setdefault("serve_args", {})
     for flag, (field, cast) in _SERVE_ARG_FIELDS.items():
         if flag not in flags:
-            args.pop(field, None)
+            if field != "max_model_len":
+                args.pop(field, None)
             continue
         value = flags[flag]
         try:
             args[field] = cast(value)
-        except (TypeError, ValueError) as exc:
-            raise FinalComposeError(
-                f"cannot parse launch flag --{flag}: {value!r}"
-            ) from exc
+        except (TypeError, ValueError, OverflowError):
+            warnings.append(f"无法解析 --{flag}，保留已有配置")
     if "max_model_len" not in args:
-        raise FinalComposeError("final launch requires --max-model-len")
-    if "max_model_len" in resolved:
+        warnings.append("缺少 --max-model-len，沿用已有上下文配置")
+        if resolved.get("max_model_len"):
+            args["max_model_len"] = resolved["max_model_len"]
+    if "max_model_len" in resolved and "max_model_len" in args:
         resolved["max_model_len"] = args["max_model_len"]
     # Rebuild extras so old values cannot override a new flag or restore
     # a switch removed by the winning snapshot.
@@ -473,31 +436,55 @@ def _sync_serve_args(resolved: dict[str, Any], original: dict[str, Any]) -> None
 def compose_final_resolved(
     run_dir: Path | str, baseline_resolved: dict[str, Any], *, accepted: dict | None = None
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Compose the final delivery resolved config.
-
-    Verify installed files on their serving nodes. The caller persists the result.
-    """
+    """Apply collected launch changes independently, preserving the last usable config."""
     run_dir = Path(run_dir)
-    if not isinstance(baseline_resolved, dict):
-        raise FinalComposeError("baseline resolved is not an object")
+    warnings: list[str] = []
+    if not isinstance(baseline_resolved, dict) or not baseline_resolved:
+        baseline_resolved = _read_json(run_dir / "baseline/resolved.json")
+        if not baseline_resolved:
+            raise ValueError("FINAL_BENCH 缺少可用的基线起服配置")
+        warnings.append("任务缺少基线配置，已读取 baseline/resolved.json")
     resolved = copy.deepcopy(baseline_resolved)
-    composition: dict[str, Any] = {
+    if accepted is not None and not isinstance(accepted, dict):
+        accepted = {}
+        warnings.append("收账记录不可读，沿用基线配置")
+    roles = {slot: {"status": "skipped"} for slot in ("quant", "kernel", "hyperparam")}
+    if accepted and "kernel" in accepted:
+        roles["kernel"] = {"status": "collected"}
+    composition = {
         "schema_version": 1,
         "baseline_resolved_sha256": _canonical_sha(baseline_resolved),
-        "roles": {},
-        "warnings": [],
+        "roles": roles,
+        "warnings": warnings,
     }
-    quant = _result_path(run_dir, "quant", accepted)
-    if accepted is not None and quant is None:
-        composition["roles"]["quant"] = {"status": "skipped", "reason": "no accepted delivery"}
-    else:
-        _quant(resolved, run_dir, composition, quant)
-    _kernel(run_dir, composition, _result_path(run_dir, "kernel", accepted))
-    _hyperparam(resolved, run_dir, composition, _result_path(run_dir, "hyperparam", accepted))
-    _sync_serve_args(resolved, baseline_resolved)
 
-    command = resolved.get("serve_command")
-    if not isinstance(command, list) or not command:
-        raise FinalComposeError("composed resolved.serve_command is empty")
+    # Model binding and optional launch deltas are independent. An unreadable
+    # snapshot must not undo a successful model binding or an earlier delta.
+    for slot in ("quant", "hyperparam"):
+        if accepted is not None and slot not in accepted:
+            continue
+        path = _result_path(run_dir, slot, accepted, warnings)
+        if slot == "quant":
+            try:
+                _quant(resolved, run_dir, composition, path)
+            except _CONFIG_ERRORS as exc:
+                warnings.append(f"quant 模型路径无法绑定（{type(exc).__name__}），沿用基线模型")
+            if roles["quant"]["status"] != "applied":
+                continue
+        if path is None:
+            continue
+        candidate = copy.deepcopy(resolved)
+        try:
+            rejected = accepted[slot].get("rejected", []) if accepted is not None else []
+            _apply_proposal(candidate, run_dir, composition, slot, path, rejected)
+        except _CONFIG_ERRORS as exc:
+            warnings.append(f"{slot} 提案无法应用（{type(exc).__name__}），沿用已有配置")
+        else:
+            resolved = candidate
+    if resolved != baseline_resolved:
+        try:
+            _sync_serve_args(resolved, baseline_resolved, warnings)
+        except _CONFIG_ERRORS as exc:
+            warnings.append(f"起服参数同步失败（{type(exc).__name__}），沿用已有配置")
     composition["final_resolved_sha256"] = _canonical_sha(resolved)
     return resolved, composition

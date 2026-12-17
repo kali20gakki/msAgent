@@ -680,6 +680,8 @@ def _final_compose_lines(run_dir: Path) -> list[str]:
         detail = ""
         if role == "quant" and entry.get("model_path"):
             detail = f" model=`{entry['model_path']}` quantization={entry.get('quantization')}"
+        elif role == "kernel" and status == "collected":
+            detail = " (current runtime, installation not rechecked)"
         elif role == "kernel" and entry.get("receipt"):
             detail = f" receipt=`{entry['receipt']}`"
         elif role == "hyperparam" and entry.get("result"):
