@@ -1,6 +1,6 @@
 ---
 name: rl-consistency-dump-analysis
-description: 通用训推一致性(prefill)的 dump 数据分析 skill。分析**已采集**的训推两侧 dump:探查 dump 结构 → LayerNorm 快捷逐层对比(可选) → 语义边界映射(不要求算子同名)→ 逐边界精确门禁比对 → 定位首差异 → ULP 量化区分舍入/逻辑级 → 追放大链 → 差异点隔离验证(打桩迭代:输出打桩指令给采集侧,等它用 msprobe `load` 覆盖边界再采后比下游,枚举所有独立差异点)→ 排除根因假设 → 输出整体结论 → 产出分析报告。与具体框架/硬件解耦,适用 msprobe PrecisionDebugger 或等价工具采的任何 dump。触发词:训推一致性分析、dump 数据分析、dump 已采好帮我分析、首差异定位、所有差异点、差异点隔离、打桩指令、对齐报告、训推不一致结论、比较两侧 tensor。采集与打桩再采由 rl-prefill-consistency-dump 负责,本 skill 只消费已落盘 dump、输出打桩指令驱动再采。
+description: 通用训推一致性(prefill)的 dump 数据分析 skill。分析**已采集**的训推两侧 dump:探查 dump 结构 → CP/seq pack 并行布局还原(可选) → LayerNorm 快捷逐层对比(可选) → 语义边界映射(不要求算子同名)→ 逐边界精确门禁比对 → 定位首差异 → ULP 量化区分舍入/逻辑级 → 追放大链 → 差异点隔离验证(打桩迭代:输出打桩指令给采集侧,等它用 msprobe `load` 覆盖边界再采后比下游,枚举所有独立差异点)→ 排除根因假设 → 输出整体结论 → 产出分析报告。与具体框架/硬件解耦,适用 msprobe PrecisionDebugger 或等价工具采的任何 dump。触发词:训推一致性分析、dump 数据分析、dump 已采好帮我分析、首差异定位、所有差异点、差异点隔离、打桩指令、对齐报告、训推不一致结论、比较两侧 tensor。采集与打桩再采由 rl-prefill-consistency-dump 负责,本 skill 只消费已落盘 dump、输出打桩指令驱动再采。
 ---
 
 # 训推一致性 Dump 数据分析
@@ -50,6 +50,37 @@ description: 通用训推一致性(prefill)的 dump 数据分析 skill。分析*
 4. **抽查 shape/dtype**:任挑几个同语义算子两侧 tensor,记差异规律(前导 batch 维、中间广播维、逐 position vs 全量)。
 
 探查结论记入分析记录:两侧命名规律(前缀替换规则、融合算子清单)、需切片对齐的边界候选。字段与命名规则见 `references/dump-structure.md`。
+
+## 1.4 并行布局还原（CP / seq pack，必要时先做）
+
+如果 dump 来自 CP>1 或 `seq pack`，每张卡上的 tensor 是局部 token 顺序，直接逐 rank
+比较会得到假差异。先用 `scripts/normalize_parallel_layout.py` 还原统一逻辑布局：
+
+```bash
+# CP：读取 rank_*/meta.json 的 cp_size/cp_rank/seqlens/layout
+python scripts/normalize_parallel_layout.py --dump-dir /path/to/dump --out /path/to/normalized
+
+# seq pack：按真实 seqlens 切回每条序列
+python scripts/normalize_parallel_layout.py \
+  --dump-dir /path/to/dump --mode pack --seqlens 128,512 --out /path/to/normalized
+```
+
+输出 `normalized/dump.pt` 和 `manifest.json`；seq pack 还会在
+`normalized/segments/<key>/seq_XXXX.pt` 下按序列切分。还原后再用本 skill 的完整语义
+边界比对或 `compare_layernorm.py` 比较。
+
+关键点：
+
+- **CP zigzag**：rank `r` 持有 chunk `r` 和 `2C-1-r`；必须按“第一段正序 + 第二段逆序”还原，
+  不能直接按 rank 拼接；
+- **CP contiguous**：按 rank 顺序拼即可，但 `--layout` 必须写对；
+- **seq pack**：按 token 维切回每条序列；识别到 `position_ids` 时按序列重置为从 0 开始，
+  识别到二维 `attention_mask`（`[total, total]`）时重建 block-diagonal mask；其余
+  token-major tensor 只做第 0 维切分，`loss_mask` 的 response 空洞按原值保留。
+  recurrent 状态边界属于模型运行时行为，不由本脚本恢复；
+- 布局还原只改顺序和上述 pack 语义，不改其他数值；还原后仍有差异才是真实计算差异。
+
+详见 `references/parallel-layout.md`。
 
 ## 1.5 LayerNorm 快捷检查（可选，先定位“从哪层开始不一样”）
 
@@ -214,6 +245,7 @@ python3 scripts/generate_alignment_report.py --input report_source.json --output
 | 文件 | 内容 | 何时读 |
 |---|---|---|
 | `references/dump-structure.md` | msprobe/等价 dump 通用结构:dump.json/construct.json/stack.json/dump_tensor_data 字段与命名、两侧 shape/dtype 差异规律 | 阶段 1 探查前 |
+| `references/parallel-layout.md` | CP zigzag/contiguous 与 seq pack 的布局还原规则、meta 字段、输出与常见坑 | 阶段 1.4 布局还原 |
 | `references/layernorm-quick-check.md` | LayerNorm 快捷逐层对比:自动识别层号/类型、判定状态、与完整语义映射的边界 | 阶段 1.5 快速定位 |
 | `references/semantic-mapping.md` | **语义边界映射方法论(架构无关)**:边界清单、融合算子切片对齐、权重边界、布局相关性扫描、evidence_missing 判定 | 阶段 2 |
 | `references/analysis.md` | 逐边界精确门禁、首差异定位、ULP 量化、放大链、排除假设、分类结论的详细方法与判定指纹 | 阶段 3-4、6 |
