@@ -30,7 +30,7 @@ DELIVER_STOP_REASONS = (
     "candidates_exhausted", "max_rounds", "no_gain", "time_exhausted", "partial_delivery",
 )
 _BREAKDOWN_KEYS = ("compute_pct", "communication_pct", "memory_copy_pct", "host_scheduling_pct", "other_pct")
-HOTSPOT_COVERAGE_MIN_PCT = 5.0
+HOTSPOT_COVERAGE_MIN_PCT = 0.0  # 热点覆盖不设最小占比门槛：列入 top_hotspots 即必须被机会覆盖
 AMDahl_TOLERANCE = 1.25  # 协同误差缓冲
 
 
@@ -310,7 +310,7 @@ def validate_plan(data: dict) -> Errors:
                 pcts.append(pct)
         if pcts != sorted(pcts, reverse=True):
             _err(errors, "results.top_hotspots", "应按 device_time_pct 降序排列")
-        # 高占比热点防敷衍弃权
+        # 热点防敷衍弃权：凡列入 top_hotspots 的热点（不设占比门槛）都必须被机会覆盖
         referenced = {
             opp.get("hotspot_id") for opp in (opportunities or []) if isinstance(opp, dict)
         }
@@ -320,8 +320,8 @@ def validate_plan(data: dict) -> Errors:
             pct = _num(hs.get("device_time_pct"))
             if pct is not None and pct >= HOTSPOT_COVERAGE_MIN_PCT and hs.get("hotspot_id") not in referenced:
                 _err(errors, f"results.top_hotspots[{index}].hotspot_id",
-                     f"热点 {hs.get('hotspot_id')}（{hs.get('name')}）耗时占比 {pct}% >="
-                     f" {HOTSPOT_COVERAGE_MIN_PCT}%，必须在 thinking.opportunities 中被引用覆盖")
+                     f"热点 {hs.get('hotspot_id')}（{hs.get('name')}）列入 top_hotspots"
+                     f"（耗时占比 {pct}%），必须在 thinking.opportunities 中被引用覆盖")
 
     plan = _req(errors, results, "verification_plan", "results")
     if isinstance(plan, dict):
