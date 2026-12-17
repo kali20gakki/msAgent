@@ -1,6 +1,6 @@
 ---
 name: rl-prefill-consistency-dump
-description: 训推一致性(prefill)采集侧:为训练/推理两侧采集可比的 prefill dump(输入对齐 PROMPTS_ONLY → 参数对齐校验(dump 前前置:校验两侧 config 超参/结构/权重,不一致输出参数不一致点并对齐;并可从 Hydra/训练日志提取 actor/rollout 实际运行配置做对比)→ msprobe 接入采集 → 采集验证 → 恢复代码)。按用户需求判断用法:① 仅采集 dump——用户只要 dump 数据,走采集主流程(0→7→9),直接产出两侧可比 dump;② 配合分析——用户要求找所有独立差异点/差异点隔离验证/配合 rl-consistency-dump-analysis 分析时,才按分析侧打桩指令用 msprobe `load` 覆盖边界二次采集(阶段 8)再恢复代码。差异分析、首差异定位、打桩指令、整体结论由 rl-consistency-dump-analysis 承担。触发词:训推一致、训推一致性、prefill 比对、msprobe dump/采集、精度比对数据采集、打桩二次采集、参数对齐校验、参数不一致点、mHC 配置不一致、权重不同步、清卡验环境后采数据;已采 dump 的分析转 rl-consistency-dump-analysis。
+description: 训推一致性(prefill)采集侧:为训练/推理两侧采集可比的 prefill dump(输入对齐 PROMPTS_ONLY → 参数对齐校验(dump 前前置:校验两侧 config 超参/结构/权重,不一致输出参数不一致点并对齐;并可从 Hydra/训练日志提取 actor/rollout 实际运行配置做对比)→ msprobe 接入采集 → 采集验证;可选深度输入一致性检查,比较 token/embedding/首层输入/多模态元数据 → 恢复代码)。按用户需求判断用法:① 仅采集 dump——用户只要 dump 数据,走采集主流程(0→7→9),直接产出两侧可比 dump;② 配合分析——用户要求找所有独立差异点/差异点隔离验证/配合 rl-consistency-dump-analysis 分析时,才按分析侧打桩指令用 msprobe `load` 覆盖边界二次采集(阶段 8)再恢复代码。差异分析、首差异定位、打桩指令、整体结论由 rl-consistency-dump-analysis 承担。触发词:训推一致、训推一致性、prefill 比对、msprobe dump/采集、精度比对数据采集、打桩二次采集、参数对齐校验、参数不一致点、mHC 配置不一致、权重不同步、清卡验环境后采数据;已采 dump 的分析转 rl-consistency-dump-analysis。
 ---
 
 # Prefill 训推一致性数据采集
@@ -101,6 +101,12 @@ description: 训推一致性(prefill)采集侧:为训练/推理两侧采集可�
 6. **排除干扰**:关验证/预热前向(verl `val_before_train`),避免其 generate 污染 dump。
 
 > **裁剪副作用**:裁剪副本**只喂 log_prob 前向**,别替换整个 rollout_data(整体替换会因 response_lengths=0 split 崩);`loss_masks` 裁 `m[:0]` 靠 pad 展开;adv/correction 让 `rollout_corr_helper` 在 PROMPTS_ONLY=1 时直接 `return batch, {}` 早退,并同步改 loss/metrics 兜底,**训练照常走完**(P1-P3、P6b)。
+
+**4b. 深度输入一致性(可选,建议在阶段 7 后做)**:阶段 4/7 只保证 token 序列和 shape 对齐;如果 token 一致但模型第一层之前仍有差异,用 `scripts/compare_inputs.py` 继续比 embedding、首层输入、position/mask 和多模态元数据:
+```bash
+python scripts/compare_inputs.py --train <训练侧inputs.pt或目录> --infer <推理侧inputs.pt或目录> --out input_compare_report.json
+```
+它会逐位比 token/mask/position,按 `EXACT/CLOSE/MISMATCH` 比 embedding/首层输入,并比 `request_id/sample_id/image_token_id/processor` 等元数据。两侧 key 命名不同用 `--name-map`。详见 `references/input-consistency.md`。
 
 ## 5 参数对齐校验(dump 前前置)
 
@@ -211,6 +217,7 @@ description: 训推一致性(prefill)采集侧:为训练/推理两侧采集可�
 | `references/vime.md` | vime(Megatron-Bridge + vLLM-ascend)适配:设备分配(base_gpu_id=ray 物理卡号,勿二次映射)、引擎起不来排查、训练侧接入、指标碰头点 | 识别到 vime |
 | `references/msprobe-config.md` | PrecisionDebugger 接口 + config 模板 + dump.json 字段 | 配置/验证时 |
 | `references/param-alignment.md` | 参数对齐校验(dump 前前置):三层校验(config 超参/结构/权重)、字段映射表、报告与对齐指令、执行流程、与 tensor 打桩的区别 | 阶段 5 必读 |
+| `references/input-consistency.md` | 深度输入一致性:token/mask/position/embedding/首层输入/多模态元数据的比较口径与读法 | 阶段 4b、阶段 7 后 |
 | `references/config-from-log.md` | 从 Hydra/训练日志提取 actor/rollout 实际运行配置并对比;说明与 provider/HF config 校验的区别 | 阶段 5 运行配置对比 |
 | `references/stubbing.md` | 打桩二次采集(msprobe `load`)执行手册:官方要点、训推命名改造、config 写法、验证与坑 | 阶段 8 前必读 |
 | `references/templates/stub_instruction.example.json` | 打桩指令示例模板(算子名/路径/维度为占位符,以现场语义映射为准) | 阶段 8 接指令时对照 |
