@@ -221,7 +221,7 @@ argv 追加该旗标：
 
 | 路径 | 型 | 语义 |
 |---|---|---|
-| `objective.user_goal` | obj | 显式目标＝`{metric, op, value, declared: true}`；未声明＝`{declared: false}`（判式回落「打过基线读数」） |
+| `objective.user_goal` | obj | 显式目标＝`{metric, op, value, declared: true}`；未声明＝`{declared: false}` |
 | `objective.maximize` | str | 主轴（缺省 `throughput_qps`） |
 | `objective.constraints.golden_pass_required` | bool | 精度门槛在不在 |
 | `objective.constraints.no_regression_axes` | [str] | 无回退轴（轴词 `ttft`/`tpot`/`itl`）——**相对**基线不许涨超 5% |
@@ -252,14 +252,17 @@ hyperparam（OptiX 服务参数寻优）；kernel/quant 不感知，`no_regressi
 | `.launch.argv`／`.launch.env` | — | v1.2① 完整可复现起服面（argv 直抄 serve_command） |
 | `.launch.recipe_ref`／`.launch.multi_node` | str/null | 同 recipe 指针／单机恒 null |
 | `.metrics` | obj | 轴→基线读数（同窗同机实测）。轴名自带单位：`throughput_qps`／`ttft_ms`／`tpot_ms`／`itl_ms`（延迟三轴 v1.4 起在场，基线无延迟面时缺席——不补零） |
-| `.noise_band_pct` | float | 噪声带——增益判读的门槛 |
+| `.noise_band_pct` | float | 基线噪声带。OptiX 用于方案选择，Kernel 整网验收直接比较上一已验证最佳吞吐 |
 | `.artifacts_dir` | str | 基线量具目录 |
 
-### 1.6 `measurement_protocol`——怎么算数
+Kernel 的 `metrics` 取自实际紧邻的前序阶段。首个角色为 Kernel 时沿用 BASELINE 的吞吐和可用延迟，紧跟 Hyperparam 时取已选中方案的输出吞吐（`throughput_qps`，单位 token/s）。仅传递读数，不代表启动参数已随之改变。紧跟 Quant 或前序缺测时，编排层发送空指标表，Kernel 在 setup 实测至少 3 个样本。只有未声明用户目标的 Kernel 任务书允许空指标表。复用时只填写前序实测的延迟轴，缺测轴留空。
+
+### 1.6 `measurement_protocol` 测量协议
+
+所有域通过此协议对齐测量口径。OptiX 的延迟上限由 `objective.constraints.latency_slo` 提供。OptiX 输出的 `decision.json` 中 `judge.value` 记录候选实测吞吐，只有选中的方案可供后续 Kernel 复用。
 
 | 路径 | 型 | 语义 |
 |---|---|---|
-| `.judge` | obj | `{metric, op, value}` 终审判式 |
 | `.scoring` | str | 文字钉：same-window same-machine pair、median of 3、candidate vs baseline |
 | `.warmup_runs`/`.measure_runs` | int | 预热/测量轮数 |
 | `.golden_check` | bool | 精度比对在不在 |

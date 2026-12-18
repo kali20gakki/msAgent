@@ -149,7 +149,7 @@ def test_concurrency_only_delivery_is_valid_negative_result_and_reaches_final_be
     from tuner.domains.brief import build_domain_brief
     from tuner.domains.result import validate_domain_result
     from tuner.executors.final_workload import recommendation_for
-    from tuner.final_compose import _hyperparam
+    from tuner.final_compose import compose_final_resolved
 
     root = tmp_path
     case = {"concurrency": 16, "formal_requests": 960}
@@ -181,8 +181,10 @@ def test_concurrency_only_delivery_is_valid_negative_result_and_reaches_final_be
     assert validate_domain_result(result, path="result.json") == []
     result_path = workspace / "result.json"
     result_path.write_text(json.dumps(result), encoding="utf-8")
-    composition = {"roles": {}}
-    _hyperparam({}, root.resolve(), composition, result_path.resolve())
+    _, composition = compose_final_resolved(
+        root.resolve(), {"serve_command": ["vllm", "serve", "model"]},
+        accepted={"hyperparam": {"path": result_path.relative_to(root).as_posix()}},
+    )
     assert composition["roles"]["hyperparam"]["status"] == "skipped"
     assert recommendation_for(root.resolve())[1]["concurrency"] == 20
 

@@ -7,7 +7,12 @@
     "datasets": {
       "<数据集>": {
         "score": "<分数>",
-        "config_digest": "<sha256>"
+        "config_digest": "<sha256>",
+        "evidence": {
+          "path": "eval/<数据集>/<原始输出>",
+          "sha256": "<sha256>",
+          "size_bytes": "<字节数>"
+        }
       }
     }
   },

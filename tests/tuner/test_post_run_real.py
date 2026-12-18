@@ -425,7 +425,7 @@ def test_registered_delivery_adapter_isolated_and_replays_joint_candidate(tmp_pa
     from domain_agents.optix import REPLAY_REF, delivery
     from domain_agents.optix.trial import apply_changes
     from tuner.domains.registry import builtin_registry
-    from tuner.final_compose import _hyperparam
+    from tuner.final_compose import compose_final_resolved
 
     _, proposal_path = _candidate(tmp_path)
     workspace = proposal_path.parent
@@ -466,9 +466,10 @@ def test_registered_delivery_adapter_isolated_and_replays_joint_candidate(tmp_pa
     assert "--max-num-seqs=16" in resolved["deployment"]["services"][0]["argv"]
     assert resolved["verification_concurrency"] == 8
 
-    final = copy.deepcopy(recipe)
-    composition = {"roles": {}, "warnings": []}
-    _hyperparam(final, tmp_path, composition, result_path)
+    final, composition = compose_final_resolved(
+        tmp_path, copy.deepcopy(recipe),
+        accepted={"hyperparam": {"path": result_path.relative_to(tmp_path).as_posix()}},
+    )
     assert composition["roles"]["hyperparam"]["status"] == "applied"
     assert "--max-num-seqs=16" in final["deployment"]["services"][0]["argv"]
 

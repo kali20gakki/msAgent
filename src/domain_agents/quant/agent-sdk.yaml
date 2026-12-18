@@ -4,8 +4,8 @@
 # 配置随包分发，换 profile 用 --config 或 TUNER_DOMAIN_AGENT_CONFIG 覆盖。
 #
 # 分工：主角色跑量化流本身（model-quantization-run 技能）；环境/适配/策略三块
-# 各是一个子 agent，评测交给 kernel 包登记的 aisbench-agent（eval_only，服务由
-# 主角色经 vllm-model-service 部署）。
+# 各是一个子 agent。起服、精度评测和释放交给 aisbench-agent（deploy_and_eval
+# 只派 acc；未释放再派 release_only）。
 # 子角色是包内实现分工，不进 tuner 感知面——编排器只认槽位 quant 与它的
 # brief/result。
 version: 1
@@ -29,7 +29,6 @@ roles:
     skills:
       - quant:model-quantization-run
       - agfsm:agfsm-run
-      - tuner:vllm-model-service
     tools:
       builtin: [read_file, search, write_file, edit_file, shell]
       application: []
@@ -64,23 +63,26 @@ roles:
     limits: {}
     subagents: []
 
-  # 评测子代理：与 kernel 的 aisbench-agent 同一份实现（提示词随 aisbench 包分发，
-  # 技能取该包的 router/plan/eval 三阶段，只做 eval_only）。服务由本角色经
-  # vllm-model-service 部署并保持运行；部署/释放与保留/回退判定留在 quant 角色。
+  # 部署/评测/释放子代理：提示词随 aisbench 包分发，技能与 kernel 对齐为
+  # router/plan/deployment/eval/release 五阶段。quant 实际派 deploy_and_eval
+  # 的 acc（数据集由派单给出，缺省 GPQA；拓扑随冻结配方）以及必要时的
+  # release_only。
+  # 保留/回退判定留在 quant 角色。
   aisbench-agent:
     description: >-
-      Ascend vLLM 模型服务评测子代理（deploy-eval-v2 CLI，只做 eval_only）。
-      输入为派单信封 aisbench-task.json（指向已校验的 eval_only top_input，
-      可附 perf 重复次数）；对已在运行的服务跑性能（归一化
-      throughput_qps/ttft/tpot/itl，核对统计段）或 GPQA-Diamond 全量精度。
-      输出 aisbench-report（四项状态、perf、accuracy、证据路径）。
-      不部署/释放服务、不决定保留/回退/停止、不做 profiling、不改源码。
+      Ascend vLLM 模型服务评测子代理（deploy-eval-v2 CLI）。可执行 deploy_and_eval、
+      deploy_only、eval_only、release_only。quant 派的是 deploy_and_eval 的
+      acc（数据集由派单给出，缺省 GPQA；拓扑为单机混部、单机 PD 或双机 PD）
+      以及必要时的 release_only。不决定量化保留或回退，
+      不做 profiling，不改源码。
     system_prompt:
       files: [../aisbench/AGENTS.md]
     skills:
       - aisbench:ascend-llm-router
       - aisbench:ascend-llm-plan
+      - aisbench:ascend-llm-deployment
       - aisbench:ascend-llm-eval
+      - aisbench:ascend-llm-release
     tools:
       builtin: [read_file, search, write_file, edit_file, shell]
       application: []

@@ -87,3 +87,28 @@ def test_latency_slo_source_uses_baseline_when_no_prior_evidence(tmp_path):
     """上一槽位指针/读数全缺 → 两轴都落冻结基线实测（12040946 数值）。"""
     brief = {"baseline_reference": {"metrics": {"tpot_ms": 81.3, "ttft_ms": 676.4}}}
     assert settings.latency_slo_source(brief) == {"tpot": 81.3, "ttft": 676.4}
+
+
+@pytest.mark.parametrize("ttft,tpot,selected", [(500, 50, True), (501, 50, False), (500, 51, False)])
+def test_optix_limits_and_selection_receipt_without_input_judge(ttft, tpot, selected):
+    from domain_agents.optix.selection import build_selection_receipt
+    from tuner.domains.brief import build_domain_brief
+    from tuner.phases.handlers import _latency_slo_for
+    from test_domain_brief_and_verify import _sources
+
+    resolved = {"optix": {"ttft_limit_ms": 500, "tpot_limit_ms": 50}}
+    slo = _latency_slo_for("hyperparam", resolved)
+    brief = build_domain_brief(_sources(
+        slot="hyperparam", latency_slo=slo, no_regression_axes=tuple(sorted(slo)),
+        baseline_metrics={"throughput_qps": 100, "ttft_ms": 600, "tpot_ms": 60},
+    ))
+    assert "judge" not in brief["measurement_protocol"]
+    observed = {"generate_speed": 120, "ttft_ms": ttft, "tpot_ms": tpot, "success_rate": 1}
+    receipt = build_selection_receipt(
+        brief, {"internal_validation": {"observed": observed}},
+        proposal_ref="proposals/best.json", proposal_sha256="a" * 64,
+    )
+    assert receipt["checks"]["no_regression"] is True
+    assert receipt["checks"]["latency_slo"] is selected
+    assert receipt["selected"] is selected
+    assert receipt["judge"]["value"] == 120

@@ -111,7 +111,7 @@ class Chain:
 
 
 class Engine:
-    """一个 workspace 一台状态机。brief 仅用于预算信息与外层交付门禁。"""
+    """一个 workspace 一台状态机。brief 提供基线、预算信息与外层交付门禁。"""
 
     def __init__(self, workspace: Path | str, brief: dict | None = None,
                  *, now_fn=time.time, e2e_reserve_s: float = 900.0):
@@ -224,6 +224,11 @@ class Engine:
             else:
                 ledger.working_fingerprint = ledger.verified_best_fingerprint
             ledger.unverified_rounds = []
+        if state == "setup" or (state == "verify" and decision.get("round_outcome") == "keep"):
+            reference = results["baseline_metrics" if state == "setup" else "metrics"]
+            ledger.prev_verified_latency = {
+                axis: reference.get(f"{axis}_ms_median") for axis in ("ttft", "tpot")
+            }
         ledger.prev_committed = (state, round_no, data)
 
     def load_chain(self) -> Chain:

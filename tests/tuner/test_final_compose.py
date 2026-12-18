@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from tuner.final_compose import (
-    FinalComposeError,
     _flags_from_command,
     compose_final_resolved,
 )
@@ -212,15 +211,22 @@ def test_quant_and_hyperparam_merge_keeps_quant_flags(tmp_path: Path) -> None:
     assert composition["roles"]["hyperparam"]["status"] == "applied"
 
 
-def test_hyperparam_protected_key_rejected(tmp_path: Path) -> None:
+def test_hyperparam_bad_flags_preserve_other_changes(tmp_path: Path) -> None:
     run = tmp_path / "run"
     baseline = _baseline(tmp_path)
     proposal = _proposal()
     proposal["change"]["serving_flags"]["port"] = "18081"
     proposal["change"]["changed_keys"].append("port")
+    proposal["change"]["serving_flags"]["max-model-len"] = "bad"
+    proposal["change"]["changed_keys"].append("max-model-len")
+    proposal["change"]["env"] = {"BAD": 42, "HCCL_BUFFSIZE": "128"}
     _hyper(run, baseline, proposal)
-    with pytest.raises(FinalComposeError, match="frozen launch flag"):
-        compose_final_resolved(run, baseline)
+    resolved, book = compose_final_resolved(run, baseline)
+    flags = _flags_from_command(resolved["serve_command"])
+    assert flags["port"] == "18080" and flags["max-model-len"] == "32768"
+    assert flags["max-num-batched-tokens"] == "4096"
+    assert resolved["serving_env_delta"] == {"HCCL_BUFFSIZE": "128"}
+    assert all(key in str(book["warnings"]) for key in ("--port", "--max-model-len", "BAD"))
 
 
 @pytest.mark.parametrize("quant", [False, True])
@@ -392,53 +398,79 @@ def test_missing_or_ambiguous_network_evidence_never_uses_shell(tmp_path, monkey
     assert "serving_env_delta" not in resolved
 
 
-def test_quant_result_without_delivery_fails_closed(tmp_path: Path) -> None:
+def test_missing_model_keeps_hyperparam(tmp_path):
     run = tmp_path / "run"
     baseline = _baseline(tmp_path)
-    _write(
-        run / "domains" / "quant" / "c0-r1" / "result.json",
-        {"schema_version": "1.3", "brief_id": "b", "status": "completed", "proposals": []},
-    )
-    with pytest.raises(FinalComposeError, match="delivered-model"):
-        compose_final_resolved(run, baseline)
+    _write(run / "domains/quant/c0-r1/result.json", {"status": "completed"})
+    _hyper(run, baseline)
+    resolved, book = compose_final_resolved(run, baseline)
+    assert resolved["model_path"] == baseline["model_path"]
+    assert resolved["serve_args"]["max_num_batched_tokens"] == 4096
+    assert "quant" in str(book["warnings"])
 
 
-def test_kernel_receipt_verified_on_each_serving_node(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+def test_final_uses_collected_model_without_local_weights_or_kernel_runtime(tmp_path, monkeypatch):
+    from tuner.executors import post_run_target
 
-    from domain_agents.kernel import runtime_install
-    from domain_agents.kernel.context import KernelContext, digest
+    def unexpected_probe(*args):
+        pytest.fail("FINAL_BENCH must not probe the Kernel runtime")
 
-    run = tmp_path / "run"
-    baseline = _baseline(tmp_path)
-    workspace = run / "kernel/c0-r1"
-    ctx = SimpleNamespace(brief={}, evidence=workspace / "evidence")
-    result = {"status": "partial", "proposals": ["proposal.json"]}
-    proposal = _proposal()
-    files = {"vllm_ascend/op.py": "a" * 64}
-    proposal["change"]["files"] = [{"path": name, "sha256": sha} for name, sha in files.items()]
-    _write(workspace / "proposal.json", proposal)
-    _write(workspace / "kernel_result.json", result)
-    node = {"root": "/runtime/vllm_ascend", "files": files, "backup": "/backup"}
-    _write(ctx.evidence / "workflow/runtime-install.json", {
-        "state": "installed", "nodes": {"first": node, "second": node},
-        "brief_sha256": digest(ctx.brief), "result_sha256": digest(result),
-        "proposal_sha256": digest(proposal),
+    monkeypatch.setattr(post_run_target, "_verify_installed_delivery", unexpected_probe)
+    base = _baseline(tmp_path)
+    _write(tmp_path / "state/delivered-model.json", {
+        "model_path": "/serving/quant", "quantization": "ascend", "origin": {"brief_id": "other"},
     })
-    monkeypatch.setattr(KernelContext, "load", lambda *_: ctx)
-    monkeypatch.setattr(runtime_install, "_plan", lambda _: [{"id": "first"}, {"id": "second"}])
-    observed = {"first": node, "second": node}
+    _hyper(tmp_path, base)
+    accepted = {
+        "quant": {"path": "domains/quant/c0-r1/missing.json"},
+        "kernel": {"path": "kernel/c0-r1/kernel_result.json"},
+        "hyperparam": {"path": "domains/hyperparam/c0-r1/result.json"},
+    }
+    resolved, book = compose_final_resolved(tmp_path, base, accepted=accepted)
+    assert book["roles"]["kernel"]["status"] == "collected"
+    assert resolved["model_path"] == "/serving/quant"
+    assert _flags_from_command(resolved["serve_command"])["quantization"] == "ascend"
+    assert resolved["serve_args"]["max_num_batched_tokens"] == 4096
+    assert "quant" in str(book["warnings"])
 
-    def capture(_, target, request):
-        assert request["action"] == "capture"
-        return observed[target["id"]]
 
-    monkeypatch.setattr(runtime_install, "_rpc", capture)
-    _, composition = compose_final_resolved(run, baseline)
-    assert composition["roles"]["kernel"]["nodes"] == ["first", "second"]
-    observed["second"] = {**node, "files": {}}
-    with pytest.raises(ValueError, match="fingerprint changed"):
-        compose_final_resolved(run, baseline)
+def test_unreadable_optix_snapshot_keeps_quant(tmp_path):
+    base = _baseline(tmp_path)
+    run = tmp_path / "run"
+    model = _quant(run, tmp_path)
+    _hyper(run, base)
+    (run / "domains/hyperparam/c0-r1/proposals/optix-best.json").write_text("{")
+    resolved, book = compose_final_resolved(run, base)
+    assert resolved["model_path"] == str(model)
+    assert book["roles"]["hyperparam"]["status"] == "skipped"
+    assert "hyperparam" in str(book["warnings"])
+
+
+def test_quant_snapshot_keeps_valid_changes_without_delivery_recheck(tmp_path):
+    base = _baseline(tmp_path)
+    run = tmp_path / "run"
+    model = _quant(run, tmp_path)
+    workspace = run / "domains/quant/c0-r1"
+    _write(workspace / "result.json", {"proposals": ["quant.json"]})
+    _write(workspace / "quant.json", {
+        "kind": "config_snapshot",
+        "change": {"serving_flags": {"port": 1, "max-num-seqs": 96},
+                   "env": {"HCCL_BUFFSIZE": "128"}, "files": [{"path": "missing.yaml"}]},
+    })
+    resolved, book = compose_final_resolved(run, base)
+    assert resolved["model_path"] == str(model)
+    assert resolved["serve_args"]["max_num_seqs"] == 96
+    assert resolved["serving_env_delta"] == {"HCCL_BUFFSIZE": "128"}
+    assert _flags_from_command(resolved["serve_command"])["port"] == "18080"
+    assert "--port" in str(book["warnings"])
+
+
+def test_missing_task_config_uses_saved_baseline(tmp_path):
+    base = _baseline(tmp_path)
+    _write(tmp_path / "baseline/resolved.json", base)
+    resolved, book = compose_final_resolved(tmp_path, {}, accepted={})
+    assert resolved == base
+    assert "baseline/resolved.json" in str(book["warnings"])
 
 
 def test_only_collected_result_can_change_final_launch(tmp_path):
@@ -451,6 +483,10 @@ def test_only_collected_result_can_change_final_launch(tmp_path):
     resolved, _ = compose_final_resolved(run, base, accepted=accepted)
     assert resolved["serve_args"]["max_num_batched_tokens"] == 4096
     assert compose_final_resolved(run, base, accepted={})[0] == base
-    _write(path, {"status": "failed"})
-    with pytest.raises(FinalComposeError, match="missing or changed"):
-        compose_final_resolved(run, base, accepted=accepted)
+    # Collect has already accepted this launch. No final digest or schema gate.
+    _write(path, {"proposals": ["proposals/optix-best.json"]})
+    _write(path.parent / "proposals/optix-best.json", {
+        "kind": "config_snapshot", "change": {"serving_flags": {"max-num-seqs": 48}},
+    })
+    resolved, _ = compose_final_resolved(run, base, accepted=accepted)
+    assert resolved["serve_args"]["max_num_seqs"] == 48

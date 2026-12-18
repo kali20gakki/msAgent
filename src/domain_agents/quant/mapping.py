@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -50,6 +51,10 @@ AGENT_NAME = "quant-agent"
 TAIL_RESERVE_S = 120
 # 流内一条候选的默认精度容差（百分点）——brief 没给显式容差时用于逐轮判读。
 DEFAULT_MAX_LOSS_PP = 1.0
+# 派单未点名数据集时的唯一缺省。
+_DEFAULT_ACCURACY = {"id": "gpqa", "task": "gpqa_gen_0_shot_str", "scope": "full"}
+# 量化评测只派精度。未点名时为 acc；点了 perf 或其他值则拒绝。
+_EVAL_MODES = frozenset({"acc"})
 
 _ROUND_RE = re.compile(r"round_(\d+)")
 
@@ -115,7 +120,7 @@ def _number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     number = float(value)
-    if number != number or number in (float("inf"), float("-inf")):
+    if not math.isfinite(number):
         return None
     return number
 
@@ -143,9 +148,7 @@ def _cards(brief: dict[str, Any]) -> list[int]:
 def _budget_seconds(brief: dict[str, Any]) -> int | None:
     """仅映射显式 run 业务预算，忽略已退役的域租约环境变量。"""
     candidates: list[float] = []
-    remaining = _number(
-        ((brief.get("process") or {}).get("time_budget") or {}).get("remaining_disposable_s")
-    )
+    remaining = _number(((brief.get("process") or {}).get("time_budget") or {}).get("remaining_disposable_s"))
     if remaining is not None and remaining > 0:
         candidates.append(remaining)
     if not candidates:
@@ -157,6 +160,62 @@ def _budget_seconds(brief: dict[str, Any]) -> int | None:
 
 
 # ─────────────────────────────────────────── 输入映射：brief → GOAL
+
+
+def _eval_modes(brief: dict[str, Any]) -> list[str]:
+    """出：本轮要派的评测模式。只认精度 ``acc``。
+
+    brief 未给 ``eval_mode`` 时为 ``["acc"]``。点了名则必须是 ``acc``，
+    或只含 ``acc`` 的列表。``perf`` 与其他值拒绝，不改回缺省。
+    """
+    named = brief.get("eval_mode", None)
+    if named is None:
+        return ["acc"]
+    if isinstance(named, str):
+        named = [named]
+    if not isinstance(named, list) or not named:
+        raise MappingError("eval_mode 只认 acc，或只含 acc 的非空列表")
+    modes: list[str] = []
+    for index, item in enumerate(named):
+        if item not in _EVAL_MODES:
+            raise MappingError(f"eval_mode[{index}] 只认 acc，实际为 {item!r}")
+        if item in modes:
+            raise MappingError(f"eval_mode 重复：{item}")
+        modes.append(item)
+    return modes
+
+
+def _accuracy_datasets(brief: dict[str, Any]) -> list[dict[str, str]]:
+    """出：精度工单要带的数据集。未点名时只有缺省那一条。
+
+    brief 的 ``accuracy_datasets`` 是 ``{id, task, scope?}`` 列表。``id`` 与 ``task``
+    原样进入工单，不对照任何任务表。点了名却缺字段则拒绝，不改回缺省。
+    """
+    named = brief.get("accuracy_datasets", None)
+    if named is None:
+        return [dict(_DEFAULT_ACCURACY)]
+    if not isinstance(named, list) or not named:
+        raise MappingError("accuracy_datasets 应为非空列表（每项含 id 与 task）")
+    seen: set[str] = set()
+    datasets: list[dict[str, str]] = []
+    for index, item in enumerate(named):
+        where = f"accuracy_datasets[{index}]"
+        if not isinstance(item, dict):
+            raise MappingError(f"{where} 应为对象")
+        dataset_id = item.get("id")
+        task = item.get("task")
+        if not isinstance(dataset_id, str) or not dataset_id.strip():
+            raise MappingError(f"{where}.id 应为非空字符串")
+        if not isinstance(task, str) or not task.strip():
+            raise MappingError(f"{where}.task 应为非空字符串")
+        if dataset_id in seen:
+            raise MappingError(f"{where}.id 重复：{dataset_id}")
+        seen.add(dataset_id)
+        scope = item.get("scope", "full")
+        if not isinstance(scope, str) or not scope.strip():
+            raise MappingError(f"{where}.scope 应为非空字符串")
+        datasets.append({"id": dataset_id, "task": task, "scope": scope})
+    return datasets
 
 
 def brief_to_goal(brief: dict[str, Any], workspace: Path) -> dict[str, Any]:
@@ -179,23 +238,27 @@ def brief_to_goal(brief: dict[str, Any], workspace: Path) -> dict[str, Any]:
         or (cfg.get("model_type") if isinstance(cfg.get("model_type"), str) and cfg.get("model_type") else None)
     )
     if not model_type:
-        raise MappingError("拿不到模型名（identity.model.name / config._name_or_path / config.model_type 都为空）——不猜")
+        raise MappingError(
+            "拿不到模型名（identity.model.name / config._name_or_path / config.model_type 都为空）——不猜"
+        )
 
-    # 数据集不做映射：口径由 agent.md §5 规定为 GPQA-Diamond 全量（aisbench-agent）
-    dataset = "gpqa"
+    # 未点名时缺省一条；点了名则 id/task 原样进入工单，不在这里登记任务表。
+    datasets = _accuracy_datasets(brief)
     constraints = (brief.get("objective") or {}).get("constraints") or {}
 
     goal = {
         "model_path": str(model_path),
         "model_name": _need(brief, "identity", "model", "name"),
         "model_type": model_type,
-        "dataset": dataset,
+        "dataset": datasets[0]["id"],
+        "eval_modes": _eval_modes(brief),
+        "accuracy_datasets": datasets,
         # 精度门槛：brief 没给显式容差时用 1.0pp，并把来源写清楚（不冒充用户口径）
         "accuracy_requirement": {
             "mode": "relative" if constraints.get("golden_pass_required") else "none",
             "max_loss_pct": DEFAULT_MAX_LOSS_PP,
             "source": "default_1pp",
-            "per_dataset": {dataset: DEFAULT_MAX_LOSS_PP},
+            "per_dataset": {item["id"]: DEFAULT_MAX_LOSS_PP for item in datasets},
         },
         "golden_pass_required": bool(constraints.get("golden_pass_required")),
         "device_type": "npu",
@@ -312,8 +375,7 @@ def _iteration_rounds(
         scores = _dataset_scores(evaluation.get("datasets"))
         if scores and all(name in baseline_scores for name in scores):
             item["precision_pass"] = all(
-                baseline_scores[name] - score <= DEFAULT_MAX_LOSS_PP
-                for name, score in scores.items()
+                baseline_scores[name] - score <= DEFAULT_MAX_LOSS_PP for name, score in scores.items()
             )
         items.append(item)
     if items:
@@ -350,8 +412,7 @@ def _round_dirs(work: Path) -> list[tuple[int, Path]]:
     return sorted(rounds)
 
 
-def _round_manifest(work: Path, round_no: int | None,
-                    manifest_path: str | None) -> tuple[dict[str, Any], int | None]:
+def _round_manifest(work: Path, round_no: int | None, manifest_path: str | None) -> tuple[dict[str, Any], int | None]:
     """出：要交付那一轮的轮账本与轮号。
 
     写端每轮写 ``work/round_<N>/quant_manifest.json``；域内没有“顶层总指针”这种
@@ -384,8 +445,9 @@ def _round_manifest_ref(round_no: int | None) -> str:
     return f"work/round_{round_no}/quant_manifest.json"
 
 
-def _collect_candidate(workspace: Path, round_no: int | None = None,
-                       manifest_path: str | None = None) -> dict[str, Any]:
+def _collect_candidate(
+    workspace: Path, round_no: int | None = None, manifest_path: str | None = None
+) -> dict[str, Any]:
     """出：要交付那一轮的量化权重与配置（只认轮账本，不猜顶层指针）。
 
     账本键 ``quantized_path``（权重目录）、``quant_config_path``（配置）、
@@ -395,18 +457,14 @@ def _collect_candidate(workspace: Path, round_no: int | None = None,
     work = Path(workspace) / "work"
     manifest, round_no = _round_manifest(work, round_no, manifest_path)
     quantized = _work_path(work, manifest.get("quantized_path"), work / "quantized")
-    quant_config = _work_path(work, manifest.get("quant_config_path"),
-                              work / "quant_config.yaml")
+    quant_config = _work_path(work, manifest.get("quant_config_path"), work / "quant_config.yaml")
     return {
         "manifest": manifest,
         "round": round_no,
         "quantized": quantized,
         "quant_config": quant_config,
         "ok": bool(
-            quantized is not None
-            and quantized.is_dir()
-            and quant_config is not None
-            and quant_config.is_file()
+            quantized is not None and quantized.is_dir() and quant_config is not None and quant_config.is_file()
         ),
         "exit_code": manifest.get("exit_code"),
     }
@@ -421,8 +479,7 @@ def _build_proposal(
     baseline = brief.get("baseline_reference") or {}
     effective = baseline.get("effective_config") or {}
     rationale = (
-        "量化候选由量化调优流产出；生效面＝量化权重路径（QUANT_MODEL_PATH）＋"
-        "量化配置，基线的 serving_flags 整份继承。"
+        "量化候选由量化调优流产出；生效面＝量化权重路径（QUANT_MODEL_PATH）＋量化配置，基线的 serving_flags 整份继承。"
     )
     if observed is not None:
         rationale += (
@@ -444,10 +501,7 @@ def _build_proposal(
         "change": {
             "serving_flags": dict(effective.get("serving_flags") or {}),
             "env": {"QUANT_MODEL_PATH": str(candidate["quantized"])},
-            "files": [
-                {"path": str(candidate["quant_config"]),
-                 "sha256": _sha256(candidate["quant_config"])}
-            ],
+            "files": [{"path": str(candidate["quant_config"]), "sha256": _sha256(candidate["quant_config"])}],
         },
         "rationale": rationale,
         "evidence_refs": evidence_refs,
@@ -460,9 +514,7 @@ def _build_proposal(
         "internal_validation": {
             "self_tested": observed is not None,
             "protocol": (
-                f"quantization flow eval_result (AISBench), round {observed['round']}"
-                if observed is not None
-                else None
+                f"quantization flow eval_result (AISBench), round {observed['round']}" if observed is not None else None
             ),
             "observed": observed,
         },
@@ -478,10 +530,7 @@ def _validate_proposal(proposal: dict[str, Any], rel: str) -> list[str]:
     except ImportError:
         print(f"{AGENT_NAME}: tuner 不在 import 面，跳过提案自检（上机必在）", file=sys.stderr)
         return []
-    return [
-        f"{error.path}.{error.field}: {error.message}"
-        for error in validate_domain_proposal(proposal, path=rel)
-    ]
+    return [f"{error.path}.{error.field}: {error.message}" for error in validate_domain_proposal(proposal, path=rel)]
 
 
 def _verify_result(brief: dict[str, Any], result: dict[str, Any]) -> list[str]:
@@ -491,15 +540,15 @@ def _verify_result(brief: dict[str, Any], result: dict[str, Any]) -> list[str]:
     except ImportError:
         print(f"{AGENT_NAME}: tuner 不在 import 面，跳过 result 自检（上机必在）", file=sys.stderr)
         return []
-    return [
-        f"{error.path}.{error.field}: {error.message}"
-        for error in verify_domain_result(brief, result)
-    ]
+    return [f"{error.path}.{error.field}: {error.message}" for error in verify_domain_result(brief, result)]
 
 
 def work_to_result(
-    brief: dict[str, Any], workspace: Path, started: float | None = None,
-    round_no: int | None = None, manifest_path: str | None = None,
+    brief: dict[str, Any],
+    workspace: Path,
+    started: float | None = None,
+    round_no: int | None = None,
+    manifest_path: str | None = None,
 ) -> dict[str, Any]:
     """流产物 → result.json（v1.3 十键；带业务轮授权时升 v1.4 并多 round_usage）。
 
@@ -511,8 +560,7 @@ def work_to_result(
     workspace = Path(workspace)
     rounds = _flow_rounds(workspace)
     candidate = _collect_candidate(workspace, round_no, manifest_path)
-    final_round = (candidate["round"] if candidate["round"] is not None
-                   else _final_round({}, rounds))
+    final_round = candidate["round"] if candidate["round"] is not None else _final_round({}, rounds)
     baseline = _fp_baseline(workspace, rounds)
     observed = _observed(rounds, final_round, baseline)
 
@@ -523,8 +571,7 @@ def work_to_result(
         "model_name": (identity.get("model") or {}).get("name"),
         "framework_name": framework.get("name"),
         "framework_version": (framework.get("versions") or {}).get("vllm_ascend"),
-        "nodes": [{"host": n.get("host"), "cards": list(n.get("cards") or [])}
-                  for n in nodes if isinstance(n, dict)],
+        "nodes": [{"host": n.get("host"), "cards": list(n.get("cards") or [])} for n in nodes if isinstance(n, dict)],
     }
 
     status = "failed"
@@ -555,18 +602,19 @@ def work_to_result(
         brief,
         workspace,
         status,
-        exploration_complete=(
-            candidate["manifest"].get("exploration_complete") if candidate["ok"] else None
-        ),
+        exploration_complete=(candidate["manifest"].get("exploration_complete") if candidate["ok"] else None),
     )
 
     private_state = "work/private_state.json"
-    _write(workspace / private_state, {
-        "brief_id": brief_id,
-        "candidate": str(candidate["quantized"]),
-        "quant_config": str(candidate["quant_config"]),
-        "last_status": status,
-    })
+    _write(
+        workspace / private_state,
+        {
+            "brief_id": brief_id,
+            "candidate": str(candidate["quantized"]),
+            "quant_config": str(candidate["quant_config"]),
+            "last_status": status,
+        },
+    )
 
     ended = time.time()
     result: dict[str, Any] = {
@@ -580,8 +628,12 @@ def work_to_result(
         "claimed_summary": claimed,
         "provenance": {
             "agent": {"name": AGENT_NAME, "version": "0.3.0", "runtime": "python-mapping"},
-            "timing": {"started": _iso(started), "ended": _iso(ended),
-                       "wall_clock_s": int(ended - started), "turns_used": 0},
+            "timing": {
+                "started": _iso(started),
+                "ended": _iso(ended),
+                "wall_clock_s": int(ended - started),
+                "turns_used": 0,
+            },
             "budget_exhausted": status == "partial",
         },
     }
@@ -594,8 +646,7 @@ def work_to_result(
     elif status == "failed":
         if candidate["ok"] and observed is None:
             result["status_detail"] = (
-                "有量化产物但没有评测读数（缺轮次 eval_result 或数据集分数）——"
-                "未测的候选不作为正结果交付。"
+                "有量化产物但没有评测读数（缺轮次 eval_result 或数据集分数）——未测的候选不作为正结果交付。"
             )
         else:
             result["status_detail"] = (
@@ -622,15 +673,12 @@ def work_to_result(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog=f"{AGENT_NAME}.mapping",
-                                     description="quant 域代理的 brief↔flow 显式映射")
+    parser = argparse.ArgumentParser(prog=f"{AGENT_NAME}.mapping", description="quant 域代理的 brief↔flow 显式映射")
     parser.add_argument("stage", choices=("goal", "result"))
     parser.add_argument("--brief", required=True)
     parser.add_argument("--workspace", default=None, help="缺省取 brief.process.workspace_dir")
-    parser.add_argument("--round", type=int, default=None,
-                        help="要交卷的轮号；缺省取 work/round_* 最大轮")
-    parser.add_argument("--manifest", default=None,
-                        help="直接指定轮账本路径（人工救火；优先于 --round）")
+    parser.add_argument("--round", type=int, default=None, help="要交卷的轮号；缺省取 work/round_* 最大轮")
+    parser.add_argument("--manifest", default=None, help="直接指定轮账本路径（人工救火；优先于 --round）")
     args = parser.parse_args(argv)
 
     try:
@@ -646,10 +694,8 @@ def main(argv: list[str] | None = None) -> int:
             _write(workspace / "work" / "goal.json", goal)
             print(json.dumps(goal, ensure_ascii=False))
         else:
-            result = work_to_result(brief, workspace, round_no=args.round,
-                                    manifest_path=args.manifest)
-            print(json.dumps({"status": result["status"], "proposals": result["proposals"]},
-                             ensure_ascii=False))
+            result = work_to_result(brief, workspace, round_no=args.round, manifest_path=args.manifest)
+            print(json.dumps({"status": result["status"], "proposals": result["proposals"]}, ensure_ascii=False))
     except MappingError as exc:
         print(f"{AGENT_NAME}: {exc}", file=sys.stderr)
         return 2

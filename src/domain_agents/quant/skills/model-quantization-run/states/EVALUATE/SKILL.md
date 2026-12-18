@@ -7,13 +7,13 @@
 | 项 | 内容 |
 |---|---|
 | 执行者 | agent（主角色亲自起服务、派评测、写交付物） |
-| 辅助技能 | `aisbench-agent`（评测子代理，只做 eval_only）、`vllm-model-service`（起停服务） |
+| 辅助技能 | `aisbench-agent`（`deploy_and_eval` 的 `acc`；清理未释放时再派 `release_only`） |
 | 交付物 | [`templates/eval_result.json`](templates/eval_result.json) |
 | 提交模板 | [`templates/observation.json`](templates/observation.json) |
 
-**执行者：agent。** 服务由本状态用 `vllm-model-service` 起（权重取本轮 `quantized/`），评测交给
-`aisbench-agent`（只做 `eval_only`，口径固定 GPQA-Diamond 全量 198 题）；报告只是 claim，
-本状态据原始件复核后才写 `eval_result.json`。本状态只交评测事实，不判断达标。
+**执行者：agent。** 起服、精度评测和释放交给 `aisbench-agent`（权重取本轮 `quantized/`；
+`deploy_and_eval` 只派 `acc`；清理未释放时再派 `release_only`）。
+报告只是 claim，本状态据原始件复核后才写 `eval_result.json`。本状态只交评测事实，不判断达标。
 
 ## 输入
 
@@ -22,6 +22,8 @@
 | 本轮轮次 `N` | `{workdir}/round_<N>/strategy.json` 的 `round`（= 目录名里的 N） | 定位本轮产物、写结果 |
 | `quantized/` | `{workdir}/round_<N>/quantized/` | 要评的量化权重 |
 | `accuracy_requirement.per_dataset` 的 key | `context.states.GOAL` | 要评哪些数据集 |
+| `accuracy_datasets` | `{workdir}/goal.json` | 每个 key 的 `id` 与 `task`，原样写入精度工单 |
+| `eval_modes` | `{workdir}/goal.json` | 只有 `acc`；按精度派单 |
 | `device_type` | `context.states.GOAL` | 推理服务用什么设备 |
 | `device_indices` | `context.states.GOAL` | 推理服务用哪几张卡 |
 | `workdir` | `context.workdir` | 输出根；结果写 `round_<N>/eval_result.json`，原始输出写 `eval/<dataset>/` |
@@ -53,6 +55,7 @@
 | `eval_result_path` | 交付物相对路径，如 `round_<N>/eval_result.json` |
 | `eval.datasets.<数据集>.score` | 与交付物一致的分数 |
 | `eval.datasets.<数据集>.config_digest` | 与交付物一致的配置摘要 |
+| `eval.datasets.<数据集>.evidence` | 与交付物一致的 `path` + `sha256` + `size_bytes`。收口读的是这份投影，缺 `path` 就不认 |
 | `evidence` | 指向 `eval_result.json` 的 `path` + `sha256` |
 
 ## 写 history/accuracy
@@ -78,19 +81,19 @@ python ../../model-quantization-run/scripts/record_round.py \
 ## 执行步骤
 
 1. 按「输入」取齐事实；
-2. 起推理服务加载量化权重（评测工具是 AISBench，不是服务）；
-3. 用 `vllm-model-service` 起服务并做加载门（`resolve_e2e_config.py` → `model_service start
-   --state-dir {workdir}/evidence/model-service`，`status` + `smoke` 双过；证据取
-   service.json 与 smoke 日志），加载不过就记 `runtime_load_failed`；
-4. 写信封并 `validate-top-input` 通过后调 `aisbench-agent` 跑 `acc`，写 `eval_result.json`
-   （只含分数、配置摘要与证据）；
-5. 调用 `record_round.py` 写 history/accuracy；
-6. **用同一 `--state-dir` 停服**，确认 `npu-smi` 里本卡无残留进程（否则下一轮量化会 OOM）；
-7. 交 observation，不做适配诊断、不生成量化产物。
+2. 按 `agent.md` 第 5 节派单，拓扑是单机混部、单机 PD 或双机 PD，模型路径用本轮 `quantized/`，`on_idle=release_owned`，`eval_mode=acc`。
+   每个数据集各派一次，`evaluation.dataset.id` 与 `tester.datasets.<id>.task` 取 `accuracy_datasets`，原样写入。
+   派单前 `deploy-eval-v2 validate-top-input`；缺 CLI 交 `needs_input`，运行中不安装；
+3. 验收只读该任务的 `task-summary`。部署没到 `deployment.ready` 就记 `runtime_load_failed`，
+   不把冒烟当精度。精度看 `accuracy_validity`，写入 `eval_result.json`（只含分数、配置摘要与证据）；
+4. 调用 `record_round.py` 写 history/accuracy；
+5. `task-summary` 的清理不是已释放时，用原 `task.id`、原 `top_input.json` 和 `control.json`
+   再派 `release_only`，以 `get-status` 的 `RELEASED` 为准。确认卡上无残留（否则下一轮量化会 OOM）；
+6. 交 observation，不做适配诊断、不生成量化产物。
 
 ## 执行要点
 
-- runtime load 与 canary 都必须通过；任何一个不过就不跑全量，记 `runtime_load_failed`；
+- 部署须到 `deployment.ready` 才跑全量精度；冒烟和 canary 不能代替 `accuracy`，加载不过记 `runtime_load_failed`；
 - `per_dataset` 里的每个数据集都要测，缺一个都不算完成；
 - 不设样本数门槛，数据集有多少测多少；
 - 评测后立即调 `record_round.py`；history 没写就等于本轮没交；
@@ -100,6 +103,6 @@ python ../../model-quantization-run/scripts/record_round.py \
 
 | 码 | 什么时候写 |
 |---|---|
-| `runtime_load_failed` | 推理服务或量化权重加载失败，本轮没法测 |
+| `runtime_load_failed` | 部署没到 `deployment.ready`，或量化权重加载失败，本轮没法测 |
 
 评测结果本身是否可用由流程判；不可用会打回重测，不写失败码。

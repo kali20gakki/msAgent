@@ -48,7 +48,6 @@ def brief():
                        "recipe_ref": "/run/resolved.json", "multi_node": None},
         },
         "measurement_protocol": {
-            "judge": {"metric": "throughput_qps", "op": ">", "value": 10},
             "scoring": "same-window same-machine pair, median of 3",
             "warmup_runs": 1, "measure_runs": 3, "golden_check": True,
             "bench_protocol": {"tool": "aisbench"},
@@ -182,8 +181,7 @@ class DomainContractTests(unittest.TestCase):
             (("baseline_reference",), "effective_config metrics noise_band_pct artifacts_dir launch"),
             (("baseline_reference", "effective_config"), "serving_flags env launch_recipe code_edits"),
             (("baseline_reference", "launch"), "argv env recipe_ref"),
-            (("measurement_protocol",), "judge scoring warmup_runs measure_runs golden_check bench_protocol"),
-            (("measurement_protocol", "judge"), "metric op value"),
+            (("measurement_protocol",), "scoring warmup_runs measure_runs golden_check bench_protocol"),
             (("shared_evidence",), "prior_artifacts"),
             (("process",), "workspace_dir result_path read_only_paths budget"),
             (("process", "budget"), "max_turns"),
@@ -191,13 +189,19 @@ class DomainContractTests(unittest.TestCase):
         for path, keys in groups:
             self.require_keys(brief, validate_brief, path, keys)
 
+    def test_measurement_protocol_rejects_retired_judge(self):
+        data = brief()
+        data["measurement_protocol"]["judge"] = {"metric": "throughput_qps", "op": ">", "value": 10}
+        with self.assertRaisesRegex(ContractError, "unknown keys.*judge"):
+            validate_brief(data)
+
     def test_structural_objects_are_closed_everywhere(self):
         documents = [(brief, validate_brief, [(), ("cycle",), ("identity",), ("identity", "model"),
             ("identity", "framework"), ("identity", "framework", "versions"), ("identity", "hardware"),
             ("identity", "hardware", "nodes", 0), ("objective",), ("objective", "user_goal"),
             ("objective", "constraints"), ("workload",), ("baseline_reference",),
             ("baseline_reference", "effective_config"), ("baseline_reference", "launch"),
-            ("measurement_protocol",), ("measurement_protocol", "judge"), ("shared_evidence",),
+            ("measurement_protocol",), ("shared_evidence",),
             ("process",), ("process", "budget")]),
             (result, validate_result, [(), ("identity_echo",), ("identity_echo", "nodes", 0),
                 ("claimed_summary",), ("provenance",), ("provenance", "agent"), ("provenance", "timing")]),
@@ -252,8 +256,7 @@ class DomainContractTests(unittest.TestCase):
         zero_paths = [("cycle", "macro_cycle"), ("workload", "isl"), ("workload", "osl"),
                       ("workload", "conc"), ("measurement_protocol", "warmup_runs"),
                       ("identity", "hardware", "nodes", 0, "cards", 0)]
-        positive_paths = [("cycle", "round"), ("measurement_protocol", "measure_runs"),
-                          ("process", "budget", "max_turns")]
+        positive_paths = [("cycle", "round"), ("measurement_protocol", "measure_runs")]
         for path in zero_paths + positive_paths:
             self.reject_values(brief, validate_brief, path, [True, False, 1.0, -1, None, "1", float("nan")])
             data = brief()
@@ -261,10 +264,11 @@ class DomainContractTests(unittest.TestCase):
             self.assertIsNone(validate_brief(data))
         for path in positive_paths:
             self.reject_values(brief, validate_brief, path, [0])
-        # 租约/墙钟是「正整数或 null」面：None＝不设上限（显式合法），
+        # 租约/墙钟/SDK 轮次上限是「正整数或 null」面：None＝不设上限（显式合法），
         # 其它非整数形态照拒
         for path in (("resource_grant", "lease_window_s"),
-                     ("process", "deadline_wall_clock_s")):
+                     ("process", "deadline_wall_clock_s"),
+                     ("process", "budget", "max_turns")):
             data = brief()
             data["resource_grant"] = grant()
             at(data, path[:-1])[path[-1]] = None
@@ -443,7 +447,7 @@ class DomainContractTests(unittest.TestCase):
     def test_nonfinite_numbers_and_boolean_numbers_are_rejected(self):
         for factory, validator, path in (
             (brief, validate_brief, ("baseline_reference", "noise_band_pct")),
-            (brief, validate_brief, ("measurement_protocol", "judge", "value")),
+            (brief, validate_brief, ("objective", "user_goal", "value")),
             (proposal, validate_proposal, ("expected_effect", "delta_pct")),
             (result, validate_result, ("claimed_summary", "claimed_e2e_delta_pct")),
         ):

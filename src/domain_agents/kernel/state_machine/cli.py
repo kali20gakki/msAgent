@@ -37,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("status", "check", "next", "abort", "resume"):
         child = sub.add_parser(name)
         child.add_argument("--workspace", required=True)
-        child.add_argument("--brief", default=None, help="委任状 JSON（预算信息与 deliver/abort 外层门禁）")
+        child.add_argument("--brief", default=None, help="委任状 JSON（基线、预算信息与 deliver/abort 外层门禁）")
         child.add_argument("--e2e-reserve-s", type=float, default=900.0,
                            help="末轮 E2E 时间预留窗（默认 900s）")
     sub.choices["next"].add_argument("--to", required=True,
