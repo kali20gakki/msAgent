@@ -455,13 +455,14 @@ def _final_bench(context: PlanContext) -> list[Task]:
         ]
     resolved = _json_or_none(composed_path)
     if not resolved or not (resolved.get("serve_command") or resolved.get("deployment")):
-        from tuner.final_compose import compose_final_resolved
+        from tuner.final_compose import compose_final_resolved, write_final_composition
 
         logger = logging.getLogger(__name__)
         logger.warning("FINAL_BENCH 最终配置缺失或不可读，按收账记录重新合成")
         resolved, composition = compose_final_resolved(
             run_dir, context.resolved, accepted=_accepted_deliveries(context.store)
         )
+        write_final_composition(run_dir, resolved, composition)
         for warning in composition["warnings"]:
             logger.warning("FINAL_BENCH %s", warning)
     return _run_baseline_eval(

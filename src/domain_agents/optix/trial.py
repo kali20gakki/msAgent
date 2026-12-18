@@ -439,7 +439,7 @@ class Tuning:
                 self._require_search_finished(attempts, deadline_reached)
             measured = [row for row in rows if row["status"] == "measured" and row["cleanup"] == "stopped"]
             required = 2 if self.baseline["mechanism"] == "pd_disaggregated" else 1
-            baselines = [row for row in measured if row["phase"] == "verify_baseline" and row["meets_slo"]]
+            baselines = [row for row in measured if row["phase"] == "verify_baseline"]
             sources = {row["id"]: row for row in measured if row["phase"] == "search"}
             groups = {}
             for row in measured:
@@ -470,10 +470,12 @@ def _summarize_side(rows):
     summary["repeat_ids"] = [row["id"] for row in rows]
     summary["metrics"]["throughput_median"] = median(row["metrics"]["throughput_median"] for row in rows)
     summary["metrics"]["rounds"] = len(rows)
-    for key in summary["metrics"]["latency"]:
+    for key in list(summary["metrics"]["latency"]):
         values = [row["metrics"]["latency"].get(key) for row in rows]
         if all(value is not None for value in values):
             summary["metrics"]["latency"][key] = median(values)
+        else:
+            del summary["metrics"]["latency"][key]
     return summary
 
 

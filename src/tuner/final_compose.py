@@ -60,6 +60,15 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def write_final_composition(run_dir: Path, resolved: dict, composition: dict) -> None:
+    """Persist the paired final deployment and workload selection."""
+    from tuner.state.artifacts import atomic_write_json
+
+    (run_dir / COMPOSITION_REL).parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(run_dir / COMPOSITION_REL, composition)
+    atomic_write_json(run_dir / RESOLVED_REL, resolved)
+
+
 def _canonical_sha(data: dict[str, Any]) -> str:
     raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()

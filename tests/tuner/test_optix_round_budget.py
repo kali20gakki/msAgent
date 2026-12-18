@@ -99,11 +99,13 @@ def test_joint_summary_does_not_select_mismatched_verification(tmp_path):
     tuning.rows = lambda: [
         row("joint", "search", 20, 739, changes),
         row("other", "search", 22, 750, changes),
-        row("base-repeat", "verify_baseline", 16, 638, {}),
+        row("base-repeat", "verify_baseline", 16, 638, {}, meets_slo=False),
         row("joint-repeat", "verify_winner", 20, 739, changes, source_id="joint"),
         row("mismatch-repeat", "verify_winner", 16, 999, changes, source_id="other"),
     ]
     summary = tuning.summarize("search target reached", for_delivery=True)
+    assert summary["status"] == "improved"
+    assert summary["baseline"]["id"] == "base-repeat"
     assert summary["candidate"]["id"] == "joint-repeat"
     assert summary["candidate"]["changes"] == changes
     assert summary["candidate"]["concurrency"] == 20
@@ -137,6 +139,23 @@ def test_final_workload_requires_applied_joint_proposal(tmp_path):
           recommend(winner, case, {"tpot": 21}, brief, proposal_sha256=proposal_hash))
     assert recommendation_for(root) is None
     receipt = validate_delivery(brief, result, root)
+    recommendation_path = workspace / "workload-recommendation.json"
+    recommendation_text = recommendation_path.read_text(encoding="utf-8")
+    recommendation_path.unlink()
+    with pytest.raises(ValueError, match="changed candidate concurrency"):
+        validate_delivery(brief, result, root)
+    proposal["internal_validation"]["observed"] = {"candidate_concurrency": 16}
+    write(workspace / "proposals/optix-best.json", proposal)
+    assert validate_delivery(brief, result, root) is None
+    proposal["internal_validation"]["observed"] = "+5%"
+    changed_hash = write(workspace / "proposals/optix-best.json", proposal)
+    # Scalar observations are permitted for service-only proposals, but not joint workload delivery.
+    assert validate_delivery(brief, result, root) is None
+    recommendation = json.loads(recommendation_text)
+    recommendation["proposal_sha256"] = changed_hash
+    write(recommendation_path, recommendation)
+    with pytest.raises(ValueError, match="does not match the service proposal"):
+        validate_delivery(brief, result, root)
     write(root / "final_bench/composition.json", {"roles": {"hyperparam": {
         "status": "applied", "result": result_path.relative_to(root).as_posix()}}})
     assert recommendation_for(root) is None
@@ -223,3 +242,18 @@ def test_final_workload_resume_uses_frozen_load(tmp_path):
     # Even an unreadable or changed recommendation cannot change a dispatched workload.
     (tmp_path / "final_bench/composition.json").write_text("invalid JSON")
     assert performance_spec_for(tmp_path) == (None, {"concurrency": 20, "formal_requests": 80})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_summary_does_not_use_partial_latency_repeats(reverse):
+    from domain_agents.optix.trial import _summarize_side
+
+    rows = [
+        {"id": "one", "metrics": {"throughput_median": 100, "latency": {"ttft_median_ms": 25, "tpot_median_ms": 10}}},
+        {"id": "two", "metrics": {"throughput_median": 120, "latency": {"tpot_median_ms": 14}}},
+    ]
+    if reverse:
+        rows.reverse()
+    summary = _summarize_side(rows)
+    assert summary["metrics"]["throughput_median"] == 110
+    assert summary["metrics"]["latency"] == {"tpot_median_ms": 12}
