@@ -289,6 +289,7 @@ class InterruptHandler:
                 continue
 
             options = self._approval_options(
+                tool_name=tool_name,
                 allowed=options,
                 command_profile=command_profile,
                 approval_config=approval_config,
@@ -388,6 +389,8 @@ class InterruptHandler:
         """
         if self._non_interactive():
             default = command_profile.get("default_decision")
+            if tool_name == "execute" and self.session.execute_approval_mode == "manual":
+                default = "ask"
             if default == "approve":
                 logger.info("Auto-approving %s in non-interactive mode", tool_name)
                 return "approve"
@@ -422,7 +425,7 @@ class InterruptHandler:
             selected = await self.backend.ask(
                 question=question,
                 options=options,
-                option_labels=self._approval_option_labels(command_profile),
+                option_labels=self._approval_option_labels(command_profile, options),
                 tool_name=tool_name,
                 tool_args=tool_args,
             )
@@ -434,12 +437,12 @@ class InterruptHandler:
             metadata=metadata,
             notes=notes,
             options=options,
-            option_labels=self._approval_option_labels(command_profile),
+            option_labels=self._approval_option_labels(command_profile, options),
         )
         return await menu.run_async()
 
     @staticmethod
-    def _approval_option_labels(command_profile: CommandRiskLevel) -> dict[str, str]:
+    def _approval_option_labels(command_profile: CommandRiskLevel, options: list[str]) -> dict[str, str]:
         """Describe the actual persistence scope directly in menu rows."""
         labels = {SWITCH_TO_AUTO: SWITCH_TO_AUTO}
         if command_profile.get("script_path"):
@@ -450,7 +453,7 @@ class InterruptHandler:
         elif command_profile["persistence_scope"] == "project":
             labels["always_approve"] = "Always allow this exact command for this project"
             labels["always_reject"] = "Always reject this exact command for this project"
-        return labels
+        return {option: label for option, label in labels.items() if option in options}
 
     async def _prompt_external_directory(self, *, directory: Path) -> str | None:
         """Prompt before a tool crosses the current project boundary.
@@ -480,7 +483,27 @@ class InterruptHandler:
         command_profile: CommandRiskLevel | None = None,
     ) -> str:
         command_profile = command_profile or self._classify_command(tool_name=tool_name, tool_args=tool_args)
-        if command_profile["category"] in {"dangerous", "forbidden"}:
+        if command_profile["category"] == "forbidden":
+            return command_profile["default_decision"]
+        if tool_name == "execute" and self.session.execute_approval_mode == "manual":
+            interpreter = command_profile.get("script_interpreter")
+            script_path = command_profile.get("script_path")
+            if interpreter and script_path:
+                persisted_script = approval_config.resolve_script_decision(
+                    interpreter=interpreter,
+                    path=script_path,
+                )
+                if persisted_script == "always_reject":
+                    return persisted_script
+            if command_profile["category"] == "opaque":
+                persisted_family = approval_config.resolve_family_decision(command_profile.get("family"))
+                if persisted_family == "always_reject":
+                    return persisted_family
+            persisted = approval_config.resolve_decision(tool_name, tool_args)
+            if persisted == "always_reject":
+                return persisted
+            return "ask"
+        if command_profile["category"] == "dangerous":
             return command_profile["default_decision"]
 
         interpreter = command_profile.get("script_interpreter")
@@ -546,21 +569,22 @@ class InterruptHandler:
         question = "\n".join(
             [
                 "First command execution: choose shell approval mode.",
-                "Manual Mode: readonly commands auto-approve; code and other commands ask.",
+                "Manual Mode: every command asks for your approval.",
                 "Auto Mode: all normal commands, including inline code, auto-approve.",
-                "Dangerous commands always ask; forbidden commands are rejected.",
+                "In Auto Mode, dangerous commands ask; forbidden commands are rejected.",
             ]
         )
         choice = await self._prompt_approval_menu(
             title="Choose Approval Mode",
             details=question,
-            options=["Manual Mode", "Auto Mode"],
+            options=["Auto Mode", "Manual Mode"],
+            default_option="Manual Mode",
         )
         selected = choice.value if choice else None
-        if selected == "Manual Mode":
-            return "manual"
         if selected == "Auto Mode":
             return "auto"
+        if selected == "Manual Mode":
+            return "manual"
         return None
 
     def _set_execute_approval_mode(
@@ -617,12 +641,15 @@ class InterruptHandler:
     def _approval_options(
         self,
         *,
+        tool_name: str,
         allowed: list[str],
         command_profile: CommandRiskLevel,
         approval_config: ToolApprovalConfig | None = None,
     ) -> list[str]:
         category = command_profile["category"]
         options = list(allowed)
+        if tool_name == "execute" and self.session.execute_approval_mode == "manual":
+            return list(dict.fromkeys([*options, SWITCH_TO_AUTO]))
         if category in {"dangerous", "forbidden", "readonly"}:
             return list(dict.fromkeys(options))
         if category == "opaque":
@@ -1038,6 +1065,7 @@ class InterruptHandler:
         metadata: list[str] | None = None,
         notes: list[str] | None = None,
         option_labels: dict[str, str] | None = None,
+        default_option: str | None = None,
     ) -> ApprovalChoice | None:
         """Render the shared approval TUI for every interactive approval path."""
         if self.backend is not None:
@@ -1056,5 +1084,6 @@ class InterruptHandler:
             notes=notes,
             options=options,
             option_labels=option_labels,
+            default_option=default_option,
         )
         return await menu.run_async()

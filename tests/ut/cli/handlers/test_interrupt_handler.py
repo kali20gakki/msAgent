@@ -57,7 +57,14 @@ def _tool_payload(name: str, args: dict[str, object]) -> dict[str, object]:
     [
         ("auto", 'python -c "print(1)"', "reject", {"decisions": [{"type": "approve"}]}, False),
         ("manual", 'python -c "print(1)"', "approve", {"decisions": [{"type": "approve"}]}, True),
-        ("manual", "ls -la", "reject", {"decisions": [{"type": "approve"}]}, False),
+        ("manual", "ls -la", "reject", {"decisions": [{"type": "reject"}]}, True),
+        (
+            "manual",
+            "rm -rf /",
+            "reject",
+            {"decisions": [{"type": "reject", "message": "Rejected by local approval policy."}]},
+            False,
+        ),
         ("auto", "rm -rf /tmp/demo", "reject", {"decisions": [{"type": "reject"}]}, True),
     ],
 )
@@ -208,17 +215,20 @@ def test_readonly_shell_chain_recognizes_project_script(tmp_path: Path, command_
 
     profile = handler._classify_command(
         tool_name="execute",
-        tool_args={"command": command_template.format(project=tmp_path)},
+        tool_args={"command": command_template.format(project=tmp_path.as_posix())},
     )
 
     assert profile["category"] == "ordinary"
     assert profile["script_interpreter"] == "python3"
     assert profile["script_path"] == str(script.resolve())
-    assert ALWAYS_ALLOW_PROJECT_SCRIPT in handler._approval_options(
+    options = handler._approval_options(
+        tool_name="execute",
         allowed=["approve", "reject"],
         command_profile=profile,
         approval_config=ToolApprovalConfig(),
     )
+    assert options == ["approve", "reject", SWITCH_TO_AUTO]
+    assert ALWAYS_ALLOW_PROJECT_SCRIPT not in options
 
 
 @pytest.mark.parametrize(
@@ -241,7 +251,7 @@ def test_non_readonly_shell_chain_does_not_recognize_project_script(tmp_path: Pa
 
     profile = handler._classify_command(
         tool_name="execute",
-        tool_args={"command": command_template.format(project=tmp_path)},
+        tool_args={"command": command_template.format(project=tmp_path.as_posix())},
     )
 
     assert "script_interpreter" not in profile
@@ -371,40 +381,26 @@ def test_whitelist_command_in_compound_execute_does_not_auto_approve(tmp_path: P
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("choice", "expected_result", "expected_rule"),
-    [
-        ("always_approve", {"decisions": [{"type": "approve"}]}, "always_approve"),
-        (
-            "always_reject",
-            {"decisions": [{"type": "reject", "message": "Rejected by local approval policy."}]},
-            "always_reject",
-        ),
-    ],
-)
-async def test_manual_mode_always_rules_persist_to_project_file(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    choice: str,
-    expected_result: dict[str, object],
-    expected_rule: str,
+async def test_manual_mode_does_not_offer_persistent_command_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session = _build_session(tmp_path)
     session.execute_approval_mode = "manual"
     handler = InterruptHandler(session)
+    captured: dict[str, object] = {}
 
-    async def _prompt(**_kwargs):
-        return choice
+    async def _prompt(**kwargs):
+        captured.update(kwargs)
+        return "approve"
 
     monkeypatch.setattr(handler, "_prompt_hitl_decision", _prompt)
-
     result, user_interacted = await handler._get_hitl_decisions(_execute_payload("python script.py"))
 
-    config = ToolApprovalConfig.from_json_file(tmp_path / "config.approval.json")
-
-    assert result == expected_result
+    assert result == {"decisions": [{"type": "approve"}]}
     assert user_interacted is True
-    assert config.resolve_decision("execute", {"command": "python script.py"}) == expected_rule
+    assert captured["options"] == ["approve", "reject", SWITCH_TO_AUTO]
+    config = ToolApprovalConfig.from_json_file(tmp_path / "config.approval.json")
+    assert config.resolve_decision("execute", {"command": "python script.py"}) == "ask"
 
 
 def test_stale_session_snapshots_merge_project_rules(tmp_path: Path) -> None:
@@ -439,7 +435,7 @@ def test_dangerous_commands_cannot_be_remembered(tmp_path: Path) -> None:
     handler = InterruptHandler(session)
     profile = handler._classify_command(tool_name="execute", tool_args={"command": "rm /tmp/demo"})
 
-    assert handler._approval_options(allowed=["approve", "reject"], command_profile=profile) == [
+    assert handler._approval_options(tool_name="execute", allowed=["approve", "reject"], command_profile=profile) == [
         "approve",
         "reject",
     ]
@@ -451,7 +447,7 @@ def test_opaque_commands_offer_only_once_project_family_or_reject(tmp_path: Path
     handler = InterruptHandler(session)
     profile = handler._classify_command(tool_name="execute", tool_args={"command": 'python3 -c "print(1)"'})
 
-    assert handler._approval_options(allowed=["approve", "reject"], command_profile=profile) == [
+    assert handler._approval_options(tool_name="execute", allowed=["approve", "reject"], command_profile=profile) == [
         "approve",
         "always_approve",
         "reject",
@@ -464,9 +460,8 @@ def test_manual_inline_commands_offer_switch_to_auto(tmp_path: Path) -> None:
     handler = InterruptHandler(session)
     profile = handler._classify_command(tool_name="execute", tool_args={"command": 'python3 -c "print(1)"'})
 
-    assert handler._approval_options(allowed=["approve", "reject"], command_profile=profile) == [
+    assert handler._approval_options(tool_name="execute", allowed=["approve", "reject"], command_profile=profile) == [
         "approve",
-        "always_approve",
         "reject",
         SWITCH_TO_AUTO,
     ]
@@ -499,37 +494,66 @@ async def test_project_rules_do_not_auto_approve_dangerous_execute(
 
 
 @pytest.mark.asyncio
-async def test_opaque_family_allow_persists_for_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_manual_mode_keeps_persisted_reject_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _build_session(tmp_path)
+    session.execute_approval_mode = "manual"
+    handler = InterruptHandler(session)
+    config = ToolApprovalConfig(decision_rules=[])
+    config.prepend_decision_rule(
+        tool_name="execute",
+        tool_args={"command": "python blocked.py"},
+        decision="always_reject",
+    )
+    config.save_to_json_file(tmp_path / "config.approval.json")
+
+    async def _unexpected_prompt(**_kwargs):
+        raise AssertionError("persisted reject rules must not be downgraded to an approval prompt")
+
+    monkeypatch.setattr(handler, "_prompt_hitl_decision", _unexpected_prompt)
+    result, user_interacted = await handler._get_hitl_decisions(_execute_payload("python blocked.py"))
+
+    assert result == {"decisions": [{"type": "reject", "message": "Rejected by local approval policy."}]}
+    assert user_interacted is False
+
+
+@pytest.mark.asyncio
+async def test_manual_opaque_command_still_prompts_after_prior_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     session = _build_session(tmp_path)
     session.execute_approval_mode = "manual"
     handler = InterruptHandler(session)
 
-    async def _always_allow(**_kwargs):
-        return "always_approve"
+    prompt_count = 0
 
-    monkeypatch.setattr(handler, "_prompt_hitl_decision", _always_allow)
+    async def _approve_each_time(**_kwargs):
+        nonlocal prompt_count
+        prompt_count += 1
+        return "approve"
+
+    monkeypatch.setattr(handler, "_prompt_hitl_decision", _approve_each_time)
     first, first_interacted = await handler._get_hitl_decisions(_execute_payload('python3 -c "print(1)"'))
 
     restarted_session = _build_session(tmp_path)
     restarted_session.execute_approval_mode = "manual"
     restarted_handler = InterruptHandler(restarted_session)
 
-    async def _unexpected_prompt(**_kwargs):
-        raise AssertionError("family rule should auto-approve a different python3 -c payload")
-
-    monkeypatch.setattr(restarted_handler, "_prompt_hitl_decision", _unexpected_prompt)
+    monkeypatch.setattr(restarted_handler, "_prompt_hitl_decision", _approve_each_time)
     second, second_interacted = await restarted_handler._get_hitl_decisions(_execute_payload('python3 -c "print(2)"'))
 
     config = ToolApprovalConfig.from_json_file(tmp_path / "config.approval.json")
     assert first == {"decisions": [{"type": "approve"}]}
     assert first_interacted is True
     assert second == {"decisions": [{"type": "approve"}]}
-    assert second_interacted is False
-    assert config.resolve_family_decision("python3 inline code") == "always_approve"
+    assert second_interacted is True
+    assert prompt_count == 2
+    assert config.resolve_family_decision("python3 inline code") == "ask"
 
 
 @pytest.mark.asyncio
-async def test_manual_project_script_rule_ignores_arguments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_manual_project_script_still_prompts_for_each_invocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     script = tmp_path / "report.py"
     script.write_text("print('ok')", encoding="utf-8")
     session = _build_session(tmp_path)
@@ -537,38 +561,34 @@ async def test_manual_project_script_rule_ignores_arguments(tmp_path: Path, monk
     handler = InterruptHandler(session)
     captured: dict[str, object] = {}
 
-    async def _allow_script(**kwargs):
-        captured["options"] = kwargs["options"]
-        return ALWAYS_ALLOW_PROJECT_SCRIPT
+    prompt_count = 0
 
-    monkeypatch.setattr(handler, "_prompt_hitl_decision", _allow_script)
+    async def _approve_script(**kwargs):
+        nonlocal prompt_count
+        prompt_count += 1
+        captured["options"] = kwargs["options"]
+        return "approve"
+
+    monkeypatch.setattr(handler, "_prompt_hitl_decision", _approve_script)
     first, first_interacted = await handler._get_hitl_decisions(_execute_payload("python3 report.py --first"))
 
     restarted_session = _build_session(tmp_path)
     restarted_session.execute_approval_mode = "manual"
     restarted_handler = InterruptHandler(restarted_session)
 
-    async def _unexpected_prompt(**_kwargs):
-        raise AssertionError("project script rule should ignore invocation arguments")
-
-    monkeypatch.setattr(restarted_handler, "_prompt_hitl_decision", _unexpected_prompt)
+    monkeypatch.setattr(restarted_handler, "_prompt_hitl_decision", _approve_script)
     second, second_interacted = await restarted_handler._get_hitl_decisions(
         _execute_payload("python3 report.py --second")
     )
 
     config = ToolApprovalConfig.from_json_file(tmp_path / "config.approval.json")
-    assert captured["options"] == [
-        "approve",
-        ALWAYS_ALLOW_PROJECT_SCRIPT,
-        "reject",
-        "always_reject",
-        SWITCH_TO_AUTO,
-    ]
+    assert captured["options"] == ["approve", "reject", SWITCH_TO_AUTO]
     assert first == {"decisions": [{"type": "approve"}]}
     assert first_interacted is True
     assert second == {"decisions": [{"type": "approve"}]}
-    assert second_interacted is False
-    assert config.resolve_script_decision(interpreter="python3", path=str(script.resolve())) == "always_approve"
+    assert second_interacted is True
+    assert prompt_count == 2
+    assert config.resolve_script_decision(interpreter="python3", path=str(script.resolve())) == "ask"
 
 
 @pytest.mark.asyncio
@@ -592,17 +612,17 @@ async def test_external_script_needs_directory_grant_before_script_rule(
         assert directory == external.resolve()
         return "always_approve"
 
-    async def _allow_script(**kwargs):
+    async def _approve_script(**kwargs):
         captured["options"] = kwargs["options"]
-        return ALWAYS_ALLOW_PROJECT_SCRIPT
+        return "approve"
 
     monkeypatch.setattr(handler, "_prompt_external_directory", _allow_directory)
-    monkeypatch.setattr(handler, "_prompt_hitl_decision", _allow_script)
+    monkeypatch.setattr(handler, "_prompt_hitl_decision", _approve_script)
     result, interacted = await handler._get_hitl_decisions(_execute_payload(f"python3 {script}"))
 
     assert result == {"decisions": [{"type": "approve"}]}
     assert interacted is True
-    assert ALWAYS_ALLOW_PROJECT_SCRIPT in captured["options"]
+    assert captured["options"] == ["approve", "reject", SWITCH_TO_AUTO]
 
 
 @pytest.mark.asyncio
@@ -809,7 +829,7 @@ async def test_windows_paths_trigger_external_directory_prompt(
 
 
 @pytest.mark.asyncio
-async def test_manual_mode_approval_menu_includes_switch_and_project_note(
+async def test_manual_mode_approval_menu_keeps_switch_after_decisions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     session = _build_session(tmp_path)
@@ -833,6 +853,7 @@ async def test_manual_mode_approval_menu_includes_switch_and_project_note(
         tool_args={"command": "python script.py"},
         description="Run script",
         options=handler._approval_options(
+            tool_name="execute",
             allowed=["approve", "reject"],
             command_profile=handler._classify_command(tool_name="execute", tool_args={"command": "python script.py"}),
         ),
@@ -841,12 +862,11 @@ async def test_manual_mode_approval_menu_includes_switch_and_project_note(
 
     assert result == interrupts_module.ApprovalChoice("approve")
     assert captured["title"] == "execute Requires Approval"
-    assert SWITCH_TO_AUTO in captured["options"]
-    assert "Always allow this exact command for this project" in captured["labels"]
+    assert captured["options"] == ["approve", "reject", SWITCH_TO_AUTO]
+    assert captured["labels"] == ["Approve", "Reject", SWITCH_TO_AUTO]
     assert "Run script\npython script.py" in str(captured["details"])
     assert captured["metadata"] == ["Mode: manual"]
-    assert "Note:" in str(captured["notes"])
-    assert "exactly the same command text" in str(captured["notes"])
+    assert captured["notes"] == []
 
 
 class _RecordingBackend:
@@ -876,7 +896,7 @@ async def test_hitl_decision_prefers_acp_backend(tmp_path: Path, monkeypatch: py
         tool_name="execute",
         tool_args=tool_args,
         description="Run script",
-        options=handler._approval_options(allowed=["approve", "reject"], command_profile=profile),
+        options=handler._approval_options(tool_name="execute", allowed=["approve", "reject"], command_profile=profile),
         command_profile=profile,
     )
 
@@ -884,8 +904,8 @@ async def test_hitl_decision_prefers_acp_backend(tmp_path: Path, monkeypatch: py
     call = backend.calls[0]
     assert call["tool_name"] == "execute"
     assert call["tool_args"] == tool_args
-    assert SWITCH_TO_AUTO in call["options"]
-    assert call["option_labels"]["always_approve"].startswith("Always allow")
+    assert call["options"] == ["approve", "reject", SWITCH_TO_AUTO]
+    assert call["option_labels"] == {SWITCH_TO_AUTO: SWITCH_TO_AUTO}
 
 
 @pytest.mark.asyncio
@@ -947,7 +967,7 @@ async def test_external_directory_prompt_uses_approval_menu(tmp_path: Path, monk
 
     assert selected == "always_approve"
     assert captured["title"] == "External Directory Requires Approval"
-    assert str(tmp_path / "external") in str(captured["metadata"])
+    assert f"Directory: {tmp_path / 'external'}" in captured["metadata"]
     assert "Note:" in str(captured["notes"])
     assert "Always allow this directory for this project" in captured["labels"]
 
@@ -960,6 +980,7 @@ async def test_mode_prompt_uses_approval_menu(tmp_path: Path, monkeypatch: pytes
     async def _run_menu(menu):
         captured["title"] = menu.title
         captured["options"] = [option.value for option in menu.options]
+        captured["selected"] = menu.options[menu.selected].value
         return interrupts_module.ApprovalChoice("Auto Mode")
 
     monkeypatch.setattr(interrupts_module.ApprovalMenu, "run_async", _run_menu)
@@ -967,7 +988,8 @@ async def test_mode_prompt_uses_approval_menu(tmp_path: Path, monkeypatch: pytes
 
     assert selected == "auto"
     assert captured["title"] == "Choose Approval Mode"
-    assert captured["options"] == ["Manual Mode", "Auto Mode"]
+    assert captured["options"] == ["Auto Mode", "Manual Mode"]
+    assert captured["selected"] == "Manual Mode"
 
 
 @pytest.mark.asyncio
@@ -1123,11 +1145,25 @@ async def test_non_interactive_external_directory_is_rejected(tmp_path: Path, mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mode", "expected"),
+    ("mode", "command", "expected"),
     [
-        ("auto", {"decisions": [{"type": "approve"}]}),
+        ("auto", "python script.py", {"decisions": [{"type": "approve"}]}),
+        ("auto", "ls -la", {"decisions": [{"type": "approve"}]}),
         (
             "manual",
+            "python script.py",
+            {
+                "decisions": [
+                    {
+                        "type": "reject",
+                        "message": "Rejected: no interactive approval is available in non-interactive mode.",
+                    }
+                ]
+            },
+        ),
+        (
+            "manual",
+            "ls -la",
             {
                 "decisions": [
                     {
@@ -1143,6 +1179,7 @@ async def test_non_interactive_hitl_decisions_use_command_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
+    command: str,
     expected: dict[str, object],
 ) -> None:
     session = _build_session(tmp_path)
@@ -1155,7 +1192,7 @@ async def test_non_interactive_hitl_decisions_use_command_default(
 
     monkeypatch.setattr(interrupts_module.ApprovalMenu, "run_async", _unexpected_menu)
 
-    result, interacted = await handler._get_hitl_decisions(_execute_payload("python script.py"))
+    result, interacted = await handler._get_hitl_decisions(_execute_payload(command))
 
     assert result == expected
     assert interacted is False

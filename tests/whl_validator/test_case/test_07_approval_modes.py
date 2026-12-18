@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import pytest
 
 from msagent.cli.handlers.interrupts import InterruptHandler
-from msagent.configs import ToolApprovalConfig
+from msagent.configs import ApprovalMode, ToolApprovalConfig
 
 
 pytestmark = [pytest.mark.local]
@@ -33,7 +33,11 @@ pytestmark = [pytest.mark.local]
 
 def _build_session(tmp_path: Path, mode: str) -> SimpleNamespace:
     return SimpleNamespace(
-        context=SimpleNamespace(working_dir=tmp_path, state_dir=tmp_path),
+        context=SimpleNamespace(
+            working_dir=tmp_path,
+            state_dir=tmp_path,
+            approval_mode=ApprovalMode.ACTIVE,
+        ),
         prompt=SimpleNamespace(mode_change_callback=None),
         execute_approval_mode=mode,
     )
@@ -50,7 +54,7 @@ async def _arun_with_prompt(
     handler: InterruptHandler,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
-    selected: str = "always_approve",
+    selected: str = "approve",
 ) -> tuple[dict[str, object] | None, bool, list[str]]:
     prompted: list[str] = []
 
@@ -63,24 +67,31 @@ async def _arun_with_prompt(
     return result, interacted, prompted
 
 
-def test_manual_mode_approval_policy_and_project_persistence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_manual_mode_prompts_for_every_command_without_persisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     session = _build_session(tmp_path, "manual")
     handler = InterruptHandler(session)
 
-    whitelist_result, whitelist_interacted = asyncio.run(handler._get_hitl_decisions(_execute_payload("pwd && ls -la")))
+    readonly_command = "pwd && ls -la"
+    readonly_result, readonly_interacted, readonly_prompted = asyncio.run(
+        _arun_with_prompt(handler, monkeypatch, readonly_command)
+    )
     ordinary_command = "mkdir approval-demo"
     ordinary_result, ordinary_interacted, prompted = asyncio.run(
         _arun_with_prompt(handler, monkeypatch, ordinary_command)
     )
 
-    assert whitelist_result == {"decisions": [{"type": "approve"}]}
-    assert whitelist_interacted is False
+    assert readonly_result == {"decisions": [{"type": "approve"}]}
+    assert readonly_interacted is True
+    assert readonly_prompted == [readonly_command]
     assert ordinary_result == {"decisions": [{"type": "approve"}]}
     assert ordinary_interacted is True
     assert prompted == [ordinary_command]
     config = ToolApprovalConfig.from_json_file(tmp_path / "config.approval.json")
-    assert config.resolve_decision("execute", {"command": ordinary_command}) == "always_approve"
-    assert config.resolve_decision("execute", {"command": ordinary_command + " --changed"}) == "ask"
+    assert not config.decision_rules
+    assert not config.family_rules
+    assert not config.script_rules
 
 
 def test_auto_mode_policy_and_single_dangerous_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
