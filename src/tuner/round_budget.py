@@ -95,6 +95,11 @@ def verify_usage(run_dir, brief, result):
             record_usage(run_dir, brief["domain"], {"completed_rounds": None, "verified": False})
             return None
         if "round_usage" in result or "round_budget" in brief["process"]:
+            # Roles are not allocated business rounds in this run.  A stochastic
+            # agent may still include an informational round_usage block; there
+            # is no allocation to verify, so ignore it instead of failing collect.
+            if brief["process"].get("round_budget") is None:
+                return None
             raise ValueError("round usage without a frozen plan")
         return None
     plan = read_plan(run_dir)
