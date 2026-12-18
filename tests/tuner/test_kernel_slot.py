@@ -14,12 +14,15 @@ from pathlib import Path
 
 import pytest
 
+from domain_agents.kernel.contracts import check_brief
 from tuner.domains import kernel_slot
 from tuner.domains.brief import (
+    domain_round_dir,
     DomainBriefSources,
     kernel_round_dir,
 )
 from tuner.domains.handoff import validate_domain_brief
+from tuner.phases import handlers, model as pm
 from test_domain_brief_and_verify import _sources
 
 
@@ -156,9 +159,9 @@ def test_kernel_brief_ignores_latency_slo_and_carries_time_budget(tmp_path: Path
         },
     )
     brief = json.loads(path.read_text(encoding="utf-8"))
-    # ① 无吞吐目标：brief 恒 declared=false，判式回落"打过基线读数"
+    # ① 无吞吐目标
     assert brief["objective"]["user_goal"] == {"declared": False}
-    assert brief["measurement_protocol"]["judge"]["value"] == pytest.approx(4012.3)
+    assert "judge" not in brief["measurement_protocol"]
     # ② kernel 不感知延迟 SLO（旧 baseline 残留也不进）
     constraints = brief["objective"]["constraints"]
     assert constraints["latency_slo"] == {}
@@ -357,60 +360,45 @@ def test_kernel_brief_does_not_expose_retired_hotspot_summary(tmp_path: Path):
     )
 
 
-def test_kernel_brief_fails_closed_without_the_baseline_face(tmp_path: Path):
-    """基线读数/噪声带缺＝装配期 ValueError——不带半份接口进槽。"""
-    run_dir = tmp_path / "tuner-demo"
-    run_dir.mkdir()
-    with pytest.raises(ValueError, match="throughput_median"):
-        kernel_slot.materialize_kernel_brief(
-            run_dir=run_dir,
-            resolved=dict(_RESOLVED),
-            params={},
-            macro_cycle=0,
-            invocation_no=1,
-            entry="first",
-            code_id="x",
-        )
-    perf_dir = run_dir / "baseline" / "e2e"
-    perf_dir.mkdir(parents=True)
-    (perf_dir / "perf_summary.json").write_text(
-        json.dumps({"throughput_median": 100.0}), encoding="utf-8"
-    )
-    with pytest.raises(ValueError, match="noise_band_pct"):
-        kernel_slot.materialize_kernel_brief(
-            run_dir=run_dir,
-            resolved=dict(_RESOLVED),
-            params={},
-            macro_cycle=0,
-            invocation_no=1,
-            entry="first",
-            code_id="x",
-        )
-
-
-def test_kernel_brief_goal_declaration_is_gone_after_d5(tmp_path: Path):
-    """11-25 D5：baseline.json 里残留的 ``goal_throughput_pct`` 不再折进判式——
-    brief 恒 declared=false、判式＝打过基线读数（无 +N% 折算）。"""
+@pytest.mark.parametrize("raw", [b"{", b"[]", b"\xff", b'{"throughput_median":NaN}', b'{"throughput_median":false}'])
+def test_unreadable_kernel_perf_is_optional(tmp_path, raw):
     run_dir = _seed_run(tmp_path)
-    (run_dir / "baseline" / "baseline.json").write_text(
-        json.dumps({"user_goal": {"goal_throughput_pct": 5.0}}), encoding="utf-8"
-    )
+    (run_dir / "baseline/e2e/perf_summary.json").write_bytes(raw)
     path = kernel_slot.materialize_kernel_brief(
-        run_dir=run_dir,
-        resolved=dict(_RESOLVED),
-        params={},
-        macro_cycle=0,
-        invocation_no=1,
-        entry="first",
-        code_id="x",
+        run_dir=run_dir, resolved=dict(_RESOLVED), params={}, macro_cycle=0,
+        invocation_no=1, entry="first", code_id="x",
     )
     brief = json.loads(path.read_text(encoding="utf-8"))
-    assert brief["objective"]["user_goal"] == {"declared": False}
-    assert brief["measurement_protocol"]["judge"] == {
-        "metric": "throughput_qps",
-        "op": ">",
-        "value": pytest.approx(4012.3),
-    }
+    assert brief["baseline_reference"]["noise_band_pct"] == 2.0
+    assert brief["baseline_reference"]["metrics"] == {}
+    assert "judge" not in brief["measurement_protocol"]
+    assert not validate_domain_brief(brief, path=str(path))
+    check_brief(brief)
+
+
+@pytest.mark.parametrize(
+    "ttft, tpot, itl, expected_latency",
+    [
+        (-1, 8, 0, {"tpot_ms": 8, "itl_ms": 0}),
+        (42, -0.5, -1, {"ttft_ms": 42}),
+        (-1, -1, -1, {}),
+        (float("nan"), float("inf"), False, {}),
+    ],
+)
+def test_kernel_brief_omits_only_invalid_latency(tmp_path, ttft, tpot, itl, expected_latency):
+    run_dir = _seed_run(tmp_path)
+    latency = {"ttft_median_ms": ttft, "tpot_median_ms": tpot, "itl_median_ms": itl}
+    (run_dir / "baseline/e2e/perf_summary.json").write_text(
+        json.dumps({"throughput_median": 100, "latency": latency}), encoding="utf-8"
+    )
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir, resolved=dict(_RESOLVED), params={}, macro_cycle=0,
+        invocation_no=1, entry="first", code_id="x", previous_phase=pm.BASELINE,
+    )
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    assert brief["baseline_reference"]["metrics"] == {"throughput_qps": 100, **expected_latency}
+    assert not validate_domain_brief(brief, path=str(path))
+    check_brief(brief)
 
 
 def test_entry_is_optional_for_domain_briefs_and_validated_when_present():
@@ -498,6 +486,73 @@ def _apply(coordinator, source: str, target: str, reason: str):
     )
 
 
+@pytest.mark.parametrize(
+    "prior, proposed, expected",
+    [
+        (pm.BASELINE, None, 4012.3),
+        (pm.DOMAIN_QUANT, None, None),
+        (pm.DOMAIN_HYPERPARAM, None, None),
+        (pm.DOMAIN_HYPERPARAM, True, 122.0),
+        (pm.DOMAIN_HYPERPARAM, False, None),
+        (pm.DOMAIN_KERNEL, None, None),
+    ],
+)
+def test_kernel_reference_uses_actual_predecessor_after_unblock(tmp_path, prior, proposed, expected):
+    run = _seed_run(tmp_path)
+    coordinator = _coordinator_at(run, pm.DOMAIN_KERNEL, params={"skip_domains": ("quant",) if prior == pm.BASELINE else ()})
+    try:
+        history = coordinator.machine.state.history
+        if prior != pm.BASELINE:
+            history.append({"from": pm.BASELINE, "to": prior, "macro_cycle": 0})
+        history.extend([
+            {"from": prior, "to": pm.DOMAIN_KERNEL, "macro_cycle": 0},
+            {"from": pm.DOMAIN_KERNEL, "to": pm.BLOCKED},
+            {"from": pm.BLOCKED, "to": pm.DOMAIN_KERNEL},
+        ])
+        if proposed is not None:
+            workspace = domain_round_dir(run, "hyperparam", 0, 1)
+            decision = workspace / "evidence/workflow/decision.json"
+            decision.parent.mkdir(parents=True)
+            (workspace / "result.json").write_text(json.dumps({
+                "status": "completed", "proposals": ["proposals/best.json"],
+            }), encoding="utf-8")
+            decision.write_text(json.dumps({
+                "selected": proposed, "proposal": "proposals/best.json",
+                "judge": {"baseline": 99, "value": 122, "gain_pct": 23},
+            }), encoding="utf-8")
+        round_no = coordinator.machine.round_no
+        coordinator._ensure_domain_state(round_no, pm.DOMAIN_KERNEL)
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, round_no)
+        context = coordinator._plan_context(pm.DOMAIN_KERNEL, round_no, inputs)
+        brief = handlers._kernel_brief_at_plan(context)
+        assert not validate_domain_brief(brief, path="kernel_brief.json")
+        reference = brief["baseline_reference"]
+        assert reference["metrics"] == ({} if expected is None else {"throughput_qps": expected})
+        assert "judge" not in brief["measurement_protocol"]
+        check_brief(brief)
+        assert reference["launch"]["recipe_ref"] == str(run / "baseline/resolved.json")
+        if proposed is not None:
+            decision.write_text("{}", encoding="utf-8")
+            assert handlers._kernel_brief_at_plan(context) == brief
+    finally:
+        coordinator.close()
+
+
+@pytest.mark.parametrize("axis", ["generate_speed", "winner"])
+def test_kernel_optix_fallback_uses_only_selected_output_throughput(tmp_path, axis):
+    result = tmp_path / "result.json"
+    decision = tmp_path / "evidence/workflow/decision.json"
+    decision.parent.mkdir(parents=True)
+    result.write_text(json.dumps({"status": "partial", "proposals": ["a.json", "b.json"]}), encoding="utf-8")
+    decision.write_text(json.dumps({"selected": True, "proposal": "b.json"}), encoding="utf-8")
+    (tmp_path / "b.json").write_text(json.dumps({
+        "internal_validation": {"observed": {axis: 78.0, "throughput": 9.0}},
+    }), encoding="utf-8")
+    assert kernel_slot._optix_throughput(result) == 78.0
+    decision.write_text("{", encoding="utf-8")
+    assert kernel_slot._optix_throughput(result) is None
+
+
 def test_kernel_brief_materializes_at_plan_time_on_first_spawn(tmp_path: Path):
     """首入 kernel 相位：brief 在 SPAWN 态规划时物化（11-19 收归域链——
     物化时机与域统一；入口钩已退役），同一调用坐标幂等（在场即读）。"""
@@ -541,18 +596,16 @@ def test_kernel_brief_materializes_at_plan_time_on_first_spawn(tmp_path: Path):
         coordinator.close()
 
 
-def test_kernel_brief_assembly_failure_is_a_doomed_spawn(tmp_path: Path):
-    """装配失败（基线读数缺）＝fail-closed 派一个必被验账器拒的任务（域
-    面同款纪律）——planner 异常会炸 tick，装配错误随任务行落账、熔断三轮
-    带因停车；入口钩的进槽 BLOCKED 已随物化时机统一退役。"""
+def test_kernel_spawn_with_missing_performance(tmp_path: Path):
+    """缺少性能文件时仍应派发完整的 Kernel brief。"""
     from tuner.phases import handlers, model as pm
 
-    run_dir = tmp_path / "tuner-demo"
-    (run_dir / "baseline").mkdir(parents=True)
-    coordinator = _coordinator_at(run_dir, pm.PROFILE)
+    run_dir = _seed_run(tmp_path)
+    (run_dir / "baseline/e2e/perf_summary.json").unlink()
+    coordinator = _coordinator_at(run_dir, pm.BASELINE, params={"skip_domains": ("quant",)})
     try:
         _apply(
-            coordinator, pm.PROFILE, pm.DOMAIN_KERNEL, pm.ExitReason.PROFILE_READY
+            coordinator, pm.BASELINE, pm.DOMAIN_KERNEL, pm.ExitReason.BASELINE_READY
         )
         coordinator._ensure_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
         from tests.tuner.test_kernel_agent import _seed_kernel_task
@@ -566,8 +619,11 @@ def test_kernel_brief_assembly_failure_is_a_doomed_spawn(tmp_path: Path):
         )
         tasks = handlers.plan_tasks(context)
         assert [t.kind for t in tasks] == ["domain.spawn"]
-        assert "assembly_error" in tasks[0].params["brief"]
-        assert "throughput_median" in tasks[0].params["brief"]["assembly_error"]
+        brief = tasks[0].params["brief"]
+        assert brief["baseline_reference"]["metrics"] == {}
+        assert "judge" not in brief["measurement_protocol"]
+        check_brief(brief)
+        assert not validate_domain_brief(brief, path="kernel_brief.json")
     finally:
         coordinator.close()
 

@@ -265,18 +265,17 @@ def test_grant_section_is_always_present():
     assert validate_domain_brief(brief, path="domains/handoff_brief.json") == []
 
 
-def test_user_goal_declared_vs_default_judge():
-    """判式两形态：显式目标在场＝declared true＋judge 镜像；缺席＝declared
-    false＋judge＝「打过基线读数」（增量目标语义由调起方折算后传入，生成器
-    不猜）。"""
-    undeclared = build_domain_brief(_sources())
-    assert undeclared["objective"]["user_goal"] == {"declared": False}
-    assert undeclared["measurement_protocol"]["judge"] == {
-        "metric": "throughput_qps",
-        "op": ">",
-        "value": 4012.3,
-    }
+@pytest.mark.parametrize("slot", ["kernel", "quant", "hyperparam"])
+def test_measurement_protocol_has_no_judge(slot):
+    brief = build_domain_brief(_sources(slot=slot))
+    assert brief["objective"]["user_goal"] == {"declared": False}
+    assert "judge" not in brief["measurement_protocol"]
+    assert not validate_domain_brief(brief, path="brief")
+    brief["measurement_protocol"]["judge"] = {"metric": "throughput_qps", "op": ">", "value": 100}
+    assert any(e.field == "judge" for e in validate_domain_brief(brief, path="brief"))
 
+
+def test_explicit_goal_only_appears_in_objective():
     declared = build_domain_brief(
         _sources(user_goal=("throughput_qps", ">=", 4250.0))
     )
@@ -286,7 +285,7 @@ def test_user_goal_declared_vs_default_judge():
         "value": 4250.0,
         "declared": True,
     }
-    assert declared["measurement_protocol"]["judge"]["value"] == 4250.0
+    assert "judge" not in declared["measurement_protocol"]
 
 
 def test_generation_fails_closed_on_broken_single_sources():

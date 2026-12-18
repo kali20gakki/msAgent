@@ -41,6 +41,7 @@ class Ledger:
     baseline_median: float | None = None
     noise_band_pct: float | None = None
     prev_verified_median: float | None = None
+    prev_verified_latency: dict[str, float | None] = field(default_factory=dict)
     verified_best_round: int | None = None
     cumulative_delta_pct: float | None = None
     prev_committed: tuple[str, int, dict] | None = None  # (state, round, data)
@@ -178,6 +179,24 @@ def _check_candidates_exhausted(ctx: ValidateContext, errors: Errors, field_: st
 
 def check_setup(ctx: ValidateContext, data: dict, errors: Errors) -> None:
     results = data.get("results", {})
+    reference = (ctx.brief or {}).get("baseline_reference")
+    if isinstance(reference, dict) and isinstance(reference.get("metrics"), dict):
+        metrics = reference["metrics"]
+        mode = "reused_prelude" if metrics.get("throughput_qps") is not None else "measured_fresh"
+        baseline = results.get("baseline_metrics")
+        if results.get("baseline_source_mode") != mode:
+            _err(errors, "results.baseline_source_mode", f"冻结任务书要求 {mode}")
+        elif mode == "reused_prelude" and isinstance(baseline, dict):
+            expected = {
+                "throughput_qps_median": metrics["throughput_qps"],
+                "ttft_ms_median": metrics.get("ttft_ms"),
+                "tpot_ms_median": metrics.get("tpot_ms"),
+                "noise_band_pct": reference.get("noise_band_pct"),
+            }
+            for key, value in expected.items():
+                if baseline.get(key) != value:
+                    _err(errors, f"results.baseline_metrics.{key}", "复用读数必须与冻结任务书一致")
+
     root_value = results.get("isolated_source_root")
     if isinstance(root_value, str) and root_value.strip():
         try:
@@ -437,6 +456,14 @@ def check_verify(ctx: ValidateContext, data: dict, errors: Errors) -> None:
         if isinstance(declared_prev, (int, float)) and abs(declared_prev - expected_prev) > 0.05:
             _err(errors, "results.metrics.delta_vs_prev_verified_best_pct",
                  f"与复算值不符（申报 {declared_prev}，复算 {expected_prev:.2f}，容忍 0.05 百分点）")
+
+    # rollback 后仍以最近一次 keep 为准。首次 keep 前的参考值来自 setup。
+    for axis, previous in ledger.prev_verified_latency.items():
+        key = f"{axis}_delta_vs_prev_verified_best_pct"
+        if previous and metrics.get(key) is None:
+            _err(errors, f"results.metrics.{key}", "已有延迟参考值，须填写变化率")
+        elif not previous and metrics.get(key) is not None:
+            _err(errors, f"results.metrics.{key}", "缺少正的延迟参考值，变化率应留空")
 
     # SLO 独立复核（brief 声明 latency_slo 时）
     computed_violations: list[str] = []

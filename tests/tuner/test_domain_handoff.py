@@ -150,7 +150,6 @@ def _brief() -> dict:
             "artifacts_dir": "round-2/baseline/",
         },
         "measurement_protocol": {
-            "judge": {"metric": "throughput_qps", "op": ">=", "value": 4250},
             "scoring": "same-window same-machine pair, median of 3, candidate vs baseline",
             "warmup_runs": 1,
             "measure_runs": 3,
@@ -326,6 +325,18 @@ def test_an_undeclared_goal_walks_maximize():
     brief = _brief()
     brief["objective"]["user_goal"] = {"declared": False}
     assert validate_domain_brief(brief, path=BRIEF_PATH) == []
+
+
+def test_empty_metrics_only_for_kernel_without_a_declared_goal():
+    brief = _brief()
+    brief["baseline_reference"]["metrics"] = {}
+    brief["domain"] = "kernel"
+    assert "metrics" in _fields(validate_domain_brief(brief, path=BRIEF_PATH))
+    brief["objective"]["user_goal"] = {"declared": False}
+    assert not validate_domain_brief(brief, path=BRIEF_PATH)
+    for slot in ("quant", "hyperparam"):
+        brief["domain"] = slot
+        assert "metrics" in _fields(validate_domain_brief(brief, path=BRIEF_PATH))
 
 
 def test_effective_config_requires_all_four_faces():

@@ -27,8 +27,7 @@ def load_config(context):
                "no_gain_rounds": None, "no_gain_pct": 0,
                "cann_auto_clone": False}
     options.update(raw)
-    # judge→goal 管道已拆：旧配置残留的 goal_throughput_pct 不再进入有效配置，
-    # 也不得让 Agent 误以为存在达标即停目标。
+    # 不向 Agent 暴露已废弃的吞吐目标。
     options.pop("goal_throughput_pct", None)
     knowledge = resolved.get("knowledge", {})
     if isinstance(knowledge, dict):
@@ -55,10 +54,6 @@ def load_config(context):
     if type(options["cann_auto_clone"]) is not bool:
         raise ContractError("kernel.cann_auto_clone must be boolean")
     brief = copy.deepcopy(context.brief)
-    # judge→goal 管道已拆（12-16）：judge 只是测量协议里每轮 keep/rollback
-    # 的量尺，不再折算成 kernel 的目标值——算子优化层的停止理由收敛为
-    # max_rounds/time_exhausted/candidates_exhausted/no_gain，不存在
-    # 「达标即停」。
     return {"options": options, "section": section, "recipe_ref": str(path),
             "recipe_sha256": digest(resolved), "brief": brief}
 

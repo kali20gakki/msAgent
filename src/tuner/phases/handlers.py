@@ -21,6 +21,7 @@ P1 范围内只规划八个确定性阶段。归因与算子调优中的判断�
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -379,26 +380,41 @@ def _baseline(context: PlanContext) -> list[Task]:
     return _run_baseline_eval(context, scope="baseline", snapshot_phase="before")
 
 
-def _accepted_deliveries(store: StateStore) -> dict[str, dict[str, str]]:
-    """Use collect order and the registered result digest, never workspace mtimes."""
+def _accepted_deliveries(store: StateStore) -> dict[str, dict[str, Any]]:
+    """Use collect order. Only launch deltas need a result path."""
     results = {
         item["produced_by_task"]: item for item in store.all_artifacts()
-        if item["type"] == "domain_result"
+        if item.get("type") == "domain_result" and item.get("produced_by_task")
     }
     accepted = {}
     for row in store.tasks_by_state("succeeded"):
         if row["kind"] != "domain.collect":
             continue
-        metrics = store.task_metrics(row["task_id"])
+        try:
+            metrics = store.task_metrics(row["task_id"])
+            slot = Task.from_row(row).params.get("slot")
+        except (KeyError, TypeError, ValueError, AttributeError):
+            logging.getLogger(__name__).warning("FINAL_BENCH 跳过不可读的收账记录 %s", row.get("task_id"))
+            continue
+        if not isinstance(metrics, dict):
+            continue
         if metrics.get("status") not in {"completed", "partial"} or not metrics.get("proposals"):
             continue
-        slot = Task.from_row(row).params["slot"]
-        if slot == "quant" and (metrics.get("model_delivery") or {}).get("ok") is False:
+        if slot == "kernel":
+            accepted[slot] = {}
             continue
-        item = results.get(row["task_id"])
-        if item is None:
-            raise ValueError(f"missing registered {slot} delivery for {row['task_id']}")
-        accepted[slot] = {"path": item["path"], "sha256": item["sha256"]}
+        if slot not in ("quant", "hyperparam"):
+            continue
+        model = metrics.get("model_delivery")
+        if slot == "quant" and isinstance(model, dict) and model.get("ok") is False:
+            continue
+        item = results.get(row["task_id"]) or {}
+        accepted[slot] = {"path": item["path"]} if item.get("path") else {}
+        rejected = metrics.get("proposals_rejected")
+        if isinstance(rejected, list) and rejected:
+            accepted[slot]["rejected"] = [
+                p["path"] for p in rejected if isinstance(p, dict) and isinstance(p.get("path"), str)
+            ]
     return accepted
 
 
@@ -429,11 +445,16 @@ def _final_bench(context: PlanContext) -> list[Task]:
             )
         ]
     resolved = _json_or_none(composed_path)
-    if not isinstance(resolved, dict):
-        raise ValueError(
-            "final.compose completed but final_bench/resolved.json is missing "
-            "or unreadable; refusing to fall back to the baseline config"
+    if not resolved or not (resolved.get("serve_command") or resolved.get("deployment")):
+        from tuner.final_compose import compose_final_resolved
+
+        logger = logging.getLogger(__name__)
+        logger.warning("FINAL_BENCH 最终配置缺失或不可读，按收账记录重新合成")
+        resolved, composition = compose_final_resolved(
+            run_dir, context.resolved, accepted=_accepted_deliveries(context.store)
         )
+        for warning in composition["warnings"]:
+            logger.warning("FINAL_BENCH %s", warning)
     return _run_baseline_eval(
         context, scope="final_bench", snapshot_phase="after", resolved=resolved
     )
@@ -486,7 +507,7 @@ def _json_or_none(path: Path) -> dict | None:
     """入：``path`` 文件路径。出：解析后的字典；不可读或非字典时为 None。"""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -707,9 +728,6 @@ def _domain_brief(
     if devices and isinstance(devices[0], dict) and devices[0].get("name"):
         npu_type = str(devices[0]["name"])
     memory_gb_per_card = _memory_gb_per_card(devices)
-    # 吞吐目标折算已随 --goal 下线（11-25 D5）：brief 的 objective.user_goal
-    # 恒写 ``{"declared": false}``，判式回落「打过基线读数」（maximize 轴）。
-    user_goal = None
     # 延迟 SLO 只作用于 hyperparam（OptiX）：声明面在 e2e_config 的 optix 段；
     # kernel/quant 不感知这两项，brief 的 constraints.latency_slo 为空。
     slot_name = str(inputs.get("slot") or "")
@@ -764,7 +782,6 @@ def _domain_brief(
                 ).get("code_id")
                 or ""
             ),
-            user_goal=user_goal,
             # 延迟 SLO（绝对上限）＋声明轴同作无回退轴（相对回归）：单源
             # 同一段 run 级声明，两道门在判卷侧各判各的
             latency_slo=latency_slo,
@@ -852,6 +869,8 @@ def _kernel_brief_at_plan(context: PlanContext) -> dict[str, Any]:
         run_dir=run_dir,
         resolved=context.resolved or {},
         params=context.params,
+        previous_phase=inputs.get("kernel_previous_phase"),
+        previous_result=inputs.get("prior_slot_result_path"),
         macro_cycle=macro_cycle,
         invocation_no=invocation_no,
         # 首入＝本槧位第一次调用；此后（reloop/再调起）都算 reloop 形

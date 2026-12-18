@@ -1210,6 +1210,13 @@ class Coordinator:
             # 两者单源于迁移历史，brief 装配面（handlers._domain_brief）
             # 读这里，不再自行按 round_no 推算
             extras["slot_invocation_no"] = self._slot_invocation_count(slot)
+            if slot == pm.KERNEL_SLOT_KEY:
+                # 缺少前序结果不代表 Kernel 是首个角色。解除 BLOCKED 也不算新调用。
+                extras["kernel_previous_phase"] = next(
+                    (edge.get("from") for edge in reversed(self.machine.state.history)
+                     if self._entry_slot_name(edge) == slot),
+                    None,
+                )
             prior_artifacts, prior_result_path = self._prior_slot_artifacts(slot)
             extras["prior_slot_artifacts"] = list(prior_artifacts)
             extras["prior_slot_result_path"] = prior_result_path
@@ -1970,7 +1977,7 @@ class Coordinator:
 
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return None
         return data if isinstance(data, dict) else None
 

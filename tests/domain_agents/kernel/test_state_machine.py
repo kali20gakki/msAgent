@@ -10,6 +10,8 @@ import json
 import time
 from pathlib import Path
 
+import pytest
+
 from domain_agents.kernel.state_machine.cli import main as cli_main
 from domain_agents.kernel.state_machine.snapshots import file_sha256
 
@@ -392,9 +394,19 @@ def do_deliver(capsys, ws: Path, brief: Path, *, verify_ref: str, changed: list[
 
 # ------------------------------------------------------------------ setup 基线来源
 
-def test_setup_reused_prelude_direct_reuse(tmp_path, capsys):
-    """tuner 已给基线：reused_prelude 直接复用，零补测（samples 可空、无漂移核对）。"""
+@pytest.mark.parametrize("latency,noise", [
+    ({"ttft_ms": 42.3, "tpot_ms": 18.7}, NOISE),
+    ({"tpot_ms": 18.7}, NOISE),
+    ({}, 0),
+])
+def test_setup_reused_prelude_direct_reuse(tmp_path, capsys, latency, noise):
+    """复用前序已有读数，缺失的延迟轴可留空。"""
     ws, brief = make_ws(tmp_path)
+    payload = json.loads(brief.read_text())
+    payload["baseline_reference"] = {
+        "metrics": {"throughput_qps": BASELINE, **latency}, "noise_band_pct": noise,
+    }
+    brief.write_text(json.dumps(payload))
     code, out = cli(capsys, ws, "resume")
     assert code == 0 and out["digest"]["situation"] == "initialized_fresh"
     fill(ws, "setup.json",
@@ -408,19 +420,44 @@ def test_setup_reused_prelude_direct_reuse(tmp_path, capsys):
                   "baseline_source_mode": "reused_prelude",
                   "baseline_metrics": {"throughput_qps_median": BASELINE,
                                        "throughput_samples": [],
-                                       "ttft_ms_median": 42.3, "tpot_ms_median": 18.7,
-                                       "noise_band_pct": NOISE},
+                                       "ttft_ms_median": latency.get("ttft_ms"),
+                                       "tpot_ms_median": latency.get("tpot_ms"),
+                                       "noise_band_pct": noise},
                   "evidence_refs": [ev(ws, "evidence/setup/env.log"),
                                     ev(ws, "evidence/setup/prelude_perf_summary.json")]},
          decision={"next_state": "plan", "handoff_notes": "复用 tuner 基线"})
+    fill(ws, "setup.json", results={"baseline_metrics": {"throughput_qps_median": BASELINE + 1}})
+    code, out = cli(capsys, ws, "check", brief=brief)
+    assert code == 1 and "results.baseline_metrics.throughput_qps_median" in fields(out)
+    fill(ws, "setup.json", results={"baseline_metrics": {"throughput_qps_median": BASELINE}})
+    payload["baseline_reference"]["metrics"] = {}
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps(payload))
+    code, out = cli(capsys, ws, "check", brief=empty)
+    assert code == 1 and "results.baseline_source_mode" in fields(out)
     code, out = cli(capsys, ws, "next", "--to", "plan", brief=brief)
     assert code == 0, out
     assert out["next_draft"] == "states/r01_plan.json"
+
+    do_plan(capsys, ws, brief, "r01_plan.json", opp_id="op1", target=SRC_A)
+    do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
+                 outcome="ready_for_verify", changes={SRC_A: A_V2}, next_state="verify")
+    verify = verify_sections(ws, "r01_verify.json", outcome="keep")
+    metrics = verify["results"]["metrics"]
+    for axis in ("ttft", "tpot"):
+        if f"{axis}_ms" not in latency:
+            metrics[f"{axis}_delta_vs_prev_verified_best_pct"] = None
+    fill(ws, "r01_verify.json", **verify)
+    code, out = cli(capsys, ws, "next", "--to", "deliver", brief=brief)
+    assert code == 0, out
 
 
 def test_setup_measured_fresh_still_requires_three_samples(tmp_path, capsys):
     """brief 未带基线：measured_fresh 仍需本地实测 >=3 样本。"""
     ws, brief = make_ws(tmp_path)
+    payload = json.loads(brief.read_text())
+    payload["baseline_reference"] = {"metrics": {}, "noise_band_pct": NOISE}
+    brief.write_text(json.dumps(payload))
     code, out = cli(capsys, ws, "resume")
     assert code == 0 and out["digest"]["situation"] == "initialized_fresh"
     fill(ws, "setup.json",
@@ -438,10 +475,28 @@ def test_setup_measured_fresh_still_requires_three_samples(tmp_path, capsys):
                                        "noise_band_pct": NOISE},
                   "evidence_refs": [ev(ws, "evidence/setup/env.log"),
                                     ev(ws, "evidence/setup/baseline.json")]},
-         decision={"next_state": "plan", "handoff_notes": ""})
-    code, out = cli(capsys, ws, "check")
+         decision={"next_state": "plan", "handoff_notes": "使用当前模型的实测基线"})
+    code, out = cli(capsys, ws, "check", brief=brief)
     assert code == 1
     assert "results.baseline_metrics.throughput_samples" in fields(out)
+    fill(ws, "setup.json", results={"baseline_metrics": {
+        "throughput_samples": [217.9, 218.5, 219.1], "ttft_ms_median": None, "tpot_ms_median": None,
+    }})
+    code, out = cli(capsys, ws, "check", brief=brief)
+    assert code == 1
+    assert "results.baseline_metrics.ttft_ms_median" in fields(out)
+    assert "results.baseline_metrics.tpot_ms_median" in fields(out)
+
+    # Quant 后没有可复用的吞吐。三次实测完全相同时噪声带可以为零。
+    fill(ws, "setup.json", results={"baseline_metrics": {
+        "throughput_samples": [BASELINE] * 3, "ttft_ms_median": 42.3,
+        "tpot_ms_median": 18.7, "noise_band_pct": -0.01,
+    }})
+    code, out = cli(capsys, ws, "check", brief=brief)
+    assert code == 1 and "results.baseline_metrics.noise_band_pct" in fields(out)
+    fill(ws, "setup.json", results={"baseline_metrics": {"noise_band_pct": 0.0}})
+    code, out = cli(capsys, ws, "next", "--to", "plan", brief=brief)
+    assert code == 0, out
 
 
 # ------------------------------------------------------------------ T1

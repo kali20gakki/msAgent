@@ -116,7 +116,7 @@ def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
 
 
 def test_final_bench_compiles_optix_changes_only_for_target_role(pd_recipe, tmp_path):
-    from tuner.final_compose import FinalComposeError, compose_final_resolved
+    from tuner.final_compose import compose_final_resolved
 
     base, site = pd_recipe
     workspace = tmp_path / 'domains/hyperparam/c0-r1'
@@ -142,8 +142,9 @@ def test_final_bench_compiles_optix_changes_only_for_target_role(pd_recipe, tmp_
     assert '--max-num-seqs' not in decode and '--max-num-batched-tokens' not in prefill
     proposal['change']['pd_parameter_delta']['deployment.layout'] = {'baseline': 'a', 'winner': 'b'}
     atomic_write_json(workspace / 'pd.json', proposal)
-    with pytest.raises(FinalComposeError, match='deployment.layout'):
-        compose_final_resolved(tmp_path, base)
+    recovered, book = compose_final_resolved(tmp_path, base)
+    assert recovered == resolved
+    assert 'deployment.layout' in str(book['warnings'])
 
 
 def test_dual_host_pd_leaves_model_sync_to_aisbench(pd_recipe):

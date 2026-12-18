@@ -109,7 +109,6 @@ role 不直接修改 run 级两个JSON，也不调用 tuner.budget.record() 来�
     "artifacts_dir": "/runs/demo/baseline"
   },
   "measurement_protocol": {
-    "judge": {"metric": "throughput_qps", "op": ">=", "value": 110},
     "scoring": "same-window same-machine pair, median of 3, candidate vs baseline",
     "warmup_runs": 1,
     "measure_runs": 3,

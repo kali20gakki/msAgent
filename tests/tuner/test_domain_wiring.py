@@ -116,11 +116,9 @@ HEALTH = {
 def _brief(**protocol_overrides) -> dict[str, Any]:
     """出：工作区 handoff_brief.json 的判定参照面（freeze 的协议半边）。
 
-    缺省 target＝1 warmup＋2 measure＝3 轮、golden 不要求、judge 轴
-    throughput_qps、基线 4000——与测量链用例的盘面件配套。
+    缺省 target＝1 warmup＋2 measure＝3 轮、golden 不要求、基线吞吐 4000。
     """
     protocol = {
-        "judge": {"metric": "throughput_qps", "op": ">", "value": 4000.0},
         "warmup_runs": 1,
         "measure_runs": 2,
         "golden_check": False,

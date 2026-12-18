@@ -38,6 +38,7 @@ __all__ = [
     "candidate_from",
     "load_base",
     "promote",
+    "read_base_record",
     "quantization_from",
     "record_path",
 ]
@@ -332,14 +333,8 @@ def promote(
     return record
 
 
-def load_base(run_dir: Path | str) -> dict[str, Any] | None:
-    """入：run 目录。出：可用的底座记账（重锚后的绝对路径）或 ``None``。
-
-    可用＝记账可读 + 目录在场 + ``config.json`` 与至少一个权重文件仍在（"部分
-    删除"的底座不能当可用：下游起服会以更难懂的方式失败）。读不出/坏件＝``None``
-    ——brief 装配据此回落 ``resolved`` 的原始模型路径（存量 run 与 quant 未产出的
-    run 都走这条）。``model_path_rel`` 优先：run 目录整搬后按当前根重锚。
-    """
+def read_base_record(run_dir: Path | str) -> dict[str, Any] | None:
+    """只读已收账的模型信息，按当前 run 重锚路径，不扫描权重目录。"""
     import json
 
     run_dir = Path(run_dir)
@@ -351,11 +346,17 @@ def load_base(run_dir: Path | str) -> dict[str, Any] | None:
         return None
 
     relative = data.get("model_path_rel")
-    path = (
-        run_dir / str(relative)
-        if isinstance(relative, str) and relative.strip()
-        else Path(str(data.get("model_path") or ""))
-    )
+    if isinstance(relative, str) and relative.strip():
+        data["model_path"] = str(run_dir / relative)
+    return data
+
+
+def load_base(run_dir: Path | str) -> dict[str, Any] | None:
+    """域任务书只绑定目录、配置及权重仍可用的量化模型。"""
+    data = read_base_record(run_dir)
+    if not data or not data.get("model_path"):
+        return None
+    path = Path(str(data["model_path"]))
     if not path.is_dir():
         return None
     if not (path / "config.json").is_file():
