@@ -389,6 +389,40 @@ class DomainContractTests(unittest.TestCase):
                 data["claimed_summary"]["claimed_throughput"] = value
                 with self.assertRaises(ContractError):
                     validate_result(data)
+    def test_claimed_throughput_is_accepted_and_type_checked(self):
+        data = result()
+        data["claimed_summary"]["claimed_throughput"] = {
+            "throughput_qps": 861.1856,
+            "baseline_throughput_qps": 830.9514,
+            "measured_vs": "baseline measured_fresh median (output tokens/s)",
+        }
+        self.assertIsNone(validate_result(data))
+        data["claimed_summary"]["claimed_throughput"] = {
+            "throughput_qps": None, "baseline_throughput_qps": None, "measured_vs": None,
+        }
+        self.assertIsNone(validate_result(data))
+        self.reject_values(result, validate_result, ("claimed_summary", "claimed_throughput"),
+                           [True, 1, "x", []])
+
+        def with_claimed_throughput():
+            value = result()
+            value["claimed_summary"]["claimed_throughput"] = {
+                "throughput_qps": 861.1856, "baseline_throughput_qps": 830.9514,
+                "measured_vs": "baseline measured_fresh median",
+            }
+            return value
+
+        for key in ("throughput_qps", "baseline_throughput_qps"):
+            self.reject_values(with_claimed_throughput, validate_result,
+                               ("claimed_summary", "claimed_throughput", key),
+                               [True, -1, "1", float("inf")])
+        self.reject_values(with_claimed_throughput, validate_result,
+                           ("claimed_summary", "claimed_throughput", "measured_vs"),
+                           [True, "", []])
+        data = with_claimed_throughput()
+        data["claimed_summary"]["claimed_throughput"]["extra"] = 1
+        with self.assertRaises(ContractError):
+            validate_result(data)
 
     def test_private_state_cross_platform_path_safety_without_filesystem_io(self):
         data = result()
