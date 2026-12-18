@@ -5,6 +5,7 @@ mode=success（默认）：全对才过；
 mode=invalid：有问题才过（用于"重来一次"的边，次数由边的 max_takes 管）。
 gate-test 无 run_id 时只判 status。
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -14,8 +15,7 @@ from pathlib import Path
 
 
 def emit(passed: bool, reason: str) -> int:
-    print(json.dumps({"pass": passed, "reason": reason,
-                      "verdict": {"gate_pass": passed}}, ensure_ascii=False))
+    print(json.dumps({"pass": passed, "reason": reason, "verdict": {"gate_pass": passed}}, ensure_ascii=False))
     return 0
 
 
@@ -30,6 +30,7 @@ def sha(path: Path) -> str:
 def validate_quant_config(path: Path) -> tuple[bool, str]:
     from msmodelslim.core.task.practice.config import PracticeConfig
     from msmodelslim.utils.security import yaml_safe_load
+
     try:
         content = yaml_safe_load(str(path))
     except Exception as exc:  # noqa: BLE001

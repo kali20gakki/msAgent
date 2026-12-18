@@ -29,7 +29,7 @@ python -m domain_agents.quant.mapping goal --brief <handoff_brief.json>
 | 状态 | 子角色 |
 |---|---|
 | `ENV_QUANT` | `quant-env` |
-| `FP_EVAL`、`EVALUATE` | `aisbench-agent`（eval_only；服务由本角色先起） |
+| `FP_EVAL`、`EVALUATE` | `aisbench-agent`（`deploy_and_eval` 的 `acc`；未释放再派 `release_only`） |
 | `ADAPT` | `quant-adapt` |
 | `STRATEGY` | `quant-strategy` |
 | `QUANTIZE` | 不派（引擎起脚本，等 `running`） |
@@ -125,19 +125,18 @@ mv .state.json.tmp state.json
 
 顺序固定：先停服务，再写回执，最后交卷。
 
-1. 停掉本次起的 vLLM / 评测服务 / 量化进程，确认端口与卡已释放；
-2. 写 `work/release.json`：一条服务一项，`state` 只认 `stopped`；
+1. 本次若由 aisbench 起过服务，先看该任务 `task-summary` 的清理。不是已释放时，用原 `task.id`、原 `top_input.json` 和原 `control.json` 再派 `release_only`，以 `get-status` 的 `RELEASED` 为准；同时停掉量化进程，确认端口与卡已释放；
+2. 写 `work/release.json`：一条服务一项，`state` 只认 `stopped`。`name` 用 task id，`endpoint` 取 `service.json`，`pid` 可省略，`evidence` 指向 task-summary；
 
 ```json
 {
   "checked_at": "2026-11-22T08:00:00Z",
   "services": [
     {
-      "name": "vllm-quant-eval",
+      "name": "<task.id>",
       "endpoint": "127.0.0.1:8007",
-      "pid": 12345,
       "state": "stopped",
-      "evidence": "npu-smi info 不再列出该 pid；端口 8007 已释放"
+      "evidence": "evidence/workflow/aisbench/deliverables/<task.id>/task-summary.json"
     }
   ]
 }
@@ -175,35 +174,48 @@ python -m domain_agents.quant.mapping result --brief <handoff_brief.json> --roun
 - 不自己起第二个编排器、不递归调 deploy；
 - 磁盘上最多两份完整量化权重（当前 + 最优）。
 
-## 5. 服务化与精度评测（aisbench-agent，GPQA-Diamond 全量）
+## 5. 服务化与精度评测（aisbench-agent）
 
-评测不再由包内子角色承担：服务由本角色用 `tuner:vllm-model-service` 部署并保持运行，
-评测交给注册为原生子代理的 `aisbench-agent`（只做 `eval_only`）。口径固定为
-**GPQA-Diamond 全量 198 题（`gpqa_gen_0_shot_cot_chat_prompt`）**，不支持子集与其他数据集。
+起服、精度评测和释放都交给原生子代理 `aisbench-agent`。本角色读冻结配方后自己冻工单再派单。
 
-### 5.1 起服务
+只派精度：`deploy_and_eval`，`eval_mode=acc`，`on_idle=release_owned`。`work/goal.json` 的 `eval_modes` 只有 `acc`。
 
-1. 生成 resolved：`scripts/resolve_e2e_config.py --config <e2e_config.yaml> --output <resolved.json>`。
-   只有 `model_path` 必填；**必须显式覆盖** `tensor_parallel_size`、`npu_devices`、`port`——
-   quant 按 GOAL 的 `device_indices` 单卡部署，默认 2 卡与 8000 端口都不适用。
-2. 部署：`python -m domain_agents.common.model_service start --resolved <resolved.json> \
-   --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service`；
-   之后 `probe`/`status`/`smoke`/`stop` 全用同一 `--state-dir`。
-3. 服务身份取 `service.json` 的 endpoint/model；`stop` 后核对全目标 stopped 回执。
+### 5.1 拓扑
 
-### 5.2 派单（每次只做一个 eval_only）
+读 brief 的 `baseline_reference.launch.recipe_ref`（冻结 resolved）。拓扑按配方，不写死混部：
+
+- resolved 没有 `deployment`：`topology=colocated`（单机混部）。`resource_grant` 只能有一个节点，卡用该节点的 `cards`（与 GOAL 的 `device_indices` 同一来源）。对照 `skills/ascend-llm-router/references/playbooks/colocated-existing-deploy-eval-acc.md`。
+- `deployment.mechanism=pd_disaggregated`，且是一组 prefill、decode、router，分布在 1 台或 2 台：`topology=pd`。一台是单机 PD，两台是双机 PD。保留配方里每个节点的 P/D/proxy 参数、KV、路由、卡和端口，只替换模型路径。双机仅控制容器标 `self`，对端按冻结 SSH 与容器发布。PD 没有现成精度评测示例，按 `skills/ascend-llm-router/references/top-input/contract.md` 组装。单机 PD 不能把双机示例减到一台：proxy 与 P/D 同机，devices 与 ports 互不重叠。
+- 对不上这两种形状：交 `needs_input`，不降级成混部，也不另起一套服务。
+
+模型路径：FP 用 GOAL 的浮点路径，评测用本轮 `quantized/`。混部写入唯一实例；PD 写入 prefill 与 decode 两侧的 `model_paths`，不改 proxy。
+
+### 5.2 精度
+
+要测哪些，以 GOAL 的 `accuracy_requirement.per_dataset` 的 key 为准。每个 key 的 `id` 与 `task` 读 `work/goal.json` 的 `accuracy_datasets`，两边必须一致。
+
+- 派单没点名数据集时只有一条：`id=gpqa`、`task=gpqa_gen_0_shot_str`、`scope` 为全量。
+- 派单点了名，就把 `evaluation.dataset.id` 和 `tester.datasets.<id>.task` 原样写进工单。一个精度 `deploy_and_eval` 只带一个数据集；清单里有多项就按同一拓扑、同一模型路径各派一次。
+- 本角色不维护数据集任务表。`validate-top-input` 拒绝的任务照实回报，不用别的数据集顶上，也不改 `scope`。
+- 数据文件是否齐、样本数是多少，以 aisbench 预检和 `task-summary` 为准。
+- 分数用 AISBench 评测器返回的百分制 `accuracy`，写进 `datasets.<id>.score`；`config_digest` 取该次 case 配置的 sha256。
+- 跨轮与跨 run 保持同一批数据集与 scope。
+
+部署没到 `deployment.ready` 时，FP 基线记 `fp_eval_env_failed`，量化后评测记 `runtime_load_failed`。不把冒烟当精度。
+
+### 5.3 派单与释放
 
 1. **定位包根**：
    `python -c "from importlib.resources import files; from pathlib import Path; print(Path(str(files('domain_agents.quant'))).parent / 'aisbench')"`。
    派单前读 `<pkg>/dispatch-kit/README.md` 与 `<pkg>/skills/ascend-llm-router/references/top-input.md`
    及其 `top-input/contract.md`，按契约组装，不照抄示例里的 host、路径或端口。
-2. **写信封**：`evidence/workflow/aisbench/dispatch/<seq>-eval-<mode>/top_input.json` 与
-   `aisbench-task.json`；`allowed_root` 用**短**目录 `<workspace>/a`（runtime 控制 socket
-   路径须 ≤107 字节，不能用软链接绕），`deliverables.local_dir` 落
-   `<workspace>/evidence/workflow/aisbench/deliverables`。
-3. **校验后调起**：先跑 `deploy-eval-v2 validate-top-input --request <top_input>`，
-   `valid=false` 时修正事实再校，不带缺口派单；调起时写明包根 `<pkg>` 与信封路径，不附历史对话。
-4. **验收**：核对 `status` 四项、`task_id`、`accuracy_validity` 与证据是否真落盘；
+2. **写信封**：`evidence/workflow/aisbench/dispatch/<seq>-<dataset-id>/top_input.json`；
+   `allowed_root` 用**短**目录 `<workspace>/a`（runtime 控制 socket 路径须 ≤107 字节，不能用软链接绕），
+   `deliverables.local_dir` 落 `<workspace>/evidence/workflow/aisbench/deliverables`。
+3. **校验后调起**：先跑 `deploy-eval-v2 validate-top-input --request <top_input>`。
+   缺 CLI 交 `needs_input`，运行中不安装。`valid=false` 时修正事实再校，不带缺口派单。
+   调起时写明包根 `<pkg>` 与信封路径，不附历史对话。
+4. **验收**：只读该任务的 `task-summary`：执行、证据、清理。精度看 `accuracy_validity`。
    报告只是 claim，须据原始件复核后才写工作账。
 
 ### 5.3 口径
@@ -217,7 +229,7 @@ python -m domain_agents.quant.mapping result --brief <handoff_brief.json> --roun
 
 ## W8A8 动态量化（默认策略，Qwen3.5）
 
-适用 Qwen3.5 混合注意力 dense/MoE；目标：GPQA-Diamond 精度损失 < 1%，吞吐优先。
+适用 Qwen3.5 混合注意力 dense/MoE；目标：各派单数据集的精度损失低于其 `per_dataset` 门槛（缺省 GPQA-Diamond 掉 1 个百分点），吞吐优先。
 
 round_1 直接 k=0（不排除任何层）：
 
@@ -264,7 +276,7 @@ spec:
 约定：
 
 - 校准集用上面这个 `calib/`（`index.jsonl`，text 字段），不要用合成数据。
-- 第一轮 `k=0`；若 `eval_result` 显示 gpqa 损失 > 1%，按 tuning-strategy 的二分法
+- 第一轮 `k=0`；若本轮任一派单数据集的损失超过该数据集的 `per_dataset` 门槛，按 tuning-strategy 的二分法
   在 `linear_quant.exclude` 里逐步排除 `down_proj` / 指定层，k 从 0 向 N 收。
 - `config_id` 固定为 `qwen35-w8a8-dynamic`，便于 history 对齐。
 - 写 `round_<N>/quant_config.yaml` 与 `strategy.json`，提交 observation 时带

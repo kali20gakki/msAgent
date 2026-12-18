@@ -140,7 +140,7 @@
 | `GOAL` | `ctx_goal` | 目标字段必填与类型；没有文件可对账 |
 | `FP_EVAL` | `ctx_fp_eval` | `baseline` 每个数据集是数字；与 `fp_baseline.json` 一致 |
 | `STRATEGY` | `ctx_strategy` | `quant_config_sha256` 是 64 位十六进制、`round ≥ 1`；与 `quant_config.yaml` 实际哈希一致 |
-| `EVALUATE` | `ctx_evaluate` | `eval.datasets` 每个 score 是数字；与 `round_<N>/eval_result.json` 一致 |
+| `EVALUATE` | `ctx_evaluate` | `eval.datasets` 每项 `score` 是数字、`evidence.path` 非空；分数与证据路径和 `round_<N>/eval_result.json` 一致 |
 
 observation 会整份投影，所以字段表外的键会被拒收，不是静默丢弃。
 

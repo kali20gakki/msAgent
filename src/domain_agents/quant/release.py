@@ -6,9 +6,11 @@ result，编排器就可能收账并回收进程，此后继续跑实验或补�
 
 - :func:`check_released`：``mapping result`` 发布正结果前的门。回执缺席、服务
   记录为空、或任何一条没标 ``stopped``，都拒绝写 result。
-- :func:`release_workspace`：``entry`` 的 ``finally`` 兜底。部署走
-  ``domain_agents.common.model_service`` 时调 tuner 的 ``cleanup_workspace``；
-  其余情况按回执核对并报告，**不按名字猜 PID、不 kill 未记录的服务**。
+- :func:`release_workspace`：``entry`` 的 ``finally`` 兜底。
+  ``evidence/model-service`` 注册表在场时调 tuner 的 ``cleanup_workspace``；
+  否则扫描 ``evidence/workflow/aisbench/dispatch/*/top_input.json``，对仍有
+  ``service.json`` 且未确认释放的 ``deploy_and_eval`` 任务，用该任务自己的
+  ``control.json`` 调 ``stop_owned``。不按名字猜 PID、不 kill 未记录的服务。
 
 回执由代理在停掉本次起的服务后写 ``work/release.json``：
 
@@ -33,6 +35,7 @@ result，编排器就可能收账并回收进程，此后继续跑实验或补�
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -112,14 +115,100 @@ def check_released(workspace: Path) -> list[str]:
     return problems
 
 
+def _read_object(path: Path) -> dict[str, Any] | None:
+    """出：普通文件里的 JSON 对象；软链接、缺席或坏件＝None。"""
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _confirmed_released(runtime: Path, service: dict[str, Any]) -> bool:
+    """出：运行根已经记下释放。服务记录还在也不再调 stop。"""
+    state = _read_object(runtime / "state.json")
+    if isinstance(state, dict) and state.get("state") == "RELEASED":
+        return True
+    receipt = _read_object(runtime / "tuner-release-confirmed.json")
+    return (
+        isinstance(receipt, dict)
+        and receipt.get("task_state") == "RELEASED"
+        and receipt.get("service_id") == service.get("service_id")
+    )
+
+
+def _stop_dispatch(top_path: Path, stop_owned: Any) -> list[str]:
+    """出：这一张 ``deploy_and_eval`` 工单的释放问题；其他动作跳过。"""
+    if top_path.is_symlink():
+        return [f"派单是软链接，不跟随：{top_path}"]
+    top = _read_object(top_path)
+    if top is None:
+        return [f"派单读不出：{top_path}"]
+    task = top.get("task") if isinstance(top.get("task"), dict) else {}
+    if task.get("action") != "deploy_and_eval":
+        return []
+    task_id = task.get("id")
+    nodes = top.get("nodes") if isinstance(top.get("nodes"), dict) else {}
+    control = nodes.get(task.get("control_node"))
+    deliverables = top.get("deliverables") if isinstance(top.get("deliverables"), dict) else {}
+    local_dir = deliverables.get("local_dir")
+    allowed = control.get("allowed_root") if isinstance(control, dict) else None
+    if not isinstance(task_id, str) or not task_id or not isinstance(allowed, str) or not allowed:
+        return [f"派单缺 task.id 或控制节点 allowed_root：{top_path}"]
+    if not isinstance(local_dir, str) or not local_dir:
+        return [f"派单缺 deliverables.local_dir：{top_path}"]
+    runtime = Path(allowed) / task_id
+    if runtime.is_symlink():
+        return [f"运行根是软链接，不跟随：{runtime}"]
+    service_path = runtime / "service.json"
+    if not service_path.exists():
+        return []
+    service = _read_object(service_path)
+    if service is None:
+        return [f"service.json 读不出：{service_path}"]
+    if _confirmed_released(runtime, service):
+        return []
+    config = Path(local_dir) / task_id / "control.json"
+    if config.is_symlink() or not config.is_file():
+        return [f"未释放任务缺 control.json：{config}"]
+    try:
+        stop_owned(runtime, service, config=config)
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        return [f"AISBench 释放未完成（{task_id}）：{exc}"]
+    return []
+
+
+def _release_aisbench(workspace: Path) -> list[str]:
+    """出：按 quant 自己的派单释放仍在跑的 AISBench 服务。
+
+    只认 ``dispatch/*/top_input.json``。
+    """
+    dispatch = workspace / "evidence" / "workflow" / "aisbench" / "dispatch"
+    if not dispatch.exists():
+        return []
+    if dispatch.is_symlink() or not dispatch.is_dir():
+        return [f"aisbench 派单目录不可用：{dispatch}"]
+    try:
+        from tuner.resources.aisbench_release import stop_owned
+    except ImportError as exc:  # pragma: no cover - 装机缺依赖时
+        return [f"导入 AISBench 释放器失败：{exc}"]
+    problems: list[str] = []
+    for top_path in sorted(dispatch.glob("*/top_input.json")):
+        problems.extend(_stop_dispatch(top_path, stop_owned))
+    return problems
+
+
 def release_workspace(workspace: Path) -> list[str]:
     """出：兜底释放的问题列表；空＝没发现问题。
 
-    只做两件有据可查的事：
+    只做有据可查的事：
 
     1. ``workspace/evidence/model-service`` 注册表在场 → 调 tuner 的
-       ``cleanup_workspace``（部署走共享 model_service 的情形）；
-    2. 否则按回执核对；缺回执只报告，不猜测性杀进程。
+       ``cleanup_workspace``（旧的共享 model_service 部署）；
+    2. 否则按 aisbench 派单调 ``stop_owned``；
+    3. 有回执就核对。缺回执只报告，不猜测性杀进程。
     """
     workspace = Path(workspace)
     problems: list[str] = []
@@ -139,6 +228,7 @@ def release_workspace(workspace: Path) -> list[str]:
                 problems.append(f"model-service 清理未完成：{exc}")
             return problems
 
+    problems.extend(_release_aisbench(workspace))
     # 没有注册表也没有回执＝本次没起过服务（或负结果提前退出），不算问题；
     # 有回执就核对一遍，把「写了但没停干净」报出来。
     if receipt_path(workspace).is_file():
