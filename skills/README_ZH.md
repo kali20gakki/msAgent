@@ -111,6 +111,7 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 | Skill | 作用 | 示例 prompt |
 | --- | --- | --- |
 | `msot-msopprof-operator-profiler` | 做 msprof op 算子分析 | `输出这个算子的瓶颈和优化建议` |
+| `ops-pipe-timeline-marking` | 基于 PipeTimeline + TRACE_START/TRACE_STOP 生成大粒度算子流水图，支持 A5 及后续代际；含版本能力检查与旧版本区间名替换脚本 | `帮我给这个算子做 PipeTimeline 大粒度打点，理解全流程` |
 | `msopprof-onboard-profiling` | 选择 msOpProf 上板采集项、执行采集和解读产物 | `解读这份上板采集的 OPPROF 结果` |
 | `msopprof-range-replay-adapter` | 自动生成算子range重放所需的MSTX 配置、编译选项、流水合并配置等| `给这个算子接入 range 重放修改代码并自动生成多卡流水图合并的custom-input配置` |
 | `ascendc-device-tracing` | 为昇腾算子工程或推理框架接入设备阶段打点，完成构建、安装、上板运行和解析 | `为这个算子的计算和等待阶段打点，构建安装后上板生成 trace.json` |

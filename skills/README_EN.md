@@ -92,6 +92,7 @@ Follow these principles:
 | Skill | Purpose | Example Prompt |
 | --- | --- | --- |
 | `msot-msopprof-operator-profiler` | Perform msprof op operator analysis | `Output the bottleneck and optimization suggestions of this operator` |
+| `ops-pipe-timeline-marking` | Generate coarse-grained operator pipelines with PipeTimeline + TRACE_START/TRACE_STOP for A5 and later generations; includes version capability check and legacy interval-name patching script | `Add coarse-grained PipeTimeline markers to this operator so I can understand its full flow` |
 | `msopprof-onboard-profiling` | Select msOpProf on-device metrics, collect data, and interpret results | `Analyze these on-device OPPROF results` |
 | `msopprof-range-replay-adapter` | Automatically generate MSTX configuration, compiler options, and timeline merge configuration for operator range replay | `Modify this operator to support range replay and automatically generate the custom-input configuration for merging multi-device timelines` |
 | `ascendc-device-tracing` | Instrument an Ascend operator or inference framework, build and install it, and export Perfetto JSON from an NPU run | `Instrument this operator’s compute and wait stages, build and install it, then capture trace.json on an NPU` |
