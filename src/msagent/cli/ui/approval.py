@@ -79,6 +79,7 @@ class ApprovalMenu:
         metadata: list[str] | None = None,
         notes: list[str] | None = None,
         option_labels: dict[str, str] | None = None,
+        default_option: str | None = None,
     ) -> None:
         self.context = context
         self.title = title
@@ -87,6 +88,11 @@ class ApprovalMenu:
         self.notes = notes or []
         self.options = self._build_options(options, option_labels=option_labels)
         self.selected = 0
+        if default_option is not None:
+            self.selected = next(
+                (index for index, option in enumerate(self.options) if option.value == default_option),
+                0,
+            )
         self.feedback_active = False
         self.reason_buffer = Buffer(multiline=False)
         self.menu_control = FormattedTextControl(

@@ -64,6 +64,19 @@ def test_options_follow_deepagents_style_order_and_labels() -> None:
     assert [option.hotkey for option in menu.options] == ["y", "a", "n", "r"]
 
 
+def test_menu_can_select_a_safe_default_without_reordering_options() -> None:
+    menu = ApprovalMenu(
+        context=_context(),
+        title="Choose Approval Mode",
+        details="Choose a mode",
+        options=["Auto Mode", "Manual Mode"],
+        default_option="Manual Mode",
+    )
+
+    assert [option.value for option in menu.options] == ["Auto Mode", "Manual Mode"]
+    assert menu.options[menu.selected].value == "Manual Mode"
+
+
 def test_option_label_can_describe_project_family_scope() -> None:
     menu = ApprovalMenu(
         context=_context(),
