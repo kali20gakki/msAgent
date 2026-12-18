@@ -41,7 +41,28 @@ def test_plan_prefers_serving_python_from_environment(tmp_path):
         },
     )
     nodes = install._plan(ctx)
-    assert nodes[0]['python'] == '/serving/python'
+    assert nodes[0]['python'] == sys.executable
+    assert nodes[0]['serving_python'] == '/serving/python'
+
+
+@pytest.mark.parametrize("serving_python", [None, "/container/serving/python"])
+def test_explicit_container_python_is_preserved(tmp_path, monkeypatch, serving_python):
+    from domain_agents.common.model_service import plan
+
+    node = {"id": "local", "host": "tester", "transport": "local",
+            "container": {"name": "serving"}, "python": "/container/runtime/python"}
+    if serving_python:
+        node["serving_python"] = serving_python
+    deployment = {"nodes": [node], "services": [{"node": "local", "role": "model"}]}
+    grant = {"nodes": [{"host": "tester", "cards": [0, 1]}]}
+    recipe = tmp_path / "resolved.json"
+    atomic_json(recipe, {"deployment": deployment, "environment": {"profiles": {
+        "aisbench_env": {"python": "/host/serving/python"}}}})
+    context = SimpleNamespace(brief={"baseline_reference": {"launch": {"recipe_ref": str(recipe)}},
+                                     "resource_grant": grant})
+    monkeypatch.setattr(plan, "validate_plan", lambda value: value)
+    monkeypatch.setattr(plan, "resources", lambda _: (grant["nodes"], {}))
+    assert install._plan(context) == [node]
 
 
 def test_capture_runtime_accepts_single_container_recipe(tmp_path, monkeypatch):

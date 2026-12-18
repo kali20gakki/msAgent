@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from ..context import contained
@@ -100,22 +100,20 @@ def _evidence_list(ctx: ValidateContext, refs: Any, field_: str, errors: Errors)
 
 
 def _evidence_dir(ctx: ValidateContext) -> Path:
-    """Resolve the invocation's evidence directory from the frozen brief paths."""
+    """Resolve the evidence path using the declared workspace as its anchor."""
     process = (ctx.brief or {}).get("process") or {}
     raw = process.get("evidence_dir")
-    if isinstance(raw, str) and raw.strip():
-        candidate = Path(raw)
-        if candidate.is_absolute():
-            return candidate
-        ev_parts = PurePosixPath(raw.replace("\\", "/")).parts
-        ws_parts = tuple(ctx.workspace.parts)
-        if ev_parts:
-            for matched in range(min(len(ev_parts), len(ws_parts)), 0, -1):
-                if tuple(ws_parts[-matched:]) == tuple(ev_parts[:matched]):
-                    return ctx.workspace.joinpath(*ev_parts[matched:])
-            return ctx.workspace.joinpath(*ev_parts)
-        return ctx.workspace / candidate
-    return ctx.workspace / "evidence"
+    if raw is None:
+        return contained(ctx.workspace, "evidence")
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return contained(ctx.workspace, candidate)
+    declared = Path(process["workspace_dir"])
+    try:
+        relative = candidate.relative_to(declared)
+    except ValueError as exc:
+        raise ContractError("evidence_dir must be within the declared workspace") from exc
+    return contained(ctx.workspace, relative)
 
 
 def _isolated_diff(ctx: ValidateContext, snapshot: str, errors: Errors, field_: str) -> None:

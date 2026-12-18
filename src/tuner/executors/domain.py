@@ -1992,26 +1992,14 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
     )
 
 
-def _kernel_runtime_install_error(
-    brief: dict[str, Any], result: dict[str, Any], deps: ExecutorDeps
-) -> str | None:
-    if brief.get("domain") != "kernel" or result.get("status") not in {"completed", "partial"}:
-        return None
-    refs = result.get("proposals")
-    if not isinstance(refs, list) or not refs:
+def _delivery_error(brief, result, deps):
+    from tuner.domains.registry import builtin_registry
+
+    validator = builtin_registry().result_validator_for(brief.get("domain"))
+    if validator is None:
         return None
     try:
-        from domain_agents.kernel.artifacts import relative_path
-        from domain_agents.kernel.context import KernelContext
-        from domain_agents.kernel.contracts import read_json
-        from domain_agents.kernel.runtime_install import verify_installed
-
-        context = KernelContext.from_brief(brief, Path(deps.run_dir))
-        for ref in refs:
-            proposal = read_json(relative_path(context.workspace, ref))
-            change = proposal.get("change") if isinstance(proposal, dict) else None
-            if isinstance(change, dict) and change.get("files"):
-                verify_installed(context, result, proposal)
+        validator(brief, result, Path(deps.run_dir))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return str(exc)
     return None
@@ -2111,11 +2099,11 @@ def _collect_result(
             },
         )
 
-    kernel_install_error = _kernel_runtime_install_error(brief, result, deps)
-    if kernel_install_error:
+    delivery_error = _delivery_error(brief, result, deps)
+    if delivery_error:
         message = (
-            "kernel 交付携带源码改动，但运行补丁未确认安装："
-            f"{kernel_install_error}"
+            "领域交付校验失败："
+            f"{delivery_error}"
         )
         _log_runtime(
             deps.run_dir, slot, phase="failed",
@@ -2129,10 +2117,9 @@ def _collect_result(
             else None,
         )
         return failed(
-            message + "；需在 kernel 交付阶段完成 review 与 runtime-install.json 安装后重提",
+            message,
             ERROR_CONTRACT,
-            metrics={"validation_errors": [kernel_install_error],
-                     "runtime_install": "unverified"},
+            metrics={"validation_errors": [delivery_error]},
         )
 
     from tuner.round_budget import verify_usage, record_usage

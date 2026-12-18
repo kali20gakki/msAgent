@@ -310,7 +310,7 @@ def resources(plan):
     return nodes, ports
 
 
-def from_resolved(resolved, *, host=None, workspace=None, lease_seconds=None, python=None):
+def from_resolved(resolved, *, host=None, workspace=None, lease_seconds=None):
     """Legacy single-process launch remains usable by the shared Kernel CLI."""
     if resolved.get("deployment") is not None:
         return validate_plan(resolved["deployment"])
@@ -324,7 +324,7 @@ def from_resolved(resolved, *, host=None, workspace=None, lease_seconds=None, py
                 "port": int(resolved["port"]), "model": resolved["served_model_name"]}
     return validate_plan({"schema_version": "model-service-v1", "mechanism": "single", "lease_seconds": lease_seconds,
         "nodes": [{"id": "local", "host": host or socket.gethostname(), "transport": "local",
-                   "python": python or sys.executable, "workspace": workspace or "/tmp/tuner/model-service",
+                   "python": sys.executable, "workspace": workspace or "/tmp/tuner/model-service",
                    "cards": cards, "runtime_device_ids": cards, "ports": [endpoint["port"]], "env": env,
                    "model_path": resolved["model_path"]}],
         "services": [{"id": "model", "node": "local", "role": "model", "argv": resolved["serve_command"],

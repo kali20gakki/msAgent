@@ -40,6 +40,7 @@ def make_launcher_ws(tmp_path, *, assigned=5):
                                "ownership": "leased", "release_terms": "stop services",
                                "self_test": "none"}  # deliver 校验器要求租借凭证在场
     brief["process"]["workspace_dir"] = str(ws)  # 生产为绝对路径；夹具对齐
+    brief["process"]["evidence_dir"] = str(ws / "evidence")
     brief["process"]["round_budget"] = {"plan_id": "p", "plan_sha256": "s",
                                         "allocation_id": "a1", "unit": "kernel_operator_e2e/v1",
                                         "assigned_rounds": assigned, "attempt_limit": 3}

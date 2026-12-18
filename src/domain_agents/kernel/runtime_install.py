@@ -66,7 +66,7 @@ print(json.dumps({'root':str(root),'files':{n:sha(p) for n,p in paths.items()},'
 
 
 def _serving_python(config):
-    """Pick a Python that can import the serving vllm_ascend package."""
+    """Resolve the local serving environment from the recorded recipe."""
     environment = config.get('environment') if isinstance(config, dict) else None
     profiles = environment.get('profiles') if isinstance(environment, dict) else None
     if isinstance(profiles, dict):
@@ -87,7 +87,7 @@ def _plan(context):
     if config.get('deployment') is None:
         plan = from_resolved(config, host=grant['nodes'][0]['host'],
                              workspace=str(context.scratch / 'model-service'),
-                             lease_seconds=grant['lease_window_s'], python=serving_python)
+                             lease_seconds=grant['lease_window_s'])
     else:
         plan = validate_plan(config['deployment'])
     nodes, _ = resources(plan)
@@ -98,8 +98,8 @@ def _plan(context):
     for node in plan['nodes']:
         if node['id'] not in used:
             continue
-        if node.get('transport') == 'local' and not node.get('serving_python'):
-            node = {**node, 'python': serving_python}
+        if config.get('deployment') is None:
+            node = {**node, 'serving_python': serving_python}
         targets.append(node)
     if not targets:
         raise ContractError('runtime installation requires a model service target')
@@ -342,3 +342,17 @@ def verify_installed(context, result, proposal):
                 or observed.get('files') != files or saved_node.get('files') != files):
             raise ContractError('installed candidate fingerprint changed')
     return saved
+
+
+def validate_delivery(brief, result, run_root):
+    """Require installed runtime patches for positive Kernel deliveries."""
+    if result.get("status") not in {"completed", "partial"} or not result.get("proposals"):
+        return
+    from .artifacts import relative_path
+    from .context import KernelContext
+
+    context = KernelContext.from_brief(brief, run_root)
+    for ref in result["proposals"]:
+        proposal = read_json(relative_path(context.workspace, ref))
+        if (proposal.get("change") or {}).get("files"):
+            verify_installed(context, result, proposal)
