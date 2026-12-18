@@ -123,7 +123,7 @@ When a task matches one of the following scenarios, call `get_skill(name="<skill
 
 Prefer the following structure:
 
-Problem / Evidence / Root Cause / Recommendation
+Problem/Evidence/Root Cause/Recommendation
 ```
 
 For how to write prompt files, refer to the prompts of existing agents (for example, [Profiler.md](../../../resources/configs/default/prompts/agents/Profiler.md)).

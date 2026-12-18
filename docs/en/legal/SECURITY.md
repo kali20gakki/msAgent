@@ -2,7 +2,7 @@
 
 ## System Security Hardening
 
-You are advised to enable **address space layout randomization** (ASLR) at level 2 in the system. Level 2 is also known as full address space layout randomization. Run the following command to enable it:
+You are advised to enable Address Space Layout Randomization (ASLR) level 2 on your system. ASLR level 2 is also known as full address space layout randomization. You can configure it as follows:
 
 ```bash
 echo 2 > /proc/sys/kernel/randomize_va_space
@@ -22,33 +22,45 @@ This repository provides reference configurations for VS Code and devcontainer t
 
 ## File Permission Control
 
-Ensure that the directory permissions are 750.
+You must ensure that the directory permissions are 750.
 
-When you provide an input file to the tool, you are advised to ensure that the owner of the file is the same as the owner of the tool process, and that the file permissions cannot be modified by others (including group and others). By default, files written to the drive by the tool are not writable by others. You can control the permissions of the generated files as needed.
+When you provide an input file to the tool, you are advised to ensure that the owner of the file is the same as the owner of the tool process, and that others cannot modify the file (including group and others). By default, files written by the tool are not writable by others. You can control the permissions of the generated files as needed.
 
-Proper permission control is essential during installation and use. You are advised to refer to the following **File Permission Reference** table for configuration.
+You must implement proper permission control during installation and use. You are advised to refer to the following file permission reference table for configuration.
 
 **File Permission Reference**
 
-| Type | Maximum Linux Permission |
+| Type | Maximum Linux Permission Reference |
 |------|----------------------|
 | User home directory | 750 (`rwxr-x---`) |
 | Program files (including script files, library files, and so on) | 550 (`r-xr-x---`) |
 | Program file directory | 550 (`r-xr-x---`) |
 | Configuration file | 640 (`rw-r-----`) |
 | Configuration file directory | 750 (`rwxr-x---`) |
-| Log files (recorded or archived) | 440 (`r--r-----`) |
-| Log files (being recorded) | 640 (`rw-r-----`) |
+| Log file (recorded or archived) | 440 (`r--r-----`) |
+| Log file (being recorded) | 640 (`rw-r-----`) |
 | Log file directory | 750 (`rwxr-x---`) |
 | Debug file | 640 (`rw-r-----`) |
 | Debug file directory | 750 (`rwxr-x---`) |
 | Temporary file directory | 750 (`rwxr-x---`) |
 | Maintenance and upgrade file directory | 770 (`rwxrwx---`) |
-| Service data files | 640 (`rw-r-----`) |
+| Service data file | 640 (`rw-r-----`) |
 | Service data file directory | 750 (`rwxr-x---`) |
-| Key components, private keys, certificates, and ciphertext file directory | 700 (`rwx------`) |
-| Key components, private keys, certificates, and encrypted ciphertext | 600 (`rw-------`) |
-| Encryption and decryption interfaces and scripts | 500 (`r-x------`) |
+| Key component, private key, certificate, and ciphertext file directory | 700 (`rwx------`) |
+| Key component, private key, certificate, and encrypted ciphertext | 600 (`rw-------`) |
+| Encryption and decryption interface and script | 500 (`r-x------`) |
+
+## Command Approval and Authorization Risks
+
+You bear the risks of executing commands you authorize. For approval settings, authorization scope, and operating boundaries, see [Permission Approval Guide](../user_guide/permission-approval-guide.md).
+
+The current version of `msagent` does not generate `.msagent/` in your working directory, nor does it automatically modify `.git/info/exclude` or `.gitignore` to ignore these files. If you need to configure Git ignore rules, set them up yourself as needed.
+
+## MCP Services and Third-Party Tool Risks
+
+An MCP server is not a trusted sandbox. Local `stdio` MCP usually runs with the current user's permissions, while remote MCP may send the prompts, file content, tool parameters, or authentication information required by the call to third-party services.
+
+Before you enable a service, review its source, commands, URL, request headers, and tool scope. Grant only the necessary permissions, and do not write unnecessary sensitive information. Timeout settings cannot replace isolation and permission control. You are responsible for the execution, data leakage, and compliance risks arising from configuring or calling MCP servers yourself.
 
 ## Vulnerability Security Statement
 
@@ -56,11 +68,11 @@ The MindStudio community attaches great importance to the security of the commun
 
 ### Vulnerability Handling Process
 
-For each security vulnerability, the MindStudio community will assign personnel to track and handle the vulnerability. The following figure shows the end-to-end process of vulnerability handling.
+For each security vulnerability, the MindStudio community assigns personnel to track and handle the vulnerability. The following figure shows the end-to-end process of vulnerability handling.
 
-![Vulnerability Handling Process](../figures/vulnerability_handling_process.png)
+![Vulnerability handling process](../figures/vulnerability_handling_process.png)
 
-The following sections explain the vulnerability reporting, assessment, and disclosure processes.
+The following sections focus on the vulnerability reporting, assessment, and disclosure processes.
 
 ### Vulnerability Reporting
 
@@ -68,15 +80,15 @@ You can contact the MindStudio community team by submitting an issue. We will im
 
 **Response to Reports**
 
-- The MindStudio community will confirm, analyze, and report the security vulnerability within three working days, and start the security handling process.
-- After confirming the security vulnerability, the MindStudio security team will distribute and follow up the issue.
-- During the process of classifying, confirming, fixing, and releasing security vulnerabilities, we will provide timely updates on the report.
+- The MindStudio community confirms, analyzes, and reports the security vulnerability within three working days, and starts the security handling process.
+- After confirming the security vulnerability, the MindStudio security team distributes and follows up on the issue.
+- During the classification, confirmation, fixing, and release of security vulnerabilities, we provide timely updates on the report.
 
 ### Vulnerability Assessment
 
-The CVSS standard is widely used in the industry to assess the severity of vulnerabilities. When using CVSS v3.1 to assess vulnerabilities, MindStudio needs to set the vulnerability attack scenario and assess the vulnerability based on the actual impact in the attack scenario. Vulnerability severity assessment involves assessing the difficulty of exploitation as well as the impact on confidentiality, integrity, and availability after exploitation, and generating a score.
+The Common Vulnerability Scoring System (CVSS) is widely used in the industry to assess vulnerability severity. When MindStudio uses CVSS v3.1 for vulnerability assessment, it needs to set a vulnerability attack scenario and assess the vulnerability based on the actual impact in that attack scenario. Vulnerability severity assessment evaluates the difficulty of exploitation and the impact on confidentiality, integrity, and availability after exploitation, and generates a score.
 
-#### Vulnerability Assessment Metrics
+#### Vulnerability Assessment Criteria
 
 MindStudio uses the following vectors to assess the severity of a vulnerability:
 
@@ -97,7 +109,7 @@ MindStudio uses the following vectors to assess the severity of a vulnerability:
 - If a vulnerability exists in an embedded or invoked library, perform the assessment after determining the attack scenario based on how the library is used in the product.
 - The CVSS score is 0 if the security defect cannot be triggered or does not affect confidentiality, integrity, and availability (CIA).
 
-#### Assessment Procedure
+#### Assessment Steps
 
 To assess the severity level of a vulnerability, perform the following steps:
 
@@ -107,9 +119,9 @@ To assess the severity level of a vulnerability, perform the following steps:
    - Select values for the exploitability metrics (attack vector, attack complexity, privileges required, user interaction, and scope) based on the vulnerable component.
    - Ensure that the impact metrics (confidentiality, integrity, and availability) reflect the impact on either the vulnerable component or the affected component, whichever is more severe.
 
-#### Severity Rating
+#### Severity Rating Levels
 
-| Severity Rating | CVSS Score | Vulnerability Fix Time |
+| Severity Rating | CVSS Score | Vulnerability Fix Duration |
 |------------------------------|--------------------|--------------|
 | Critical | 9.0 to 10.0 | 7 days |
 | High | 7.0 to 8.9 | 14 days |
@@ -118,7 +130,7 @@ To assess the severity level of a vulnerability, perform the following steps:
 
 ### Vulnerability Disclosure
 
-After a security vulnerability is fixed, the MindStudio community will release a security advisory (SA) and security notice (SN). The security advisory includes the technical details, type, reporter, CVE ID, and affected and fixed versions of the vulnerability. To protect the security of MindStudio users, the MindStudio community will not disclose, discuss, or confirm the security issues of MindStudio products before the investigation, fixing, and release of the security advisory.
+After a security vulnerability is fixed, the MindStudio community releases a security advisory (SA) and a security notice (SN). The security advisory includes the technical details, type, reporter, CVE ID, and affected and fixed versions of the vulnerability. To protect the security of MindStudio users, the MindStudio community does not publicly disclose, discuss, or confirm security issues of MindStudio products before the investigation, fixing, and release of the security advisory.
 
 ### Appendix
 
@@ -128,9 +140,9 @@ Currently maintained versions have no security vulnerabilities.
 
 #### MindStudio Security Notice (SN)
 
-Vulnerability descriptions for third-party open-source components:
+Vulnerability descriptions for some third-party open-source components:
 
-| CVE ID | Third-Party Component Name | Affected MindStudio Tool/Plugin Name | Status | Description |
+| CVE ID | Third-Party Component Name | Related MindStudio Tool/Plugin Name | Status | Description |
 |----------|----------------|-------------------------------|------|------|
 | | | | | |
 
@@ -140,16 +152,16 @@ Loading and saving data during the use of the tools may involve data risks.
 
 ## Build Security Statement
 
-`msagent` supports source code compilation and installation. During compilation, dependent third-party libraries are downloaded and the build shell script is executed. Temporary program files and compilation directories are generated during the compilation. To reduce security risks, you can control permissions on files in the source code directory as needed. During the build process, you can modify build scripts as needed to avoid related security risks and ensure the security of the build results.
+`msagent` supports source code compilation and installation. During compilation, dependent third-party libraries are downloaded and the build shell script is executed. Temporary program files and compilation directories are generated during the compilation. To reduce security risks, you can control permissions on files in the source code directory as needed. During the build process, you can modify build scripts as needed to avoid related security risks, and pay attention to the security of the build results.
 
 ## Runtime Security Statement
 
 If an exception occurs during operation, the tool exits the process and prints error messages. This is expected behavior. You are advised to locate the specific cause of the error based on the error messages, such as by viewing log files or session state files.
 
-## Public API Statement
+## Public Interface Statement
 
-The `msagent` project is developed using Python. All the external interfaces provided are disclosed in the documentation. For scripting languages such as Python whose source code is released, you are advised to use the public APIs specified in the documentation and not to directly call the source code of APIs that are not explicitly disclosed.
+The `msagent` project is developed using Python. All the external interfaces provided are disclosed in the documentation. For scripting languages such as Python whose source code is released, you are advised to use the public interfaces described in the documentation and not to directly call the source code of interfaces that are not explicitly disclosed.
 
-## Usage of Safe Functions
+## Secure Function Usage Instructions
 
-Unsafe functions are not forcibly disabled, but you are advised to use the `_s` safe variants that explicitly take a buffer length parameter, for example, `memset_s` and `memcpy_s`.
+Unsafe functions are not forcibly disabled, but you are advised to use the `_s` secure variants that explicitly take a buffer length parameter, for example, `memset_s` and `memcpy_s`.

@@ -1,36 +1,36 @@
 # HostCPU Host Performance Tuning
 
-`HostCPU` is an agent for **host-side** (CPU / NUMA / IRQ / CPU binding) performance in Ascend NPU training and inference scenarios. It audits host configuration, solves CPU binding plans, and orchestrates attribution for host-side bottlenecks with unclear symptoms.
+`HostCPU` is an agent for **host-side** (CPU/NUMA/interrupt/core binding) performance in Ascend NPU training and inference scenarios. It audits host configurations, works out CPU core binding plans, and runs attribution orchestration for host-side bottlenecks with unclear symptoms.
 
 ## 1. Agent Positioning
 
-- Targets host-side configuration, CPU binding, and system-level interference issues, separate from NPU-side profiling analysis.
-- Performs read-only collection and plan output by default. Write operations such as `taskset`, `sysctl`, and `cgroup` only produce commands for user confirmation.
-- Applies to new-machine provisioning, container changes, ineffective CPU binding, low CPU utilization, and training slowdowns.
+- Targets host-side configuration, core binding, and system-level interference issues, and divides responsibilities with NPU-side Profiling analysis.
+- Performs read-only collection and plan output only. For write operations such as `taskset`, `sysctl`, and `cgroup`, it outputs only the commands by default and runs them only after you confirm.
+- Applies to scenarios such as bringing up a new machine, switching containers, core binding not taking effect, low CPU utilization, and slower training.
 
 ## 2. Core Capabilities
 
-- **Host configuration audit**: collects eight domains (NUMA, CPU binding, huge pages, frequency, IRQ, cgroup, environment variables, and NPU adaptation), and outputs graded findings, combined diagnostics, an action list (command + rollback + verification), and an HTML report based on thresholds and machine profiles.
-- **CPU binding and NUMA affinity plan**: partitions CPU sets by rank / worker / engine and outputs `taskset` / `cpuset` / OMP plans with rollback and verification scripts.
-- **Symptom-driven attribution orchestration**: configuration review → attribution quantification → action ranking, with a summary page and machine-readable index.
-- **Direct access for narrow requests**: when only a configuration check or binding plan is needed, the corresponding skill is invoked directly without orchestration.
+- **Host Configuration Audit**: Collects eight domains, namely NUMA, core binding, huge pages, frequency, interrupts, cgroup, environment variables, and NPU adaptation. It outputs graded verdicts, combined diagnostics, a change list (command, rollback, and verification), and an HTML report based on thresholds and device model profiles.
+- **Core Binding and NUMA Affinity Plans**: Divides core sets by rank, worker, and engine, and outputs `taskset`, `cpuset`, and OMP plans, along with rollback and verification scripts.
+- **Symptom Attribution Orchestration**: Runs configuration review → attribution quantification → action ranking, and outputs a summary page and a machine-readable index.
+- **Direct Handling of Narrow Requests**: When you need only a configuration check or a core binding plan, the agent calls the corresponding skill directly, without extra orchestration.
 
 ## 3. Recommended Usage
 
-- Describe the target scenario (configuration check, binding plan, or slowdown investigation) and provide the target process or NPU device IDs.
-- For actionable plans, specify the execution form (apply at runtime or inject at next start) and the current privileges.
-- Write operations always provide the command, rollback, and verification method first and run only after confirmation.
+- State the specific scenario (configuration check, core binding plan, or slow training diagnosis) and the target process or NPU ID.
+- If you need a plan that you can apply, state the execution form (takes effect at runtime or is injected at the next startup) and your current permissions.
+- For write operations, the agent provides the command, rollback, and verification methods first and runs the command after you confirm.
 
 ## 4. Built-in Skills
 
 | Skill | Purpose |
 | --- | --- |
-| `msagent-perf-cpu-config-audit` | Host configuration audit: eight-domain snapshot, graded findings, action list, and HTML report |
-| `msagent-perf-cpu-bind-tune` | CPU binding and NUMA affinity planning: CPU set partitioning, plan, rollback, and verification scripts |
-| `msagent-perf-cpu-perf-triage` | Orchestration entry for unclear symptoms: configuration review → attribution → action ranking and summary page |
+| `msagent-perf-cpu-config-audit` | Host configuration health check: single-point snapshot of the eight domains, graded verdicts, a change list, and an HTML report |
+| `msagent-perf-cpu-bind-tune` | Core binding and NUMA affinity plan solving: core set division, plan, and rollback and verification scripts |
+| `msagent-perf-cpu-perf-triage` | Orchestration entry point when symptoms are unclear: configuration review → attribution quantification → action ranking and summary page |
 
 ## 5. Boundaries
 
-- NPU-side profiling analysis (`ascend_pt`, operator hot spots, communication bottlenecks, MFU) → delegate to `Profiler`.
-- Code or operator rewriting and NPU microarchitecture analysis are out of scope.
-- Continuous time-series observation (throttling curves, frequency trends) is limited to point-in-time snapshots and short-window collection.
+- NPU-side Profiling data analysis (`ascend_pt`, operator hot spots, communication bottlenecks, and MFU) → hand over to `Profiler`.
+- Code or operator rewriting and NPU microarchitecture analysis are out of scope for this agent.
+- Continuous time-series observation (throttling curves and frequency reduction trends) is limited to single-point snapshots and short-window collection.

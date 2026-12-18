@@ -4,7 +4,7 @@
 <p><b><span style="font-size:20px;">One-Stop Debugging and Tuning for Ascend NPU Scenarios</span></b></p>
 
 [![Quick Start](https://badgen.net/badge/Quick%20Start/QuickStart/blue)](docs/en/quick_start/msagent_quick_start.md)
-[![AI Skill](https://badgen.net/badge/AI%20Skill/Skill/blue)](./skills/README.md)
+[![AI Skill](https://badgen.net/badge/AI%20Skill/Skill/blue)](./skills/README_EN.md)
 [![AI Q&A (DeepWiki)](https://badgen.net/badge/AI%20Q%26A/DeepWiki/blue)](https://deepwiki.com/mindstudio-docs/master/5-msagent-ai-assisted-development-agent)
 [![AI Q&A (ZRead)](https://badgen.net/badge/AI%20Q%26A/ZRead/blue)](https://zread.ai/mindstudio-docs/master)
 [![Precise Search](https://badgen.net/badge/Exact%20Search/ReadTheDocs/blue)](https://mindstudio-docs-master.readthedocs.io)
@@ -49,7 +49,7 @@ MindStudio-Agent (referred to as `msAgent`) is an AI agent workbench for Ascend 
 | [**Minos**](docs/en/agent_guide/minos.md) | **[Documentation experience and code review]** Focuses on README walkthrough, installation process verification, Quick Start experience, new-user onboarding, documentation usability assessment, and GitCode PR review and review comment organization. |
 | [**SpecTrainer**](docs/en/agent_guide/spectrainer.md) | **[Speculative decoding resampling]** Focuses on on-policy resampling (response regeneration) of training data for speculative decoding. It regenerates the assistant responses in multi-turn conversations round by round with a verifier model, producing pre-tokenized samples that can be used directly for training. |
 
-> The skill script of **SpecTrainer** orchestrates the process based on the open-source [speculators](https://github.com/vllm-project/speculators) repository **v0.6.0**. For the skill description, see [skills/README.md](./skills/README.md).
+> The skill script of **SpecTrainer** orchestrates the process based on the open-source [speculators](https://github.com/vllm-project/speculators) repository **v0.6.0**. For the skill description, see [skills/README_EN.md](./skills/README_EN.md).
 
 ## 🚀 Getting Started
 
@@ -57,7 +57,7 @@ For a 10-minute one-stop walkthrough of one-click installation, model connection
 
 ## 🧩 AI Skill
 
-In addition to domain agents, `msagent` includes a set of reusable skills covering scenarios such as Profiling data analysis, operator performance tuning, accuracy overflow detection, documentation experience review, and code review. For the complete skill list, triggering methods, and dependency descriptions, see [Skills](./skills/README.md).
+In addition to domain agents, `msagent` includes a set of reusable skills covering scenarios such as Profiling data analysis, operator performance tuning, accuracy overflow detection, documentation experience review, and code review. For the complete skill list, triggering methods, and dependency descriptions, see [Skills](./skills/README_EN.md).
 
 To integrate skills or `msprof-mcp` into external agents such as Trae, Claude, and Codex, see the [Integration Guide](./docs/en/user_guide/integration-guide.md).
 
@@ -94,7 +94,7 @@ You are welcome to submit Issues, PRs, or new domain skills. For the complete pr
 🔹 [Release Notes](https://atomgit.com/Ascend/msagent/releases)<br>
 🔹 [License Notice](docs/en/legal/license_notice.md)<br>
 🔹 [Security Statement](docs/en/legal/SECURITY.md)<br>
-🔹 [Disclaimer](docs/en/legal/disclaimer.md)
+🔹 [Disclaimer](docs/en/legal/DISCLAIMER.md)
 
 ## 🤝 Suggestions and Communication
 
@@ -106,8 +106,6 @@ You are welcome to contribute to the community. If you have any questions or sug
 
 ## 🙏 Acknowledgments
 
-This tool is jointly contributed by the following departments of Huawei:<br>
-🔹 Ascend Computing MindStudio Development Department<br>
-🔹 Ascend Computing Ecosystem Enablement Department
+This tool is jointly contributed by Huawei Technologies Co., Ltd. and developers.
 
 Thank you to everyone in the community for every PR. Contributions are welcome!

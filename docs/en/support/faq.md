@@ -99,16 +99,16 @@ export COLORTERM=truecolor
 
 ## 7. What If pip Reports a Dependency Conflict or the Installation Fails When Installing mindstudio-agent?
 
-Running `pip install mindstudio-agent` directly writes into the current Python environment, easily conflicts with existing dependencies (such as torch and mindstudio_monitor), or triggers the PEP 668 (externally-managed-environment) restriction on Ubuntu 22.04 and later.
+Running `pip install mindstudio-agent` directly installs into the current Python environment, easily conflicts with existing dependencies (such as torch and mindstudio_monitor), or triggers the PEP 668 (externally-managed-environment) restriction on Ubuntu 22.04 and later.
 
 You are advised to use one-click installation instead (an isolated environment that does not affect the existing environment):
 
 ```shell
-# Linux / macOS / WSL
-curl -LsSf https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.sh | bash
+# Linux/macOS/WSL
+curl -LsSf https://raw.gitcode.com/Ascend/msagent/raw/26.3.0/scripts/install.sh | bash
 
 # Windows (PowerShell 5.1+)
-irm https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.ps1 | iex
+irm https://raw.gitcode.com/Ascend/msagent/raw/26.3.0/scripts/install.ps1 | iex
 ```
 
 Common error messages:
@@ -172,3 +172,16 @@ echo "export PATH=\"$(uv tool dir --bin):\$PATH\"" >> ~/.bashrc  # Persists the 
 ```
 
 Windows: In PowerShell, use `$env:PATH = "$(uv tool dir --bin);$env:PATH"`. In cmd, use `set PATH=<tool directory>;%PATH%`. For details, see [msAgent Installation Guide §4.1](../install_guide/msagent_install_guide.md#41-what-to-do-if-command-not-found-is-prompted-after-installation).
+
+## 11. What If `Failed to build pydantic-core` Is Prompted When You Run `irm ...install.ps1 | iex` on Windows?
+
+This is **a failure when uv installs dependencies**, not another installer error. The log shows that uv first resolves and downloads dependencies from the Huawei Cloud PyPI index. Because no prebuilt package is available for `zstandard`, uv tries to compile it locally but fails due to the missing MSVC. The installation script then switches to the official PyPI and retries. `Python reports SOABI: cp315-win_amd64` in the log indicates that uv used Python 3.15. Building `pydantic-core` requires downloading Rust, but `CERTIFICATE_VERIFY_FAILED` indicates that certificate verification on the local network or proxy blocks the download. Therefore, the retry still fails.
+
+You are advised to pin Python 3.11 and retry:
+
+```powershell
+$env:MSAGENT_PYTHON = '3.11'
+irm https://raw.gitcode.com/Ascend/msagent/raw/26.3.0/scripts/install.ps1 | iex
+```
+
+If you must use Python 3.15, you need to install Visual C++ Build Tools and Rust and configure Python to trust the root certificate of the current network proxy. The `zstandard`/MSVC error that appears first in the log is a mirror installation failure. Then check the error that appears after the switch to the official PyPI.

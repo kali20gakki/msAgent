@@ -55,9 +55,9 @@ Using LLMs to analyze Profiling data in the Ascend ecosystem presents several ty
 
 #### 4.2 Non-Goals
 
-- This design document does not cover the internal implementation details of the Perfetto TraceProcessor Shell.
+- This design document does not cover the internal implementation details of the Perfetto Trace Processor Shell.
 - `msprof-mcp` is not designed as a GUI product. The current primary entry point remains the MCP stdio service.
-- The service does not directly host the performance analysis algorithms themselves. Instead, they are implemented collaboratively through the `msprof-analyze` command and Perfetto SQL.
+- The service does not directly host the performance analysis algorithms themselves. Instead, they are implemented collaboratively through the `msprof-analyze` command and PerfettoSQL.
 - Write SQL operations are not supported. All database interactions are strictly read-only.
 
 ## Solution Design
@@ -76,7 +76,7 @@ Using LLMs to analyze Profiling data in the Ascend ecosystem presents several ty
 
 ```mermaid
 flowchart TB
-    LLM["LLM / Agent<br/>msAgent Profiler / Cherry Studio / Claude Desktop"] --> MCP["MCP Protocol<br/>stdio transport"]
+    LLM["LLM/Agent<br/>msAgent Profiler/Cherry Studio/Claude Desktop"] --> MCP["MCP Protocol<br/>stdio transport"]
 
     MCP --> SERVER["FastMCP Server<br/>server.py : create_server()"]
 
@@ -94,7 +94,7 @@ flowchart TB
     TV --> PERFETTO["Perfetto TraceProcessor Shell<br/>resources/perfetto/trace_processor_shell"]
     TV --> CONN["ConnectionManager<br/>trace_view/connection_manager.py"]
     TV --> FLOW["FlowDataTool<br/>trace_view/perfetto_tool.py"]
-    TV --> SLICE["SliceFinderTool / SliceInfoTool<br/>trace_view/perfetto_tool.py"]
+    TV --> SLICE["SliceFinderTool/SliceInfoTool<br/>trace_view/perfetto_tool.py"]
     TV --> SQL_TOOL["SqlQueryTool<br/>trace_view/perfetto_tool.py"]
 
     CSV_K --> PANDAS["pandas DataFrame"]
@@ -141,7 +141,7 @@ Overall, `msprof-mcp` adopts the approach of "**unified registration through Fas
 
 ```mermaid
 sequenceDiagram
-    participant Host as MCP Host<br/>msAgent / Cherry Studio / Claude Desktop
+    participant Host as MCP Host<br/>msAgent/Cherry Studio/Claude Desktop
     participant Main as main()
     participant Log as configure_logging()
     participant Server as create_server()
@@ -158,12 +158,12 @@ sequenceDiagram
     Main->>Server: create_server()
     Server->>TV: TraceViewAnalyzeTool()
     TV-->>Server: Instantiation complete
-    Server->>TV: mcp.tool()(get_flow_data / find_slices / execute_sql_query / analyze_overlap)
-    Server->>CSV: KernelDetailsAnalyzer / OpStatisticAnalyzer / GenericCsvAnalyzer
+    Server->>TV: mcp.tool()(get_flow_data/find_slices/execute_sql_query/analyze_overlap)
+    Server->>CSV: KernelDetailsAnalyzer/OpStatisticAnalyzer/GenericCsvAnalyzer
     Server->>CSV: mcp.tool()(the analysis methods)
-    Server->>JSON: ProfilerInfoAnalyzer / CommunicationMatrixAnalyzer / CommunicationAnalyzer
+    Server->>JSON: ProfilerInfoAnalyzer/CommunicationMatrixAnalyzer/CommunicationAnalyzer
     Server->>JSON: mcp.tool()(the analysis methods)
-    Server->>DB: execute_sql / execute_sql_to_csv
+    Server->>DB: execute_sql/execute_sql_to_csv
     Server->>MSA: msprof_analyze_advisor
     Server->>PV: create_dispatch_view
     Server-->>Main: FastMCP instance
@@ -200,24 +200,24 @@ The complete set of MCP tools registered by `create_server()` is as follows:
 
 ```mermaid
 flowchart LR
-    U["User / LLM"] --> Q1["Overall bottleneck analysis"]
-    U --> Q2["TimeLine / overlap / Flow"]
+    U["User/LLM"] --> Q1["Overall bottleneck analysis"]
+    U --> Q2["TimeLine/overlap/Flow"]
     U --> Q3["Operator performance analysis"]
     U --> Q4["Communication performance analysis"]
     U --> Q5["Configuration and environment"]
     U --> Q6["In-depth database queries"]
 
     Q1 --> T1["msprof_analyze_advisor"]
-    Q2 --> T2["analyze_overlap / find_slices / get_flow_data / execute_sql_query"]
-    Q3 --> T3["analyze_kernel_details / get_operator_details / analyze_op_statistic / get_op_type_details"]
-    Q4 --> T4["analyze_communication / analyze_communication_trace"]
+    Q2 --> T2["analyze_overlap/find_slices/get_flow_data/execute_sql_query"]
+    Q3 --> T3["analyze_kernel_details/get_operator_details/analyze_op_statistic/get_op_type_details"]
+    Q4 --> T4["analyze_communication/analyze_communication_trace"]
     Q5 --> T5["get_profiler_config"]
-    Q6 --> T6["execute_sql / execute_sql_to_csv / create_dispatch_view"]
+    Q6 --> T6["execute_sql/execute_sql_to_csv/create_dispatch_view"]
 
     T1 --> D1["Profiling data directory"]
     T2 --> D2["trace_view.json"]
-    T3 --> D3["kernel_details.csv / op_statistic.csv"]
-    T4 --> D4["communication_matrix.json / communication.json"]
+    T3 --> D3["kernel_details.csv/op_statistic.csv"]
+    T4 --> D4["communication_matrix.json/communication.json"]
     T5 --> D5["profiler_info.json"]
     T6 --> D6["ascend_pytorch_profiler.db"]
 ```
@@ -381,7 +381,7 @@ The release process follows the definition in RELEASE.md:
 
 ```mermaid
 sequenceDiagram
-    participant LLM as LLM / Agent
+    participant LLM as LLM/Agent
     participant MCP as MCP Host
     participant Server as FastMCP Server
     participant TV as TraceViewAnalyzeTool
@@ -410,7 +410,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant LLM as LLM / Agent
+    participant LLM as LLM/Agent
     participant MCP as MCP Host
     participant Server as FastMCP Server
     participant KA as KernelDetailsAnalyzer
@@ -433,7 +433,7 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant LLM as LLM / Agent
+    participant LLM as LLM/Agent
     participant MCP as MCP Host
     participant Server as FastMCP Server
     participant MSA as MsProfAnalyzer
@@ -543,15 +543,15 @@ msprof_mcp/
 │   │       └── trace_processor_shell.metadata.json  # Shell metadata
 │   └── tools/
 │       ├── __init__.py
-│       ├── csv_analyze.py            # KernelDetails / OpStatistic / GenericCsv analyzers
-│       ├── json_analyze.py           # ProfilerInfo / CommunicationMatrix / Communication analyzers
+│       ├── csv_analyze.py            # KernelDetails/OpStatistic/GenericCsv analyzers
+│       ├── json_analyze.py           # ProfilerInfo/CommunicationMatrix/Communication analyzers
 │       ├── db_query.py               # SQLite read-only queries and CSV export
 │       ├── msprof_analyze_cmd.py     # msprof-analyze advisor command wrapper
 │       ├── profiler_view_tools.py    # Persistent view creation (dispatch_view, and so on)
 │       └── trace_view/
 │           ├── __init__.py
 │           ├── connection_manager.py # TraceProcessor Shell connection management
-│           ├── perfetto_tool.py      # FlowData / SliceFinder / SliceInfo / SqlQuery tools
+│           ├── perfetto_tool.py      # FlowData/SliceFinder/SliceInfo/SqlQuery tools
 │           ├── query_helpers.py      # SQL query helpers
 │           ├── trace_processor_shell.py  # Shell process management
 │           └── trace_view_analyze.py # TraceViewAnalyzeTool entry point

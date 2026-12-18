@@ -19,7 +19,7 @@
 
 ## 3. Getting Started
 
-**Just state your goal in natural language**, and replace `path/to/…` with the actual path on your machine. For example:
+**Just state your goal in natural language**, and replace `path/to/...` with the actual path on your machine. For example:
 
 | What You Want to Do | Example Prompt |
 | --- | --- |

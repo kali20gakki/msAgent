@@ -145,7 +145,7 @@ Install Skills according to the method supported by the target Agent.
 Suitable for Agents that have integrated the `npx skills` workflow. If the target Agent does not support this tool, use the "manual copy" method below.
 
 ```bash
-git clone https://gitcode.com/Ascend/msagent.git
+git clone https://gitcode.com/Ascend/msagent.git -b 26.3.0
 cd msagent/skills
 
 # View which skills are included in the current repository
@@ -169,7 +169,7 @@ npx skills add . --skill '*' -a trae -a opencode
 This method is suitable for Agents that support scanning local skills directories. Before installation, confirm the skills directory convention of the target Agent.
 
 ```bash
-git clone https://gitcode.com/Ascend/msagent.git
+git clone https://gitcode.com/Ascend/msagent.git -b 26.3.0
 cd msagent/
 
 # opencode
