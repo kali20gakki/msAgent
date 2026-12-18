@@ -16,6 +16,7 @@ from .context import KernelContext, digest
 from .contracts import ContractError, atomic_json, read_json
 
 REPORT_NAME = "kernel_exit.json"
+DELIVERY_RECEIPT = "workflow/launcher-delivery.json"
 
 
 class SDKInvocationError(ContractError):
@@ -237,22 +238,35 @@ def _zombie_returncode(pid):
 
 
 def _delivery_committed(context, attempt_id):
+    """Only explicit launcher success or a legacy digest-bound receipt wins."""
+    if not attempt_id:
+        return False
     try:
-        receipt = read_json(context.evidence / "invocation_receipt.json")
+        result = read_json(context.result_path)
     except ContractError:
         return False
-    if "result_sha256" in receipt:
+    try:
+        receipt = read_json(context.evidence / DELIVERY_RECEIPT)
+    except ContractError:
+        receipt = None
+    if isinstance(receipt, dict):
+        return (
+            receipt.get("framework_accepted") is True
+            and receipt.get("sdk_status") == "completed"
+            and receipt.get("attempt_id") == attempt_id
+            and receipt.get("brief_sha256") == digest(context.brief)
+            and receipt.get("result_sha256") == digest(result)
+        )
+    try:
+        legacy = read_json(context.evidence / "invocation_receipt.json")
+    except ContractError:
+        return False
+    if "result_sha256" in legacy:
         # 旧式回执：attempt_id 与逐字节结果哈希双重绑定。
-        try:
-            return (bool(attempt_id) and receipt.get("attempt_id") == attempt_id
-                    and receipt["result_sha256"] == digest(read_json(context.result_path)))
-        except ContractError:
-            return False
-    # 状态机 deliver 回执：committed 提交即事实，结果在场即可。
-    if receipt.get("state") == "deliver":
-        return context.result_path.exists()
-    # launcher 兜底回执：attempt_id 绑定，结果在场即可。
-    return bool(attempt_id) and receipt.get("attempt_id") == attempt_id and context.result_path.exists()
+        return (legacy.get("attempt_id") == attempt_id
+                and legacy["result_sha256"] == digest(result))
+    # 状态机 deliver 回执只是提交事实，不证明 launcher review/install 已成功。
+    return False
 
 
 def observe_exit(brief_path: Path, run_root: Path, *, pid: int, attempt_id: str | None = None,

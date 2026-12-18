@@ -14,9 +14,9 @@ import math
 import os
 import sys
 
-from .context import KernelContext
+from .context import KernelContext, digest
 from .contracts import ContractError, atomic_json, read_json
-from .lifecycle import REPORT_NAME, SDKInvocationError
+from .lifecycle import DELIVERY_RECEIPT, REPORT_NAME, SDKInvocationError
 from .state_machine.engine import Engine
 from .state_machine.spec import TERMINAL
 
@@ -70,12 +70,12 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             maximum = max_turns - used_turns
             if maximum <= 0:
                 raise ContractError("shared Kernel turn budget exhausted")
-        digest = Engine(context.workspace, context.brief).resume()["digest"]
+        resume_digest = Engine(context.workspace, context.brief).resume()["digest"]
         prompt = (
             f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n"
             f"支持命令的 Python 解释器：{sys.executable}\n"
             f"Kernel 有效配置：{json.dumps(kernel_config['options'], ensure_ascii=False)}\n"
-            f"状态机 Resume Digest：{json.dumps(digest, ensure_ascii=False)}\n"
+            f"状态机 Resume Digest：{json.dumps(resume_digest, ensure_ascii=False)}\n"
             + ("本次为宿主续跑调用；凭 states/ 状态链接续，不要假设推理服务仍在线。\n" if resume else "")
             + frozen
         )
@@ -172,6 +172,7 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
     if not check["contract_validated"]:
         raise ContractError(f"invalid domain delivery: {check}")
     review_result = None
+    install_receipt = None
     if result_data["status"] in {"completed", "partial"}:
         if review is None:
             raise ContractError("positive delivery requires an independent review callback")
@@ -180,7 +181,24 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         if not isinstance(review_result, dict) or review_result.get("verdict") != "approve":
             raise ContractError(f"independent review did not approve delivery: {review_result}")
         from .runtime_install import install_best
-        install_best(context, result_data, completion={
+        install_receipt = install_best(context, result_data, completion={
             "attempt_id": _attempt_id(context), "turns_used": total_turns,
+            "sdk_status": result.status,
+            "result_sha256": digest(result_data),
             "independent_review": review_result})
+    attempts = _attempt_id(context)
+    atomic_json(context.evidence / DELIVERY_RECEIPT, {
+        "schema_version": "1.0",
+        "brief_sha256": digest(context.brief),
+        "result_sha256": digest(result_data),
+        "attempt_id": attempts,
+        "sdk_status": result.status,
+        "framework_accepted": True,
+        "domain_status": result_data.get("status"),
+        "runtime_install": (
+            "installed" if isinstance(install_receipt, dict)
+            and install_receipt.get("state") == "installed"
+            else "not_required"
+        ),
+    })
     return result

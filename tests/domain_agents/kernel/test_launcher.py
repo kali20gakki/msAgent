@@ -223,6 +223,52 @@ def test_t9_full_loop_outer_contracts(tmp_path, capsys, monkeypatch):
     assert deliver["meta"]["status"] == "committed"
     receipt = read_json(ws / "evidence/invocation_receipt.json")
     assert receipt["domain_status"] == "completed"
+    launcher_receipt = read_json(ws / "evidence/workflow/launcher-delivery.json")
+    assert launcher_receipt["framework_accepted"] is True
+    assert launcher_receipt["sdk_status"] == "completed"
+    assert launcher_receipt["domain_status"] == "completed"
+
+
+def test_delivery_committed_requires_launcher_receipt(tmp_path):
+    from domain_agents.kernel import lifecycle
+    from domain_agents.kernel.context import digest
+    from domain_agents.kernel.contracts import atomic_json
+
+    evidence = tmp_path / "evidence"
+    result_path = tmp_path / "result.json"
+    context = SimpleNamespace(
+        brief={"brief_id": "brief"},
+        workspace=tmp_path,
+        evidence=evidence,
+        result_path=result_path,
+    )
+    result = {"status": "completed"}
+    atomic_json(result_path, result)
+    atomic_json(evidence / "invocation_receipt.json", {"state": "deliver"})
+    assert lifecycle._delivery_committed(context, "attempt") is False
+    atomic_json(evidence / lifecycle.DELIVERY_RECEIPT, {
+        "brief_sha256": digest(context.brief),
+        "result_sha256": digest(result),
+        "attempt_id": "attempt",
+        "sdk_status": "completed",
+        "framework_accepted": True,
+    })
+    assert lifecycle._delivery_committed(context, "attempt") is True
+    assert lifecycle._delivery_committed(context, "other") is False
+    atomic_json(result_path, {"status": "changed"})
+    assert lifecycle._delivery_committed(context, "attempt") is False
+
+
+def test_resolve_artifact_rejects_evidence_prefix(tmp_path):
+    from domain_agents.kernel.artifacts import resolve_artifact
+
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    artifact = evidence / "final_report.md"
+    artifact.write_text("report", encoding="utf-8")
+    assert resolve_artifact(evidence, "final_report.md") == artifact
+    with pytest.raises(ContractError, match="relative to evidence/"):
+        resolve_artifact(evidence, "evidence/final_report.md")
 
 
 def test_t9_non_terminal_exit_asks_resume(tmp_path, capsys):

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..context import contained
@@ -97,6 +97,25 @@ def _evidence_list(ctx: ValidateContext, refs: Any, field_: str, errors: Errors)
     if isinstance(refs, list):
         for index, ref in enumerate(refs):
             _evidence(ctx, ref, f"{field_}[{index}]", errors)
+
+
+def _evidence_dir(ctx: ValidateContext) -> Path:
+    """Resolve the invocation's evidence directory from the frozen brief paths."""
+    process = (ctx.brief or {}).get("process") or {}
+    raw = process.get("evidence_dir")
+    if isinstance(raw, str) and raw.strip():
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            return candidate
+        ev_parts = PurePosixPath(raw.replace("\\", "/")).parts
+        ws_parts = tuple(ctx.workspace.parts)
+        if ev_parts:
+            for matched in range(min(len(ev_parts), len(ws_parts)), 0, -1):
+                if tuple(ws_parts[-matched:]) == tuple(ev_parts[:matched]):
+                    return ctx.workspace.joinpath(*ev_parts[matched:])
+            return ctx.workspace.joinpath(*ev_parts)
+        return ctx.workspace / candidate
+    return ctx.workspace / "evidence"
 
 
 def _isolated_diff(ctx: ValidateContext, snapshot: str, errors: Errors, field_: str) -> None:
@@ -619,6 +638,20 @@ def check_deliver(ctx: ValidateContext, data: dict, errors: Errors) -> None:
                     _err(errors, f"results.proposal_ref.{fe.field}", fe.message)
             except ImportError:
                 pass
+            from ..artifacts import resolve_artifact
+
+            artifacts = proposal.get("artifacts")
+            if isinstance(artifacts, list):
+                evidence_dir = _evidence_dir(ctx)
+                for index, artifact in enumerate(artifacts):
+                    try:
+                        resolve_artifact(evidence_dir, artifact)
+                    except ContractError as exc:
+                        _err(
+                            errors,
+                            f"results.proposal_ref.artifacts[{index}]",
+                            str(exc),
+                        )
             if proposal.get("kind") != "config_snapshot":
                 _err(errors, "results.proposal_ref.kind", "最终提案必须为 config_snapshot")
             try:

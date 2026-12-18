@@ -348,7 +348,7 @@ def kernel_result(ws: Path, *, status: str, completed: int, assigned: int,
 
 def do_deliver(capsys, ws: Path, brief: Path, *, verify_ref: str, changed: list[str],
                assigned: int = 5, domain_status: str = "completed",
-               expect_fail: bool = False) -> dict:
+               expect_fail: bool = False, artifacts: list[str] | None = None) -> dict:
     meta = meta_of(ws, "deliver.json")
     _, out = cli(capsys, ws, "status", brief=brief)
     completed = out["ledger"]["completed_rounds"]
@@ -366,7 +366,8 @@ def do_deliver(capsys, ws: Path, brief: Path, *, verify_ref: str, changed: list[
                                         "confidence": "high", "conditions": ""},
                     "internal_validation": {"self_tested": True, "protocol": "AISBench 3 轮",
                                             "observed": "+6.18%"},
-                    "reversible": True, "artifacts": ["evidence/final_report.md"]}
+                    "reversible": True,
+                    "artifacts": ["final_report.md"] if artifacts is None else artifacts}
         ev(ws, "proposals/final_snapshot.json", json.dumps(proposal))
     ev(ws, "kernel_result.json", json.dumps(
         kernel_result(ws, status=domain_status, completed=completed, assigned=assigned,
@@ -534,6 +535,23 @@ def test_t1_defer_e2e_and_final_forced_verify(tmp_path, capsys):
     projection = json.loads((ws / "state.json").read_text())
     assert projection["current_stage"] == "delivery"
     assert projection["workflow"] == "kernel/v1"
+
+
+def test_deliver_rejects_workspace_relative_artifact(tmp_path, capsys):
+    ws, brief = make_ws(tmp_path)
+    do_setup(capsys, ws, brief)
+    do_plan(capsys, ws, brief, "r01_plan.json", opp_id="op1", target=SRC_A)
+    do_implement(capsys, ws, brief, "r01_implement.json", opp_id="op1",
+                 outcome="ready_for_verify", changes={SRC_A: A_V2}, next_state="verify")
+    do_verify(capsys, ws, brief, "r01_verify.json", outcome="keep")
+    out = do_deliver(
+        capsys, ws, brief, verify_ref="states/r01_verify.json", changed=[SRC_A],
+        artifacts=["evidence/final_report.md"], expect_fail=True,
+    )
+    assert fields(out) == ["results.proposal_ref.artifacts[0]"]
+    error = out["errors"][0]["location"]
+    assert "relative to evidence/" in error
+    assert "final_report.md" in error
 
 
 # ------------------------------------------------------------------ T2
