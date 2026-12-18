@@ -1514,6 +1514,41 @@ def test_collect_kernel_supervised_failure_survives_cleanup_error(tmp_path, monk
     assert result.metrics["service_cleanup"]["error"]
 
 
+def test_kernel_runtime_install_gate_rejects_uninstalled_delivery(tmp_path, monkeypatch):
+    from types import SimpleNamespace as _SimpleNamespace
+
+    from domain_agents.kernel import runtime_install
+    from domain_agents.kernel.context import KernelContext
+    from domain_agents.kernel.contracts import ContractError
+
+    deps, run_dir = _deps(tmp_path)
+    workspace = run_dir / "kernel" / "c0-r1"
+    (workspace / "proposals").mkdir(parents=True)
+    (workspace / "proposals" / "final.json").write_text(
+        json.dumps({"change": {"files": [{"path": "carrier/vllm_ascend/op.py",
+                                          "sha256": "a" * 64}]}}),
+        encoding="utf-8",
+    )
+    brief = {"domain": "kernel", "process": {"workspace_dir": str(workspace)}}
+    result = {"status": "completed", "proposals": ["proposals/final.json"]}
+
+    monkeypatch.setattr(
+        KernelContext, "from_brief",
+        classmethod(lambda cls, _brief, _root: _SimpleNamespace(workspace=workspace)),
+    )
+    monkeypatch.setattr(
+        runtime_install, "verify_installed",
+        lambda *_args: (_ for _ in ()).throw(
+            ContractError("kernel delivery has file changes but workflow/runtime-install.json is missing")
+        ),
+    )
+    error = domain_exec._kernel_runtime_install_error(brief, result, deps)
+    assert error and "runtime-install.json" in error
+
+    monkeypatch.setattr(runtime_install, "verify_installed", lambda *_args: {})
+    assert domain_exec._kernel_runtime_install_error(brief, result, deps) is None
+
+
 def test_spawn_duplicate_with_live_pid_returns_still_running_for_domain_slot(
     tmp_path, monkeypatch
 ):
