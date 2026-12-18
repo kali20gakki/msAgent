@@ -1,0 +1,19 @@
+{
+  "trace_config": {
+    "enable_block_time": false,
+    "descid_display": {
+      "1001": "QK_Matmul_M",
+      "1002": "QK_Fixpipe_FIX",
+      "1003": "PV_Matmul_M",
+      "1004": "PV_Fixpipe_FIX",
+      "1005": "Softmax_V",
+      "1007": "OnlineUpdate_V",
+      "1009": "Q_Load_MTE2",
+      "1010": "K_Load_MTE2",
+      "1011": "V_Load_MTE2",
+      "1012": "P_Writeback_MTE3",
+      "1013": "Out_Writeback_MTE3",
+      "1014": "Out_Cast_V"
+    }
+  }
+}
