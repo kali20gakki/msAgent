@@ -141,41 +141,32 @@ pre-commit run --all-files
 
 The configuration files are in `.pre-commit-config.yaml` and the `pre-commit/` directory. For Python code style and static check rules, see `pre-commit/pyproject.toml`.
 
-[Skill-reviewer](https://gitcode.com/HiAgent/Skill-reviewer) v0.2.2 runs local
+Skill review uses [Skill-reviewer](https://gitcode.com/HiAgent/Skill-reviewer) v0.2.2 to run local
 static structure checks and nine-dimension scoring without an API key.
-On local `git commit`, Reviewer and Scanner check only Skills owning staged
-file additions, modifications, or rename targets. Changes to manifests, scripts,
-references, or assets trigger both checks for the owning Skill, once per Skill.
-Reviewer checks each affected manifest; a `REJECT` verdict blocks the commit.
-Scanner checks each affected Skill's entire directory using static rules and behavioral
-analysis. Only CRITICAL findings are displayed and fail the check; lower severity
-findings are hidden. Scanner execution errors remain visible.
-Unchanged Skills are not scanned. Full-repository scans and cross-skill overlap checks are not run.
+On local `git commit`, Reviewer and Scanner check only the Skill that owns the files added, modified, or renamed in the staging area.
+Modifying `SKILL.md`, scripts, reference documents, or resource files triggers the check for the owning Skill. Each Skill is checked only once.
+Reviewer reviews the `SKILL.md` of these Skills and blocks the current commit when the verdict is `REJECT`.
+Scanner scans the entire directory of each of these Skills with static rules and behavioral analysis enabled, and displays only CRITICAL findings.
+Findings of other levels are not displayed and do not fail the check. CRITICAL findings make the check return a non-zero result and block the commit. Scan execution errors are still displayed.
+Unchanged Skills are not scanned, and no full-repository scan or cross-skill overlap check is performed.
 
-Both hooks also support the `manual` stage with the same staged-changes filter.
-Even `--all-files` does not include unchanged Skills. Run before committing with:
+Both hooks also support the `manual` stage but still select only the Skills involved in staged changes. Even if you pass
+`--all-files`, unchanged Skills are not scanned. You can run them manually before committing:
 
 ```bash
 pre-commit run skill-reviewer --hook-stage manual --all-files
 pre-commit run skill-scanner-local --hook-stage manual --all-files
 ```
 
-These checks are not online gates and are explicitly skipped in pre-commit.ci.
-Other general-purpose hooks continue to exclude `skills/`; Gitleaks covers Skill
-file changes. Initial installation requires network access to download the tools
-and Python dependencies; subsequent analysis is local without LLM or remote APIs.
-Candidate Skill scripts are not executed. Scanner uses
-`cisco-ai-skill-scanner==2.2.2` and scoped suppressions from
-`pre-commit/skill-scanner-policy.yaml`; no rules are globally disabled.
+These two checks are not part of the online gates and are configured to be skipped in pre-commit.ci.
+Other general-purpose hooks continue to exclude `skills/`, and Gitleaks still covers changes to Skill files.
+The first run requires network access to download the tools and their Python dependencies. Subsequent analysis is performed locally without enabling an LLM or remote APIs,
+and candidate Skill scripts are not executed. Scanner uses `cisco-ai-skill-scanner==2.2.2`.
+The suppression policy is in `pre-commit/skill-scanner-policy.yaml`, and no rules are globally disabled.
 
-Scan results and assessment reports remain local and are not tracked or uploaded.
+Scan results and review documents remain local and are not tracked in version control or uploaded to the repository.
 
-Reviewer now loads
-`pre-commit/skill-reviewer-policy.yaml` for 36 reviewed false positives; score gates
-and YAML/metadata errors remain active. Scanner suppresses 8 CRITICAL false positives.
-Three anti-outlier `.eval()` findings remain because they share a rule and file with
-a `compile` finding, which cannot be selectively exempted by this policy schema.
-Existing suppressions have no expiration; review them again when the relevant code changes.
+Reviewer currently suppresses 36 reviewed false positives locally through `pre-commit/skill-reviewer-policy.yaml`. The score gate and YAML/metadata errors remain active. Scanner suppresses 8 CRITICAL false positives. The three anti-outlier `.eval()` findings share a rule with the `compile` finding in the same file. They cannot be distinguished precisely. Therefore, they are not suppressed for now. Existing suppressions do not expire. You must review them again when the related code changes.
 
 ### 5. Submitting a Pull Request
 

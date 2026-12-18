@@ -65,15 +65,16 @@ MindStudio-Agent adopts a modular architecture built on the deepagents runtime a
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │                      Interaction Layer                      │
-│              ┌──────────────────┐                           │
-│              │ CLI (msAgent)    │                           │
-│              └──────────────────┘                           │
+│      ┌────────────────────┐   ┌──────────────────────┐      │
+│      │ CLI (msAgent)      │   │ End-to-End Capability│      │
+│      └────────────────────┘   │ One entry per scene  │      │
+│                               └──────────────────────┘      │
 └─────────────────────────────────────────────────────────────┘
                               ↓
 ┌─────────────────────────────────────────────────────────────┐
 │                Assembly and Scheduling Layer                │
 │  ┌──────────────────────────────────────────────────────┐   │
-│  │ Initializer / ConfigRegistry / Factory assembly chain│   │
+│  │ Initializer/ConfigRegistry/Factory assembly chain│   │
 │  └──────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────┘
                               ↓
@@ -93,10 +94,12 @@ MindStudio-Agent adopts a modular architecture built on the deepagents runtime a
 │  │ MCP      │  │ Checkpointer │  │ CompositeBackend │       │
 │  └──────────┘  └──────────────┘  └──────────────────┘       │
 │  ┌──────────┐  ┌─────────────────────────────────────────┐  │
-│  │ Audit    │  │ LocalShell / VFS / session history      │  │
+│  │ Audit    │  │ LocalShell/VFS/session history      │  │
 │  └──────────┘  └─────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────┘
 ```
+
+End-to-end capabilities sit alongside the CLI session as another type of entry point in the interaction layer, providing a one-stop debugging and tuning experience for complete scenarios. Each end-to-end scenario opens its own separate entry point and does not share the existing `msagent` session entry point. When you add scenarios later, add the corresponding entry point for each scenario.
 
 ### 3.1.2 Core Modules
 
@@ -175,7 +178,7 @@ sequenceDiagram
 
     User->>Entry: Start (msAgent)
     Entry->>Init: create_graph(...)
-    Init->>Config: Load Agent / LLM / MCP / Approval / Checkpointer configurations
+    Init->>Config: Load Agent/LLM/MCP/Approval/Checkpointer configurations
     Config-->>Init: Return configuration objects
     Init->>MCP: Create MCP client
     MCP-->>Init: Return MCP tools

@@ -6,7 +6,7 @@ Taking the Qwen3.6-27B model as an example, this section shows how to use the `Q
 
 ### 1.1 Entering the Requirements and Confirming the Tuning Information
 
-1. In msagent, select the `Quantizer` agent and describe the model path, save path, quantization scheme, device, and accuracy requirements in natural language. For example: "Quantize `/path/to/Qwen3.6-27B` with W8A8, save the quantization result to `/path/to/output`, use NPU 6 and 7, and keep the accuracy loss on the MMMU-PRO dataset within 1%."
+1. In msagent, select the `Quantizer` agent and describe the model path, save path, quantization scheme, device, and accuracy requirement in natural language. For example: "Quantize `/path/to/Qwen3.6-27B` with W8A8, save the quantization result to `/path/to/output`, use NPU 6 and 7, and keep the accuracy loss on the MMMU-PRO dataset within 1%."
 
    ![Select Quantizer and enter the quantization tuning requirements](../figures/best_practices/quantizer-auto-tuning-input.png)
 

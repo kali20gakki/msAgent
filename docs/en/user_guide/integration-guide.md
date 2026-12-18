@@ -20,7 +20,7 @@ This method applies to agents that support the `npx skills` workflow, such as Tr
 The `-a` parameter specifies the target agent. Before running the following commands, replace `<agent>` with the name of the target agent, for example, `trae`, `opencode`, `claude`, `cursor`, or `windsurf`. For the list of supported agents, see the output of `npx skills --help`.
 
 ```bash
-git clone https://gitcode.com/Ascend/msagent.git -b master
+git clone https://gitcode.com/Ascend/msagent.git -b 26.3.0
 cd msagent/skills
 
 # Install a single Skill
@@ -38,7 +38,7 @@ npx skills add . --all -a <agent>
 This method does not depend on `npx` and works with any agent. After cloning the repository, copy the target Skill directory into the agent's skills scanning path:
 
 ```bash
-git clone https://gitcode.com/Ascend/msagent.git -b master
+git clone https://gitcode.com/Ascend/msagent.git -b 26.3.0
 
 # opencode
 cp -r msagent/skills/ascend-profiler-db-explorer ~/.config/opencode/skills/

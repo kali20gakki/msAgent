@@ -14,7 +14,7 @@ msAgent is a one-stop debugging and tuning solution for the Ascend development p
 
 - Specialized agents for different problem domains, such as performance tuning, accuracy analysis, model quantization, operator tuning, documentation experience, and code review.
 - An LLM adaptation layer for multiple model providers, supporting model integration from OpenAI, Anthropic, Google/Gemini, and others.
-- An MCP (Model Context Protocol) tool integration mechanism for extending external capabilities.
+- A Model Context Protocol (MCP) tool integration mechanism for extending external capabilities.
 - A skill assembly capability for workflow reuse.
 - Checkpoint, context compression, approval, timeout, and retry mechanisms for stable operation of long-running sessions.
 
@@ -71,29 +71,29 @@ Using agents to debug and tune in the Ascend ecosystem faces several typical dif
 
 ```mermaid
 flowchart TB
-    User["User / Tuning Engineer"] --> CLI["CLI / TUI session layer<br/>app.py + chat.py + Session"]
+    User["User/Tuning Engineer"] --> CLI["CLI/TUI session layer<br/>app.py + chat.py + Session"]
 
     CLI --> INIT["Initializer<br/>Runtime assembly and cache center"]
 
     INIT --> REG["ConfigRegistry<br/>Built-in defaults + global overrides"]
     INIT --> AF["AgentFactory<br/>deepagents graph construction"]
-    INIT --> MF["MCPFactory / MCPClient"]
+    INIT --> MF["MCPFactory/MCPClient"]
     INIT --> SF["SkillFactory"]
     INIT --> LF["LLMFactory"]
     INIT --> CPF["Checkpointer creation"]
 
-    AF --> DAG["deepagents / LangGraph Compiled Graph"]
-    DAG --> MW["Middlewares<br/>Memory / Skills / Retry / ToolResultEviction / SystemMessage"]
+    AF --> DAG["deepagents/LangGraph Compiled Graph"]
+    DAG --> MW["Middlewares<br/>Memory/Skills/Retry/ToolResultEviction/SystemMessage"]
     DAG --> TOOLS["Runtime Tools<br/>deepagents built-ins + catalog tools + web_search + MCP tools"]
-    DAG --> CTX["AgentContext / AgentState"]
+    DAG --> CTX["AgentContext/AgentState"]
 
     REG --> GLOBAL["MSAGENT_HOME<br/>default ~/.msagent/"]
     REG --> DEFAULTS["resources/configs/default/"]
 
     MF --> MCP["External MCP Servers<br/>default msprof-mcp"]
     SF --> SKILLS["Project skills/ + global skills + built-in skills"]
-    LF --> MODELS["OpenAI / Anthropic / Google(Gemini)"]
-    CPF --> CHECKPOINT["Memory / SQLite Checkpointer"]
+    LF --> MODELS["OpenAI/Anthropic/Google(Gemini)"]
+    CPF --> CHECKPOINT["Memory/SQLite Checkpointer"]
 
     DAG --> BACKEND["CompositeBackend<br/>LocalShell + Filesystem routes"]
     BACKEND --> HIST["conversation_history/"]
@@ -115,9 +115,9 @@ Overall, msAgent adopts an approach of "**unified entry layer, centralized runti
 | Module | Representative Path | Main Responsibilities | Design Highlights |
 | -- | -- | -- | -- |
 | CLI startup layer | src/msagent/cli/bootstrap/ | Parse commands, start sessions, and route to chat/config modes. | `normalize_argv()` automatically routes bare invocations to the default interactive session. |
-| Session layer | src/msagent/cli/core/ | Save thread context, session state, hot-switching of Agent/Model, and tool output memory. | `Context` and `Session` isolate runtime UI state from the graph lifecycle. |
+| Session layer | src/msagent/cli/core/ | Save thread context, session state, hot-switching of agent/model, and tool output memory. | `Context` and `Session` isolate runtime UI state from the graph lifecycle. |
 | Message dispatch layer | src/msagent/cli/dispatchers/ | Handle slash commands, regular messages, streaming output, and approval resume. | `MessageDispatcher` is the main entry point for single-turn conversation execution. |
-| Configuration layer | src/msagent/configs/ | Define configuration models for agent/LLM/MCP/Approval/checkpointer and so on. | Modeled with Pydantic, with version migration logic retained. |
+| Configuration layer | src/msagent/configs/ | Define configuration models for agent/LLM/MCP/approval/checkpointer and so on. | Modeled with Pydantic, with version migration logic retained. |
 | Runtime assembly layer | src/msagent/cli/bootstrap/initializer.py | Aggregate all configuration, create the graph, and cache the visible capability catalog. | Serves as the true dependency injection center of the system. |
 | Agent construction layer | src/msagent/agents/factory.py | Call `create_deep_agent()` to compile the graph and inject middleware and backends. | Tool filtering, system prompt rendering, result externalization, and other capabilities are centralized here. |
 | LLM layer | src/msagent/llms/factory.py | Parse model Provider, API Key, Base URL, timeout, and HTTP client parameters. | Compatible with both official and OpenAI-compatible gateways. |
@@ -132,7 +132,7 @@ Overall, msAgent adopts an approach of "**unified entry layer, centralized runti
 ```mermaid
 sequenceDiagram
     participant User as User
-    participant App as app.py / legacy parser
+    participant App as app.py/legacy parser
     participant Chat as handle_chat_command
     participant Ctx as Context.create
     participant Init as Initializer
@@ -145,7 +145,7 @@ sequenceDiagram
     User->>App: msagent [-a Agent] [-m Model] [message]
     App->>Chat: Parse into a default session command
     Chat->>Ctx: Create a runtime Context
-    Ctx->>Init: load_agent_config / load_llm_config
+    Ctx->>Init: load_agent_config/load_llm_config
     Init->>Reg: Resolve global paths and project state, and load the layered configuration
     Reg-->>Init: agent/LLM/MCP/Approval/checkpointer configuration
     Init->>MCP: Create MCPClient
@@ -190,7 +190,7 @@ The default template includes 8 main agents, all assembled through YAML configur
 | Operator | Operator performance optimization | No | `impl:deepagents:*` + specific MCP patterns | AscendC operator optimization, operator profiler | explorer + general-purpose |
 | Minos | Documentation experience and code review | No | `impl:deepagents:*` | `document-ux-review`, `gitcode-code-reviewer` | explorer |
 | SpecTrainer | Speculative decoding on-policy resampling (response regeneration) | No | `impl:deepagents:*` | `speculators:*` (precheck → input normalization → regenerate pre-tokenized samples) | explorer |
-| HostCPU | Host-side configuration audit and CPU binding tuning | No | `impl:deepagents:*` | host-cpu configuration audit, binding plan, symptom attribution | explorer + general-purpose |
+| HostCPU | Host-side configuration audit and core binding tuning | No | `impl:deepagents:*` | host-cpu configuration audit, core binding plan, symptom attribution | explorer + general-purpose |
 
 This design implies:
 
@@ -218,12 +218,12 @@ Default agents define their runtime behavior through the sequence of "problem do
 
 ```mermaid
 flowchart LR
-    U["User question"] --> Q1["Performance / Profiling"]
-    U --> Q2["Accuracy anomalies / NaN / consistency"]
-    U --> Q3["Quantization / model adaptation"]
-    U --> Q4["msmodeling modeling / deployment planning"]
+    U["User question"] --> Q1["Performance/Profiling"]
+    U --> Q2["Accuracy anomalies/NaN/consistency"]
+    U --> Q3["Quantization/model adaptation"]
+    U --> Q4["msmodeling modeling/deployment planning"]
     U --> Q5["Operator performance bottlenecks"]
-    U --> Q6["Documentation experience / code review"]
+    U --> Q6["Documentation experience/code review"]
     U --> Q7["Speculative decoding data resampling"]
 
     Q1 --> H["Profiler"]
@@ -233,22 +233,22 @@ flowchart LR
     Q5 --> I["Operator"]
     Q6 --> M["Minos"]
     Q7 --> S["SpecTrainer"]
-    U --> Q8["Host configuration / CPU binding / low utilization"]
+    U --> Q8["Host configuration/core binding/low utilization"]
     Q8 --> C["HostCPU"]
 
     H --> H1["Prompt: Performance analysis methodology"]
     H --> H2["Tools: deepagents + msprof-mcp"]
-    H --> H3["Skills: profiler DB / fast and slow cards / MFU"]
+    H --> H3["Skills: profiler DB/fast and slow cards/MFU"]
     H --> H4["Subagents: explorer + general-purpose + ascend-knowledge"]
 
     A --> A1["Prompt: Accuracy diagnosis methodology"]
     A --> A2["Tools: deepagents"]
-    A --> A3["Skills: RL consistency / NaN detection"]
+    A --> A3["Skills: RL consistency/NaN detection"]
     A --> A4["Subagents: explorer + general-purpose"]
 
     Z --> Z1["Prompt: Quantization and adaptation methodology"]
     Z --> Z2["Tools: deepagents"]
-    Z --> Z3["Skills: msModelSlim analysis / adaptation / quantization"]
+    Z --> Z3["Skills: msModelSlim analysis/adaptation/quantization"]
     Z --> Z4["Subagents: explorer + general-purpose"]
 
     O --> O1["Prompt: Simulation modeling methodology"]
@@ -258,22 +258,22 @@ flowchart LR
 
     I --> I1["Prompt: Operator tuning methodology"]
     I --> I2["Tools: deepagents + specific MCP"]
-    I --> I3["Skills: AscendC / operator profiler"]
+    I --> I3["Skills: AscendC/operator profiler"]
     I --> I4["Subagents: explorer + general-purpose"]
 
-    M --> M1["Prompt: Documentation walkthrough / review methodology"]
+    M --> M1["Prompt: Documentation walkthrough/review methodology"]
     M --> M2["Tools: deepagents"]
-    M --> M3["Skills: document-ux-review / PR review"]
+    M --> M3["Skills: document-ux-review/PR review"]
     M --> M4["Subagents: explorer"]
 
     S --> S1["Prompt: Resampling criteria and data specifications"]
     S --> S2["Tools: deepagents"]
-    S --> S3["Skills: precheck / normalization / response regeneration"]
+    S --> S3["Skills: precheck/normalization/response regeneration"]
     S --> S4["Subagents: explorer"]
 
-    C --> C1["Prompt: Configuration thresholds / NUMA affinity / evidence degradation"]
+    C --> C1["Prompt: Configuration thresholds/NUMA affinity/evidence degradation"]
     C --> C2["Tools: deepagents"]
-    C --> C3["Skills: configuration audit / binding plan / attribution orchestration"]
+    C --> C3["Skills: configuration audit/core binding plan/attribution orchestration"]
     C --> C4["Subagents: explorer + general-purpose"]
 ```
 
@@ -281,10 +281,10 @@ The 8 default agents share the same runtime skeleton and differ through configur
 
 | Dimension | Profiler | Accuracy | Quantizer | Modeling | Operator | Minos | SpecTrainer | HostCPU |
 | -- | -- | -- | -- | -- | -- | -- | -- | -- |
-| Primary problem domain | Profiling/performance bottlenecks | Accuracy anomalies | Quantization and adaptation | `msmodeling` simulation modeling | Operator optimization | Documentation and code review | Speculative decoding training data resampling | Host configuration / CPU binding / system-level interference |
-| Prompt focus | Scheduling, hot spots, communication, MFU | Consistency, NaN, overflow | Model structure, quantization risks, adaptation costs | Simulation parameters, deployment modes, input constraints, validation paths | Operator hot spots, end-to-end performance | Getting-started experience, documentation usability, PR risks | Endpoint readiness and `return_token_ids`, data parseability, record count/concurrency/sampling parameters, artifact and report paths | Configuration thresholds, NUMA affinity, binding feasibility, evidence degradation |
+| Primary problem domain | Profiling/performance bottlenecks | Accuracy anomalies | Quantization and adaptation | `msmodeling` simulation modeling | Operator optimization | Documentation and code review | Speculative decoding training data resampling | Host configuration/core binding/system-level interference |
+| Prompt focus | Scheduling, hot spots, communication, MFU | Consistency, NaN, overflow | Model structure, quantization risks, adaptation costs | Simulation parameters, deployment modes, input constraints, validation paths | Operator hot spots, end-to-end performance | Getting-started experience, documentation usability, PR risks | Endpoint readiness and `return_token_ids`, data parseability, record count/concurrency/sampling parameters, artifact and report paths | Configuration thresholds, NUMA affinity, core binding feasibility, evidence degradation |
 | Tool boundaries | deepagents + `msprof-mcp` | deepagents | deepagents | deepagents | `deepagents` + specific MCP | deepagents | deepagents | deepagents |
-| Skill combination characteristics | Strongly relies on Profiling data analysis skills. | Strongly relies on diagnostic skills. | Strongly relies on quantization/adaptation skills. | First version reserves dedicated `msmodeling` skill extension slots. | Strongly relies on operator tuning skills. | Strongly relies on process review skills. | Strongly relies on on-policy regeneration orchestration skills. | Strongly relies on host-cpu configuration audit / binding / attribution orchestration skills. |
+| Skill combination characteristics | Strongly relies on Profiling data analysis skills. | Strongly relies on diagnostic skills. | Strongly relies on quantization/adaptation skills. | First version reserves dedicated `msmodeling` skill extension slots. | Strongly relies on operator tuning skills. | Strongly relies on process review skills. | Strongly relies on on-policy regeneration orchestration skills. | Strongly relies on host-cpu configuration audit/core binding/attribution orchestration skills. |
 | Collaboration approach | Main agent makes decisions, subagents supplement with exploration and comprehensive analysis. | Same as left | Same as left | Same as left | Same as left | Leans toward explorer for auxiliary information collection. | Same as left | Main agent makes decisions, subagents supplement with exploration and comprehensive analysis. |
 
 The default agent architecture maps different problem domains to different analysis strategies and capability boundaries through configuration. When adding agents, follow the same extension approach: define capabilities through prompt, skill, tool pattern, and subagent combinations, without duplicating the runtime implementation.
@@ -380,9 +380,9 @@ The key features of the configuration system are as follows:
 
 #### 6.3 Path Responsibilities
 
-- `working_dir`: The root directory for agent file operations, shell, and project-level `skills/`.
-- `AppPaths`: The global configuration, prompt, skill, cache, OAuth, and log directories.
-- `ProjectPaths`: The memory, history, checkpoint, conversation history, and audit of the current project.
+- `working_dir`: Root directory for agent file operations, shell, and project-level `skills/`.
+- `AppPaths`: Global configuration, prompt, skill, cache, OAuth, and log directories.
+- `ProjectPaths`: Memory, history, checkpoint, conversation history, and audit of the current project.
 
 Different projects share the user configuration but do not share session state.
 
@@ -433,7 +433,7 @@ The external MCP service enabled in the default template is `msprof-mcp`. MCP in
 flowchart TB
     AgentCfg["AgentConfig"] --> ToolPattern["tools.patterns"]
     AgentCfg --> SkillPattern["skills.patterns"]
-    AgentCfg --> Timeout["execution_timeout_seconds / output_max_tokens"]
+    AgentCfg --> Timeout["execution_timeout_seconds/output_max_tokens"]
 
     ToolPattern --> RuntimeTools["Runtime built-in Tools"]
     ToolPattern --> MCPTools["MCP Tools"]
@@ -442,7 +442,7 @@ flowchart TB
     RuntimeTools --> AgentGraph["Compiled Graph"]
     MCPTools --> AgentGraph
     SkillCatalog --> AgentGraph
-    Timeout --> Middleware["Timeout Wrapper / ToolResultEvictionMiddleware"]
+    Timeout --> Middleware["Timeout Wrapper/ToolResultEvictionMiddleware"]
     Middleware --> AgentGraph
 ```
 
@@ -455,11 +455,11 @@ sequenceDiagram
     participant User as User
     participant Session as Session
     participant Msg as MessageDispatcher
-    participant Graph as LangGraph / deepagents graph
+    participant Graph as LangGraph/deepagents graph
     participant LLM as LLM
     participant HITL as InterruptHandler
-    participant Tool as Tool / MCP Tool
-    participant Backend as LocalShell / Filesystem / MCP
+    participant Tool as Tool/MCP Tool
+    participant Backend as LocalShell/Filesystem/MCP
 
     User->>Session: Input a message or slash command
     Session->>Msg: dispatch(content)
@@ -469,17 +469,17 @@ sequenceDiagram
     alt High-risk tool approval triggered
         Graph-->>Msg: interrupt_on payload
         Msg->>HITL: Show the approval panel
-        User->>HITL: approve / reject / edit
+        User->>HITL: approve/reject/edit
         HITL->>Graph: Command(resume=...)
     end
     alt Tool call needed
         Graph->>Tool: ainvoke()
-        Tool->>Backend: Execute shell / file / MCP / Web retrieval
+        Tool->>Backend: Execute shell/file/MCP/Web retrieval
         Backend-->>Tool: Return the result
         Tool-->>Graph: ToolMessage
         Graph->>LLM: Continue reasoning based on the tool result
     end
-    Graph-->>Msg: AIMessage / ToolMessage / token usage
+    Graph-->>Msg: AIMessage/ToolMessage/token usage
     Msg->>Session: Update token, tool output cache, and thread state
     Session-->>User: Stream and render the final result
 ```
@@ -787,7 +787,7 @@ The core test cases covered are as follows:
 - On first run, directories are created only in `MSAGENT_HOME`, and no `.msagent/` is generated in the working directory.
 - The project id is stable for the same project path, and project states with the same name but different paths are isolated from each other.
 - When `config.llms.yml` and `llms/*.yml` are loaded together, aliases are not duplicated and Providers are normalized correctly.
-- agent/subagent/checkpointer configurations correctly resolve reference relationships.
+- Agent/subagent/checkpointer configurations correctly resolve reference relationships.
 - Historical field migration works correctly, for example:
   - Legacy `tools: [list]` automatically migrates to `ToolsConfig`
   - Missing `skills`, `retry`, and `compression.prompt` get default values filled in
@@ -931,10 +931,10 @@ Test execution can be organized in layers by the scope of change impact:
 
 | Term | Description |
 | -- | -- |
-| Agent | A main agent configuration unit that carries the work goal of a specific domain. |
-| Subagent | A helper agent invoked by the main agent, responsible for exploration or general analysis tasks. |
-| Tool | An execution capability that the graph runtime can call directly. |
-| Skill | A workflow knowledge asset described through `SKILL.md`. |
-| MCP | Model Context Protocol, used to uniformly bring external tools/resources into the agent capability surface. |
-| Checkpointer | A backend responsible for persisting graph state and thread sessions. |
-| AgentContext | A context object that renders prompts, constructs runtime environment snapshots, and builds the visible capability catalog. |
+| Agent | A main agent configuration unit that carries the work goal of a specific domain |
+| Subagent | A helper agent invoked by the main agent, responsible for exploration or general analysis tasks |
+| Tool | An execution capability that the graph runtime can call directly |
+| Skill | A workflow knowledge asset described through `SKILL.md` |
+| MCP | Model Context Protocol, used to uniformly bring external tools/resources into the agent capability surface |
+| Checkpointer | A backend responsible for persisting graph state and thread sessions |
+| AgentContext | A context object that renders prompts, constructs runtime environment snapshots, and builds the visible capability catalog |

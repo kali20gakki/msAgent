@@ -8,10 +8,10 @@ Install msAgent. The one-click installation method is used here.
 
 ```shell
 # Applicable operating systems: Linux, macOS, and WSL
-curl -LsSf https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.sh | bash
+curl -LsSf https://raw.gitcode.com/Ascend/msagent/raw/26.3.0/scripts/install.sh | bash
 
 # Applicable operating systems: Windows (PowerShell 5.1 or later)
-irm https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.ps1 | iex
+irm https://raw.gitcode.com/Ascend/msagent/raw/26.3.0/scripts/install.ps1 | iex
 ```
 
 For more installation methods, see [msAgent Installation Guide](../install_guide/msagent_install_guide.md).
@@ -33,7 +33,7 @@ For more installation methods, see [msAgent Installation Guide](../install_guide
 
    This configuration includes the environment variables of the LLM service (`*_API_KEY`). Use the `--llm-provider` parameter of the `msagent config` command to configure the protocol type of the LLM service, the `--llm-base-url` parameter to configure the model provider address, and the `--llm-model` parameter to configure the model name (obtain the model name from the model marketplace on the model provider website).
 
-   **Linux / macOS / WSL:**
+   **Linux/macOS/WSL:**
 
    | Configuration Scenario | Example |
    | --- | --- |

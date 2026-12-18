@@ -84,7 +84,7 @@ flowchart TB
     SCRIPTS --> ANALYZE["snapshot_analyze.py<br/>High-level analysis (peak/fragment/leak/oom/compare)"]
     SCRIPTS --> QUERIES["snapshot_queries.py<br/>SQL query library (CTE function wrappers)"]
 
-    TO_DB --> DB["SQLite DB<br/>(segments / blocks / traces / call_stacks / devices)"]
+    TO_DB --> DB["SQLite DB<br/>(segments/blocks/traces/call_stacks/devices)"]
     DB --> QUERIES
     QUERIES --> ANALYZE
 
@@ -226,7 +226,7 @@ erDiagram
 | address | INTEGER | - | Starting address of the Block |
 | size | INTEGER | - | Actual occupied size (including alignment) |
 | requested_size | INTEGER | - | Size requested by malloc (may be smaller than size) |
-| state | TEXT | - | State: `active_allocated` / `active_pending_free` / `inactive` |
+| state | TEXT | - | State: `active_allocated`/`active_pending_free`/`inactive` |
 | stack_id | INTEGER | FK→call_stacks | Stack reference at allocation time |
 
 **traces (timeline event table)**
@@ -236,7 +236,7 @@ erDiagram
 | id | INTEGER | PK, AUTOINCREMENT | Primary key |
 | device_id | INTEGER | NOT NULL, FK→devices | Owning device |
 | trace_index | INTEGER | - | Event sequence number within the device, used to reconstruct the timeline |
-| action | TEXT | - | Event type: `alloc` / `free_requested` / `free_completed` / `segment_alloc` / `segment_free` / `segment_map` / `segment_unmap` / `snapshot` / `oom` |
+| action | TEXT | - | Event type: `alloc`/`free_requested`/`free_completed`/`segment_alloc`/`segment_free`/`segment_map`/`segment_unmap`/`snapshot`/`oom` |
 | addr | INTEGER | - | Associated memory address (NULL for OOM) |
 | device_free | INTEGER | - | Present only for OOM events, the available memory at the time of OOM |
 | size | INTEGER | - | Memory size of the operation |

@@ -43,7 +43,7 @@ When you start `msagent`, specify the `--agent` parameter to launch a sub-featur
 |---|---|
 | Ctrl+C | Clears the input box when it has content. Pressing it twice exits the session. |
 | Ctrl+J | Inserts a line break for multi-line input. |
-| Shift+Tab | Cycles through approval modes. |
+| `Shift+Tab` | Cycles through interaction levels. See [Permission Approval Guide](permission-approval-guide.md). |
 | Ctrl+B | Toggles bash mode. |
 | Ctrl+K | Opens the keyboard shortcut help directly. |
 | Ctrl+O | Opens the most recent expandable tool output. |
@@ -76,6 +76,7 @@ For more detailed configuration or troubleshooting, consult the corresponding do
 
 | Topic | Description | Document |
 |---|---|---|
+| Permission approval | Shell approval modes, trigger scenarios, and project authorization management | [Permission Approval Guide](permission-approval-guide.md) |
 | Configuration and extension | Local configuration directory, model providers, MCP configuration, skills extensions and load order | [Configuration and Extension](configuration-and-extension.md) |
 | Context compaction | Configuration and behavior of the context compaction and offloading mechanism (`/offload` and so on) for long sessions | [Context Compaction User Guide](context-compaction-guide.md) |
 | Retry and timeout | Retry, backoff, and timeout configuration of the Retry Middleware for model calls | [Retry Middleware User Guide](retry-middleware-guide.md) |
