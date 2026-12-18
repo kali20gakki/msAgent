@@ -373,3 +373,68 @@ def test_t9_max_turns_fallback_writes_negative_result(tmp_path, capsys):
     assert delivered["status"] == "failed"
     assert delivered["round_usage"]["completed_rounds"] == 0
     assert verify_usage(brief, tmp_path, delivered["round_usage"]) == delivered["round_usage"]
+
+
+@pytest.mark.parametrize("interruption", ["sdk", "ledger", "review", "install"])
+def test_resume_terminal_delivery_finishes_missing_launcher_steps(tmp_path, capsys, monkeypatch, interruption):
+    from domain_agents.kernel.context import KernelContext
+    from domain_agents.kernel.lifecycle import DELIVERY_RECEIPT, REPORT_NAME, run_attempt, _delivery_committed, _validate_attempt
+    from domain_agents.kernel.launcher import FINALIZATION_CHECKPOINT
+    from domain_agents.kernel.turn_usage import read_turns, record_turns
+
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    context = KernelContext.load(brief_path, tmp_path)
+    events = []
+    interrupted = True
+
+    def drive(*args):
+        _drive_full(*args)
+        if interruption == "sdk" and interrupted:
+            raise RuntimeError("interrupted after state deliver")
+
+    async def review(context, result, check):
+        events.append("review")
+        if interruption == "review" and interrupted:
+            raise RuntimeError("interrupted before review completion")
+        return {"verdict": "approve"}
+
+    def install(context, result, *, completion=None):
+        events.append("install")
+        if interruption == "install" and interrupted:
+            raise RuntimeError("interrupted before install completion")
+        return {"state": "installed"}
+
+    async def cleanup(context):
+        events.append("cleanup")
+
+    def persist_turns(workspace, total):
+        if interruption == "ledger" and interrupted:
+            raise RuntimeError("interrupted after finalization checkpoint")
+        record_turns(workspace, total)
+
+    monkeypatch.setattr("domain_agents.kernel.launcher.record_turns", persist_turns)
+    monkeypatch.setattr("domain_agents.kernel.runtime_install.install_best", install)
+    first = FakeSDK(capsys, ws, brief_path, brief, drive=drive, turns=10)
+    second = FakeSDK(capsys, ws, brief_path, brief, turns=1)
+
+    def invoke(sdk, resume):
+        return asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                        config_path=None, run_dir=tmp_path, cleanup=cleanup,
+                                        sdk=sdk, review=review, resume=resume))
+
+    assert run_attempt(context, lambda resume: invoke(first, resume), resume=False) == 1
+    assert read_json(ws / "states/deliver.json")["meta"]["status"] == "committed"
+    assert (ws / "evidence/invocation_receipt.json").is_file()
+    assert not (ws / "evidence" / DELIVERY_RECEIPT).exists()
+    assert (ws / "evidence" / FINALIZATION_CHECKPOINT).is_file() == (interruption != "sdk")
+    assert not _delivery_committed(context, read_json(ws / REPORT_NAME)["attempt_id"])
+    interrupted = False
+    assert run_attempt(context, lambda resume: invoke(second, resume), resume=True) == 0
+    assert len(second.prompts) == (1 if interruption == "sdk" else 0)
+    if interruption == "sdk":
+        assert "不再启动寻优或改写交付" in second.prompts[0]
+    assert read_turns(ws) == (1 if interruption == "sdk" else 10)
+    assert events[-3:] == ["cleanup", "review", "install"]
+    assert _delivery_committed(context, read_json(ws / REPORT_NAME)["attempt_id"])
+    with pytest.raises(ContractError, match="already delivered"):
+        _validate_attempt(context, resume=True)

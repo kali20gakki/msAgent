@@ -13,12 +13,17 @@ import json
 import math
 import os
 import sys
+from pathlib import Path
 
 from .context import KernelContext, digest
 from .contracts import ContractError, atomic_json, read_json
 from .lifecycle import DELIVERY_RECEIPT, REPORT_NAME, SDKInvocationError
 from .state_machine.engine import Engine
 from .state_machine.spec import TERMINAL
+from .turn_usage import read_turns, record_turns
+
+
+FINALIZATION_CHECKPOINT = "workflow/launcher-finalization.json"
 
 
 def _attempt_id(context):
@@ -51,11 +56,13 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
     """
     if context.brief["resource_grant"] is not None and cleanup is None:
         raise ContractError("leased standalone invocation requires a resource cleanup callback")
+    checkpoint_path = context.writable(context.evidence / FINALIZATION_CHECKPOINT)
+    if resume and checkpoint_path.is_file() and not (context.evidence / DELIVERY_RECEIPT).exists():
+        return await _resume_finalization(context, checkpoint_path, cleanup, review, progress_store)
     frozen = json.dumps(context.brief, ensure_ascii=False, allow_nan=False)
     owned = sdk is None
     try:
         from .config import load_config
-        from .turn_usage import read_turns, record_turns
 
         kernel_config = {k: v for k, v in load_config(context).items() if k != "brief"}
         atomic_json(context.writable(context.evidence / "workflow/effective-kernel-config.json"),
@@ -77,6 +84,8 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             f"Kernel 有效配置：{json.dumps(kernel_config['options'], ensure_ascii=False)}\n"
             f"状态机 Resume Digest：{json.dumps(resume_digest, ensure_ascii=False)}\n"
             + ("本次为宿主续跑调用；凭 states/ 状态链接续，不要假设推理服务仍在线。\n" if resume else "")
+            + ("状态链已达终态，请确认已有交付并结束本次 SDK 会话，不再启动寻优或改写交付。\n"
+               if resume_digest["situation"] == "terminal" else "")
             + frozen
         )
         if sdk is None:
@@ -142,11 +151,31 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
     if not valid_turns:
         raise ContractError("runtime did not provide a valid actual turn count")
     total_turns = used_turns + turns
-    record_turns(context.workspace, total_turns)
     if not cooperative and max_turns is not None and total_turns > max_turns:
+        record_turns(context.workspace, total_turns)
         raise ContractError("runtime exceeded the turn budget")
+    try:
+        tip, result_data = _terminal_delivery(context)
+    except ContractError:
+        record_turns(context.workspace, total_turns)
+        raise
+    # Persist successful SDK completion before the fallible review/install phase.
+    # The turn ledger can be replayed if an interruption occurs between writes.
+    atomic_json(checkpoint_path, {
+        "brief_sha256": digest(context.brief), "terminal_sha256": tip.sha256,
+        "result_sha256": digest(result_data), "sdk_status": result.status,
+        "turns_before": used_turns, "turns_used": total_turns,
+        "invocation_id": result.invocation_id, "usage": result.usage,
+        "trace_dir": str(getattr(result, "trace_dir", context.evidence)),
+        "backend_session_id": getattr(result, "backend_session_id", None),
+    })
+    record_turns(context.workspace, total_turns)
+    await _finish_delivery(context, result_data, total_turns, result.status, review)
+    return result
 
-    # 终态闸门：状态链必须停在 committed 的 deliver/aborted，否则提示重入续跑
+
+def _terminal_delivery(context):
+    """Read the validated terminal state and its domain result."""
     engine = Engine(context.workspace, context.brief)
     chain = engine.load_chain()
     tip = chain.committed_tip
@@ -162,9 +191,43 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         raise ContractError(
             f"SDK 调用结束但状态机未达终态（committed tip={tip.name if tip else None}）"
             f"——以 --resume 重入续跑{detail}")
-    data = read_json(tip.path)
     result_data = read_json(context.writable(
-        context.workspace / data["results"]["kernel_result_ref"]))
+        context.workspace / tip.data["results"]["kernel_result_ref"]))
+    return tip, result_data
+
+
+async def _resume_finalization(context, checkpoint_path, cleanup, review, progress_store):
+    """Retry only host-side finalization of the same successful SDK invocation."""
+    from domain_agents.common.agent_sdk.models import AgentResult
+    from .progress import finalizing
+
+    checkpoint = read_json(checkpoint_path)
+    tip, result_data = _terminal_delivery(context)
+    expected = {"brief_sha256": digest(context.brief), "terminal_sha256": tip.sha256,
+                "result_sha256": digest(result_data), "sdk_status": "completed"}
+    if any(checkpoint.get(key) != value for key, value in expected.items()):
+        raise ContractError("Kernel finalization checkpoint differs from the frozen delivery")
+    before, total = checkpoint.get("turns_before"), checkpoint.get("turns_used")
+    usage = checkpoint.get("usage")
+    turns = usage.get("num_turns") if isinstance(usage, dict) else None
+    if (type(before) is not int or type(total) is not int or not 0 <= before <= total
+            or type(turns) is not int or turns != total - before
+            or read_turns(context.workspace) not in {before, total}):
+        raise ContractError("Kernel finalization checkpoint differs from the turn ledger")
+    result = AgentResult(role_id="kernel", run_id=context.brief["run_id"],
+                       invocation_id=checkpoint["invocation_id"], status=checkpoint["sdk_status"],
+                       text="", data=result_data, backend_session_id=checkpoint.get("backend_session_id"),
+                       usage=usage, trace_dir=Path(checkpoint["trace_dir"]), error=None)
+    record_turns(context.workspace, total)
+    with finalizing(progress_store, cleanup is not None):
+        if cleanup is not None:
+            await cleanup(context)
+    await _finish_delivery(context, result_data, total, checkpoint["sdk_status"], review)
+    return result
+
+
+async def _finish_delivery(context, result_data, total_turns, sdk_status, review):
+    """One finalization path for fresh and recovered terminal results."""
     atomic_json(context.writable(context.result_path), result_data)
 
     from .artifacts import inspect_output
@@ -183,7 +246,7 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         from .runtime_install import install_best
         install_receipt = install_best(context, result_data, completion={
             "attempt_id": _attempt_id(context), "turns_used": total_turns,
-            "sdk_status": result.status,
+            "sdk_status": sdk_status,
             "result_sha256": digest(result_data),
             "independent_review": review_result})
     attempts = _attempt_id(context)
@@ -192,7 +255,7 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         "brief_sha256": digest(context.brief),
         "result_sha256": digest(result_data),
         "attempt_id": attempts,
-        "sdk_status": result.status,
+        "sdk_status": sdk_status,
         "framework_accepted": True,
         "domain_status": result_data.get("status"),
         "runtime_install": (
@@ -201,4 +264,3 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             else "not_required"
         ),
     })
-    return result

@@ -147,8 +147,15 @@ def _validate_attempt(context, *, resume):
             raise ContractError("workspace already belongs to a different brief")
     elif not _has_state_chain(context.workspace):
         raise ContractError("no kernel state chain for this brief; start a fresh attempt")
-    elif (context.evidence / "invocation_receipt.json").exists():
+    elif (context.evidence / DELIVERY_RECEIPT).exists():
         raise ContractError("kernel already delivered a final invocation receipt")
+    elif (context.evidence / "invocation_receipt.json").exists():
+        receipt = read_json(context.evidence / "invocation_receipt.json")
+        # A state-machine deliver receipt is written before the launcher finishes.
+        # Keep legacy final receipts and host fallback receipts terminal.
+        if (receipt.get("state") != "deliver" or "result_sha256" in receipt
+                or "sdk_status" in receipt):
+            raise ContractError("kernel already delivered a final invocation receipt")
 
 
 def _resume_mode(context, resume, path):
