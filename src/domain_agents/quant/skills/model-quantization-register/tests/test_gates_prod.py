@@ -4,6 +4,7 @@
 覆盖：goal_ok / quant_ok / summary_gate / escalate_gate。
 env_quant_ok、strategy_ok 依赖 msmodelslim CLI/包，在本机单测里跳过。
 """
+
 from __future__ import annotations
 
 import json
@@ -24,7 +25,12 @@ def run_gate(name: str, payload: dict) -> dict:
     proc = subprocess.run(
         [sys.executable, str(GATES / name)],
         input=json.dumps(payload, ensure_ascii=False),
-        text=True, capture_output=True, cwd=str(GATES), encoding="utf-8", errors="replace", env=env,
+        text=True,
+        capture_output=True,
+        cwd=str(GATES),
+        encoding="utf-8",
+        errors="replace",
+        env=env,
     )
     line = (proc.stdout or "").strip().splitlines()[-1] if proc.stdout.strip() else "{}"
     try:
@@ -37,8 +43,7 @@ def payload(work: Path, goal: dict | None = None, **extra) -> dict:
     ctx = {"workdir": str(work)}
     if goal:
         ctx["states"] = {"GOAL": goal}
-    p = {"run_id": "t1", "state": {"context": ctx},
-         "verdict": {}, "budget": {"rounds": 5, "summary_retries": 2}}
+    p = {"run_id": "t1", "state": {"context": ctx}, "verdict": {}, "budget": {"rounds": 5, "summary_retries": 2}}
     p.update(extra)
     return p
 
@@ -55,14 +60,20 @@ class GateProdTest(unittest.TestCase):
 
     def goal_obs(self, save_path: str) -> dict:
         return {
-            "status": "ok", "model_path": str(self.model), "model_type": "test",
-            "save_path": save_path, "device_type": "cpu", "device_indices": [],
+            "status": "ok",
+            "model_path": str(self.model),
+            "model_type": "test",
+            "save_path": save_path,
+            "device_type": "cpu",
+            "device_indices": [],
             "accuracy_requirement": {"per_dataset": {"gsm8k": {"max_loss": 1.0}}},
             "fp_baseline": {"datasets": {"gsm8k": {"score": 50.0}}},
         }
 
     def test_goal_rejects_save_path_outside_workdir(self) -> None:
-        out = run_gate("goal_ok.py", payload(self.work, observation=self.goal_obs(str(self.work.parent / "outside/quantized"))))
+        out = run_gate(
+            "goal_ok.py", payload(self.work, observation=self.goal_obs(str(self.work.parent / "outside/quantized")))
+        )
         self.assertFalse(out["pass"], out)
 
     def test_goal_accepts_relative_save_path(self) -> None:
@@ -107,32 +118,58 @@ class GateProdTest(unittest.TestCase):
             return p
 
         self.goal_ctx = {
-            "model_path": str(self.model), "model_type": "test", "save_path": "round_1/quantized",
-            "device_type": "cpu", "device_indices": [],
+            "model_path": str(self.model),
+            "model_type": "test",
+            "save_path": "round_1/quantized",
+            "device_type": "cpu",
+            "device_indices": [],
             "accuracy_requirement": {"per_dataset": {"gsm8k": {"max_loss": 1.0}}},
             "fp_baseline": {"datasets": {"gsm8k": {"score": 50.0}}},
         }
         env = touch("env_quant.json", '{"status": "ok"}')
-        fp = touch("fp_baseline.json", json.dumps({
-            "model_kind": "fp", "model_path": str(self.model),
-            "datasets": {"gsm8k": {"score": 50.0, "config_digest": "x",
-                                   "evidence": {"path": "eval/fp_gsm8k.txt", "sha256": "x"}}}}))
+        fp = touch(
+            "fp_baseline.json",
+            json.dumps(
+                {
+                    "model_kind": "fp",
+                    "model_path": str(self.model),
+                    "datasets": {
+                        "gsm8k": {
+                            "score": 50.0,
+                            "config_digest": "x",
+                            "evidence": {"path": "eval/fp_gsm8k.txt", "sha256": "x"},
+                        }
+                    },
+                }
+            ),
+        )
         touch("eval/fp_gsm8k.txt", "fp")
         touch("eval/gsm8k.txt", "eval")
         cfg = touch("round_1/quant_config.yaml", "apiversion: modelslim_v1\n")
-        strat = touch("round_1/strategy.json", json.dumps({"round": 1, "decision": "d"}))
+        strategy_file = touch("round_1/strategy.json", json.dumps({"round": 1, "decision": "d"}))
         adapt = touch("round_1/adapt_result.json", json.dumps({"status": "ok"}))
         manifest = touch("round_1/quant_manifest.json", json.dumps({"files": []}))
         touch("round_1/quantized/config.json", "{}")
         log = touch("logs/round_1-quant.log", "[quantize] exit_code=0\n")
-        ev = touch("round_1/eval_result.json", json.dumps({
-            "runtime_load": {"ok": True},
-            "datasets": {"gsm8k": {"score": 51 if satisfied else 48,
-                                   "config_digest": "x",
-                                   "evidence": {"path": "eval/gsm8k.txt", "sha256": "x"}}}}))
+        ev = touch(
+            "round_1/eval_result.json",
+            json.dumps(
+                {
+                    "runtime_load": {"ok": True},
+                    "datasets": {
+                        "gsm8k": {
+                            "score": 51 if satisfied else 48,
+                            "config_digest": "x",
+                            "evidence": {"path": "eval/gsm8k.txt", "sha256": "x"},
+                        }
+                    },
+                }
+            ),
+        )
 
         (self.work / "review_report.md").write_text(
-            f"# report\n\n结论: {conclusion}\n见 review_index.md\n", encoding="utf-8")
+            f"# report\n\n结论: {conclusion}\n见 review_index.md\n", encoding="utf-8"
+        )
 
         def row(cat: str, rnd: str, rel: str, path_obj: Path | None) -> str:
             if path_obj is None:
@@ -147,7 +184,7 @@ class GateProdTest(unittest.TestCase):
             row("fp", "-", "fp_baseline.json", fp),
             "| category | round | path | sha256 | size | audit_ref |",
             "|---|---|---|---|---|---:|",
-            row("rounds/strategy", "1", "round_1/strategy.json", strat),
+            row("rounds/strategy", "1", "round_1/strategy.json", strategy_file),
             row("rounds/quant-config", "1", "round_1/quant_config.yaml", cfg),
             row("adapt", "1", "round_1/adapt_result.json", adapt),
             row("quant", "1", "round_1/quantized/", None),
@@ -159,28 +196,107 @@ class GateProdTest(unittest.TestCase):
 
     def test_summary_ignores_stale_verdict(self) -> None:
         self.write_summary(True, "pass")
-        out = run_gate("summary_gate.py", payload(
-            self.work, goal=self.goal_ctx, observation={"status": "ok"},
-            verdict={"run_outcome": "fail", "gate_pass": True}))
+        out = run_gate(
+            "summary_gate.py",
+            payload(
+                self.work,
+                goal=self.goal_ctx,
+                observation={"status": "ok"},
+                verdict={"run_outcome": "fail", "gate_pass": True},
+            ),
+        )
         self.assertTrue(out["pass"], out)
 
     def test_summary_fail_edge_only_on_real_failure(self) -> None:
         self.write_summary(True, "pass")
-        out = run_gate("summary_gate.py", payload(
-            self.work, goal=self.goal_ctx, observation={"status": "ok"}, gate={"mode": "fail"}, verdict={}))
+        out = run_gate(
+            "summary_gate.py",
+            payload(self.work, goal=self.goal_ctx, observation={"status": "ok"}, gate={"mode": "fail"}, verdict={}),
+        )
         self.assertFalse(out["pass"], out)
         self.write_summary(False, "fail")
-        out = run_gate("summary_gate.py", payload(
-            self.work, goal=self.goal_ctx, observation={"status": "ok"}, gate={"mode": "fail"}, verdict={}))
+        out = run_gate(
+            "summary_gate.py",
+            payload(self.work, goal=self.goal_ctx, observation={"status": "ok"}, gate={"mode": "fail"}, verdict={}),
+        )
         self.assertTrue(out["pass"], out)
 
+    def test_ctx_evaluate_requires_evidence_path_matching_deliverable(self) -> None:
+        rd = self.work / "round_1"
+        rd.mkdir()
+        (rd / "eval_result.json").write_text(
+            json.dumps(
+                {
+                    "datasets": {
+                        "gsm8k": {
+                            "score": 50.0,
+                            "config_digest": "x",
+                            "evidence": {"path": "eval/gsm8k.txt", "sha256": "abc"},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        good = {
+            "status": "ok",
+            "round": 1,
+            "eval": {
+                "datasets": {
+                    "gsm8k": {
+                        "score": 50.0,
+                        "config_digest": "x",
+                        "evidence": {"path": "eval/gsm8k.txt", "sha256": "abc", "size_bytes": 4},
+                    }
+                }
+            },
+        }
+        out = run_gate("context_check.py", payload(self.work, observation=good, gate={"state_kind": "EVALUATE"}))
+        self.assertTrue(out["pass"], out)
+        bad = json.loads(json.dumps(good))
+        bad["eval"]["datasets"]["gsm8k"]["evidence"]["path"] = "eval/other.txt"
+        out = run_gate("context_check.py", payload(self.work, observation=bad, gate={"state_kind": "EVALUATE"}))
+        self.assertFalse(out["pass"], out)
+
+    def test_summary_ready_reads_evidence_from_observation(self) -> None:
+        goal = self.goal_obs("round_1/quantized")
+        projection = {
+            "round": 1,
+            "eval": {
+                "datasets": {
+                    "gsm8k": {
+                        "score": 50.0,
+                        "config_digest": "x",
+                        "evidence": {"path": "eval/gsm8k.txt"},
+                    }
+                }
+            },
+        }
+        body = payload(self.work)
+        body["state"]["context"]["states"] = {"GOAL": goal, "EVALUATE": projection}
+        out = run_gate("summary_ready.py", body)
+        self.assertTrue(out["pass"], out)
+        projection["eval"]["datasets"]["gsm8k"].pop("evidence")
+        out = run_gate("summary_ready.py", body)
+        self.assertFalse(out["pass"], out)
+        self.assertIn("evidence", out["reason"])
+
     def test_escalate_allows_resume_quantize_after_oom(self) -> None:
-        (self.work / "exception_decision.json").write_text(json.dumps({
-            "state_failure": "resource_exhausted", "decision": "resume",
-            "resume_to": "QUANTIZE", "reason": "free card",
-        }), encoding="utf-8")
-        out = run_gate("escalate_gate.py", payload(
-            self.work, observation={"status": "ok"}, gate={"mode": "resume", "target": "QUANTIZE"}))
+        (self.work / "exception_decision.json").write_text(
+            json.dumps(
+                {
+                    "state_failure": "resource_exhausted",
+                    "decision": "resume",
+                    "resume_to": "QUANTIZE",
+                    "reason": "free card",
+                }
+            ),
+            encoding="utf-8",
+        )
+        out = run_gate(
+            "escalate_gate.py",
+            payload(self.work, observation={"status": "ok"}, gate={"mode": "resume", "target": "QUANTIZE"}),
+        )
         self.assertTrue(out["pass"], out)
 
 

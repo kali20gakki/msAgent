@@ -9,6 +9,7 @@
 2. 一致性：与**本状态自己的产物**对账（`goal.json` / `fp_baseline.json` /
    `quant_config.yaml` / `eval_result.json`）——产物仍是真源，context 里放的是它的投影。
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -23,18 +24,26 @@ SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 # 名字不在表里的字段一律拒收，避免把状态私有细节塞进跨状态事实总线。
 ENVELOPE = {"status", "state_failure", "evidence"}
 ALLOWED = {
-    "GOAL": ENVELOPE | {"model_path", "model_type", "save_path", "device_type",
-                        "device_indices", "accuracy_requirement", "quant_spec", "fp_baseline"},
+    "GOAL": ENVELOPE
+    | {
+        "model_path",
+        "model_type",
+        "save_path",
+        "device_type",
+        "device_indices",
+        "accuracy_requirement",
+        "quant_spec",
+        "fp_baseline",
+    },
     "FP_EVAL": ENVELOPE | {"fp_baseline_path", "baseline"},
-    "STRATEGY": ENVELOPE | {"round", "quant_config_path", "strategy_path",
-                            "continue_tuning", "continue_reason", "quant_config_sha256"},
+    "STRATEGY": ENVELOPE
+    | {"round", "quant_config_path", "strategy_path", "continue_tuning", "continue_reason", "quant_config_sha256"},
     "EVALUATE": ENVELOPE | {"round", "eval_result_path", "eval"},
 }
 
 
 def _emit(passed: bool, reason: str) -> int:
-    print(json.dumps({"pass": passed, "reason": reason,
-                      "verdict": {"gate_pass": passed}}, ensure_ascii=False))
+    print(json.dumps({"pass": passed, "reason": reason, "verdict": {"gate_pass": passed}}, ensure_ascii=False))
     return 0
 
 
@@ -52,8 +61,13 @@ def _read_json(path: Path) -> dict | None:
 def _check_goal(obs: dict, work: Path | None) -> list[str]:
     errs: list[str] = []
     gs = obs
-    for key, typ in (("model_path", str), ("save_path", str), ("device_type", str),
-                     ("device_indices", list), ("accuracy_requirement", dict)):
+    for key, typ in (
+        ("model_path", str),
+        ("save_path", str),
+        ("device_type", str),
+        ("device_indices", list),
+        ("accuracy_requirement", dict),
+    ):
         if key not in gs:
             errs.append(f"observation 缺 {key}（后续状态要从 context 读目标事实）")
         elif not isinstance(gs[key], typ):
@@ -89,10 +103,10 @@ def _check_fp_eval(obs: dict, work: Path | None, rnd: int) -> list[str]:
             errs.append(f"baseline.{name} 必须是数字（或 {{score: 数字}}）")
     if work and not errs:
         disk = _read_json(work / "fp_baseline.json")
-        datasets = ((disk or {}).get("datasets") or {})
+        datasets = (disk or {}).get("datasets") or {}
         for name, value in base.items():
             got = value.get("score") if isinstance(value, dict) else value
-            want = ((datasets.get(name) or {}).get("score"))
+            want = (datasets.get(name) or {}).get("score")
             if _num(want) and abs(float(want) - float(got)) > 1e-9:
                 errs.append(f"baseline.{name}={got} 与 fp_baseline.json 的 {want} 不一致")
     return errs
@@ -123,13 +137,27 @@ def _check_evaluate(obs: dict, work: Path | None, rnd: int) -> list[str]:
     for name, item in datasets.items():
         if not isinstance(item, dict) or not _num(item.get("score")):
             errs.append(f"eval.datasets.{name}.score 必须是数字")
+            continue
+        evidence = item.get("evidence")
+        if not isinstance(evidence, dict) or not evidence.get("path"):
+            errs.append(f"eval.datasets.{name}.evidence.path 缺失（收口读这份投影）")
     if work and not errs:
         disk = _read_json(work / f"round_{rnd}" / "eval_result.json")
-        want = ((disk or {}).get("datasets") or {})
+        want = (disk or {}).get("datasets") or {}
         for name, item in datasets.items():
-            w = ((want.get(name) or {}).get("score"))
+            disk_item = want.get(name) or {}
+            w = disk_item.get("score")
             if _num(w) and abs(float(w) - float(item["score"])) > 1e-9:
                 errs.append(f"eval.datasets.{name} 与 eval_result.json 的 {w} 不一致")
+            want_ev = disk_item.get("evidence") or {}
+            got_ev = item.get("evidence") or {}
+            want_path = want_ev.get("path")
+            if isinstance(want_path, str) and want_path and got_ev.get("path") != want_path:
+                errs.append(f"eval.datasets.{name}.evidence.path 与 eval_result.json 的 {want_path} 不一致")
+            want_sha = want_ev.get("sha256")
+            got_sha = got_ev.get("sha256")
+            if isinstance(want_sha, str) and want_sha and isinstance(got_sha, str) and got_sha and got_sha != want_sha:
+                errs.append(f"eval.datasets.{name}.evidence.sha256 与 eval_result.json 不一致")
     return errs
 
 

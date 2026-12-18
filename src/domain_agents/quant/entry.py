@@ -23,8 +23,9 @@ sdk_entry——wheel 安装与 editable 检出解析到同一份。
 **资源释放兜底**：``sdk_entry`` 的 ``finally`` 只处理 hyperparam，量化的服务不在
 它的白名单里（``tuner/executors/domain.py`` 的 ``_cleanup_model_services`` 同）。
 本入口在 ``finally`` 里调 :func:`domain_agents.quant.release.release_workspace`：
-部署走共享 model_service 时交给 tuner 清理，其余按 ``work/release.json`` 核对并
-报告；真正的门在 ``mapping result``（回执不全不写 result）。
+``evidence/model-service`` 注册表在场时交给 tuner 清理；否则按
+``evidence/workflow/aisbench/dispatch`` 里未释放的 ``deploy_and_eval`` 任务调
+``stop_owned``。真正的门在 ``mapping result``（回执不全不写 result）。
 """
 
 from __future__ import annotations
