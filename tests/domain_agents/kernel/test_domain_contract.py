@@ -369,6 +369,27 @@ class DomainContractTests(unittest.TestCase):
         self.reject_values(result, validate_result, ("claimed_summary", "best_round"), [0, True, 1.0, -1])
         self.reject_values(result, validate_result, ("claimed_summary", "claimed_e2e_delta_pct"), [True, "1", float("inf")])
 
+    def test_claimed_throughput_follows_upstream_claim_face(self):
+        data = result()
+        data["claimed_summary"]["claimed_throughput"] = {
+            "throughput_qps": 2781.7738, "baseline_throughput_qps": 2730.5816,
+            "measured_vs": "AISBench 3x median",
+        }
+        self.assertIsNone(validate_result(data))
+        for key in ("throughput_qps", "baseline_throughput_qps"):
+            for bad in (True, "1", -1, float("inf")):
+                with self.subTest(key=key, bad=bad):
+                    data = result()
+                    data["claimed_summary"]["claimed_throughput"] = {key: bad}
+                    with self.assertRaises(ContractError):
+                        validate_result(data)
+        for value in (True, 1.0, "x", [], {"unknown": 1}):
+            with self.subTest(claimed_throughput=value):
+                data = result()
+                data["claimed_summary"]["claimed_throughput"] = value
+                with self.assertRaises(ContractError):
+                    validate_result(data)
+
     def test_private_state_cross_platform_path_safety_without_filesystem_io(self):
         data = result()
         for pointer in (None, "state.json", "state/nested.json", r"state\nested.json", "./state.json"):
