@@ -111,7 +111,7 @@ def test_joint_summary_does_not_select_mismatched_verification(tmp_path):
 
 def test_final_workload_requires_applied_joint_proposal(tmp_path):
     from hashlib import sha256
-    from domain_agents.optix.workload import recommend
+    from domain_agents.optix.workload import recommend, validate_delivery
     from tuner.executors.final_workload import recommendation_for
 
     def write(path, value):
@@ -123,20 +123,25 @@ def test_final_workload_requires_applied_joint_proposal(tmp_path):
     workspace = root / "domains/hyperparam/c0-r1"
     case = {"concurrency": 16, "formal_requests": 960}
     digest = write(root / "bench_spec.json", {"perf": case})
-    brief = {"brief_id": "brief", "measurement_protocol": {
+    brief = {"brief_id": "brief", "process": {"workspace_dir": str(workspace)}, "measurement_protocol": {
         "bench_protocol": {"spec_file": {"sha256": digest}}}}
     write(workspace / "handoff_brief.json", brief)
     proposal = {"internal_validation": {"observed": {"candidate_concurrency": 20}}}
     proposal_hash = write(workspace / "proposals/optix-best.json", proposal)
     result_path = workspace / "result.json"
-    write(result_path, {"proposals": ["proposals/optix-best.json"]})
+    result = {"brief_id": "brief", "status": "completed", "proposals": ["proposals/optix-best.json"]}
+    write(result_path, result)
     winner = {"id": "joint-repeat", "concurrency": 20,
               "metrics": {"throughput_median": 739, "latency": {"tpot_median_ms": 20.4}}}
     write(workspace / "workload-recommendation.json",
           recommend(winner, case, {"tpot": 21}, brief, proposal_sha256=proposal_hash))
     assert recommendation_for(root) is None
+    receipt = validate_delivery(brief, result, root)
     write(root / "final_bench/composition.json", {"roles": {"hyperparam": {
         "status": "applied", "result": result_path.relative_to(root).as_posix()}}})
+    assert recommendation_for(root) is None
+    write(root / "final_bench/composition.json", {"roles": {"hyperparam": {
+        "status": "applied", "result": result_path.relative_to(root).as_posix(), "workload": receipt}}})
     assert recommendation_for(root)[1]["concurrency"] == 20
 
 def test_concurrency_only_delivery_is_valid_negative_result_and_reaches_final_bench(tmp_path):
@@ -145,6 +150,7 @@ def test_concurrency_only_delivery_is_valid_negative_result_and_reaches_final_be
     from types import SimpleNamespace
 
     from domain_agents.optix.delivery import export
+    from domain_agents.optix.workload import validate_delivery
     from tests.tuner.test_domain_brief_and_verify import _sources, _result_from_brief
     from tuner.domains.brief import build_domain_brief
     from tuner.domains.result import validate_domain_result
@@ -181,10 +187,19 @@ def test_concurrency_only_delivery_is_valid_negative_result_and_reaches_final_be
     assert validate_domain_result(result, path="result.json") == []
     result_path = workspace / "result.json"
     result_path.write_text(json.dumps(result), encoding="utf-8")
+    assert recommendation_for(root) is None
+    assert validate_delivery(brief, {**result, "status": "failed"}, root) is None
+    from tuner.domains.registry import builtin_registry
+
+    receipt = builtin_registry().result_validator_for("hyperparam")(brief, result, root)
     _, composition = compose_final_resolved(
         root.resolve(), {"serve_command": ["vllm", "serve", "model"]},
-        accepted={"hyperparam": {"path": result_path.relative_to(root).as_posix()}},
+        accepted={"hyperparam": {"workload_result": result_path.relative_to(root).as_posix(),
+                                 "workload": receipt}},
     )
+    composition_path = root / "final_bench/composition.json"
+    composition_path.parent.mkdir()
+    composition_path.write_text(json.dumps(composition), encoding="utf-8")
     assert composition["roles"]["hyperparam"]["status"] == "skipped"
     assert recommendation_for(root.resolve())[1]["concurrency"] == 20
 
@@ -193,4 +208,18 @@ def test_concurrency_only_delivery_is_valid_negative_result_and_reaches_final_be
     assert rejected["status"] == "exhausted"
     assert rejected["proposals"] == []
     assert rejected["workload_selected"] is False
-    assert recommendation_for(root.resolve()) is None
+    assert validate_delivery(brief, result, root) is None
+    # The prior accepted composition remains frozen even after the domain reruns.
+    assert recommendation_for(root.resolve())[1]["concurrency"] == 20
+
+
+def test_final_workload_resume_uses_frozen_load(tmp_path):
+    from tuner.executors.final_workload import performance_spec_for
+
+    (tmp_path / "bench_spec.json").write_text(json.dumps({"perf": {"concurrency": 16, "formal_requests": 80}}))
+    top = tmp_path / "final_bench/aisbench/perf/top_input.json"
+    top.parent.mkdir(parents=True)
+    top.write_text(json.dumps({"evaluation": {"params": {"concurrency": 20, "formal_requests": 80}}}))
+    # Even an unreadable or changed recommendation cannot change a dispatched workload.
+    (tmp_path / "final_bench/composition.json").write_text("invalid JSON")
+    assert performance_spec_for(tmp_path) == (None, {"concurrency": 20, "formal_requests": 80})

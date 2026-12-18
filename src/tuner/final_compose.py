@@ -82,6 +82,8 @@ def _result_path(run_dir: Path, slot: str, accepted: dict | None, warnings: list
     entry = accepted.get(slot)
     path = entry.get("path") if isinstance(entry, dict) else None
     if not isinstance(path, str) or not path:
+        if isinstance(entry, dict) and entry.get("workload_result"):
+            return None
         if slot in accepted:
             warnings.append(f"{slot} 缺少结果登记，跳过提案")
         return None
@@ -480,7 +482,12 @@ def compose_final_resolved(
                 warnings.append(f"quant 模型路径无法绑定（{type(exc).__name__}），沿用基线模型")
             if roles["quant"]["status"] != "applied":
                 continue
+        entry = accepted.get(slot, {}) if accepted is not None else {}
+        workload = entry.get("workload") if isinstance(entry, dict) else None
         if path is None:
+            if workload and entry.get("workload_result") and not workload["requires_proposal"]:
+                roles[slot]["workload"] = workload
+                roles[slot]["workload_result"] = entry["workload_result"]
             continue
         candidate = copy.deepcopy(resolved)
         try:
@@ -490,6 +497,8 @@ def compose_final_resolved(
             warnings.append(f"{slot} 提案无法应用（{type(exc).__name__}），沿用已有配置")
         else:
             resolved = candidate
+            if workload and roles[slot]["status"] in {"applied", "partial"} and workload["requires_proposal"]:
+                roles[slot]["workload"] = workload
     if resolved != baseline_resolved:
         try:
             _sync_serve_args(resolved, baseline_resolved, warnings)

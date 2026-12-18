@@ -668,11 +668,11 @@ def execute(context, deps, mode):
     acc_path = f"{scope}/e2e/accuracy/gpqa.json" if is_final else ACCURACY_PATH
     rel = perf_path if mode == "perf" else acc_path
     try:
-        recommendation = None
+        recommendation_ref = perf_spec = None
         if is_final and mode == "perf":
-            from tuner.executors.final_workload import recommendation_for
+            from tuner.executors.final_workload import performance_spec_for
 
-            recommendation = recommendation_for(root)
+            recommendation_ref, perf_spec = performance_spec_for(root)
         # 混部与 PD 都由 AISBench 部署并首测；后续 GPQA 复用同一服务。
         deploy_site, pd_order = None, None
         if mode == "perf" and not context.task.params.get("eval_only"):
@@ -689,15 +689,6 @@ def execute(context, deps, mode):
         else:
             session = _service_session(deps, resolved, root=root)
         if is_final:
-            perf_spec = None
-            if recommendation:
-                recommendation_ref, perf_spec = recommendation
-                frozen_params = (read(root / scope / "aisbench/perf/top_input.json") or {}).get(
-                    "evaluation", {}
-                ).get("params", {})
-                if frozen_params and frozen_params.get("concurrency") != perf_spec["concurrency"]:
-                    # A resumed run keeps the workload already dispatched.
-                    recommendation = perf_spec = None
             request = _request(
                 root,
                 mode,
@@ -849,7 +840,7 @@ def execute(context, deps, mode):
             concurrency = params["concurrency"]
             metrics.update(concurrency=concurrency, baseline_concurrency=baseline_concurrency,
                            same_concurrency_as_baseline=concurrency == baseline_concurrency)
-            if recommendation:
+            if recommendation_ref:
                 refs.append(recommendation_ref)
                 metrics["workload_recommendation"] = recommendation_ref
         metrics.update(service_session=session, baseline_protocol=PROTOCOL, evidence_refs=refs)

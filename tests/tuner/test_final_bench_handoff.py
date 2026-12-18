@@ -116,3 +116,24 @@ def test_final_bench_missing_registration_and_lost_resolved_still_dispatch(tmp_p
     assert perf["kind"] == "baseline.aisbench_perf"
     assert perf["params"]["resolved"] == base
     assert "重新合成" in caplog.text
+
+
+def test_final_bench_hands_off_only_collected_workload(tmp_path):
+    ctx = _Ctx(tmp_path, {})
+    ctx.store.all_artifacts = lambda: [
+        dict(type="domain_result", produced_by_task=task, path=f"{task}/result.json")
+        for task in ("selected", "failed", "empty")
+    ]
+    ctx.store.tasks_by_state = lambda _: [
+        dict(task_id=task, kind="domain.collect", params_json={"slot": "hyperparam"})
+        for task in ("selected", "failed", "empty")
+    ]
+    workload = {"concurrency": 20, "requires_proposal": False}
+    ctx.store.task_metrics = lambda task: {
+        "selected": {"status": "exhausted", "proposals": 0, "workload_recommendation": workload},
+        "failed": {"status": "failed", "proposals": 0, "workload_recommendation": {"concurrency": 24}},
+        "empty": {"status": "exhausted", "proposals": 0},
+    }[task]
+    assert _final_bench(ctx)[0]["params"]["accepted"] == {
+        "hyperparam": {"workload": workload, "workload_result": "selected/result.json"}
+    }

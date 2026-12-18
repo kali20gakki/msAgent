@@ -398,18 +398,27 @@ def _accepted_deliveries(store: StateStore) -> dict[str, dict[str, Any]]:
             continue
         if not isinstance(metrics, dict):
             continue
-        if metrics.get("status") not in {"completed", "partial"} or not metrics.get("proposals"):
-            continue
+        positive = metrics.get("status") in {"completed", "partial"} and bool(metrics.get("proposals"))
         if slot == "kernel":
-            accepted[slot] = {}
+            if positive:
+                accepted[slot] = {}
             continue
         if slot not in ("quant", "hyperparam"):
+            continue
+        workload = metrics.get("workload_recommendation")
+        item = results.get(row["task_id"]) or {}
+        if not positive:
+            # Independent workload deliveries preserve an earlier service proposal.
+            if (metrics.get("status") == "exhausted" and not metrics.get("proposals")
+                    and workload and item.get("path") and not accepted.get(slot, {}).get("path")):
+                accepted[slot] = {"workload": workload, "workload_result": item["path"]}
             continue
         model = metrics.get("model_delivery")
         if slot == "quant" and isinstance(model, dict) and model.get("ok") is False:
             continue
-        item = results.get(row["task_id"]) or {}
         accepted[slot] = {"path": item["path"]} if item.get("path") else {}
+        if workload:
+            accepted[slot]["workload"] = workload
         rejected = metrics.get("proposals_rejected")
         if isinstance(rejected, list) and rejected:
             accepted[slot]["rejected"] = [

@@ -424,6 +424,8 @@ def test_registered_delivery_adapter_isolated_and_replays_joint_candidate(tmp_pa
     from domain_agents.common.model_service.plan import from_resolved
     from domain_agents.optix import REPLAY_REF, delivery
     from domain_agents.optix.trial import apply_changes
+    from domain_agents.optix.workload import RECOMMENDATION, recommend
+    from tuner.executors.final_workload import recommendation_for
     from tuner.domains.registry import builtin_registry
     from tuner.final_compose import compose_final_resolved
 
@@ -434,10 +436,16 @@ def test_registered_delivery_adapter_isolated_and_replays_joint_candidate(tmp_pa
     recipe_path = tmp_path / "baseline/resolved.json"
     recipe = target.document(tmp_path, "baseline/resolved.json")
     brief = target.document(workspace, "handoff_brief.json")
-    brief.update(domain="hyperparam", objective={"constraints": {}},
-                 process={"read_only_paths": [str(recipe_path)]})
+    spec_path = tmp_path / "bench_spec.json"
+    case = {"concurrency": 4, "formal_requests": 32}
+    atomic_write_json(spec_path, {"perf": case})
+    brief.update(domain="hyperparam", brief_id="joint", objective={"constraints": {}},
+                 process={"read_only_paths": [str(recipe_path)], "workspace_dir": str(workspace)},
+                 measurement_protocol={"bench_protocol": {"spec_file": {"sha256": target.sha(spec_path)}}})
     atomic_write_json(brief_path, brief)
-    atomic_write_json(tmp_path / "bench_spec.json", {"perf": {"concurrency": 4, "formal_requests": 32}})
+    result = target.document(workspace, "result.json")
+    result["brief_id"] = brief["brief_id"]
+    atomic_write_json(result_path, result)
     baseline = from_resolved(recipe)
     changes = {"model": {"flags": {"max-num-seqs": {"op": "set", "value": 16}}}}
     parameters = {"model": {"max-num-seqs": "value"}}
@@ -466,10 +474,18 @@ def test_registered_delivery_adapter_isolated_and_replays_joint_candidate(tmp_pa
     assert "--max-num-seqs=16" in resolved["deployment"]["services"][0]["argv"]
     assert resolved["verification_concurrency"] == 8
 
-    final, composition = compose_final_resolved(
-        tmp_path, copy.deepcopy(recipe),
-        accepted={"hyperparam": {"path": result_path.relative_to(tmp_path).as_posix()}},
-    )
+    winner = {"id": "joint", "concurrency": 8,
+              "metrics": {"throughput_median": 100, "latency": {}}}
+    atomic_write_json(workspace / RECOMMENDATION,
+                      recommend(winner, case, {}, brief, proposal_sha256=target.sha(proposal_path)))
+    receipt = registry.result_validator_for("hyperparam")(brief, result, tmp_path)
+    accepted = {"hyperparam": {"path": result_path.relative_to(tmp_path).as_posix(), "workload": receipt}}
+    final, composition = compose_final_resolved(tmp_path, copy.deepcopy(recipe), accepted=accepted)
+    atomic_write_json(tmp_path / "final_bench/composition.json", composition)
+    assert recommendation_for(tmp_path)[1]["concurrency"] == 8
+    accepted["hyperparam"]["rejected"] = [proposal_path.name]
+    _, rejected = compose_final_resolved(tmp_path, copy.deepcopy(recipe), accepted=accepted)
+    assert "workload" not in rejected["roles"]["hyperparam"]
     assert composition["roles"]["hyperparam"]["status"] == "applied"
     assert "--max-num-seqs=16" in final["deployment"]["services"][0]["argv"]
 

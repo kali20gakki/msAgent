@@ -1542,11 +1542,11 @@ def test_kernel_runtime_install_gate_rejects_uninstalled_delivery(tmp_path, monk
             ContractError("kernel delivery has file changes but workflow/runtime-install.json is missing")
         ),
     )
-    error = domain_exec._delivery_error(brief, result, deps)
+    error, _ = domain_exec._delivery_validation(brief, result, deps)
     assert error and "runtime-install.json" in error
 
     monkeypatch.setattr(runtime_install, "verify_installed", lambda *_args: {})
-    assert domain_exec._delivery_error(brief, result, deps) is None
+    assert domain_exec._delivery_validation(brief, result, deps) == (None, None)
 
 
 def test_spawn_duplicate_with_live_pid_returns_still_running_for_domain_slot(

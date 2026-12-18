@@ -1992,17 +1992,16 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
     )
 
 
-def _delivery_error(brief, result, deps):
+def _delivery_validation(brief, result, deps):
     from tuner.domains.registry import builtin_registry
 
     validator = builtin_registry().result_validator_for(brief.get("domain"))
     if validator is None:
-        return None
+        return None, None
     try:
-        validator(brief, result, Path(deps.run_dir))
+        return None, validator(brief, result, Path(deps.run_dir))
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return str(exc)
-    return None
+        return str(exc), None
 
 
 def _collect_result(
@@ -2099,7 +2098,7 @@ def _collect_result(
             },
         )
 
-    delivery_error = _delivery_error(brief, result, deps)
+    delivery_error, workload = _delivery_validation(brief, result, deps)
     if delivery_error:
         message = (
             "领域交付校验失败："
@@ -2211,6 +2210,7 @@ def _collect_result(
             "reaped_pids": reaped,
             "pid": pid,
             **delivery_metrics,
+            **({"workload_recommendation": workload} if workload is not None else {}),
             **({"workflow_best": observed_best} if observed_best is not None else {}),
         },
         evidence=[

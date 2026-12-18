@@ -85,7 +85,7 @@ class DomainEntry:
     ``lease_window_s_default``：域类型租约上限缺省（``None``＝不设上限）。
     ``min_run_window_s``：发车闸最小可跑窗缺省。
     ``delivery_adapter``：可选的领域交付模块，负责识别提案、冻结证据、重放复测与终测配置。
-    ``result_validator``：可选的领域收账校验函数，失败时抛出契约异常。
+    ``result_validator``：可选的领域收账校验函数，失败时抛出契约异常，可返回验收后的负载建议。
 
     本架构只有租借型一种形态，brief 恒带 resource_grant。
     """
@@ -180,6 +180,7 @@ BUILTIN_AGENTS: dict[str, dict] = {
         "entry": "optix-agent",
         "sdk_config_package": "domain_agents.optix",
         "delivery_adapter": "domain_agents.optix.delivery",
+        "result_validator": "domain_agents.optix.workload:validate_delivery",
         "sdk_role": "optix",
         "sdk_config_env": "TUNER_DOMAIN_AGENT_CONFIG",
         "invocation": (

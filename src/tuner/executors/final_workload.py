@@ -1,45 +1,33 @@
-"""Resolve the workload for the single FINAL_BENCH performance run."""
+"""Resolve the accepted workload for the single FINAL_BENCH performance run."""
 
 import json
 from hashlib import sha256
 
-from domain_agents.optix.workload import RECOMMENDATION
-from tuner.state.progress import _latest_workspace
-
 
 def recommendation_for(root):
     composition = root / "final_bench/composition.json"
-    roles = json.loads(composition.read_bytes()).get("roles", {}) if composition.is_file() else {}
-    applied = roles.get("hyperparam", {})
-    result_ref = applied.get("result") if applied.get("status") in {"applied", "partial"} else None
-    workspace = (root / result_ref).parent if result_ref else _latest_workspace(root / "domains" / "hyperparam")
-    if workspace is None:
+    if not composition.is_file():
         return None
-    path = workspace / RECOMMENDATION
-    if not path.is_file():
+    roles = json.loads(composition.read_bytes()).get("roles", {})
+    workloads = [role["workload"] for role in roles.values() if role.get("workload")]
+    if not workloads:
         return None
+    if len(workloads) != 1:
+        raise ValueError("multiple domains selected a final benchmark workload")
+    (workload,) = workloads
     spec_bytes = (root / "bench_spec.json").read_bytes()
-    spec = json.loads(spec_bytes)["perf"]
-    recommendation = json.loads(path.read_bytes())
-    brief = json.loads((workspace / "handoff_brief.json").read_bytes())
-    concurrency = recommendation["concurrency"]
-    if (recommendation["schema"] != "optix-workload-recommendation/v1"
-            or recommendation["brief_id"] != brief["brief_id"]
-            or recommendation["bench_spec_sha256"].lower() != sha256(spec_bytes).hexdigest()
-            or recommendation["baseline_concurrency"] != spec["concurrency"]
-            or type(concurrency) is not int or not 1 <= concurrency <= spec["formal_requests"]
-            or concurrency == spec["concurrency"]):
-        raise ValueError("workload recommendation differs from the frozen benchmark")
-    proposal_sha256 = recommendation.get("proposal_sha256")
-    if proposal_sha256:
-        if not result_ref:
-            return None
-        (proposal_ref,) = json.loads((root / result_ref).read_bytes())["proposals"]
-        proposal = (workspace / proposal_ref).read_bytes()
-        observed = json.loads(proposal)["internal_validation"]["observed"]
-        if (sha256(proposal).hexdigest() != proposal_sha256
-                or observed.get("candidate_concurrency") != concurrency):
-            raise ValueError("workload recommendation does not match the applied proposal")
-    elif "proposal_sha256" in recommendation and result_ref:
-        raise ValueError("Independent workload recommendation does not match the applied service proposal")
-    return path.relative_to(root).as_posix(), {**spec, "concurrency": concurrency}
+    if workload["bench_spec_sha256"] != sha256(spec_bytes).hexdigest():
+        raise ValueError("accepted workload differs from the frozen benchmark")
+    return workload["ref"], {**json.loads(spec_bytes)["perf"], "concurrency": workload["concurrency"]}
+
+
+def performance_spec_for(root):
+    """Resume the already frozen performance load before considering a recommendation."""
+    top = root / "final_bench/aisbench/perf/top_input.json"
+    if top.is_file():
+        params = json.loads(top.read_bytes())["evaluation"]["params"]
+        spec = json.loads((root / "bench_spec.json").read_bytes())["perf"]
+        spec = {**spec, **params}
+        return None, spec
+    recommendation = recommendation_for(root)
+    return recommendation if recommendation is not None else (None, None)
