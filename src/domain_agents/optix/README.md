@@ -7,6 +7,7 @@ Hyperparam 通过同一个 OptiX 域入口启动。搜索执行由 Tuner 的 Dep
 | `entry.py`、`agent-sdk.yaml`、`SKILL.md` | Hyperparam 入口、角色注册和候选生成流程 |
 | `prepare.py`、`settings.py` | 从 brief 和部署配方读取基线、压测口径及寻优配置 |
 | `capabilities.py` | 从各服务实际运行环境探测 vLLM 参数类型 |
+| `observability.py` | 复用 AISBench Metrics 采集，按服务实例汇总压测窗口内的指标 |
 | `history.py` | 从已有候选和实测记录重建方法卡探索历史 |
 | `trial.py` | 应用候选差异，调用 Tuner 起停服务和 AISBench，记录搜索及复测结果 |
 | `delivery.py`、`selection.py` | 生成候选提案和选优凭据，供 Tuner 复测与最终配置重放 |
@@ -23,7 +24,7 @@ Hyperparam 通过同一个 OptiX 域入口启动。搜索执行由 Tuner 的 Dep
 - optix.allow_concurrency_search 控制搜索中的客户端并发。基线复测使用原始并发，候选复测使用该候选的并发。未指定 optix.search_trials 或设为 null 时默认 20 次搜索候选。每次发起的候选均计入次数，包括已发起后失败的候选，基线与复测另计。正常流程达到配置轮数后进入复测和交付；Tuner 搜索截止后可用已完成的证据继续复测和交付。
 - Agent 在 trials/ 下保留候选、部署计划、指标和清理回执，AISBench 原始结果在 `trials/<id>/benchmark/`。正式提案仍使用现有 config_snapshot 或 pd_parameter_delta。复测与最终合成都基于同一份候选差异重放。
 
-每轮结束自动更新 `trials/method-history.json`，启动或恢复时从已有记录重建。索引关联方法卡、候选组合、并发、实测指标、执行状态和证据路径，Agent 下一轮读取历史自主选方向。组合收益归属完整候选，未完成记录保留状态。
+每轮结束自动更新 `trials/method-history.json`，启动或恢复时从已有记录重建。索引关联方法卡、候选组合、并发、实测指标、执行状态和证据路径，Agent 下一轮读取历史自主选方向。组合收益归属完整候选，未完成记录保留状态。每轮的 `observability/summary.json` 关联 P/D 或混部实例、实际 AISBench CLI 窗口及指标摘要，采样原件按实例归档。每实例附 `metric-catalog.json`（TYPE、HELP、UNIT、实际指标名）以及 `series.json`（标签独立、样本质量、时间覆盖率、四段趋势、Counter 增量和速率或 Gauge 统计）。采样值 P95 不作为请求延迟 P95，正式性能判定仍取 AISBench。观测窗口包含原生 warmup，未获取足够采样时标记 unverified。
 
 设备联调先核对单机混部和单机 PD，再核对双机 PD 的跨机启动、数据传输和停服。重点验证 TP/DP 变化后的卡和 RPC 端口，环境变量重放，搜索并发及基线并发复测，以及验收使用的服务参数。此分支当前仅做静态核对。
 

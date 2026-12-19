@@ -52,6 +52,8 @@ def _trial_entry(folder, knowledge_root):
         "metrics": trial.get("metrics"),
         "meets_slo": trial.get("meets_slo"),
         "error": trial.get("error"),
+        "observation_ref": f"trials/{folder.name}/observability/summary.json"
+        if (folder / "observability/summary.json").is_file() else None,
         "candidate_ref": f"trials/{folder.name}/candidate.json" if candidate else None,
         "trial_ref": f"trials/{folder.name}/trial.json" if trial else None,
     }

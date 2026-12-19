@@ -41,7 +41,11 @@ def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch):
     (folder / "candidate.json").write_text("{}", encoding="utf-8")
     tuning = object.__new__(trial.Tuning)
     tuning.brief = {"process": {}}
-    tuning.baseline = {"mechanism": "single"}
+    tuning.baseline = {
+        "mechanism": "single", "endpoint": {"host": "127.0.0.1", "port": 8100},
+        "services": [{"id": "model", "node": "local", "role": "model",
+                      "argv": ["vllm", "serve", "model", "--port", "8100"], "ports": [8100]}],
+    }
     tuning.grant = {}
     tuning.inputs = {"parameters": {}}
     tuning.latency_limits = {}
@@ -51,6 +55,8 @@ def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch):
     tuning.bindings = {"testers": {"tester": tuning.tester}}
     tuning.manager = SimpleNamespace(start=lambda *_args, **_kwargs: {"state": "ready", "session_id": "s"},
                                      stop=lambda: {"state": "stopped"})
+    from contextlib import nullcontext
+    monkeypatch.setattr(trial, "observe", lambda *_: nullcontext())
     monkeypatch.setattr(trial, "apply_changes", lambda *_: tuning.baseline)
     monkeypatch.setattr(trial, "normalize_external_plan", lambda plan: (plan, []))
     monkeypatch.setattr(evaluate, "normalize_external_plan", trial.normalize_external_plan)
@@ -59,6 +65,7 @@ def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch):
     monkeypatch.setattr(evaluate.aisbench_cli, "commands", lambda *_: [("perf", [])])
 
     def execute(plan, bindings, case_id, target, *_args, **_kwargs):
+        assert plan["service"]["metrics"][0]["url"] == "http://127.0.0.1:8100/metrics"
         evaluate.prepare_case(plan, bindings, case_id, target, check_files=False)
         (target / "result.json").write_text("{}", encoding="utf-8")
         return {"performance_validity": "VERIFIED"}

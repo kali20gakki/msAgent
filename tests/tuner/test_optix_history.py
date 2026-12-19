@@ -38,6 +38,9 @@ def test_history_preserves_combinations_measurements_and_interrupted_trials(tmp_
     }, {"phase": "search", "status": "failed", "cleanup": "stopped", "error": "Startup failed"})
     write_trial(tmp_path, "search-03", {"phase": "search", "method_cards": ["methods/c.md"]})
 
+    observation = tmp_path / "search-01" / "observability"
+    observation.mkdir()
+    (observation / "summary.json").write_text("{}", encoding="utf-8")
     history = refresh_history(tmp_path)
     assert history["methods"] == {
         "methods/a.md": ["search-01", "search-02"],
@@ -45,6 +48,7 @@ def test_history_preserves_combinations_measurements_and_interrupted_trials(tmp_
         "methods/c.md": ["search-03"],
     }
     rows = {row["id"]: row for row in history["trials"]}
+    assert rows["search-01"]["observation_ref"] == "trials/search-01/observability/summary.json"
     assert rows["search-01"]["method_cards"] == ["methods/a.md", "methods/b.md"]
     assert rows["search-01"]["throughput_gain_vs_baseline_pct"] == pytest.approx(20)
     assert rows["search-01"]["same_concurrency_as_baseline"] is False

@@ -21,6 +21,27 @@ by the main deployment plan. Respect all brief prohibitions.
    and latest trial receipt. The history is rebuilt automatically from
    archived candidates and measurements. Use its methods index to find
    prior trials for each method card and inspect the complete combinations.
+   When an entry has observation_ref, read the per-instance summary and
+   metric catalog (TYPE, HELP, UNIT, available series). Select relevant
+   metric families dynamically; use filtered JSON reads for the series
+   associated with your hypothesis. Consider latency, throughput, scheduler,
+   cache and workload, according to actual availability.
+   Inspect data quality first: valid, missing and invalid samples, time
+   coverage and gaps. Nominal sample count is an estimate, not proof of
+   complete collection. Missing values are unknown. Keep labels and P/D
+   instances separate; compare the same metric, labels, role and comparable
+   workload across trial references. A changed concurrency is a whole
+   configuration experiment, and a changed topology may change label identity.
+   Use counter deltas/rates only when the observed series has no reset and
+   enough finite samples. Gauge trends show magnitude and timing;
+   sample_p95 is a percentile of sampled values, not request latency.
+   Use AISBench for request latency and throughput acceptance.
+   Record what was observed, the proposed bottleneck, supporting evidence,
+   counterevidence, and any next evidence that would distinguish alternatives.
+   Read raw samples for unresolved timing or label questions. Treat
+   unverified captures or conflicting metadata as unknown and avoid deriving
+   a bottleneck from an isolated metric. Cite relevant metric evidence and
+   trial IDs in the next candidate reason.
    Compare with the best comparable prior trial at the same load. Record what
    moved in throughput, TTFT and TPOT, and inspect available benchmark or
    service evidence for queueing, KV pressure, prefill/decode interference, or
