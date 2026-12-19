@@ -11,6 +11,7 @@ from threading import Event, Thread
 import time
 from urllib.parse import urlsplit
 
+from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.http_probe import request
 from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.metric_evidence import capture
 from domain_agents.common.model_service.manager import save
 from tuner.final_compose import _flags_from_command
@@ -164,29 +165,62 @@ def _trend(points, window, kind):
             for index, segment in enumerate(segments) if segment]
 
 
-def _sample(target, directory, stop):
+def _sample(target, directory, stop, *, interval=SAMPLE_INTERVAL, benchmark=None):
+    # AISBench's marker is written immediately before invoking native benchmark CLI.
+    # Wait locally; do not issue network requests during service/tester preparation.
+    if benchmark is not None:
+        while not (benchmark / "metrics-before.json").is_file():
+            if stop.wait(min(interval, 0.1)):
+                return
     sequence = 0
     while not stop.is_set():
+        if benchmark is not None and (benchmark / "metrics-after.json").is_file():
+            break
         sequence += 1
         sample = directory / f"{sequence:06d}"
         sample.mkdir(parents=True)
+        failure = {}
+
+        def fetch(*args, **kwargs):
+            try:
+                status, data = request(*args, **kwargs)
+                if status != 200:
+                    failure.update(code="http_status", error=f"HTTP {status}")
+                return status, data
+            except Exception as exc:
+                code = "response_exceeds_limit" if "HTTP body exceeds budget" in str(exc) else "capture_failed"
+                failure.update(code=code, error=str(exc))
+                raise
+
         try:
-            capture([target], sample, "before", time.monotonic() + 5, stop)
+            report = capture([target], sample, "before", time.monotonic() + 5, stop, fetch=fetch)
+            if report["instances"][0]["status"] != "CAPTURED" and not failure:
+                failure.update(code="capture_unverified", error="AISBench metrics capture unverified")
         except Exception as exc:
-            if not stop.is_set():
-                save(sample / "capture-error.json", {"error": str(exc)})
-        stop.wait(SAMPLE_INTERVAL)
+            if not failure:
+                failure.update(code="capture_failed", error=str(exc))
+        if failure and not stop.is_set():
+            save(sample / "capture-error.json", failure)
+        stop.wait(interval)
 
 
-def _summarize_target(directory, window):
+def _summarize_target(directory, window, interval=SAMPLE_INTERVAL):
     series = {}
     catalog = {}
     captured = attempted = inside = window_attempts = 0
     sample_times = []
+    failures = {}
     for folder in sorted(directory.iterdir()):
         if not folder.is_dir():
             continue
         attempted += 1
+        error_path = folder / "capture-error.json"
+        if error_path.is_file():
+            try:
+                code = _read(error_path).get("code", "capture_failed")
+                failures[code] = failures.get(code, 0) + 1
+            except (OSError, ValueError, TypeError):
+                failures["capture_failed"] = failures.get("capture_failed", 0) + 1
         try:
             item = _read(folder / "metrics-before.json")["instances"][0]
             in_window = window is not None and (
@@ -227,20 +261,31 @@ def _summarize_target(directory, window):
     for (name, labels, kind, family), observations in sorted(series.items()):
         observations.sort(key=lambda item: item[0])
         points = [(timestamp, value) for timestamp, value in observations if value is not None]
+        family_meta = catalog.setdefault(family, {"type": "unknown"})
+        family_type = family_meta.get("type", "unknown")
+        conflict = family_meta.get("metadata_conflict", False)
+        component = name[len(family) + 1:] if name.startswith(family + "_") else None
         row = {"metric": name, "labels": labels, "kind": kind, "family": family,
+               "family_type": family_type, "component": component,
+               "status": "unverified" if conflict or len(points) < 2 else "captured",
                "samples": len(points), "quality": _quality(observations, len(observations), inside, window)}
-        if points:
+        if conflict:
+            row["reason"] = "metadata_conflict"
+        if points and not conflict:
             row.update(_statistics(points, kind))
             row["trend"] = _trend(points, window, kind)
         evidence.append(row)
-        family_meta = catalog.setdefault(family, {"type": "unknown"})
         names = family_meta.setdefault("sample_names", [])
         if name not in names:
             names.append(name)
         family_meta["series_count"] = family_meta.get("series_count", 0) + 1
     sample_times.sort()
-    nominal = math.ceil((window[1] - window[0]) / SAMPLE_INTERVAL) if window else None
-    valid_series = any(row["samples"] >= 2 for row in evidence)
+    nominal = math.ceil((window[1] - window[0]) / interval) if window else None
+    valid_series = any(row["status"] == "captured" for row in evidence)
+    conflicts = [family for family, meta in catalog.items() if meta.get("metadata_conflict")]
+    status = "unverified"
+    if inside >= 2 and valid_series:
+        status = "partial" if conflicts or failures or window_attempts > inside else "captured"
     return {"attempted_samples": attempted, "captured_samples": captured, "in_window_samples": inside,
             "data_quality": {
                 "nominal_expected_samples": nominal,
@@ -251,32 +296,36 @@ def _summarize_target(directory, window):
                 if sample_times and window else None,
                 "max_gap_seconds": max((b - a for a, b in zip(sample_times, sample_times[1:])), default=None),
             },
-            "status": "captured" if inside >= 2 and valid_series else "unverified",
+            "status": status, "capture_failures": failures, "metadata_conflicts": conflicts,
             "metric_catalog": catalog, "series": evidence}
 
 
-def _publish(directory, benchmark, targets):
+def _publish(directory, benchmark, targets, interval):
     window = _window(benchmark)
     results = []
     for target in targets:
         raw = directory / target["id"]
         try:
-            summary = _summarize_target(raw, window)
+            summary = _summarize_target(raw, window, interval)
             result_path = raw / "series.json"
             save(raw / "metric-catalog.json", summary.pop("metric_catalog"))
             save(result_path, summary)
             result = {"status": summary["status"], "in_window_samples": summary["in_window_samples"],
                       "series_ref": f"{target['id']}/series.json", "raw_ref": target["id"],
                       "catalog_ref": f"{target['id']}/metric-catalog.json",
-                      "data_quality": summary["data_quality"]}
+                      "data_quality": summary["data_quality"],
+                      "capture_failures": summary["capture_failures"],
+                      "metadata_conflicts": summary["metadata_conflicts"]}
         except (OSError, ValueError, KeyError, TypeError) as exc:
             result = {"status": "unverified", "error": str(exc)}
         results.append({**target, **result})
     captured = sum(row["status"] == "captured" for row in results)
-    status = "captured" if captured and captured == len(results) else "partial" if captured else "unverified"
+    status = ("captured" if captured and captured == len(results)
+              else "partial" if any(row["status"] in {"captured", "partial"} for row in results)
+              else "unverified")
     save(directory / "summary.json", {
         "schema_version": 1,
-        "status": status,
+        "status": status, "sample_interval_seconds": interval,
         "window": {"start_unix": window[0], "end_unix": window[1],
                    "scope": "native CLI including native warmups"} if window else None,
         "targets": results,
@@ -284,7 +333,7 @@ def _publish(directory, benchmark, targets):
 
 
 @contextmanager
-def observe(folder, benchmark, targets):
+def observe(folder, benchmark, targets, *, interval=SAMPLE_INTERVAL):
     """Observe the evaluation without owning or changing the service lifecycle."""
     directory = folder / "observability"
     stop = Event()
@@ -294,7 +343,8 @@ def observe(folder, benchmark, targets):
         for target in targets:
             raw = directory / target["id"]
             raw.mkdir()
-            worker = Thread(target=_sample, args=(target, raw, stop), daemon=True)
+            worker = Thread(target=_sample, args=(target, raw, stop),
+                            kwargs={"interval": interval, "benchmark": benchmark}, daemon=True)
             worker.start()
             workers.append(worker)
     except (OSError, RuntimeError) as exc:
@@ -306,6 +356,6 @@ def observe(folder, benchmark, targets):
         for worker in workers:
             worker.join()
         try:
-            _publish(directory, benchmark, targets)
+            _publish(directory, benchmark, targets, interval)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             log.warning("Unable to publish OptiX metrics evidence: %s", exc)

@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+from contextlib import nullcontext
 import hashlib
 import json
 import logging
@@ -343,9 +344,9 @@ class Tuning:
                 raise
             finally:
                 if (folder / OBSERVATION_REF).is_file():
-                    record["observation_ref"] = OBSERVATION_REF
+                    record["observation_ref"] = f"trials/{trial_id}/{OBSERVATION_REF}"
                 save(folder / "trial.json", record)
-                refresh_history(self.output)
+                refresh_history(self.output, knowledge_root=self.inputs.get("knowledge_root"))
         return record
 
     def _search_progress(self, rows):
@@ -416,15 +417,24 @@ class Tuning:
             record["session_id"] = state["session_id"]
             save(folder / "trial.json", record)
             result_path = folder / BENCHMARK_RESULT
-            try:
-                targets = targets_for(execution, self.inputs["pd_nodes"]
-                                      if deployment["mechanism"] == "pd_disaggregated" else None)
-            except (KeyError, TypeError, ValueError) as exc:
-                log.warning("Unable to resolve OptiX metrics targets: %s", exc)
-                targets = []
+            targets = []
+            if self.settings["metrics_enabled"]:
+                try:
+                    targets = targets_for(execution, self.inputs["pd_nodes"]
+                                          if deployment["mechanism"] == "pd_disaggregated" else None)
+                except (KeyError, TypeError, ValueError) as exc:
+                    log.warning("Unable to resolve OptiX metrics targets: %s", exc)
+                    record["observation_status"] = {"status": "skipped", "reason": str(exc)}
+            else:
+                record["observation_status"] = {"status": "skipped", "reason": "metrics disabled"}
+            if self.settings["metrics_enabled"] and not targets:
+                record.setdefault("observation_status", {"status": "skipped", "reason": "no metrics targets"})
             if targets:
                 plan["service"]["metrics"] = targets
-            with observe(folder, result_path.parent, targets):
+            observation = (observe(folder, result_path.parent, targets,
+                                   interval=self.settings["metrics_interval_seconds"])
+                           if targets else nullcontext())
+            with observation:
                 result = execute_external_case(plan, self.bindings, case["case_id"], result_path.parent, Event(),
                                                verified_local_host=self.tester["host"])
             if result["performance_validity"] != "VERIFIED":

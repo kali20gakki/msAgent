@@ -149,6 +149,8 @@
 |---|---|---|---|
 | `optix.search_trials` | `int \| null` | `15` | OptiX 搜索候选尝试上限（不含基线与独立复测）；显式设为 `null` 时沿用 OptiX 原生流程 |
 | `optix.allow_concurrency_search` | `bool` | `false` | 是否允许探索压测并发 |
+| `optix.metrics_enabled` | `bool` | `false` | 是否启用 OptiX Metrics 连续采样 |
+| `optix.metrics_interval_seconds` | `number` | `1.0` | Metrics 采样间隔（秒，有限正数） |
 | `optix.forbidden_changes` | `list[str]` | `[]` | 禁止调整的启动参数名列表 |
 | `optix.ttft_limit_ms` | `float \| null` | `null` | TTFT 绝对上限（毫秒）。**只作用于 hyperparam/OptiX**；kernel/quant 的 brief 不携带该约束 |
 | `optix.tpot_limit_ms` | `float \| null` | `null` | TPOT 绝对上限（毫秒）。作用域同 `ttft_limit_ms` |

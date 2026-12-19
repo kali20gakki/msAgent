@@ -99,6 +99,8 @@ aisbench:
 optix:
   search_trials: 12
   allow_concurrency_search: true
+  metrics_enabled: false           # 启用服务端 Metrics 连续采样
+  metrics_interval_seconds: 1.0    # 采样间隔（秒）
   forbidden_changes: []
 
 # Kernel 域内部策略（以下为 resolve_e2e_config.py 默认值）

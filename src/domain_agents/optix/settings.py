@@ -1,6 +1,7 @@
 """Read Hyperparam settings, latency references and PD connector identity."""
 
 import json
+import math
 from pathlib import Path
 
 
@@ -13,7 +14,14 @@ def optix_settings(brief):
     options = recipe.get("optix", {})
     if not isinstance(options, dict):
         raise ValueError("frozen optix settings must be an object")
-    return {"search_trials": None, "allow_concurrency_search": False, "forbidden_changes": [], **options}
+    settings = {"search_trials": None, "allow_concurrency_search": False, "forbidden_changes": [],
+                "metrics_enabled": False, "metrics_interval_seconds": 1.0, **options}
+    if type(settings["metrics_enabled"]) is not bool:
+        raise ValueError("optix.metrics_enabled must be a boolean")
+    interval = settings["metrics_interval_seconds"]
+    if type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0:
+        raise ValueError("optix.metrics_interval_seconds must be a finite positive number")
+    return settings
 
 
 def _valid_ms(value):

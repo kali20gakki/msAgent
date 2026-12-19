@@ -21,7 +21,9 @@ by the main deployment plan. Respect all brief prohibitions.
    and latest trial receipt. The history is rebuilt automatically from
    archived candidates and measurements. Use its methods index to find
    prior trials for each method card and inspect the complete combinations.
-   When an entry has observation_ref, read the per-instance summary and
+   Metrics is optional, enabled by optix.metrics_enabled. If observation_status
+   records a skipped collection, use other evidence. When an entry has
+   observation_ref (workspace-relative), read the per-instance summary and
    metric catalog (TYPE, HELP, UNIT, available series). Select relevant
    metric families dynamically; use filtered JSON reads for the series
    associated with your hypothesis. Consider latency, throughput, scheduler,

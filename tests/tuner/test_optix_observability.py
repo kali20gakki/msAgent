@@ -79,7 +79,7 @@ def test_observe_finishes_on_benchmark_failure_and_preserves_evidence(tmp_path, 
     (benchmark / "metrics-before.json").write_text(json.dumps({"instances": [{"finished_unix": 10}]}))
     (benchmark / "metrics-after.json").write_text(json.dumps({"instances": [{"started_unix": 15}]}))
 
-    def fake_sample(_target, directory, stop):
+    def fake_sample(_target, directory, stop, **_kwargs):
         sample(directory, "000001", 11, 10, 2)
         sample(directory, "000002", 13, 20, 4)
         stop.wait(2)
@@ -102,7 +102,7 @@ def test_sampler_reuses_aisbench_capture_and_archives_raw_response(tmp_path, mon
     target = {"id": "model", "role": "mixed", "url": "http://localhost:8100/metrics"}
     raw = b"# TYPE vllm:requests_total counter\nvllm:requests_total 10\n"
 
-    def actual_capture(instances, folder, phase, deadline, cancelled):
+    def actual_capture(instances, folder, phase, deadline, cancelled, **_kwargs):
         result = capture(instances, folder, phase, deadline, cancelled,
                          fetch=lambda *_args, **_kwargs: (200, raw))
         stop.set()
@@ -164,3 +164,67 @@ def test_metadata_quality_and_trends_do_not_invent_missing_values(tmp_path):
     assert "rate_per_second" not in rows["unknown_total"]
     assert report["data_quality"]["nominal_expected_samples"] == 10
     assert report["data_quality"]["time_coverage"] == pytest.approx(0.8)
+
+def test_histogram_family_conflict_and_response_failure_are_explicit(tmp_path):
+    raw = tmp_path / "raw"
+    for index, help_text in enumerate(("First meaning", "Changed meaning")):
+        folder = raw / f"{index:06d}"
+        folder.mkdir(parents=True)
+        content = (
+            f"# HELP vllm:conflict {help_text}\n"
+            "# TYPE vllm:conflict gauge\n"
+            f"vllm:conflict {index}\n"
+            "# TYPE vllm:latency histogram\n"
+            f'vllm:latency_bucket{{le="1"}} {index+2}\n'
+        ).encode()
+        (folder / "metrics-before-0.prom").write_bytes(content)
+        (folder / "metrics-before.json").write_text(json.dumps({"instances": [{
+            "status": "CAPTURED", "artifact_ref": "metrics-before-0.prom",
+            "sha256": sha256(content).hexdigest(), "started_unix": index + 1,
+            "finished_unix": index + 1.1}]}), encoding="utf-8")
+    failed = raw / "000002"
+    failed.mkdir()
+    (failed / "capture-error.json").write_text(json.dumps({"code": "response_exceeds_limit"}))
+    summary = observability._summarize_target(raw, (0, 5), 2)
+    assert summary["status"] == "partial"
+    assert summary["data_quality"]["nominal_expected_samples"] == 3
+    assert summary["capture_failures"] == {"response_exceeds_limit": 1}
+    assert summary["metadata_conflicts"] == ["vllm:conflict"]
+    series = {row["metric"]: row for row in summary["series"]}
+    assert series["vllm:conflict"]["status"] == "unverified"
+    assert "mean" not in series["vllm:conflict"]
+    assert series["vllm:latency_bucket"]["family_type"] == "histogram"
+    assert series["vllm:latency_bucket"]["component"] == "bucket"
+    assert series["vllm:latency_bucket"]["delta"] == 1
+
+
+def test_sampler_waits_for_benchmark_window_and_reports_oversize(tmp_path, monkeypatch):
+    from threading import Event
+
+    benchmark = tmp_path / "benchmark"
+    benchmark.mkdir()
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    stop = Event()
+    waits = []
+
+    def wait(interval):
+        waits.append(interval)
+        if len(waits) == 1:
+            assert not list(raw.iterdir())
+            (benchmark / "metrics-before.json").write_text("{}")
+            return False
+        stop.set()
+        return True
+
+    def request(*_args, **_kwargs):
+        assert (benchmark / "metrics-before.json").is_file()
+        raise ValueError("TRANSPORT_PROTOCOL_ERROR: HTTP body exceeds budget")
+
+    monkeypatch.setattr(stop, "wait", wait)
+    monkeypatch.setattr(observability, "request", request)
+    target = {"id": "model", "role": "mixed", "url": "http://localhost:8100/metrics"}
+    observability._sample(target, raw, stop, interval=3, benchmark=benchmark)
+    assert waits == [0.1, 3]
+    failure = json.loads((raw / "000001/capture-error.json").read_text())
+    assert failure["code"] == "response_exceeds_limit"
