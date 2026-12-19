@@ -19,6 +19,7 @@ from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.plan_model import 
 )
 from domain_agents.common.model_service.manager import DeploymentManager, save
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
+from .history import refresh_history
 from .settings import latency_slo_source, optix_settings
 from tuner.domains.handoff import PROTECTED_ENV, validate_domain_brief
 from tuner.executors.aisbench_baseline_result import _perf
@@ -339,6 +340,7 @@ class Tuning:
                 raise
             finally:
                 save(folder / "trial.json", record)
+                refresh_history(self.output)
         return record
 
     def _search_progress(self, rows):

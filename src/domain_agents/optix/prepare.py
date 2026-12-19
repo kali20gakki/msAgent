@@ -1,12 +1,13 @@
 from pathlib import Path
 
 from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import environments, stage_inputs
-from domain_agents.common.model_service.manager import save
+from domain_agents.common.model_service.manager import DeploymentManager, save
 from domain_agents.common.model_service.plan import from_resolved, validate_plan
 from tuner.domains.sdk_entry import _load_brief, _run_root
 from tuner.executors.aisbench_baseline import _request
 
 from .capabilities import discover
+from .history import refresh_history
 from .trial import authorized, read, search_trial_limit
 
 
@@ -74,6 +75,8 @@ def prepare(brief_path):
     if path.is_file() and read(path) != inputs:
         raise ValueError("frozen native trial inputs changed")
     save(path, inputs)
+    with DeploymentManager(output).exclusive():
+        refresh_history(output)
     return path
 
 def missing_environment():

@@ -16,7 +16,11 @@ by the main deployment plan. Respect all brief prohibitions.
 
 ## Generate the next candidate from evidence
 
-1. Read the frozen baseline, objective, active SLOs, and latest trial receipt.
+1. Before every search candidate (including after resume), read
+   trials/method-history.json, the frozen baseline, objective, active SLOs,
+   and latest trial receipt. The history is rebuilt automatically from
+   archived candidates and measurements. Use its methods index to find
+   prior trials for each method card and inspect the complete combinations.
    Compare with the best comparable prior trial at the same load. Record what
    moved in throughput, TTFT and TPOT, and inspect available benchmark or
    service evidence for queueing, KV pressure, prefill/decode interference, or
@@ -34,9 +38,17 @@ by the main deployment plan. Respect all brief prohibitions.
    change contributes and where a regression may show up. Use a single-change
    control when attribution would change the next decision. If a group wins,
    isolate individual contributions only when needed for adoption or risk.
-4. Reuse the history. After a flat or negative result, change direction or
+4. Reuse the history. Before choosing a direction, compare earlier trials
+   using the applicable method cards, their parameter combinations, load,
+   measured outcomes and failure reasons. Distinguish a combination's gain
+   from evidence about an individual method: never attribute a combined
+   gain to every referenced card. Missing or interrupted measurements are
+   unknown, and a different concurrency represents a whole-configuration
+   comparison. After a flat or negative result, change direction or
    narrow the next test based on the observed signal. Revisit a losing
-   configuration only when the changed condition is part of a new hypothesis.
+   direction when new observations or a changed load/combination support
+   another hypothesis; explain the reason and relevant trial IDs. Choose
+   freely from applicable knowledge and runtime capabilities.
    When concurrency search is enabled, tune concurrency and service parameters
    together. Compare whole configurations against the objective and SLO.
    Use same-concurrency controls when needed to attribute a parameter's effect.
