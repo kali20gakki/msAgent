@@ -22,6 +22,8 @@ from tuner.tasks.model import RunnerContext, Task
     ('acc', 'renamed_handle'), ('acc', 'renamed_handle_wrong_endpoint'),
     ('acc', 'renamed_handle_loopback_alias'), ('acc', 'default_generation_kwargs'),
     ('acc', 'changed_generation_kwargs'),
+    ('acc', 'generation_extra_default'), ('acc', 'generation_configured_missing'),
+    ('acc', 'generation_configured_changed'),
 ])
 def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, mode, problem):
     task = 'base'
@@ -74,6 +76,14 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
             load['generation_kwargs'] = {'temperature': 0, 'top_p': 0.95}
         elif problem == 'changed_generation_kwargs':
             load['generation_kwargs'] = {'temperature': 0, 'top_p': 0.5}
+        elif problem == 'generation_extra_default':
+            load['generation_kwargs'] = {'temperature': 0, 'top_p': 0.95}
+        elif problem == 'generation_configured_missing':
+            params['generation_kwargs'] = {'temperature': 0, 'top_p': 0.95}
+            load['generation_kwargs'] = {'temperature': 0}
+        elif problem == 'generation_configured_changed':
+            params['generation_kwargs'] = {'temperature': 0, 'top_p': 0.95}
+            load['generation_kwargs'] = {'temperature': 0, 'top_p': 0.9}
         evidence = benchmark / 'accuracy-evidence.json'
         atomic_json(evidence, {})
         atomic_json(benchmark / 'validated.json', {'predictions_ref': 'native/predictions.jsonl'})
@@ -157,7 +167,7 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
 
     if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id',
                                    'renamed_handle', 'renamed_handle_loopback_alias',
-                                   'default_generation_kwargs', 'owned_released'):
+                                   'default_generation_kwargs', 'generation_extra_default', 'owned_released'):
         with pytest.raises(ValueError):
             collect_result()
     else:
