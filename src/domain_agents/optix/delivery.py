@@ -76,11 +76,11 @@ def update_resolved(resolved, baseline, plan):
                                       service_env(plan, service)).items():
             if pair.get("operation") == "remove":
                 env.pop(key, None)
-                serving_env_delta.pop(key, None)
+                serving_env_delta[key] = None
             else:
                 env[key] = pair["winner"]
                 serving_env_delta[key] = pair["winner"]
-                applied_env.append(key)
+            applied_env.append(key)
         resolved["env"] = env
         if serving_env_delta:
             resolved["serving_env_delta"] = serving_env_delta

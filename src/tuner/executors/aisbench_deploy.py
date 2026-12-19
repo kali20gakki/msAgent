@@ -349,7 +349,12 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
             launch_env[key] = value
 
     # Role changes belong to vLLM only. Keep the tester's profile frozen.
-    launch_env.update(site.get("serving_env_delta") or {})
+    # A null role override removes an inherited profile entry from the launch map.
+    for key, value in (site.get("serving_env_delta") or {}).items():
+        if value is None:
+            launch_env.pop(key, None)
+        else:
+            launch_env[key] = value
     instances = []
     for item in deployment["instances"]:
         role = item.get("role", "mixed")

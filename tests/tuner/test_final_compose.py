@@ -293,7 +293,8 @@ def test_final_delivery_reaches_compiled_aisbench_launch(tmp_path, quant):
         assert flags["tokenizer"] == base["tokenizer"]
 
 
-def test_optix_adapter_propagates_changed_env_to_aisbench_launch(tmp_path):
+@pytest.mark.parametrize("remove", [False, True])
+def test_optix_adapter_propagates_changed_env_to_aisbench_launch(tmp_path, remove):
     from domain_agents.common.model_service.plan import from_resolved
     from domain_agents.optix import REPLAY_REF, delivery
     from domain_agents.optix.trial import apply_changes
@@ -330,6 +331,8 @@ def test_optix_adapter_propagates_changed_env_to_aisbench_launch(tmp_path):
             "model_path": "/models/model",
         },
     }
+    if remove:
+        recipe["env"]["HCCL_BUFFSIZE"] = "256"
     _write(recipe_path, recipe)
     brief = {
         "baseline_reference": {
@@ -348,7 +351,7 @@ def test_optix_adapter_propagates_changed_env_to_aisbench_launch(tmp_path):
     }
     _write(workspace / "handoff_brief.json", brief)
     changes = {"model": {"env": {
-        "HCCL_OP_EXPANSION_MODE": "AIV", "HCCL_BUFFSIZE": "512",
+        "HCCL_OP_EXPANSION_MODE": "AIV", "HCCL_BUFFSIZE": None if remove else "512",
     }}}
     parameters = {}
     baseline_plan = from_resolved(recipe, host="test")
@@ -368,23 +371,31 @@ def test_optix_adapter_propagates_changed_env_to_aisbench_launch(tmp_path):
     assert role["status"] == "applied"
     assert set(role["env_keys"]) == {"HCCL_OP_EXPANSION_MODE", "HCCL_BUFFSIZE"}
     assert resolved["serving_env_delta"] == {
-        "HCCL_OP_EXPANSION_MODE": "AIV", "HCCL_BUFFSIZE": "512",
+        "HCCL_OP_EXPANSION_MODE": "AIV", "HCCL_BUFFSIZE": None if remove else "512",
     }
     assert resolved["env"]["HCCL_OP_EXPANSION_MODE"] == "AIV"
-    assert resolved["env"]["HCCL_BUFFSIZE"] == "512"
+    if remove:
+        assert "HCCL_BUFFSIZE" not in resolved["env"]
+    else:
+        assert resolved["env"]["HCCL_BUFFSIZE"] == "512"
 
     site = {
         "ip": "192.0.2.1", "interface": "eth0",
         "cli_runtime_python": "/bin/python3", "aisbench_python": "/bin/python3",
         "work_root": "/work", "guard_root": "/guard",
         "machine_id": "a" * 32, "deliverables_dir": "/delivery",
+        "aisbench_environment": {"HCCL_BUFFSIZE": "256"},
         "serving_env_delta": dict(resolved.get("serving_env_delta") or {}),
     }
     request = aisbench_deploy.translate(resolved, task_id="fb", site=site)
     plan_doc, _ = aisbench_deploy.to_plan(request, site)
     launch_env = plan_doc["deployment"]["instances"][0]["launch"]["env"]
     assert launch_env["HCCL_OP_EXPANSION_MODE"] == "AIV"
-    assert launch_env["HCCL_BUFFSIZE"] == "512"
+    if remove:
+        assert "HCCL_BUFFSIZE" not in launch_env
+        assert site["aisbench_environment"]["HCCL_BUFFSIZE"] == "256"
+    else:
+        assert launch_env["HCCL_BUFFSIZE"] == "512"
 
 
 def test_remove_switch_preserves_following_flag_and_drops_stale_extra(tmp_path):
