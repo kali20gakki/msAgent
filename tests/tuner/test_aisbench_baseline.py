@@ -381,6 +381,37 @@ def test_relaunch_accepts_single_machine_serve_command(dispatch_inputs):
     assert manager.calls == [(False, True, "recipe")]
 
 
+def test_relaunch_service_applies_aisbench_launch_env(dispatch_inputs, monkeypatch):
+    """重起服务必须复用首次 AISBench 派单的 HCCL/网络环境。"""
+    from tuner.executors import aisbench_deploy
+
+    root, resolved, _ = dispatch_inputs
+    resolved["serve_command"] = ["vllm", "serve", "model", "--port", "8000"]
+    resolved["env"] = {"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3"}
+    launch_env = {"HCCL_IF_BASE_PORT": "64023", "HCCL_IF_IP": "192.0.2.10",
+                  "VLLM_HOST_IP": "192.0.2.10", "HCCL_SOCKET_IFNAME": "eth0"}
+    monkeypatch.setattr(baseline, "_site", lambda _root, _resolved: {"site": True})
+    monkeypatch.setattr(aisbench_deploy, "translate",
+                        lambda _resolved, *, task_id, site: {"task_id": task_id})
+    monkeypatch.setattr(aisbench_deploy, "to_plan",
+                        lambda _request, _site: ({"deployment": {"instances": [
+                            {"launch": {"env": launch_env}}]}}, {}))
+
+    class _Manager:
+        def __init__(self):
+            self.seen = None
+
+        def start_resolved(self, resolved, *, health_timeout_sec="recipe"):
+            self.seen = resolved
+            return {"session_id": "relaunched-env"}
+
+    manager = _Manager()
+    deps = SimpleNamespace(service_manager=lambda: manager, service_ok=lambda _port: True)
+    session = baseline._relaunch_service(deps, resolved, root=root)
+    assert session == {"id": "relaunched-env", "deployment": None, "relaunched": True}
+    assert manager.seen["env"] == {**resolved["env"], **launch_env}
+
+
 @pytest.mark.parametrize("prior", [None, "draft", "envelope", "runtime", "delivery", "workload"])
 def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, monkeypatch, prior):
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import top_input

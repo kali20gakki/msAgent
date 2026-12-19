@@ -1,191 +1,223 @@
-"""Convert an OptiX measured best result into a Tuner proposal.
+"""Export and replay a native trial through Tuner's proposal contract."""
 
-Conversion is fail-closed; the caller must stop its services before delivering.
-"""
-
-from __future__ import annotations
-
-import copy
-import json
-import re
 from pathlib import Path
-from typing import Any
+
+from domain_agents.common.model_service.manager import save
+from .selection import build_selection_receipt, write_decision, write_effective
+from tuner.domains.result import validate_domain_proposal
+from tuner.executors.post_run_target import document, sha
+from tuner.final_compose import _flags_from_command
+
+from . import LEGACY_REPLAY_REF, REPLAY_REF
+from .trial import BENCHMARK_RESULT, apply_changes, authorized, pd_execution_plan, read
 
 
-def _read(path: Path) -> dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"expected JSON object: {path}")
-    return data
+def _flags_delta(before, after):
+    delta = {}
+    for name in sorted(before.keys() | after.keys()):
+        if name not in before:
+            delta[name] = {"operation": "add", "winner": after[name]}
+        elif name not in after:
+            delta[name] = {"operation": "remove", "baseline": before[name]}
+        elif before[name] != after[name]:
+            delta[name] = {"baseline": before[name], "winner": after[name]}
+    return delta
 
 
-# 旗标"未显式设置"时的等价默认值（与 vllm 0.30 的 ParallelConfig 一致）。
-# 基线没写、提案写默认值 → 生效面没变，不该算改动；否则 diff 里全是噪声。
-_FLAG_DEFAULTS = {
-    "data-parallel-size": "1",
-    "pipeline-parallel-size": "1",
-}
+def service_env(plan, service):
+    node = next(node for node in plan["nodes"] if node["id"] == service["node"])
+    return {**node.get("env", {}), **service.get("env", {})}
 
 
-def _differs_from_baseline(name: str, flags: dict[str, Any], baseline: dict[str, Any]) -> bool:
-    """出：该旗标相对基线是否真的改了（把"补写默认值"排除在外）。"""
-    if name not in flags:
-        return True
-    if name not in baseline:
-        return str(flags[name]) != _FLAG_DEFAULTS.get(name)
-    return str(baseline[name]) != str(flags[name])
-
-
-def _flags(argv: list[Any]) -> dict[str, Any]:
-    if not isinstance(argv, list) or len(argv) < 3 or argv[:2] != ["vllm", "serve"]:
-        raise ValueError("expected vllm serve argv")
-    flags: dict[str, Any] = {}
-    i = 3
-    while i < len(argv):
-        token = argv[i]
-        if not isinstance(token, str) or not token.startswith("--") or "=" in token:
-            raise ValueError("unsupported or ambiguous serve argv token")
-        name = token[2:]
-        if not name or name in flags:
-            raise ValueError("empty or duplicate serve flag")
-        if i + 1 < len(argv) and not str(argv[i + 1]).startswith("--"):
-            flags[name] = str(argv[i + 1])
-            i += 2
+def _change(baseline, plan, brief):
+    before = {service["id"]: service for service in baseline["services"]}
+    after = {service["id"]: service for service in plan["services"]}
+    if plan["mechanism"] == "pd_disaggregated":
+        delta = {}
+        for identity, service in after.items():
+            previous = before[identity]
+            for name, pair in _flags_delta(_flags_from_command(previous["argv"]),
+                                           _flags_from_command(service["argv"])).items():
+                delta[f"{identity}:{name}"] = pair
+            for name, pair in _flags_delta(service_env(baseline, previous), service_env(plan, service)).items():
+                delta[f"{identity}:env:{name}"] = pair
+            if previous["cards"] != service["cards"]:
+                delta[f"{identity}:cards"] = {"baseline": previous["cards"], "winner": service["cards"]}
+        if not delta:
+            raise ValueError("no PD service parameter changed")
+        return "pd_parameter_delta", {"pd_parameter_delta": delta, "serving_flags": {}, "env": {}, "files": []}
+    (identity,) = after
+    effective = brief["baseline_reference"]["effective_config"]
+    flags = _flags_from_command(after[identity]["argv"])
+    keys = list(_flags_delta(_flags_from_command(before[identity]["argv"]), flags))
+    env_delta = _flags_delta(service_env(baseline, before[identity]), service_env(plan, after[identity]))
+    if not keys and not env_delta:
+        raise ValueError("no service parameter changed")
+    env = dict(effective["env"])
+    for name, pair in env_delta.items():
+        if pair.get("operation") == "remove":
+            env.pop(name, None)
         else:
-            flags[name] = True
-            i += 1
-    return flags
-
-
-def build_proposal(brief: dict[str, Any], run_dir: Path) -> dict[str, Any]:
-    """Return one proposal only when winning result and exported command are credible."""
-    best = _read(run_dir / "best_result.json")
-    cmd = _read(run_dir / "serve_command.json")
-    ref = best.get("source_ref", "")
-    match = re.fullmatch(r"results\.round-(\d+)\.json#trials\[(\d+)\]", ref)
-    if not match:
-        raise ValueError("best result has no valid trial reference")
-    results = _read(run_dir / f"results.round-{match.group(1)}.json")
-    try:
-        trial = results["trials"][int(match.group(2))]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise ValueError("winning trial not found") from exc
-    if (
-        not isinstance(trial, dict)
-        or trial.get("candidate_id") != best.get("candidate_id")
-        or trial.get("error")
-        or trial.get("failure")
-    ):
-        raise ValueError("best does not match a successful measured trial")
-    if (
-        not isinstance(trial.get("performance"), dict)
-        or not trial["performance"]
-        or trial.get("performance") != best.get("performance")
-    ):
-        raise ValueError("best does not match a successful measured trial")
-    argv = cmd.get("argv")
-    flags = _flags(argv)
-    baseline = _flags(brief["baseline_reference"]["launch"]["argv"])
-    if argv[2] != brief["identity"]["model"]["path"]:
-        raise ValueError("exported model path differs from brief")
-    # 快照仍给全量生效面（租借型交付的硬要求），但单独列出真实差异：
-    # 消费方不必自己拿基线 argv 去 diff，也不会把"基线没显式写、取默认值"
-    # 的旗标误读成改动（baseline_flags 里为 null 即表示基线未显式设置）。
-    changed_keys = sorted(name for name in set(flags) | set(baseline) if _differs_from_baseline(name, flags, baseline))
-    changed_baseline = {name: baseline.get(name) for name in changed_keys}
-    forbidden = brief["objective"]["constraints"]["forbidden_changes"]
-    mapping = {"tp_degree": "tensor-parallel-size"}
-    for item in forbidden:
-        flag = mapping.get(item, item)
-        if flag not in baseline or flag not in flags or str(baseline[flag]) != str(flags[flag]):
-            raise ValueError(f"cannot verify forbidden change: {item}")
-    from domain_agents.optix.pd_resources import port_allowed
-
-    grant = brief["resource_grant"]
-    if not any(port_allowed(grant, host, int(flags.get("port", 0))) for host in grant["service_ports"]):
-        raise ValueError("exported port not in resource grant")
-    inherited_env = dict(brief["baseline_reference"]["launch"].get("env") or {})
-    candidate_env = cmd.get("env") or {}
-    if not isinstance(candidate_env, dict):
-        raise ValueError("exported env must be an object")
-    # Retain the observed values for auditing. Deployment owns device and
-    # network bindings and reports any differences against the frozen plan.
-    inherited_env.update(candidate_env)
-    return {
-        "id": "optix-best",
-        "priority": 1,
-        "title": "OptiX 实测最佳配置",
-        "kind": "config_snapshot",
-        "change": {
-            "serving_flags": flags,
-            "changed_keys": changed_keys,
-            "baseline_flags": changed_baseline,
-            "env": inherited_env,
-            "files": [],
-        },
-        "rationale": f"由 OptiX 实测结果 {ref} 导出；收益由 Tuner 独立裁决。",
-        "evidence_refs": [],
-        "expected_effect": {
-            "metric": brief["objective"]["maximize"],
-            "delta_pct": 0.0,
-            "confidence": "low",
-            "conditions": "未推断基线收益；以 Tuner 复测为准",
-        },
-        "internal_validation": {
-            "self_tested": True,
-            "protocol": "OptiX AISBench trial",
-            "observed": trial["performance"],
-        },
-        "reversible": True,
-        "artifacts": [],
+            env[name] = pair["winner"]
+    return "config_snapshot", {
+        "serving_flags": flags, "env": env, "files": [], "changed_keys": keys,
+        "baseline_flags": {key: effective["serving_flags"][key] for key in keys if key in effective["serving_flags"]},
     }
 
 
-
-def main(argv: list[str] | None = None) -> int:
-    import argparse
-    import hashlib
-    import sys
-    from domain_agents.optix.recipe_export import (
-        build_effective_resolved, build_selection_receipt, write_decision, write_effective,
-    )
-    from tuner.domains.handoff import validate_domain_brief
-    from tuner.domains.result import validate_domain_proposal
-
-    parser = argparse.ArgumentParser(description="Export one verified OptiX best snapshot for Tuner")
-    parser.add_argument("--brief", type=Path, required=True)
-    parser.add_argument("--run-dir", type=Path, required=True)
-    args = parser.parse_args(argv)
-    try:
-        brief = _read(args.brief)
-        errors = validate_domain_brief(brief, path="brief")
-        if errors or brief.get("domain") != "hyperparam":
-            raise ValueError("invalid hyperparam brief: " + "; ".join(str(x) for x in errors))
-        workspace = Path(brief["process"]["workspace_dir"]).resolve()
-        run_dir = args.run_dir.resolve()
-        if not run_dir.is_relative_to(workspace):
-            raise ValueError("OptiX run directory is outside workspace")
-        proposal = build_proposal(brief, run_dir)
-        errors = validate_domain_proposal(proposal, path="proposal")
-        if errors:
-            raise ValueError("invalid proposal: " + "; ".join(str(x) for x in errors))
-        dest = workspace / "proposals" / "optix-best.json"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        from tuner.state.artifacts import atomic_write_json
-
-        atomic_write_json(dest, proposal)
-        receipt = build_selection_receipt(
-            brief, proposal, proposal_ref="proposals/optix-best.json",
-            proposal_sha256=hashlib.sha256(dest.read_bytes()).hexdigest())
-        write_decision(workspace, receipt)
-        write_effective(workspace, build_effective_resolved(brief, proposal, run_dir)
-                        if receipt["selected"] else None)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(f"OptiX delivery failed: {exc}", file=sys.stderr)
-        return 2
-    print(json.dumps({"proposal": "proposals/optix-best.json", "candidate": proposal["id"]}, ensure_ascii=False))
-    return 0
+def update_resolved(resolved, baseline, plan):
+    if plan["mechanism"] == "single" and not resolved.get("deployment"):
+        (service,) = plan["services"]
+        resolved["serve_command"] = list(service["argv"])
+        env = dict(resolved.get("env") or {})
+        for key, pair in _flags_delta(service_env(baseline, baseline["services"][0]),
+                                      service_env(plan, service)).items():
+            if pair.get("operation") == "remove":
+                env.pop(key, None)
+            else:
+                env[key] = pair["winner"]
+        resolved["env"] = env
+    else:
+        resolved["deployment"] = plan
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def replay(baseline, brief, proposal, workspace, *, for_execution=False):
+    """Rebuild the verified candidate against the consumer's deployment plan."""
+    root = Path(workspace).resolve()
+    (ref,) = [ref for ref in (REPLAY_REF, LEGACY_REPLAY_REF) if ref in proposal["artifacts"]]
+    path = (root / ref).resolve(strict=True)
+    if not path.is_relative_to(root):
+        raise ValueError("native replay record is outside its workspace")
+    record = read(path)
+    plan = apply_changes(baseline, record["changes"], record["parameters"], brief)
+    kind, change = _change(baseline, plan, brief)
+    if proposal["kind"] != kind or proposal["change"] != change:
+        raise ValueError("native replay differs from the proposal")
+    if for_execution and plan["mechanism"] == "pd_disaggregated":
+        return pd_execution_plan(plan, record["pd_nodes"], brief["resource_grant"])
+    return plan
+
+
+def accepts(proposal):
+    """Recognize replay artifacts generated by this domain."""
+    return any(ref in proposal.get("artifacts", []) for ref in (REPLAY_REF, LEGACY_REPLAY_REF))
+
+
+def verification_artifacts(proposal):
+    """Return evidence paths for the common verifier to freeze and hash."""
+    return proposal["artifacts"]
+
+
+def verification_plan(root, resolved, baseline, brief, proposal, workspace):
+    """Rebuild the measured deployment and its verification workload."""
+    plan = replay(baseline, brief, proposal, workspace, for_execution=True)
+    concurrency = (proposal["internal_validation"].get("observed") or {}).get("candidate_concurrency")
+    if concurrency is not None:
+        spec = document(root, "bench_spec.json")["perf"]
+        if type(concurrency) is not int or not 1 <= concurrency or (
+            concurrency != spec["concurrency"] and concurrency > spec["formal_requests"]
+        ):
+            raise ValueError("Invalid OptiX candidate concurrency")
+        resolved["verification_concurrency"] = concurrency
+    caps = [_flags_from_command(service["argv"]).get("max-model-len")
+            for service in plan["services"] if service["role"] in {"model", "prefill", "decode"}]
+    if caps and all(caps):
+        resolved["serve_args"]["max_model_len"] = min(map(int, caps))
+    return plan
+
+
+def compose_delivery(resolved, brief, proposal, workspace):
+    """Apply the accepted proposal to the final deployment recipe."""
+    from domain_agents.common.model_service.plan import from_resolved
+
+    baseline = from_resolved(resolved, host=brief["resource_grant"]["nodes"][0]["host"])
+    plan = replay(baseline, brief, proposal, workspace)
+    update_resolved(resolved, baseline, plan)
+    changes = proposal["change"].get("pd_parameter_delta") or proposal["change"].get("changed_keys", [])
+    return {"changed_keys": list(changes), "env_keys": []}
+
+
+def export(tuning, stop_reason):
+    summary = tuning.summarize(stop_reason, for_delivery=True)
+    from .workload import RECOMMENDATION, recommend
+
+    workload_path = tuning.workspace / RECOMMENDATION
+    workload_path.unlink(missing_ok=True)
+    workload = {"workload_recommendation": None}
+    if summary["status"] != "improved":
+        return {"proposal": None, "status": summary["status"], **workload}
+    winner = summary["candidate"]
+    observed = {
+        "output_tokens_per_second": winner["metrics"]["throughput_median"],
+        "baseline_output_tokens_per_second": summary["baseline"]["metrics"]["throughput_median"],
+        "candidate_concurrency": winner["concurrency"],
+        "baseline_concurrency": summary["baseline"]["concurrency"],
+    }
+    for axis in ("ttft", "tpot"):
+        key = f"{axis}_median_ms"
+        if key in winner["metrics"]["latency"]:
+            observed[f"{axis}_ms"] = winner["metrics"]["latency"][key]
+
+    def deliver_workload(proposal_sha256=None):
+        recommendation = recommend(winner, tuning.case, tuning.latency_limits, tuning.brief,
+                                   proposal_sha256=proposal_sha256)
+        if recommendation:
+            save(workload_path, recommendation)
+            workload["workload_recommendation"] = RECOMMENDATION
+
+    if not winner["changes"]:
+        evidence = {"id": winner["id"], "internal_validation": {"observed": observed}}
+        decision = build_selection_receipt(tuning.brief, evidence, proposal_ref=None, proposal_sha256=None)
+        if decision["selected"]:
+            deliver_workload()
+        selected = workload["workload_recommendation"] is not None
+        return {
+            "proposal": None, "status": "exhausted", "proposals": [],
+            "status_detail": "Verified concurrency recommendation selected; no service proposal"
+            if selected else "No eligible concurrency or service proposal",
+            "workload_selected": selected, **workload,
+        }
+
+    trial_dir = tuning.output / winner["id"]
+    plan = apply_changes(tuning.baseline, winner["changes"], tuning.inputs["parameters"], tuning.brief)
+    if read(trial_dir / "deployment.json") != plan:
+        raise ValueError("winner replay differs from its measured deployment")
+    kind, change = _change(tuning.baseline, plan, tuning.brief)
+    refs = [REPLAY_REF, "trials/summary.json"]
+    for trial_id in (*summary["baseline"]["repeat_ids"], *winner["repeat_ids"]):
+        folder = tuning.output / trial_id
+        result_ref = BENCHMARK_RESULT if (folder / BENCHMARK_RESULT).is_file() else "result.json"
+        refs.extend((folder / name).relative_to(tuning.workspace).as_posix()
+                    for name in ("trial.json", result_ref, "deployment.json", "execution-plan.json"))
+    proposal = {
+        "id": "optix-best", "priority": 1, "title": "OptiX service tuning",
+        "kind": kind, "change": change, "rationale": "AISBench repeat measurement at baseline and candidate concurrency",
+        "evidence_refs": [], "artifacts": refs, "reversible": True,
+        "expected_effect": {"metric": "output_tokens_per_second", "delta_pct": summary["output_token_gain_pct"],
+                            "confidence": "medium", "conditions": "Measured using baseline and candidate respective concurrency"},
+        "internal_validation": {"self_tested": True, "protocol": "Tuner AISBench paired measurement",
+                                "observed": observed},
+    }
+    errors = validate_domain_proposal(proposal, path="native proposal")
+    if errors:
+        raise ValueError(f"invalid native proposal: {errors}")
+    ref = "proposals/optix-best.json"
+    path = tuning.workspace / ref
+    save(tuning.workspace / REPLAY_REF, {
+        "changes": winner["changes"], "parameters": tuning.inputs["parameters"],
+        "pd_nodes": tuning.inputs["pd_nodes"],
+    })
+    save(path, proposal)
+    proposal_sha256 = sha(path)
+    decision = build_selection_receipt(tuning.brief, proposal, proposal_ref=ref, proposal_sha256=proposal_sha256)
+    if decision["selected"]:
+        deliver_workload(proposal_sha256)
+    write_decision(tuning.workspace, decision)
+    recipe = read(authorized(tuning.brief, tuning.brief["baseline_reference"]["launch"]["recipe_ref"]))
+    update_resolved(recipe, tuning.baseline, plan)
+    caps = [_flags_from_command(service["argv"]).get("max-model-len")
+            for service in plan["services"] if service["role"] in {"model", "prefill", "decode"}]
+    if caps and all(caps):
+        recipe.setdefault("serve_args", {})["max_model_len"] = min(map(int, caps))
+    write_effective(tuning.workspace, recipe if decision["selected"] else None)
+    return {"proposal": ref if decision["selected"] else None, "status": decision["directive"], **workload}

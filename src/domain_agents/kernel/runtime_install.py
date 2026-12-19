@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sys
 from pathlib import Path, PurePosixPath
 
 from .context import digest
@@ -64,20 +65,42 @@ print(json.dumps({'root':str(root),'files':{n:sha(p) for n,p in paths.items()},'
 '''
 
 
+def _serving_python(config):
+    """Resolve the local serving environment from the recorded recipe."""
+    environment = config.get('environment') if isinstance(config, dict) else None
+    profiles = environment.get('profiles') if isinstance(environment, dict) else None
+    if isinstance(profiles, dict):
+        for name in ('aisbench_env', 'cli_runtime'):
+            profile = profiles.get(name)
+            if isinstance(profile, dict):
+                python = profile.get('python')
+                if isinstance(python, str) and python.strip():
+                    return python
+    return sys.executable
+
+
 def _plan(context):
     from domain_agents.common.model_service.plan import from_resolved, resources, validate_plan
     config = read_json(Path(context.brief['baseline_reference']['launch']['recipe_ref']))
     grant = context.brief['resource_grant']
+    serving_python = _serving_python(config)
     if config.get('deployment') is None:
         plan = from_resolved(config, host=grant['nodes'][0]['host'],
-                             workspace=str(context.scratch / 'model-service'), lease_seconds=grant['lease_window_s'])
+                             workspace=str(context.scratch / 'model-service'),
+                             lease_seconds=grant['lease_window_s'])
     else:
         plan = validate_plan(config['deployment'])
     nodes, _ = resources(plan)
     if nodes != grant['nodes']:
         raise ContractError('runtime install deployment differs from granted nodes/cards')
     used = {s['node'] for s in plan['services'] if s['role'] != 'router'}
-    targets = [n for n in plan['nodes'] if n['id'] in used]
+    targets = []
+    for node in plan['nodes']:
+        if node['id'] not in used:
+            continue
+        if config.get('deployment') is None:
+            node = {**node, 'serving_python': serving_python}
+        targets.append(node)
     if not targets:
         raise ContractError('runtime installation requires a model service target')
     # Promoting an overlay would reproduce the original inheritance bug. A
@@ -95,7 +118,7 @@ def _plan(context):
 def _rpc(context, node, request):
     from domain_agents.common.model_service.manager import host_command, run
     code = 'import base64;exec(base64.b64decode(' + repr(base64.b64encode(WORKER.encode()).decode()) + '))'
-    command = [node['python'], '-B', '-c', code]
+    command = [node.get('serving_python') or node['python'], '-B', '-c', code]
     container = node.get('container')
     if container:
         command = ['docker', 'exec', '-i', container.get('id') or container['name'], *command]
@@ -282,3 +305,54 @@ def recover_install(context, *, attempt_id=None, rpc=None):
     if errors:
         raise ContractError(f'interrupted runtime installation rollback failed: {errors}')
     return None
+
+
+def verify_installed(context, result, proposal):
+    """Read-only verification of an installed runtime receipt and live files."""
+    path = context.evidence / 'workflow/runtime-install.json'
+    if not path.is_file():
+        raise ContractError(
+            'kernel delivery has file changes but workflow/runtime-install.json is missing'
+        )
+    saved = read_json(path)
+    expected = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
+                'proposal_sha256': digest(proposal), 'state': 'installed'}
+    if any(saved.get(k) != v for k, v in expected.items()):
+        raise ContractError('runtime installation receipt does not match the frozen delivery')
+    files = {}
+    for entry in (proposal.get('change') or {}).get('files') or []:
+        parts = PurePosixPath(entry['path']).parts
+        if 'vllm_ascend' not in parts:
+            raise ContractError('verification requires an explicit vllm_ascend file path')
+        name = _name('/'.join(parts[parts.index('vllm_ascend'):]))
+        if name in files:
+            raise ContractError('duplicate runtime install destination')
+        files[name] = entry['sha256']
+    targets = _plan(context)
+    nodes = saved.get('nodes')
+    if not isinstance(nodes, dict) or set(nodes) != {n['id'] for n in targets}:
+        raise ContractError('installation receipt does not cover the deployment')
+    for node in targets:
+        saved_node = nodes[node['id']]
+        if not isinstance(saved_node, dict) or not isinstance(saved_node.get('backup'), str):
+            raise ContractError('runtime installation receipt node is incomplete')
+        observed = _rpc(context, node, {'action': 'capture', 'files': files,
+                                        'backup': saved_node['backup']})
+        if (observed.get('root') != saved_node.get('root')
+                or observed.get('files') != files or saved_node.get('files') != files):
+            raise ContractError('installed candidate fingerprint changed')
+    return saved
+
+
+def validate_delivery(brief, result, run_root):
+    """Require installed runtime patches for positive Kernel deliveries."""
+    if result.get("status") not in {"completed", "partial"} or not result.get("proposals"):
+        return
+    from .artifacts import relative_path
+    from .context import KernelContext
+
+    context = KernelContext.from_brief(brief, run_root)
+    for ref in result["proposals"]:
+        proposal = read_json(relative_path(context.workspace, ref))
+        if (proposal.get("change") or {}).get("files"):
+            verify_installed(context, result, proposal)

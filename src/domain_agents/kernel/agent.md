@@ -40,6 +40,8 @@ proposals/         # 最终 config_snapshot 提案
 kernel_result.json # 正式交付卷（v1.4，deliver 校验时过外层验收）
 ```
 
+路径口径：`proposal.artifacts` 必须相对 `evidence/` 目录（例如 `final_report.md`，**不要**写成 `evidence/final_report.md`）；状态 JSON 中的 `evidence_refs` 则相对 workspace（例如 `evidence/final_report.md`）。
+
 ## 5. 工具入口
 
 - **子代理**：`profile-agent`（整网 profiling 采集分析）、`aisbench-agent`（起服/压测/释放，`deploy_and_eval` 派单）。

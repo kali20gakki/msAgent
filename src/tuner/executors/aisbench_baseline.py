@@ -429,7 +429,25 @@ def _deployed_service(root, task_id):
     return owned_aisbench_service(root / "a" / task_id)
 
 
-def _relaunch_service(deps, resolved):
+def _relaunch_env(resolved, root):
+    """Rebuild the AISBench deployment launch env used by a fresh deploy.
+
+    ``ServiceManager.start_resolved`` only sees ``resolved['env']``, which
+    carries process env but not the network/HCCL bindings derived from the
+    AISBench site. Relaunching without those env vars makes TP>1 vLLM fail at
+    HCCL bootstrap, so reuse the same translation as the first deployment.
+    """
+    if root is None or resolved.get("deployment") is not None:
+        return {}
+    from tuner.executors import aisbench_deploy
+
+    site = _site(Path(root), resolved)
+    request = aisbench_deploy.translate(resolved, task_id="tuner-relaunch", site=site)
+    plan, _ = aisbench_deploy.to_plan(request, site)
+    return dict(plan["deployment"]["instances"][0]["launch"].get("env") or {})
+
+
+def _relaunch_service(deps, resolved, *, root=None):
     """按冻结配方重起基线服务，出：新会话身份；配方不在场或缺依赖时 None。
 
     服务释放（blocked 停车 ``service_released``）后 resume，基线 gpqa 无法
@@ -447,8 +465,12 @@ def _relaunch_service(deps, resolved):
     manager = deps.service_manager()
     from domain_agents.common.model_service import PlanError
 
+    request = dict(resolved)
     try:
-        result = manager.start_resolved(resolved)
+        launch_env = _relaunch_env(resolved, root)
+        if launch_env:
+            request["env"] = {**(resolved.get("env") or {}), **launch_env}
+        result = manager.start_resolved(request)
     except (PlanError, OSError, ValueError):
         return None
     port = int(resolved["aisbench_args"]["port"])
@@ -485,7 +507,7 @@ def _service_session(deps, resolved, *, root=None, relaunch=True):
     pid = deps.service_manager().read_pid()
     if not pid or not deps.service_ok(port):
         if relaunch:
-            relaunched = _relaunch_service(deps, resolved)
+            relaunched = _relaunch_service(deps, resolved, root=root)
             if relaunched is not None:
                 return relaunched
         raise ValueError("Original service is not healthy")
@@ -646,6 +668,11 @@ def execute(context, deps, mode):
     acc_path = f"{scope}/e2e/accuracy/gpqa.json" if is_final else ACCURACY_PATH
     rel = perf_path if mode == "perf" else acc_path
     try:
+        recommendation_ref = perf_spec = None
+        if is_final and mode == "perf":
+            from tuner.executors.final_workload import performance_spec_for
+
+            recommendation_ref, perf_spec = performance_spec_for(root)
         # 混部与 PD 都由 AISBench 部署并首测；后续 GPQA 复用同一服务。
         deploy_site, pd_order = None, None
         if mode == "perf" and not context.task.params.get("eval_only"):
@@ -668,6 +695,7 @@ def execute(context, deps, mode):
                 resolved,
                 session,
                 task_id=session["id"] if deploy_site else ("fbp" if mode == "perf" else "fba"),
+                spec=perf_spec,
                 delivery=root / scope / "aisbench/delivery",
                 service_prefix="final-bench",
                 perf_path=perf_path,
@@ -807,6 +835,14 @@ def execute(context, deps, mode):
         atomic_write_json(summary_path, summary)
         refs = [p.relative_to(root).as_posix() for p in
                 (top, control_path, summary_path, *inputs, *evidence)]
+        if is_final and mode == "perf":
+            baseline_concurrency = read(root / "bench_spec.json")["perf"]["concurrency"]
+            concurrency = params["concurrency"]
+            metrics.update(concurrency=concurrency, baseline_concurrency=baseline_concurrency,
+                           same_concurrency_as_baseline=concurrency == baseline_concurrency)
+            if recommendation_ref:
+                refs.append(recommendation_ref)
+                metrics["workload_recommendation"] = recommendation_ref
         metrics.update(service_session=session, baseline_protocol=PROTOCOL, evidence_refs=refs)
         atomic_write_json(root / rel, metrics)
         return succeeded(metrics=metrics, artifacts=[artifact(rel, "aisbench_baseline"),

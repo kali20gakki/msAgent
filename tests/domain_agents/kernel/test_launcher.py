@@ -40,6 +40,7 @@ def make_launcher_ws(tmp_path, *, assigned=5):
                                "ownership": "leased", "release_terms": "stop services",
                                "self_test": "none"}  # deliver 校验器要求租借凭证在场
     brief["process"]["workspace_dir"] = str(ws)  # 生产为绝对路径；夹具对齐
+    brief["process"]["evidence_dir"] = str(ws / "evidence")
     brief["process"]["round_budget"] = {"plan_id": "p", "plan_sha256": "s",
                                         "allocation_id": "a1", "unit": "kernel_operator_e2e/v1",
                                         "assigned_rounds": assigned, "attempt_limit": 3}
@@ -223,6 +224,52 @@ def test_t9_full_loop_outer_contracts(tmp_path, capsys, monkeypatch):
     assert deliver["meta"]["status"] == "committed"
     receipt = read_json(ws / "evidence/invocation_receipt.json")
     assert receipt["domain_status"] == "completed"
+    launcher_receipt = read_json(ws / "evidence/workflow/launcher-delivery.json")
+    assert launcher_receipt["framework_accepted"] is True
+    assert launcher_receipt["sdk_status"] == "completed"
+    assert launcher_receipt["domain_status"] == "completed"
+
+
+def test_delivery_committed_requires_launcher_receipt(tmp_path):
+    from domain_agents.kernel import lifecycle
+    from domain_agents.kernel.context import digest
+    from domain_agents.kernel.contracts import atomic_json
+
+    evidence = tmp_path / "evidence"
+    result_path = tmp_path / "result.json"
+    context = SimpleNamespace(
+        brief={"brief_id": "brief"},
+        workspace=tmp_path,
+        evidence=evidence,
+        result_path=result_path,
+    )
+    result = {"status": "completed"}
+    atomic_json(result_path, result)
+    atomic_json(evidence / "invocation_receipt.json", {"state": "deliver"})
+    assert lifecycle._delivery_committed(context, "attempt") is False
+    atomic_json(evidence / lifecycle.DELIVERY_RECEIPT, {
+        "brief_sha256": digest(context.brief),
+        "result_sha256": digest(result),
+        "attempt_id": "attempt",
+        "sdk_status": "completed",
+        "framework_accepted": True,
+    })
+    assert lifecycle._delivery_committed(context, "attempt") is True
+    assert lifecycle._delivery_committed(context, "other") is False
+    atomic_json(result_path, {"status": "changed"})
+    assert lifecycle._delivery_committed(context, "attempt") is False
+
+
+def test_resolve_artifact_rejects_evidence_prefix(tmp_path):
+    from domain_agents.kernel.artifacts import resolve_artifact
+
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    artifact = evidence / "final_report.md"
+    artifact.write_text("report", encoding="utf-8")
+    assert resolve_artifact(evidence, "final_report.md") == artifact
+    with pytest.raises(ContractError, match="relative to evidence/"):
+        resolve_artifact(evidence, "evidence/final_report.md")
 
 
 def test_t9_non_terminal_exit_asks_resume(tmp_path, capsys):
@@ -326,3 +373,68 @@ def test_t9_max_turns_fallback_writes_negative_result(tmp_path, capsys):
     assert delivered["status"] == "failed"
     assert delivered["round_usage"]["completed_rounds"] == 0
     assert verify_usage(brief, tmp_path, delivered["round_usage"]) == delivered["round_usage"]
+
+
+@pytest.mark.parametrize("interruption", ["sdk", "ledger", "review", "install"])
+def test_resume_terminal_delivery_finishes_missing_launcher_steps(tmp_path, capsys, monkeypatch, interruption):
+    from domain_agents.kernel.context import KernelContext
+    from domain_agents.kernel.lifecycle import DELIVERY_RECEIPT, REPORT_NAME, run_attempt, _delivery_committed, _validate_attempt
+    from domain_agents.kernel.launcher import FINALIZATION_CHECKPOINT
+    from domain_agents.kernel.turn_usage import read_turns, record_turns
+
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    context = KernelContext.load(brief_path, tmp_path)
+    events = []
+    interrupted = True
+
+    def drive(*args):
+        _drive_full(*args)
+        if interruption == "sdk" and interrupted:
+            raise RuntimeError("interrupted after state deliver")
+
+    async def review(context, result, check):
+        events.append("review")
+        if interruption == "review" and interrupted:
+            raise RuntimeError("interrupted before review completion")
+        return {"verdict": "approve"}
+
+    def install(context, result, *, completion=None):
+        events.append("install")
+        if interruption == "install" and interrupted:
+            raise RuntimeError("interrupted before install completion")
+        return {"state": "installed"}
+
+    async def cleanup(context):
+        events.append("cleanup")
+
+    def persist_turns(workspace, total):
+        if interruption == "ledger" and interrupted:
+            raise RuntimeError("interrupted after finalization checkpoint")
+        record_turns(workspace, total)
+
+    monkeypatch.setattr("domain_agents.kernel.launcher.record_turns", persist_turns)
+    monkeypatch.setattr("domain_agents.kernel.runtime_install.install_best", install)
+    first = FakeSDK(capsys, ws, brief_path, brief, drive=drive, turns=10)
+    second = FakeSDK(capsys, ws, brief_path, brief, turns=1)
+
+    def invoke(sdk, resume):
+        return asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                        config_path=None, run_dir=tmp_path, cleanup=cleanup,
+                                        sdk=sdk, review=review, resume=resume))
+
+    assert run_attempt(context, lambda resume: invoke(first, resume), resume=False) == 1
+    assert read_json(ws / "states/deliver.json")["meta"]["status"] == "committed"
+    assert (ws / "evidence/invocation_receipt.json").is_file()
+    assert not (ws / "evidence" / DELIVERY_RECEIPT).exists()
+    assert (ws / "evidence" / FINALIZATION_CHECKPOINT).is_file() == (interruption != "sdk")
+    assert not _delivery_committed(context, read_json(ws / REPORT_NAME)["attempt_id"])
+    interrupted = False
+    assert run_attempt(context, lambda resume: invoke(second, resume), resume=True) == 0
+    assert len(second.prompts) == (1 if interruption == "sdk" else 0)
+    if interruption == "sdk":
+        assert "不再启动寻优或改写交付" in second.prompts[0]
+    assert read_turns(ws) == (1 if interruption == "sdk" else 10)
+    assert events[-3:] == ["cleanup", "review", "install"]
+    assert _delivery_committed(context, read_json(ws / REPORT_NAME)["attempt_id"])
+    with pytest.raises(ContractError, match="already delivered"):
+        _validate_attempt(context, resume=True)

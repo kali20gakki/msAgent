@@ -673,13 +673,9 @@ def test_preflight_check_probes_msprof_and_hyperparam_env(tmp_path, monkeypatch)
     run_dir.mkdir()
     model_dir = tmp_path / "model"
     model_dir.mkdir()
-    msmodeling = tmp_path / "msmodeling"
-    (msmodeling / ".agents" / "skills" / "optix-assistant").mkdir(parents=True)
-    optix_py = tmp_path / "optix_python"
-    optix_py.write_text("", encoding="utf-8")
-
-    monkeypatch.setenv("MSMODELING_ROOT", str(msmodeling))
-    monkeypatch.setenv("OPTIX_PYTHON", str(optix_py))
+    knowledge = tmp_path / "optix-knowledge"
+    knowledge.mkdir()
+    monkeypatch.setenv("TUNER_OPTIX_KNOWLEDGE", str(knowledge))
     monkeypatch.setattr(env_exec.shutil, "which", lambda name: f"/bin/{name}" if name == "msprof-mcp" else None)
     monkeypatch.setattr(env_exec.importlib.util, "find_spec", lambda name: object() if name == "msprof_analyze" else None)
 
@@ -704,8 +700,7 @@ def test_preflight_check_probes_msprof_and_hyperparam_env(tmp_path, monkeypatch)
     assert res.metrics["hyperparam_env_ok"] is True
     assert res.metrics["hyperparam_missing"] == []
 
-    monkeypatch.delenv("MSMODELING_ROOT")
-    monkeypatch.delenv("OPTIX_PYTHON")
+    monkeypatch.delenv("TUNER_OPTIX_KNOWLEDGE")
     monkeypatch.setattr(env_exec.shutil, "which", lambda name: None)
     monkeypatch.setattr(env_exec.importlib.util, "find_spec", lambda name: None)
     res_missing = env_exec.preflight_check(ctx, deps)
@@ -713,7 +708,7 @@ def test_preflight_check_probes_msprof_and_hyperparam_env(tmp_path, monkeypatch)
     assert res_missing.metrics["msprof_mcp_available"] is False
     assert res_missing.metrics["msprof_analyze_available"] is False
     assert res_missing.metrics["hyperparam_env_ok"] is False
-    assert set(res_missing.metrics["hyperparam_missing"]) == {"MSMODELING_ROOT", "OPTIX_PYTHON"}
+    assert set(res_missing.metrics["hyperparam_missing"]) == {"TUNER_OPTIX_KNOWLEDGE"}
 
 
 def test_preflight_blocks_cannbot_unless_skipped():

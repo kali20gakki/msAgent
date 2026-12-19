@@ -51,7 +51,7 @@
 | 7 | aisbench_env（`ais_bench` + `vllm` + `torch_npu`） | §5.2 | PF-7 拦下 |
 | 8 | run 的 PATH 里同时有 `<cli_runtime>/bin`（`msprof-mcp`/`deploy-eval-v2`）、`<aisbench_env>/bin`（`ais_bench`）、`vllm`/`npu-smi`、`claude`/`node` | §5.3 | 压测跑不了 / kernel agent 的 MCP 服务起不来 |
 | 8b | **启动 claude 的那个 shell 已经 source 过环境脚本**（PATH + `CLAUDE_MODEL`） | §5.4 | kernel agent 报 `FileNotFoundError: 'msprof-mcp'`；agent 悄悄退到 `sonnet` |
-| 8c | **要跑 hyperparam 域**：OptiX 工具链（msmodeling **26.3.0**）+ `MSMODELING_ROOT`/`OPTIX_PYTHON`/`OPTIX_DEPLOY_PATH` | §5.5 | hyperparam 域两次 spawn 秒崩（`Missing environment variable: MSMODELING_ROOT`），该域交白卷，其它域不受影响 |
+| 8c | **要跑 hyperparam 域**：配置 OptiX 知识库和后端参数表 | §5.5 | Hyperparam 环境预检失败 |
 | 9 | `settings.json`（`env` + `pluginConfigs`） | §6 | pane 不加载 / 起 run 缺参数 |
 | 10 | `e2e_config.yaml`（`model_path` 必填，其余有缺省） | §7 | PF-1 解析失败 |
 | 11 | GPQA-Diamond 全量 CSV（198 题） | §8 | PF-8 拦下 |
@@ -478,132 +478,10 @@ command -v claude node    # 都在
 > `python src/run.py tuner run` 一致）。`msprof-mcp`/`ais_bench` 靠它找，`CLAUDE_MODEL`/`ANTHROPIC_*`
 > 这类模型变量也靠它（或写进 `settings.json` 的 `env` 块，§6）。两边都配最稳。
 
-### 5.5 要跑 hyperparam 域才需要：OptiX 工具链（msmodeling）
+### 5.5 Hyperparam 域的 OptiX 知识库和参数表
 
-hyperparam 域（超参寻优）的实测能力**不在插件里**，在外部的 **msmodeling / OptiX** 工具链里：
-插件只负责 spawn `domain_agents.optix.entry`、消费它交的卷。没装它，这个域会在**进程启动阶段秒崩**，
-其它域照常跑完：
+按 [OptiX 接入说明](../../src/domain_agents/optix/README.md) 配置知识库路径和后端参数类型表。Hyperparam 使用前文配置的 Tuner 和 AISBench 环境。
 
-```
-# <run>/domains/hyperparam/c0-r1/spawn.stderr.log
-ValueError: Missing environment variable: MSMODELING_ROOT
-
-# <run>/state/domain-r4.json
-{"slot": "hyperparam", "spawn_attempts": 2, "round_outcome": "failed", "result_status": null}
-```
-
-pane 里的表现：读数板没有 hyperparam 行、`domains/hyperparam/` 下没有 `result.json`、两次 spawn 全失败。
-**不跑这个域可以整节跳过**，不影响其它相位。
-
-#### 5.5.1 装 msmodeling（**固定 26.3.0，不要用 master**）
-
-```sh
-pip3 install uv
-git clone --branch 26.3.0 https://gitcode.com/Ascend/msmodeling.git /workspace/envs/msmodeling
-cd /workspace/envs/msmodeling
-UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple \
-  uv sync --python /usr/local/python3.12.13/bin/python3   # --python 指向容器自带的 3.10+ 解释器，避免 uv 去下托管 Python
-.venv/bin/msmodeling optix --help                          # 有输出＝装好了（venv 约 1.2G）
-```
-
-**为什么钉 26.3.0**：插件里的 `prepare.py` 会给 `config_preflight.py` 传 `--ttft-slo`，而 master
-（2026-11-21 之后）已经删掉这个参数，直接报 `unrecognized arguments: --ttft-slo`；`26.2.0` / `26.3.0`
-两分支还保留。**这个目录以后不要 `git pull`、不要切分支**，否则 hyperparam 会重新崩掉。
-
-#### 5.5.2 部署根 `OPTIX_DEPLOY_PATH`
-
-OptiX 用系统里的 vLLM + 一个 `ais_bench` 命令（直接用 §5.2 装的那个，版本与冻结 spec 天然一致）。
-插件里的 `prepare.py` 把 `OPTIX_DEPLOY_PATH` 做成**必填**，并把它的 `bin/` 前置进子进程 PATH：
-
-```sh
-mkdir -p /workspace/optix-deploy/bin
-ln -sfn /opt/aisbench-env/bin/ais_bench /workspace/optix-deploy/bin/ais_bench
-```
-
-vLLM 不用链接，走系统 PATH——`which vllm` 应落在 `/usr/local/python3.12.13/bin/vllm` 这类系统路径，
-**不是** msmodeling venv 里的。
-
-#### 5.5.3 环境变量（写进 §5.4 的环境脚本）
-
-```sh
-# ---- OptiX（hyperparam 域）----
-export MSMODELING_ROOT=/workspace/envs/msmodeling
-export OPTIX_PYTHON=/workspace/envs/msmodeling/.venv/bin/python
-export OPTIX_DEPLOY_PATH=/workspace/optix-deploy
-# 延迟上限（单位：秒，不是毫秒）——这是"调试假设"，会写进 agent 的交付声明；
-# 按你机器的基线 TTFT/TPOT 放宽留余量，下面是 Qwen3-0.6B（TTFT≈1.54s / TPOT≈10.5ms）的取值
-export TUNER_OPTIX_TTFT_SLO=2.5
-export TUNER_OPTIX_TPOT_SLO=0.015
-export TUNER_OPTIX_MAX_ROUNDS=2
-```
-
-和 §5.4 同样的纪律：**启动 claude 的那个 shell 必须 source 过**，否则 hyperparam 回到上面的秒崩。
-`TUNER_DOMAIN_E2E_TIMEOUT_S` 不用手设——编排会把租约自停预算注入域进程。
-
-#### 5.5.4 对齐 AISBench 包内的「共享真源」（按负载，一次）
-
-OptiX 预检有一道 benchmark_spec 门禁：**ais_bench 包内**的 `synthetic_config.py` 必须等于冻结负载。
-第一次预检不拦（此时还没有 context），`collect_context.py` 登记冻结负载后，第二次预检拦截：
-
-```
-ERROR: 输入长度不匹配：synthetic_config StringConfig.Input=(1, 200)，benchmark_spec.input_len_avg=128
-ERROR: 输出长度不匹配：synthetic_config StringConfig.Output=(1, 100)，benchmark_spec.output_len_avg=128
-ERROR: 请求数不匹配：synthetic_config RequestCount=10，benchmark_spec.num_requests=240
-```
-
-出厂默认是 200/100/10，改成你 `e2e_config.yaml` 的 `input_len`/`output_len` 和冻结的请求数
-（请求数取自 spec 的 `formal_requests`，上例这轮是 240）：
-
-```sh
-P=$(/opt/aisbench-env/bin/python -c 'import ais_bench,os;print(os.path.dirname(ais_bench.__file__))')
-cp -a "$P/datasets/synthetic/synthetic_config.py" "$P/datasets/synthetic/synthetic_config.py.bak"
-$EDITOR "$P/datasets/synthetic/synthetic_config.py"
-#   "RequestCount": 240
-#   "Input"   → "Method": "uniform", "Params": {"MinValue": 128, "MaxValue": 128}
-#   "Output"  → "Method": "uniform", "Params": {"MinValue": 128, "MaxValue": 128}
-```
-
-三条规矩：
-- 按**负载**改，不是按机器改——以后 e2e 的 `input_len`/`output_len`/请求数变了，这里同步改；
-- 重装/升级 aisbench 会把文件还原成出厂默认，需要重做；
-- 跑 perf 时编排自己带 config-dir 覆盖，不看这个默认值，所以改它**不影响别的插件/历史 run 的结论**。
-
-#### 5.5.5 验证（三级，秒级，都不占卡）
-
-```sh
-source /workspace/env.sh          # 或你机器上的 /workspace/tuner_env.sh
-
-# ① 工具链能不能起
-/workspace/envs/msmodeling/.venv/bin/msmodeling optix --help | head -3
-
-# ② 部署栈（官方校验：vllm 走系统、ais_bench 走 optix-deploy）
-cd /workspace/envs/msmodeling && .venv/bin/python -c "
-from optix.deploy_env import resolve_deploy_context, validate_deploy_stack
-ctx, env = resolve_deploy_context()
-validate_deploy_stack(engine='vllm', benchmark='ais_bench', env=env, ctx=ctx)
-print('deploy stack OK')"
-
-# ③ 原始崩溃点（配置加载）：不再抛 Missing environment variable
-cd <插件>/msagent/src && /workspace/envs/msagent/bin/python -c "
-from domain_agents.common.agent_sdk.sdk import AgentConfig
-role = AgentConfig.load('domain_agents/optix/agent-sdk.yaml').resolve_role('optix')
-print('role OK', role.get('skills'))"
-```
-
-> 想更彻底：拿上一轮真实 brief **干跑 `prepare`**（会真实执行 msmodeling 的三个脚本，但**不起服务、不占卡**）。
-> 复制 `<run>/domains/hyperparam/c0-r1/` 到临时目录，把 brief 里的 `process.workspace_dir` 改成临时目录，然后：
->
-> ```sh
-> TUNER_DOMAIN_E2E_TIMEOUT_S=14220 PYTHONPATH=<插件>/msagent/src \
->   /workspace/envs/msagent/bin/python -m domain_agents.optix.prepare --brief <临时>/handoff_brief.json
-> ```
->
-> 退出码 0、打印出 `run_id` / `max_rounds` / `per_round_time_limit_minutes`，即证明插件代码与工具链
-> 接口、冻结 spec、AISBench 负载三者全对得上。
-
-✅ 三级都过才算"装好"；第一次真 run 时盯一眼 pane 里 hyperparam 的日志（重点看 prepare 之后是否真的起了服务）。
-
----
 
 ## 6. 写 `settings.json`（环境变量 + 插件配置）
 
@@ -898,7 +776,7 @@ $CPY/bin/python <REPO>/src/run.py tuner resume <run-dir> --unblock
 | 同一轮里 agent 用的模型变成 `sonnet`（与别的轮次不一致） | `CLAUDE_MODEL` 没设（模型解析顺序：角色 yaml → backend → `$CLAUDE_MODEL` → `sonnet`） | 在 `env.sh` 或 `settings.json` 的 `env` 里设 `CLAUDE_MODEL`（§5.4、§6） |
 | agent 进程起不来、报找不到 `claude` / `node` | node 只装在 nvm 的 shell 里，或 claude 不在 PATH | 启动 claude 的 shell 里加 nvm 的 bin，或设 `TUNER_CLAUDE_EXE=<claude 绝对路径>` |
 | hyperparam/optix 域的准备阶段报 `CONTROL_SSH_MISSING` | 该域的多节点试验要 `ssh`，容器里没有 | 装 `ssh` 并配好免密；或用 `-- --skip-domains hyperparam` 先跳过这个域 |
-| hyperparam 域两次 spawn 全崩、`spawn.stderr.log` 里 `ValueError: Missing environment variable: MSMODELING_ROOT`，`domain-r4.json` 记 `round_outcome: failed`、无 `result.json` | 没装 OptiX 工具链，或启动 shell 没 source 到 `MSMODELING_ROOT`/`OPTIX_*` | 按 §5.5 装 msmodeling 26.3.0 并把变量写进环境脚本；`source` 后重开 claude |
+| Hyperparam 环境预检失败 | 缺少知识库目录或后端参数表 | 按 §5.5 设置路径，确认启动 Tuner 的进程可以读取 |
 | 预检报 `config_preflight.py: error: unrecognized arguments: --ttft-slo` | msmodeling 用了 master（已删该参数）而不是 26.3.0/26.2.0 | `cd /workspace/envs/msmodeling && git checkout 26.3.0`（或按 §5.5.1 重装），之后不要再 `git pull` |
 | 预检报 `输入长度不匹配 / 输出长度不匹配 / 请求数不匹配：synthetic_config …` | ais_bench 包内 `synthetic_config.py` 还是出厂默认（200/100/10），与冻结负载不一致 | 按 §5.5.4 把 `RequestCount` 和 `Input`/`Output` 的 `MinValue/MaxValue` 改成 e2e 负载值 |
 | vllm 起服务报找不到 `.so` / 驱动库 | CANN 环境变量没生效（不是从带 `set_env.sh` 的 shell 起的会话） | `source /usr/local/Ascend/ascend-toolkit/set_env.sh` 后重开会话（§2 ⑥） |

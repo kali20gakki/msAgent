@@ -15,8 +15,8 @@ from tuner.final_compose import (
     COMPOSITION_REL,
     RESOLVED_REL,
     compose_final_resolved,
+    write_final_composition,
 )
-from tuner.state.artifacts import atomic_write_json
 
 KIND = "final.compose"
 
@@ -35,12 +35,8 @@ def run(context: Any, deps: ExecutorDeps) -> Any:
             ERROR_CONTRACT,
         )
 
-    composition_path = deps.run_dir / COMPOSITION_REL
-    resolved_path = deps.run_dir / RESOLVED_REL
     try:
-        composition_path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(composition_path, composition)
-        atomic_write_json(resolved_path, resolved)
+        write_final_composition(deps.run_dir, resolved, composition)
     except OSError as exc:
         return failed(
             f"FINAL_BENCH composition write failed: {exc}",

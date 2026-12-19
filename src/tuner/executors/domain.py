@@ -1313,9 +1313,9 @@ def _stop_domain_services(brief, run_dir) -> dict | None:
         workspace = workspace if workspace.is_absolute() else Path(run_dir) / workspace
         cleanup_workspace(workspace, run_dir)
         if brief.get("domain") == "hyperparam":
-            from domain_agents.optix.pd_guard import require_native_pd_cleanup
+            from domain_agents.optix.cleanup import check_legacy_cleanup
 
-            require_native_pd_cleanup(workspace)
+            check_legacy_cleanup(workspace)
     except Exception as exc:  # noqa: BLE001 — 收账外设：清理失败降级为回执，不击穿收账
         # 真机实锤（gpt-oss run）：域末 collect 在"服务还活着"的释放路径上
         # 抛出非 (OSError, ValueError) 异常（AttributeError），异常穿透到
@@ -1992,6 +1992,18 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
     )
 
 
+def _delivery_validation(brief, result, deps):
+    from tuner.domains.registry import builtin_registry
+
+    validator = builtin_registry().result_validator_for(brief.get("domain"))
+    if validator is None:
+        return None, None
+    try:
+        return None, validator(brief, result, Path(deps.run_dir))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return str(exc), None
+
+
 def _collect_result(
     brief: dict[str, Any],
     result_path: Path,
@@ -2086,6 +2098,29 @@ def _collect_result(
             },
         )
 
+    delivery_error, workload = _delivery_validation(brief, result, deps)
+    if delivery_error:
+        message = (
+            "领域交付校验失败："
+            f"{delivery_error}"
+        )
+        _log_runtime(
+            deps.run_dir, slot, phase="failed",
+            workspace=_rel(deps, result_path.parent),
+            result_name=result_path.name,
+            attempt=int(record.get("spawn_attempt") or 1),
+            error_class=ERROR_CONTRACT,
+            error=message,
+            agent_status=result.get("status")
+            if isinstance(result.get("status"), str)
+            else None,
+        )
+        return failed(
+            message,
+            ERROR_CONTRACT,
+            metrics={"validation_errors": [delivery_error]},
+        )
+
     from tuner.round_budget import verify_usage, record_usage
     try:
         usage = verify_usage(deps.run_dir, brief, result)
@@ -2175,6 +2210,7 @@ def _collect_result(
             "reaped_pids": reaped,
             "pid": pid,
             **delivery_metrics,
+            **({"workload_recommendation": workload} if workload is not None else {}),
             **({"workflow_best": observed_best} if observed_best is not None else {}),
         },
         evidence=[

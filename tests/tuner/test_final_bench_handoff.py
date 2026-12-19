@@ -116,3 +116,46 @@ def test_final_bench_missing_registration_and_lost_resolved_still_dispatch(tmp_p
     assert perf["kind"] == "baseline.aisbench_perf"
     assert perf["params"]["resolved"] == base
     assert "重新合成" in caplog.text
+
+
+def test_final_bench_hands_off_only_collected_workload(tmp_path):
+    ctx = _Ctx(tmp_path, {})
+    ctx.store.all_artifacts = lambda: [
+        dict(type="domain_result", produced_by_task=task, path=f"{task}/result.json")
+        for task in ("selected", "failed", "empty")
+    ]
+    ctx.store.tasks_by_state = lambda _: [
+        dict(task_id=task, kind="domain.collect", params_json={"slot": "hyperparam"})
+        for task in ("selected", "failed", "empty")
+    ]
+    workload = {"concurrency": 20, "requires_proposal": False}
+    ctx.store.task_metrics = lambda task: {
+        "selected": {"status": "exhausted", "proposals": 0, "workload_recommendation": workload},
+        "failed": {"status": "failed", "proposals": 0, "workload_recommendation": {"concurrency": 24}},
+        "empty": {"status": "exhausted", "proposals": 0},
+    }[task]
+    assert _final_bench(ctx)[0]["params"]["accepted"] == {
+        "hyperparam": {"workload": workload, "workload_result": "selected/result.json"}
+    }
+
+
+def test_final_bench_recomposition_restores_accepted_workload(tmp_path):
+    import json
+    from hashlib import sha256
+    from tuner.executors.final_workload import recommendation_for
+
+    spec_path = tmp_path / "bench_spec.json"
+    spec_path.write_text(json.dumps({"perf": {"concurrency": 16, "formal_requests": 80}}))
+    base = {"serve_command": ["vllm", "serve", "/m"]}
+    ctx = _Ctx(tmp_path, base, done={"final.compose"})
+    workload = {"ref": "domains/hyperparam/c0-r1/workload-recommendation.json", "concurrency": 20,
+                "requires_proposal": False, "bench_spec_sha256": sha256(spec_path.read_bytes()).hexdigest()}
+    ctx.store.all_artifacts = lambda: [dict(type="domain_result", produced_by_task="collect",
+                                           path="domains/hyperparam/c0-r1/result.json")]
+    ctx.store.tasks_by_state = lambda _: [dict(task_id="collect", kind="domain.collect",
+                                               params_json={"slot": "hyperparam"})]
+    ctx.store.task_metrics = lambda _: {"status": "exhausted", "proposals": 0, "workload_recommendation": workload}
+    perf, = _final_bench(ctx)
+    assert perf["params"]["resolved"] == base
+    assert json.loads((tmp_path / "final_bench/resolved.json").read_bytes()) == base
+    assert recommendation_for(tmp_path)[1]["concurrency"] == 20

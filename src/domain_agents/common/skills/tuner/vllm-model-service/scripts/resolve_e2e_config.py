@@ -490,7 +490,7 @@ def main() -> int:
         )
         return 1
     optix = {
-        "search_trials": 15, "allow_concurrency_search": False, "forbidden_changes": [],
+        "search_trials": None, "allow_concurrency_search": False, "forbidden_changes": [],
         "ttft_limit_ms": None, "tpot_limit_ms": None, **optix,
     }
     if optix["search_trials"] is not None and (

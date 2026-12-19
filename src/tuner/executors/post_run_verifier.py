@@ -312,7 +312,7 @@ def _execute_real(context, deps):
                 metrics.update(candidate_id=candidate, candidate_sha256=fingerprint)
                 connector = None
                 if resolved["deployment"]["mechanism"] == "pd_disaggregated":
-                    from domain_agents.optix.pd_guard import baseline_connector
+                    from domain_agents.optix.settings import baseline_connector
 
                     connector = baseline_connector(recipe["deployment"])
                 state = deployment.ready(resolved, payloads, connector, deadline_epoch=hard, existing=frozen.exists())

@@ -1,15 +1,19 @@
 """OptiX entry wiring and safe input inspection."""
 
-import hashlib
-import json
 import os
 import sys
 from pathlib import Path
 
 import pytest
-from domain_agents.optix import entry
-from domain_agents.optix.input_inspection import inspect_inputs
+from domain_agents.optix import entry, prepare, trial
 from tuner.domains.registry import builtin_registry
+
+
+@pytest.fixture(autouse=True)
+def prepared_inputs(monkeypatch):
+    monkeypatch.setattr(prepare, "missing_environment", lambda: [])
+    monkeypatch.setattr(prepare, "prepare", lambda *_: None)
+    monkeypatch.setattr(trial, "read", lambda *_: {})
 
 
 def test_registry_and_entry_config(monkeypatch):
@@ -47,27 +51,3 @@ def test_role_does_not_infer_deadline_and_receives_tuner_python(monkeypatch):
     assert entry.main(["brief.json"]) == 0
     assert os.environ["TUNER_OPTIX_DEADLINE_EPOCH"] == "old"
     assert os.environ["TUNER_PYTHON"] == "old-python"
-
-
-def test_inspection_validates_hash_and_workload(tmp_path):
-    spec = {"perf": {"input_tokens": 128, "output_tokens": 32, "concurrency": 4}}
-    path = tmp_path / "spec.json"
-    path.write_text(json.dumps(spec), encoding="utf-8")
-    brief = {
-        "domain": "kernel",
-        "identity": {"model": {"name": "example"}},
-        "objective": {},
-        "workload": {"isl": 128, "osl": 32, "conc": 4},
-        "measurement_protocol": {
-            "bench_protocol": {"spec_file": {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}}
-        },
-    }
-    result = inspect_inputs(brief, path)
-    assert result["benchmark_sha256_verified"] and not result["ready"]
-    assert any("hyperparam" in message for message in result["missing"])
-    brief["workload"]["conc"] = 8
-    with pytest.raises(ValueError, match="benchmark mismatch"):
-        inspect_inputs(brief, path)
-    path.write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="sha256 mismatch"):
-        inspect_inputs(brief, path)

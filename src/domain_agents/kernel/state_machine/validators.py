@@ -99,6 +99,23 @@ def _evidence_list(ctx: ValidateContext, refs: Any, field_: str, errors: Errors)
             _evidence(ctx, ref, f"{field_}[{index}]", errors)
 
 
+def _evidence_dir(ctx: ValidateContext) -> Path:
+    """Resolve the evidence path using the declared workspace as its anchor."""
+    process = (ctx.brief or {}).get("process") or {}
+    raw = process.get("evidence_dir")
+    if raw is None:
+        return contained(ctx.workspace, "evidence")
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return contained(ctx.workspace, candidate)
+    declared = Path(process["workspace_dir"])
+    try:
+        relative = candidate.relative_to(declared)
+    except ValueError as exc:
+        raise ContractError("evidence_dir must be within the declared workspace") from exc
+    return contained(ctx.workspace, relative)
+
+
 def _isolated_diff(ctx: ValidateContext, snapshot: str, errors: Errors, field_: str) -> None:
     isolated = ctx.isolated_path()
     if isolated is None or not isolated.is_dir():
@@ -619,6 +636,20 @@ def check_deliver(ctx: ValidateContext, data: dict, errors: Errors) -> None:
                     _err(errors, f"results.proposal_ref.{fe.field}", fe.message)
             except ImportError:
                 pass
+            from ..artifacts import resolve_artifact
+
+            artifacts = proposal.get("artifacts")
+            if isinstance(artifacts, list):
+                evidence_dir = _evidence_dir(ctx)
+                for index, artifact in enumerate(artifacts):
+                    try:
+                        resolve_artifact(evidence_dir, artifact)
+                    except ContractError as exc:
+                        _err(
+                            errors,
+                            f"results.proposal_ref.artifacts[{index}]",
+                            str(exc),
+                        )
             if proposal.get("kind") != "config_snapshot":
                 _err(errors, "results.proposal_ref.kind", "最终提案必须为 config_snapshot")
             try:

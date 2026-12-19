@@ -17,6 +17,54 @@ from domain_agents.kernel.context import digest
 from domain_agents.kernel.contracts import ContractError, atomic_json
 
 
+def test_plan_prefers_serving_python_from_environment(tmp_path):
+    recipe = tmp_path / 'baseline/resolved.json'
+    resolved = {
+        'serve_command': ['vllm', 'serve', '/data/models/test'], 'model_path': '/data/models/test',
+        'served_model_name': 'test', 'npu_devices': '0,1', 'port': 8017,
+        'environment': {
+            'schema_version': 'environment/2', 'source': 'test', 'unverified': [],
+            'profiles': {
+                'cli_runtime': {'python': '/orchestrator/python'},
+                'aisbench_env': {'python': '/serving/python'},
+            },
+        },
+    }
+    atomic_json(recipe, resolved)
+    ctx = SimpleNamespace(
+        evidence=tmp_path / 'evidence', scratch=PurePosixPath('/tmp/kernel/scratch'),
+        writable=lambda path: path,
+        brief={
+            'baseline_reference': {'launch': {'recipe_ref': str(recipe)}},
+            'resource_grant': {'nodes': [{'host': 'tester', 'cards': [0, 1]}],
+                               'lease_window_s': 3600},
+        },
+    )
+    nodes = install._plan(ctx)
+    assert nodes[0]['python'] == sys.executable
+    assert nodes[0]['serving_python'] == '/serving/python'
+
+
+@pytest.mark.parametrize("serving_python", [None, "/container/serving/python"])
+def test_explicit_container_python_is_preserved(tmp_path, monkeypatch, serving_python):
+    from domain_agents.common.model_service import plan
+
+    node = {"id": "local", "host": "tester", "transport": "local",
+            "container": {"name": "serving"}, "python": "/container/runtime/python"}
+    if serving_python:
+        node["serving_python"] = serving_python
+    deployment = {"nodes": [node], "services": [{"node": "local", "role": "model"}]}
+    grant = {"nodes": [{"host": "tester", "cards": [0, 1]}]}
+    recipe = tmp_path / "resolved.json"
+    atomic_json(recipe, {"deployment": deployment, "environment": {"profiles": {
+        "aisbench_env": {"python": "/host/serving/python"}}}})
+    context = SimpleNamespace(brief={"baseline_reference": {"launch": {"recipe_ref": str(recipe)}},
+                                     "resource_grant": grant})
+    monkeypatch.setattr(plan, "validate_plan", lambda value: value)
+    monkeypatch.setattr(plan, "resources", lambda _: (grant["nodes"], {}))
+    assert install._plan(context) == [node]
+
+
 def test_capture_runtime_accepts_single_container_recipe(tmp_path, monkeypatch):
     recipe = tmp_path / 'baseline/resolved.json'
     resolved = {'serve_command': ['vllm', 'serve', '/data/models/test'], 'model_path': '/data/models/test',
@@ -148,6 +196,19 @@ def test_installed_delivery_recovers_before_final_receipt_and_rejects_tampering(
     (roots['decode'] / 'op.py').write_text('VALUE = 99\n')
     with pytest.raises(ContractError, match='modified'):
         install.recover_install(ctx, attempt_id='attempt')
+
+
+def test_verify_installed_requires_receipt_and_matching_files(tmp_path, monkeypatch):
+    ctx, nodes, roots, result, rpc = setup_install(tmp_path, monkeypatch)
+    proposal = json.loads((ctx.workspace / 'proposals/best.json').read_text())
+    with pytest.raises(ContractError, match='runtime-install.json is missing'):
+        install.verify_installed(ctx, result, proposal)
+    completion = {'attempt_id': 'attempt', 'result_sha256': digest(result), 'sdk_status': 'completed'}
+    install.install_best(ctx, result, completion=completion)
+    assert install.verify_installed(ctx, result, proposal)['state'] == 'installed'
+    (roots['decode'] / 'op.py').write_text('VALUE = 99\n')
+    with pytest.raises(ContractError, match='installed candidate fingerprint changed'):
+        install.verify_installed(ctx, result, proposal)
 
 
 @pytest.mark.parametrize('stop_node', ['prefill', 'decode'])

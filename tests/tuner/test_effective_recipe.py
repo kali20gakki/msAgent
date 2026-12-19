@@ -4,7 +4,7 @@ import hashlib
 import json
 from types import SimpleNamespace
 
-from domain_agents.optix import recipe_export as export
+from domain_agents.optix import selection as export
 from tuner.executors import domain as domain_exec
 from tuner.final_compose import compose_final_resolved
 
@@ -94,24 +94,6 @@ def _fixture(tmp_path):
                            recipe_path=recipe_path, brief=brief, proposal=proposal)
 
 
-def test_build_effective_resolved_applies_winning_flags(tmp_path):
-    case = _fixture(tmp_path)
-    case.proposal["change"]["env"]["VLLM_HOST_IP"] = "192.0.2.1"
-    base_before = case.recipe_path.read_bytes()
-    effective = export.build_effective_resolved(case.brief, case.proposal, case.optix_run)
-    assert effective["serve_args"]["max_num_batched_tokens"] == 4096
-    assert "--async-scheduling" in effective["extra_serve_args"]
-    compilation = effective["extra_serve_args"][effective["extra_serve_args"].index("--compilation-config") + 1]
-    assert json.loads(compilation)["cudagraph_mode"] == "FULL_DECODE_ONLY"
-    assert "--max-num-batched-tokens" not in effective["extra_serve_args"]
-    assert "--async-scheduling" in effective["serve_command"]
-    assert effective["env"]["HCCL_OP_EXPANSION_MODE"] == "AIV"
-    assert "VLLM_HOST_IP" not in effective["env"]
-    assert "VLLM_HOST_IP" not in effective["environment"]["profiles"]["aisbench_env"]["environment"]
-    assert effective["environment"]["profiles"]["aisbench_env"]["environment"]["HCCL_OP_EXPANSION_MODE"] == "AIV"
-    assert case.recipe_path.read_bytes() == base_before
-
-
 def test_selection_decides_whether_effective_recipe_is_exported(tmp_path):
     case = _fixture(tmp_path)
     receipt = export.build_selection_receipt(case.brief, case.proposal, proposal_ref="p", proposal_sha256="a")
@@ -141,20 +123,6 @@ def test_promote_effective_recipe_copies_into_state(tmp_path):
     (workspace / "hyperparam-resolved.json").write_text("not json", encoding="utf-8")
     failed = domain_exec._promote_effective_recipe(workspace, run_dir)
     assert failed["promoted"] is False
-
-
-def test_pd_side_medians_use_paired_measurements():
-    from domain_agents.optix.pd_delivery import _side_medians
-
-    group = {"measurements": [
-        {"performance": {"generate_speed": 600.0, "time_to_first_token": 0.25, "time_per_output_token": 0.050}},
-        {"performance": {"generate_speed": 620.0, "time_to_first_token": 0.27, "time_per_output_token": 0.052}},
-    ]}
-    medians = _side_medians(group, ("generate_speed", "time_to_first_token", "time_per_output_token"))
-    assert medians["generate_speed"] == 610.0
-    assert abs(medians["time_to_first_token"] - 0.26) < 1e-9
-    assert abs(medians["time_per_output_token"] - 0.051) < 1e-9
-    assert _side_medians({"measurements": [{"performance": {"generate_speed": None}}]}, ("generate_speed",)) == {}
 
 
 def test_final_bench_composes_exported_proposal_and_baseline_stays_frozen(tmp_path):

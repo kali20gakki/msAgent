@@ -172,26 +172,11 @@ def _probe_msprof_env() -> dict[str, Any]:
 
 
 def _probe_hyperparam_env() -> dict[str, Any]:
-    """探测 hyperparam（OptiX）域运行所需的环境变量与 skill/解释器。"""
-    missing: list[str] = []
-    msmodeling_root = (os.environ.get("MSMODELING_ROOT") or "").strip()
-    if not msmodeling_root or not Path(msmodeling_root).expanduser().is_dir():
-        missing.append("MSMODELING_ROOT")
-    else:
-        skill_dir = Path(msmodeling_root).expanduser() / ".agents" / "skills" / "optix-assistant"
-        if not skill_dir.is_dir():
-            missing.append("MSMODELING_ROOT/.agents/skills/optix-assistant")
+    """Probe the knowledge and parameter inputs for Tuner-backed tuning."""
+    from domain_agents.optix.prepare import missing_environment
 
-    optix_python = (os.environ.get("OPTIX_PYTHON") or "").strip()
-    if not optix_python or (
-        not Path(optix_python).expanduser().is_file() and shutil.which(optix_python) is None
-    ):
-        missing.append("OPTIX_PYTHON")
-
-    return {
-        "hyperparam_env_ok": not missing,
-        "hyperparam_missing": missing,
-    }
+    missing = missing_environment()
+    return {"hyperparam_env_ok": not missing, "hyperparam_missing": missing}
 
 
 CANNBOT_REPO_URL = "https://gitcode.com/cann/cannbot-skills.git"

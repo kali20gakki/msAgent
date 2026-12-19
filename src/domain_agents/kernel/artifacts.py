@@ -18,6 +18,25 @@ def relative_path(root: Path, value: str) -> Path:
     return contained(root, value)
 
 
+def resolve_artifact(evidence: Path, value: str) -> Path:
+    """Resolve one proposal artifact; paths are relative to the evidence directory."""
+    if not isinstance(value, str) or not value:
+        raise ContractError("artifact reference must be a nonempty relative path")
+    normalized = value.replace("\\", "/")
+    if normalized.startswith("evidence/"):
+        corrected = normalized[len("evidence/"):]
+        raise ContractError(
+            f"artifact path must be relative to evidence/ (use {corrected!r}, not {value!r})"
+        )
+    path = relative_path(evidence, value)
+    if not path.is_file():
+        raise ContractError(
+            f"artifact missing: {value} (artifacts are relative to evidence/; "
+            f"resolved to evidence/{normalized})"
+        )
+    return path
+
+
 def inspect_output(context: KernelContext, result: dict | None = None) -> dict:
     if result is None:
         result = read_json(context.result_path)
@@ -48,8 +67,7 @@ def inspect_output(context: KernelContext, result: dict | None = None) -> dict:
                     if "content" in file and hashlib.sha256(file["content"].encode("utf-8")).hexdigest() != file["sha256"]:
                         raise ContractError(f"content sha256 mismatch: {file['path']}")
                 for artifact in proposal["artifacts"]:
-                    if not relative_path(context.evidence, artifact).is_file():
-                        raise ContractError(f"artifact missing: {artifact}")
+                    resolve_artifact(context.evidence, artifact)
                 ids.add(proposal["id"])
                 priorities.add(proposal["priority"])
                 entry.update(readable=True, kind=proposal["kind"])

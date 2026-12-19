@@ -19,7 +19,8 @@ from tuner.tasks.model import RunnerContext, Task
     ('perf', 'nested_native_status_service_id'), ('perf', 'contradicting_native_status_service_id'),
     ('acc', None), ('acc', 'subset'), ('acc', 'cleanup'), ('acc', 'unverified'),
     ('acc', 'renamed_handle'), ('acc', 'renamed_handle_wrong_endpoint'),
-    ('acc', 'renamed_handle_loopback_alias'),
+    ('acc', 'renamed_handle_loopback_alias'), ('acc', 'default_generation_kwargs'),
+    ('acc', 'changed_generation_kwargs'),
 ])
 def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, mode, problem):
     task = 'base'
@@ -66,13 +67,19 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         result.update(performance={'groups': groups}, performance_evidence={'path': str(evidence)},
                       actual_load={'planned': {**params, 'concurrency': 8 if problem == 'different_workload' else 4}})
     else:
-        params = dict(concurrency=4, max_out_len=512)
+        params = dict(concurrency=4, max_out_len=512, generation_kwargs={'temperature': 0})
+        load = dict(params)
+        if problem == 'default_generation_kwargs':
+            load['generation_kwargs'] = {'temperature': 0, 'top_p': 0.95}
+        elif problem == 'changed_generation_kwargs':
+            load['generation_kwargs'] = {'temperature': 0, 'top_p': 0.5}
         evidence = benchmark / 'accuracy-evidence.json'
         atomic_json(evidence, {})
         atomic_json(benchmark / 'validated.json', {'predictions_ref': 'native/predictions.jsonl'})
         atomic_json(benchmark / 'native/predictions.jsonl', {})
-        result.update(actual_load=params, accuracy_evidence={'path': str(evidence)},
+        result.update(actual_load=load, accuracy_evidence={'path': str(evidence)},
                       accuracy=dict(dataset='gpqa_diamond', dataset_samples=198,
+                                    task='gpqa_gen_0_shot_cot_chat_prompt',
                                     num_samples=30 if problem == 'subset' else 198, value=22.0,
                                     subset=problem == 'subset', unit='percent'))
     atomic_json(native_path, result)
@@ -126,7 +133,8 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
     monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
     args = (config, time.monotonic() + 10, delivery, runtime, node, mode, task, original, params)
     if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id',
-                                   'renamed_handle', 'renamed_handle_loopback_alias'):
+                                   'renamed_handle', 'renamed_handle_loopback_alias',
+                                   'default_generation_kwargs'):
         with pytest.raises(ValueError):
             aisbench_baseline_result.collect(*args, retain=owned)
     else:

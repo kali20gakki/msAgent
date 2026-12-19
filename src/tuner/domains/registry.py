@@ -29,6 +29,7 @@ agent 标识（审计面）、argv 模板、预算缺省。启动命令模板只
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 
 from tuner.phases import domain_chain
@@ -83,6 +84,8 @@ class DomainEntry:
     :data:`RUN_ROOT_PLACEHOLDER`／:data:`PYTHON_PLACEHOLDER`；spawn 期替换。
     ``lease_window_s_default``：域类型租约上限缺省（``None``＝不设上限）。
     ``min_run_window_s``：发车闸最小可跑窗缺省。
+    ``delivery_adapter``：可选的领域交付模块，负责识别提案、冻结证据、重放复测与终测配置。
+    ``result_validator``：可选的领域收账校验函数，失败时抛出契约异常，可返回验收后的负载建议。
 
     本架构只有租借型一种形态，brief 恒带 resource_grant。
     """
@@ -98,6 +101,8 @@ class DomainEntry:
     sdk_config_package: str | None = None
     sdk_role: str | None = None
     sdk_config_env: str | None = None
+    delivery_adapter: str | None = None
+    result_validator: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,10 +127,27 @@ class DomainRegistry:
         """入：``slot`` 槽位名。出：该槽位的注册条目（未注册为 None）。"""
         return self.entries.get(slot)
 
+    def result_validator_for(self, slot: str | None):
+        """Resolve the optional domain-specific result validation hook."""
+        entry = self.entry_for(slot) if slot is not None else None
+        if entry is None or entry.result_validator is None:
+            return None
+        module, name = entry.result_validator.split(":", 1)
+        return getattr(import_module(module), name)
+
+    def delivery_adapter_for(self, slot: str | None, proposal: dict):
+        """Load a registered delivery adapter only if it recognizes this proposal."""
+        entry = self.entry_for(slot) if slot is not None else None
+        if entry is None or entry.delivery_adapter is None:
+            return None
+        adapter = import_module(entry.delivery_adapter)
+        return adapter if adapter.accepts(proposal) else None
+
 
 BUILTIN_AGENTS: dict[str, dict] = {
     pm.KERNEL_SLOT_KEY: {
         "entry": "kernel-agent",
+        "result_validator": "domain_agents.kernel.runtime_install:validate_delivery",
         "sdk_config_package": "domain_agents.kernel",
         "sdk_role": "kernel",
         "sdk_config_env": "TUNER_KERNEL_AGENT_CONFIG",
@@ -157,6 +179,8 @@ BUILTIN_AGENTS: dict[str, dict] = {
     "hyperparam": {
         "entry": "optix-agent",
         "sdk_config_package": "domain_agents.optix",
+        "delivery_adapter": "domain_agents.optix.delivery",
+        "result_validator": "domain_agents.optix.workload:validate_delivery",
         "sdk_role": "optix",
         "sdk_config_env": "TUNER_DOMAIN_AGENT_CONFIG",
         "invocation": (
@@ -215,6 +239,8 @@ def _builtin_entry(slot: str, payload: dict) -> DomainEntry:
         sdk_config_package=payload.get("sdk_config_package"),
         sdk_role=payload.get("sdk_role"),
         sdk_config_env=payload.get("sdk_config_env"),
+        delivery_adapter=payload.get("delivery_adapter"),
+        result_validator=payload.get("result_validator"),
     )
 
 

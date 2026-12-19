@@ -6,10 +6,11 @@ import hashlib
 import json
 import logging
 import re
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
 from tuner.domains.handoff import PROTECTED_ENV, binding_warnings
+from tuner.domains.registry import builtin_registry
 
 
 def bound_path(root, name):
@@ -44,10 +45,19 @@ def freeze(root, brief_path, result_path):
         raise ValueError("Verification target requires an accepted positive result")
     if proposal["kind"] == "config_snapshot" and proposal["change"]["files"]:
         evidence = bound_path(workspace, str(bound_path(root, brief["process"]["evidence_dir"])))
+        receipt_path = evidence / "workflow/runtime-install.json"
+        if not receipt_path.is_file():
+            raise ValueError(
+                "kernel delivery has file changes but workflow/runtime-install.json is missing"
+            )
         receipt = bound_path(evidence, "workflow/runtime-install.json")
         refs[receipt.relative_to(root).as_posix()] = sha(receipt)
     extras = []
-    if proposal["kind"] == "pd_parameter_delta":
+    adapter = builtin_registry().delivery_adapter_for(brief.get("domain"), proposal)
+    if adapter is not None:
+        extras = [bound_path(workspace, ref) for ref in adapter.verification_artifacts(proposal)]
+        refs.update({path.relative_to(root).as_posix(): sha(path) for path in extras})
+    elif proposal["kind"] == "pd_parameter_delta":
         summary = next(ref for ref in proposal["artifacts"] if Path(ref).name == "pd_search_summary.json")
         pd_root = bound_path(workspace, summary).parent
         best = document(pd_root, "best_result.json")
@@ -244,33 +254,10 @@ def _pd_plan(root, sources, base, proposal):
 
 
 def _verify_installed_delivery(context, result, proposal):
-    """Read-only counterpart of install_best; never writes the promoted runtime."""
-    from domain_agents.kernel.context import digest
-    from domain_agents.kernel.contracts import ContractError, read_json
+    """Read-only verification shared with kernel runtime installation."""
     from domain_agents.kernel import runtime_install
 
-    receipt = read_json(context.evidence / 'workflow/runtime-install.json')
-    expected = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
-                'proposal_sha256': digest(proposal), 'state': 'installed'}
-    if any(receipt.get(k) != v for k, v in expected.items()):
-        raise ContractError('verification requires a matching runtime installation receipt')
-    files = {}
-    for entry in proposal['change']['files']:
-        parts = PurePosixPath(entry['path']).parts
-        if 'vllm_ascend' not in parts:
-            raise ContractError('verification requires an explicit vllm_ascend file path')
-        name = runtime_install._name('/'.join(parts[parts.index('vllm_ascend'):]))
-        if name in files:
-            raise ContractError('duplicate runtime install destination')
-        files[name] = entry['sha256']
-    targets = runtime_install._plan(context)
-    if set(receipt['nodes']) != {n['id'] for n in targets}:
-        raise ContractError('installation receipt does not cover the deployment')
-    for node in targets:
-        saved = receipt['nodes'][node['id']]
-        observed = runtime_install._rpc(context, node, {'action': 'capture', 'files': files, 'backup': saved['backup']})
-        if observed['root'] != saved['root'] or observed['files'] != files or saved['files'] != files:
-            raise ContractError('installed candidate fingerprint changed')
+    runtime_install.verify_installed(context, result, proposal)
 
 
 def load(root, workspace, target, lease_seconds):
@@ -287,7 +274,10 @@ def load(root, workspace, target, lease_seconds):
     plan = from_resolved(resolved, host=grant["nodes"][0]["host"], workspace=str(workspace / "nodes"),
                          lease_seconds=lease_seconds)
     payloads = {}
-    if proposal["kind"] == "config_snapshot":
+    adapter = builtin_registry().delivery_adapter_for(brief.get("domain"), proposal)
+    if adapter is not None:
+        plan = adapter.verification_plan(root, resolved, plan, brief, proposal, agent_workspace)
+    elif proposal["kind"] == "config_snapshot":
         _snapshot_plan(plan, brief, proposal["change"])
         if proposal["change"]["files"]:
             if (proposal["change"]["serving_flags"] != brief["baseline_reference"]["effective_config"]["serving_flags"]
@@ -303,7 +293,7 @@ def load(root, workspace, target, lease_seconds):
         raise ValueError(f"Unsupported verification delivery: {proposal['kind']}")
     plan = validate_plan(plan, grant)
     resolved["deployment"] = plan
-    if proposal["kind"] == "pd_parameter_delta":
+    if adapter is None and proposal["kind"] == "pd_parameter_delta":
         # Archived argv is a shell payload, not a vLLM argv. Recover any explicit
         # output capacity from the exact rendered command, clamped by the recipe.
         caps = [int(n) for files in payloads.values() for name, content in files.items() if name.endswith(".sh")

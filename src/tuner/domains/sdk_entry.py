@@ -356,9 +356,9 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
                 from domain_agents.common.model_service.manager import cleanup_workspace
 
                 cleanup_workspace(workspace)
-                from domain_agents.optix.pd_guard import require_native_pd_cleanup
+                from domain_agents.optix.cleanup import check_legacy_cleanup
 
-                require_native_pd_cleanup(workspace)
+                check_legacy_cleanup(workspace)
             if progress_store is not None:
                 progress_store.safe(
                     lambda: progress_store.mutate(lambda state: state["finalization"].update(cleanup="completed"))

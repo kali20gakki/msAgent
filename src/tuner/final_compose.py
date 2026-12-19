@@ -60,6 +60,15 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def write_final_composition(run_dir: Path, resolved: dict, composition: dict) -> None:
+    """Persist the paired final deployment and workload selection."""
+    from tuner.state.artifacts import atomic_write_json
+
+    (run_dir / COMPOSITION_REL).parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(run_dir / COMPOSITION_REL, composition)
+    atomic_write_json(run_dir / RESOLVED_REL, resolved)
+
+
 def _canonical_sha(data: dict[str, Any]) -> str:
     raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -82,6 +91,8 @@ def _result_path(run_dir: Path, slot: str, accepted: dict | None, warnings: list
     entry = accepted.get(slot)
     path = entry.get("path") if isinstance(entry, dict) else None
     if not isinstance(path, str) or not path:
+        if isinstance(entry, dict) and entry.get("workload_result"):
+            return None
         if slot in accepted:
             warnings.append(f"{slot} 缺少结果登记，跳过提案")
         return None
@@ -329,6 +340,15 @@ def _apply_proposal(
         return
     change = proposal["change"]
     role = composition["roles"][source]
+    from tuner.domains.registry import builtin_registry
+
+    adapter = builtin_registry().delivery_adapter_for(source, proposal)
+    if adapter is not None:
+        brief = _read_json(path.parent / "handoff_brief.json") or {}
+        details = adapter.compose_delivery(resolved, brief, proposal, path.parent)
+        role.update(status="partial" if result.get("status") == "partial" else "applied",
+                    result=_rel(run_dir, path), proposal=proposal.get("id"), **details)
+        return
     if source == "hyperparam":
         role.update(result=_rel(run_dir, path), proposal=proposal.get("id"))
         if proposal.get("kind") == "pd_parameter_delta":
@@ -471,7 +491,12 @@ def compose_final_resolved(
                 warnings.append(f"quant 模型路径无法绑定（{type(exc).__name__}），沿用基线模型")
             if roles["quant"]["status"] != "applied":
                 continue
+        entry = accepted.get(slot, {}) if accepted is not None else {}
+        workload = entry.get("workload") if isinstance(entry, dict) else None
         if path is None:
+            if workload and entry.get("workload_result") and not workload["requires_proposal"]:
+                roles[slot]["workload"] = workload
+                roles[slot]["workload_result"] = entry["workload_result"]
             continue
         candidate = copy.deepcopy(resolved)
         try:
@@ -481,6 +506,8 @@ def compose_final_resolved(
             warnings.append(f"{slot} 提案无法应用（{type(exc).__name__}），沿用已有配置")
         else:
             resolved = candidate
+            if workload and roles[slot]["status"] in {"applied", "partial"} and workload["requires_proposal"]:
+                roles[slot]["workload"] = workload
     if resolved != baseline_resolved:
         try:
             _sync_serve_args(resolved, baseline_resolved, warnings)
