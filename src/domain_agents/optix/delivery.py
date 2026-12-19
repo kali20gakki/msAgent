@@ -66,19 +66,29 @@ def _change(baseline, plan, brief):
 
 
 def update_resolved(resolved, baseline, plan):
+    applied_env = []
     if plan["mechanism"] == "single" and not resolved.get("deployment"):
         (service,) = plan["services"]
         resolved["serve_command"] = list(service["argv"])
         env = dict(resolved.get("env") or {})
+        serving_env_delta = dict(resolved.get("serving_env_delta") or {})
         for key, pair in _flags_delta(service_env(baseline, baseline["services"][0]),
                                       service_env(plan, service)).items():
             if pair.get("operation") == "remove":
                 env.pop(key, None)
+                serving_env_delta.pop(key, None)
             else:
                 env[key] = pair["winner"]
+                serving_env_delta[key] = pair["winner"]
+                applied_env.append(key)
         resolved["env"] = env
+        if serving_env_delta:
+            resolved["serving_env_delta"] = serving_env_delta
+        else:
+            resolved.pop("serving_env_delta", None)
     else:
         resolved["deployment"] = plan
+    return applied_env
 
 
 def replay(baseline, brief, proposal, workspace, *, for_execution=False):
@@ -132,9 +142,9 @@ def compose_delivery(resolved, brief, proposal, workspace):
 
     baseline = from_resolved(resolved, host=brief["resource_grant"]["nodes"][0]["host"])
     plan = replay(baseline, brief, proposal, workspace)
-    update_resolved(resolved, baseline, plan)
+    env_keys = update_resolved(resolved, baseline, plan)
     changes = proposal["change"].get("pd_parameter_delta") or proposal["change"].get("changed_keys", [])
-    return {"changed_keys": list(changes), "env_keys": []}
+    return {"changed_keys": list(changes), "env_keys": env_keys}
 
 
 def export(tuning, stop_reason):
