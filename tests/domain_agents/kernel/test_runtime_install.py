@@ -245,3 +245,27 @@ def test_interrupted_install_with_concurrent_edit_blocks_retry(tmp_path, monkeyp
     assert (roots['prefill'] / 'op.py').read_text() == 'VALUE = 99\n'
     with pytest.raises(ContractError, match='rollback failed'):
         install.recover_install(ctx)
+
+
+def test_legacy_plan_uses_serving_python(tmp_path):
+    recipe = tmp_path / 'baseline/resolved.json'
+    resolved = {'serve_command': ['vllm', 'serve', '/data/models/test'], 'model_path': '/data/models/test',
+                'served_model_name': 'test', 'npu_devices': '0,1', 'port': 8017,
+                'torch_npu_python': '/usr/local/python3.12.16/bin/python3'}
+    atomic_json(recipe, resolved)
+    ctx = SimpleNamespace(scratch=PurePosixPath('/tmp/kernel/scratch'), brief={
+        'baseline_reference': {'launch': {'recipe_ref': str(recipe)}},
+        'resource_grant': {'nodes': [{'host': 'tester', 'cards': [0, 1]}], 'lease_window_s': 3600},
+    })
+    nodes = install._plan(ctx)
+    assert nodes[0]['python'] == '/usr/local/python3.12.16/bin/python3'
+
+
+def test_rpc_uses_serving_python(monkeypatch):
+    from domain_agents.common.model_service import manager
+    seen = {}
+    monkeypatch.setattr(manager, 'host_command', lambda node, command: command)
+    monkeypatch.setattr(manager, 'run', lambda command, **kwargs: seen.setdefault('command', command) and '{}')
+    install._rpc(None, {'python': '/control/python', 'serving_python': '/vllm/python',
+                        'host': 'tester', 'transport': 'local'}, {})
+    assert seen['command'][0] == '/vllm/python'

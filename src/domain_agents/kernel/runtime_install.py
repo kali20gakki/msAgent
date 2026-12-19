@@ -65,6 +65,17 @@ print(json.dumps({'root':str(root),'files':{n:sha(p) for n,p in paths.items()},'
 '''
 
 
+def _legacy_serving_python(config):
+    """Resolve legacy single-node recipe keys used before environment/2."""
+    if not isinstance(config, dict):
+        return None
+    for value in (config.get('torch_npu_python'),
+                  ((config.get('envs') or {}).get('aisbench_env') or {}).get('python')):
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
 def _serving_python(config):
     """Resolve the local serving environment from the recorded recipe."""
     environment = config.get('environment') if isinstance(config, dict) else None
@@ -76,13 +87,14 @@ def _serving_python(config):
                 python = profile.get('python')
                 if isinstance(python, str) and python.strip():
                     return python
-    return sys.executable
+    return _legacy_serving_python(config) or sys.executable
 
 
 def _plan(context):
     from domain_agents.common.model_service.plan import from_resolved, resources, validate_plan
     config = read_json(Path(context.brief['baseline_reference']['launch']['recipe_ref']))
     grant = context.brief['resource_grant']
+    legacy_python = _legacy_serving_python(config)
     serving_python = _serving_python(config)
     if config.get('deployment') is None:
         plan = from_resolved(config, host=grant['nodes'][0]['host'],
@@ -100,6 +112,8 @@ def _plan(context):
             continue
         if config.get('deployment') is None:
             node = {**node, 'serving_python': serving_python}
+            if legacy_python:
+                node['python'] = legacy_python
         targets.append(node)
     if not targets:
         raise ContractError('runtime installation requires a model service target')
