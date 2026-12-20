@@ -2,8 +2,10 @@
 
 import argparse
 import copy
+from contextlib import nullcontext
 import hashlib
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -19,6 +21,8 @@ from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.plan_model import 
 )
 from domain_agents.common.model_service.manager import DeploymentManager, save
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
+from .history import refresh_history
+from .observability import OBSERVATION_REF, observe, targets_for
 from .settings import latency_slo_source, optix_settings
 from tuner.domains.handoff import PROTECTED_ENV, validate_domain_brief
 from tuner.executors.aisbench_baseline_result import _perf
@@ -32,6 +36,7 @@ PROTECTED_FLAGS = {
     "api-key", "ssl-keyfile", "ssl-certfile", "ssl-ca-certs", "middleware",
     "allowed-local-media-path", "allowed-media-domains", "help", "version", "headless",
 }
+log = logging.getLogger(__name__)
 DEFAULT_SEARCH_TRIALS = 20
 BENCHMARK_RESULT = "benchmark/result.json"
 PHASES = {"baseline", "search", "verify_baseline", "verify_winner"}
@@ -338,7 +343,10 @@ class Tuning:
                 record["error"] = str(error)
                 raise
             finally:
+                if (folder / OBSERVATION_REF).is_file():
+                    record["observation_ref"] = f"trials/{trial_id}/{OBSERVATION_REF}"
                 save(folder / "trial.json", record)
+                refresh_history(self.output, knowledge_root=self.inputs.get("knowledge_root"))
         return record
 
     def _search_progress(self, rows):
@@ -409,8 +417,26 @@ class Tuning:
             record["session_id"] = state["session_id"]
             save(folder / "trial.json", record)
             result_path = folder / BENCHMARK_RESULT
-            result = execute_external_case(plan, self.bindings, case["case_id"], result_path.parent, Event(),
-                                           verified_local_host=self.tester["host"])
+            targets = []
+            if self.settings["metrics_enabled"]:
+                try:
+                    targets = targets_for(execution, self.inputs["pd_nodes"]
+                                          if deployment["mechanism"] == "pd_disaggregated" else None)
+                except (KeyError, TypeError, ValueError) as exc:
+                    log.warning("Unable to resolve OptiX metrics targets: %s", exc)
+                    record["observation_status"] = {"status": "skipped", "reason": str(exc)}
+            else:
+                record["observation_status"] = {"status": "skipped", "reason": "metrics disabled"}
+            if self.settings["metrics_enabled"] and not targets:
+                record.setdefault("observation_status", {"status": "skipped", "reason": "no metrics targets"})
+            if targets:
+                plan["service"]["metrics"] = targets
+            observation = (observe(folder, result_path.parent, targets,
+                                   interval=self.settings["metrics_interval_seconds"])
+                           if targets else nullcontext())
+            with observation:
+                result = execute_external_case(plan, self.bindings, case["case_id"], result_path.parent, Event(),
+                                               verified_local_host=self.tester["host"])
             if result["performance_validity"] != "VERIFIED":
                 raise ValueError("AISBench performance evidence is unverified")
             metrics, refs = _perf(result, result_path, case)

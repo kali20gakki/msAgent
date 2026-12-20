@@ -45,7 +45,7 @@ KEYS = {
     "serve_args": {"dtype", "gpu_memory_utilization", "max_model_len", "max_num_batched_tokens", "max_num_seqs", "block_size"},
     "aisbench": {"gpqa_dataset_dir", "model_path", "accuracy_max_out_len", "accuracy_generation_kwargs", "performance_metric_stage", "post_run_accuracy_timeout_seconds", "post_run_performance_timeout_seconds", "pd_guard_root", "model_sync", "perf"},
     "aisbench.perf": {"input_len", "output_len", "batch_size", "num_prompts", "num_warmups", "request_rate", "seed", "temperature", "timeout_sec", "shared_prefix_ratio"},
-    "optix": {"search_trials", "allow_concurrency_search", "forbidden_changes", "ttft_limit_ms", "tpot_limit_ms"},
+    "optix": {"search_trials", "allow_concurrency_search", "forbidden_changes", "ttft_limit_ms", "tpot_limit_ms", "metrics_enabled", "metrics_interval_seconds"},
     "knowledge": {"enabled", "root"},
     "round_budget": {"total_rounds", "weights", "exact_rounds"},
     "time_budget": {"total_minutes", "weights", "exact_minutes"},
@@ -111,6 +111,12 @@ def field_issues(config: dict) -> list[str]:
             elif name in {"optix.ttft_limit_ms", "optix.tpot_limit_ms"}:
                 if item is not None and (type(item) not in (int, float) or not math.isfinite(item) or item <= 0):
                     issues.append(f"{name} must be a positive number of milliseconds or null")
+            elif name == "optix.metrics_enabled":
+                if type(item) is not bool:
+                    issues.append(f"{name}: expected boolean")
+            elif name == "optix.metrics_interval_seconds":
+                if type(item) not in (int, float) or not math.isfinite(item) or item <= 0:
+                    issues.append(f"{name}: expected finite positive seconds")
             elif name == "kernel.health_timeout_sec":
                 if item is not None and (type(item) is not int or item < 1):
                     issues.append(f"{name}: expected positive integer seconds or null")

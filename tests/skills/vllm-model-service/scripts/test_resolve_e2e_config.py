@@ -105,6 +105,17 @@ def test_optix_options_are_frozen_and_validated(monkeypatch, tmp_path):
     _run_resolve(monkeypatch, tmp_path, "optix:\n  allow_concurrency_search: maybe\n", expected_code=1)
 
 
+def test_optix_metrics_settings_are_optional_and_validated(monkeypatch, tmp_path):
+    defaults = _run_resolve(monkeypatch, tmp_path, "")["optix"]
+    assert "metrics_enabled" not in defaults
+    resolved = _run_resolve(monkeypatch, tmp_path,
+                            "optix:\n  metrics_enabled: true\n  metrics_interval_seconds: 2.5\n")
+    assert resolved["optix"]["metrics_enabled"] is True
+    assert resolved["optix"]["metrics_interval_seconds"] == 2.5
+    _run_resolve(monkeypatch, tmp_path, "optix:\n  metrics_enabled: maybe\n", expected_code=1)
+    _run_resolve(monkeypatch, tmp_path, "optix:\n  metrics_interval_seconds: 0\n", expected_code=1)
+
+
 def test_legacy_round_limits_and_conflicts(monkeypatch, tmp_path):
     resolved = _run_resolve(monkeypatch, tmp_path, "", extra_args=["--legacy-round-limits"])
     assert "round_budget" not in resolved

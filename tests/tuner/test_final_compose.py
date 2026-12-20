@@ -293,6 +293,111 @@ def test_final_delivery_reaches_compiled_aisbench_launch(tmp_path, quant):
         assert flags["tokenizer"] == base["tokenizer"]
 
 
+@pytest.mark.parametrize("remove", [False, True])
+def test_optix_adapter_propagates_changed_env_to_aisbench_launch(tmp_path, remove):
+    from domain_agents.common.model_service.plan import from_resolved
+    from domain_agents.optix import REPLAY_REF, delivery
+    from domain_agents.optix.trial import apply_changes
+    from tuner.executors import aisbench_deploy
+
+    run = tmp_path / "run"
+    workspace = run / "domains/hyperparam/c0-r1"
+    workspace.mkdir(parents=True)
+    recipe_path = run / "baseline/resolved.json"
+    recipe = {
+        "model_path": "/models/model",
+        "tokenizer": "/models/model",
+        "port": 18080,
+        "served_model_name": "qwen3",
+        "npu_devices": "0,1,2,3",
+        "tensor_parallel_size": 4,
+        "soc": "a2",
+        "serve_args": {
+            "dtype": "bfloat16", "gpu_memory_utilization": 0.9,
+            "max_model_len": 16384, "max_num_batched_tokens": 40960,
+            "max_num_seqs": 256, "block_size": 128,
+        },
+        "extra_serve_args": ["--trust-remote-code"],
+        "serve_command": [
+            "vllm", "serve", "/models/model", "--served-model-name", "qwen3",
+            "--host", "127.0.0.1", "--port", "18080", "--dtype", "bfloat16",
+            "--tensor-parallel-size", "4", "--gpu-memory-utilization", "0.9",
+            "--max-model-len", "16384", "--max-num-batched-tokens", "40960",
+            "--max-num-seqs", "256", "--block-size", "128", "--trust-remote-code",
+        ],
+        "env": {"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3"},
+        "aisbench_args": {
+            "host": "127.0.0.1", "port": 18080, "model_name": "qwen3",
+            "model_path": "/models/model",
+        },
+    }
+    if remove:
+        recipe["env"]["HCCL_BUFFSIZE"] = "256"
+    _write(recipe_path, recipe)
+    brief = {
+        "baseline_reference": {
+            "launch": {"recipe_ref": str(recipe_path)},
+            "effective_config": {
+                "serving_flags": _flags_from_command(recipe["serve_command"]),
+                "env": dict(recipe["env"]),
+            },
+        },
+        "objective": {"constraints": {"forbidden_changes": []}},
+        "process": {"read_only_paths": [str(recipe_path)], "workspace_dir": str(workspace)},
+        "resource_grant": {
+            "nodes": [{"host": "test", "cards": [0, 1, 2, 3]}],
+            "service_ports": {"test": [18080]},
+        },
+    }
+    _write(workspace / "handoff_brief.json", brief)
+    changes = {"model": {"env": {
+        "HCCL_OP_EXPANSION_MODE": "AIV", "HCCL_BUFFSIZE": None if remove else "512",
+    }}}
+    parameters = {}
+    baseline_plan = from_resolved(recipe, host="test")
+    plan = apply_changes(baseline_plan, changes, parameters, brief)
+    kind, change = delivery._change(baseline_plan, plan, brief)
+    _write(workspace / REPLAY_REF, {"changes": changes, "parameters": parameters, "pd_nodes": None})
+    _write(workspace / "proposals/optix-best.json", {
+        "id": "optix-best", "kind": kind, "change": change, "artifacts": [REPLAY_REF],
+    })
+    _write(workspace / "result.json", {
+        "schema_version": "1.3", "brief_id": "b", "status": "completed",
+        "proposals": ["proposals/optix-best.json"],
+    })
+
+    resolved, composition = compose_final_resolved(run, recipe)
+    role = composition["roles"]["hyperparam"]
+    assert role["status"] == "applied"
+    assert set(role["env_keys"]) == {"HCCL_OP_EXPANSION_MODE", "HCCL_BUFFSIZE"}
+    assert resolved["serving_env_delta"] == {
+        "HCCL_OP_EXPANSION_MODE": "AIV", "HCCL_BUFFSIZE": None if remove else "512",
+    }
+    assert resolved["env"]["HCCL_OP_EXPANSION_MODE"] == "AIV"
+    if remove:
+        assert "HCCL_BUFFSIZE" not in resolved["env"]
+    else:
+        assert resolved["env"]["HCCL_BUFFSIZE"] == "512"
+
+    site = {
+        "ip": "192.0.2.1", "interface": "eth0",
+        "cli_runtime_python": "/bin/python3", "aisbench_python": "/bin/python3",
+        "work_root": "/work", "guard_root": "/guard",
+        "machine_id": "a" * 32, "deliverables_dir": "/delivery",
+        "aisbench_environment": {"HCCL_BUFFSIZE": "256"},
+        "serving_env_delta": dict(resolved.get("serving_env_delta") or {}),
+    }
+    request = aisbench_deploy.translate(resolved, task_id="fb", site=site)
+    plan_doc, _ = aisbench_deploy.to_plan(request, site)
+    launch_env = plan_doc["deployment"]["instances"][0]["launch"]["env"]
+    assert launch_env["HCCL_OP_EXPANSION_MODE"] == "AIV"
+    if remove:
+        assert "HCCL_BUFFSIZE" not in launch_env
+        assert site["aisbench_environment"]["HCCL_BUFFSIZE"] == "256"
+    else:
+        assert launch_env["HCCL_BUFFSIZE"] == "512"
+
+
 def test_remove_switch_preserves_following_flag_and_drops_stale_extra(tmp_path):
     base = _baseline(tmp_path)
     base["extra_serve_args"] = ["--async-scheduling", "--reasoning-parser", "openai_gptoss"]

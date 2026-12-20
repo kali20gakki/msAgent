@@ -30,7 +30,8 @@ def test_search_requires_configured_attempts_unless_deadline_passed():
     tuning._require_search_finished(5, True)
 
 
-def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch):
+@pytest.mark.parametrize("metrics_enabled", [True, False])
+def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch, metrics_enabled):
     from types import SimpleNamespace
 
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import evaluate
@@ -41,9 +42,14 @@ def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch):
     (folder / "candidate.json").write_text("{}", encoding="utf-8")
     tuning = object.__new__(trial.Tuning)
     tuning.brief = {"process": {}}
-    tuning.baseline = {"mechanism": "single"}
+    tuning.baseline = {
+        "mechanism": "single", "endpoint": {"host": "127.0.0.1", "port": 8100},
+        "services": [{"id": "model", "node": "local", "role": "model",
+                      "argv": ["vllm", "serve", "model", "--port", "8100"], "ports": [8100]}],
+    }
     tuning.grant = {}
     tuning.inputs = {"parameters": {}}
+    tuning.settings = {"metrics_enabled": metrics_enabled, "metrics_interval_seconds": 2}
     tuning.latency_limits = {}
     tuning.plan = {"unresolved": [], "test_binding": "tester", "service": {"model": "model"},
                    "cases": [{"case_id": "perf", "concurrency": 16, "dataset_id": "synthetic"}]}
@@ -51,6 +57,12 @@ def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch):
     tuning.bindings = {"testers": {"tester": tuning.tester}}
     tuning.manager = SimpleNamespace(start=lambda *_args, **_kwargs: {"state": "ready", "session_id": "s"},
                                      stop=lambda: {"state": "stopped"})
+    from contextlib import nullcontext
+    observation_calls = []
+    def observe(*_, **kwargs):
+        observation_calls.append(kwargs["interval"])
+        return nullcontext()
+    monkeypatch.setattr(trial, "observe", observe)
     monkeypatch.setattr(trial, "apply_changes", lambda *_: tuning.baseline)
     monkeypatch.setattr(trial, "normalize_external_plan", lambda plan: (plan, []))
     monkeypatch.setattr(evaluate, "normalize_external_plan", trial.normalize_external_plan)
@@ -59,6 +71,10 @@ def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch):
     monkeypatch.setattr(evaluate.aisbench_cli, "commands", lambda *_: [("perf", [])])
 
     def execute(plan, bindings, case_id, target, *_args, **_kwargs):
+        if metrics_enabled:
+            assert plan["service"]["metrics"][0]["url"] == "http://127.0.0.1:8100/metrics"
+        else:
+            assert "metrics" not in plan["service"]
         evaluate.prepare_case(plan, bindings, case_id, target, check_files=False)
         (target / "result.json").write_text("{}", encoding="utf-8")
         return {"performance_validity": "VERIFIED"}
@@ -75,6 +91,9 @@ def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch):
     assert record["status"] == "measured"
     assert record["cleanup"] == "stopped"
     assert record["evidence"] == [str(folder / "benchmark" / "result.json")]
+    assert observation_calls == ([2] if metrics_enabled else [])
+    if not metrics_enabled:
+        assert record["observation_status"]["status"] == "skipped"
 
 def test_joint_summary_does_not_select_mismatched_verification(tmp_path):
     from contextlib import nullcontext

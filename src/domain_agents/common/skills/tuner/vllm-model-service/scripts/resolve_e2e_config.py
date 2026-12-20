@@ -481,11 +481,11 @@ def main() -> int:
     optix = raw.get("optix", {})
     if not isinstance(optix, dict) or set(optix) - {
         "search_trials", "allow_concurrency_search", "forbidden_changes",
-        "ttft_limit_ms", "tpot_limit_ms",
+        "ttft_limit_ms", "tpot_limit_ms", "metrics_enabled", "metrics_interval_seconds",
     }:
         print(
             "[ERROR] optix must contain only search_trials, allow_concurrency_search, "
-            "forbidden_changes, ttft_limit_ms and tpot_limit_ms",
+            "forbidden_changes, ttft_limit_ms, tpot_limit_ms, metrics_enabled and metrics_interval_seconds",
             file=sys.stderr,
         )
         return 1
@@ -500,6 +500,13 @@ def main() -> int:
         return 1
     if type(optix["allow_concurrency_search"]) is not bool:
         print("[ERROR] optix.allow_concurrency_search must be a boolean", file=sys.stderr)
+        return 1
+    if type(optix.get("metrics_enabled", False)) is not bool:
+        print("[ERROR] optix.metrics_enabled must be a boolean", file=sys.stderr)
+        return 1
+    interval = optix.get("metrics_interval_seconds", 1.0)
+    if type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0:
+        print("[ERROR] optix.metrics_interval_seconds must be a finite positive number", file=sys.stderr)
         return 1
     if not isinstance(optix["forbidden_changes"], list) or any(
         not isinstance(name, str) or not name for name in optix["forbidden_changes"]
