@@ -14,7 +14,8 @@ from tuner.tasks.model import RunnerContext, Task
 
 
 @pytest.mark.parametrize(('mode', 'problem'), [
-    ('perf', None), ('perf', 'wrong_window'), ('perf', 'wrong_service'), ('perf', 'offline'),
+    ('perf', None), ('perf', 'owned_released'), ('perf', 'owned_wrong_service'),
+    ('perf', 'owned_not_stopped'), ('perf', 'wrong_window'), ('perf', 'wrong_service'), ('perf', 'offline'),
     ('perf', 'different_workload'), ('perf', 'tampered'), ('perf', 'summary_without_service_id'),
     ('perf', 'nested_native_status_service_id'), ('perf', 'contradicting_native_status_service_id'),
     ('acc', None), ('acc', 'subset'), ('acc', 'cleanup'), ('acc', 'unverified'),
@@ -106,6 +107,14 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         execution_status='SUCCEEDED', evidence_status='COMPLETE', evaluation_type=mode,
         **{validity: result[validity]},
     ))
+    owned_release = problem in ('owned_released', 'owned_wrong_service', 'owned_not_stopped')
+    if owned_release:
+        journal.append('release.completed', 'release', 2, 'RELEASED', {
+            'service_id': 'unrelated' if problem == 'owned_wrong_service' else original['service_id'],
+            'resource_results_ref': 'results/release/stage-result.json', 'result_sha256': 'a' * 64,
+        })
+        if problem != 'owned_not_stopped':
+            (delivery / 'progress.log').write_text('PHASE stop-runtime 0 0.1 2026-11-28T03:00:00Z\n', encoding='utf-8')
     if not owned:
         journal.append('operation.cancelled', 'cancel', 2, 'CANCELLED', {
             'cleanup_status': 'UNVERIFIED' if problem == 'cleanup' else 'VERIFIED',
@@ -126,6 +135,9 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
                          'renamed_handle_loopback_alias': 'http://192.0.2.10:8000'}[problem]}})
     status = {'task_state': 'EVALUATED' if owned else 'CANCELLED', 'offline': not owned or problem == 'offline'}
 
+    if owned_release:
+        status = {'task_state': 'RELEASED', 'offline': True}
+
     def cli(bound, _deadline, action, *args):
         assert bound == config and action == 'task-summary' and args == ('--task-ref', task)
         return summarize(binding, task, status=status)
@@ -134,11 +146,11 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
     args = (config, time.monotonic() + 10, delivery, runtime, node, mode, task, original, params)
     if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id',
                                    'renamed_handle', 'renamed_handle_loopback_alias',
-                                   'default_generation_kwargs'):
+                                   'default_generation_kwargs', 'owned_released'):
         with pytest.raises(ValueError):
-            aisbench_baseline_result.collect(*args, retain=owned)
+            aisbench_baseline_result.collect(*args, retain=owned and not owned_release, owned_release=owned_release)
     else:
-        _, metrics, refs = aisbench_baseline_result.collect(*args, retain=owned)
+        _, metrics, refs = aisbench_baseline_result.collect(*args, retain=owned and not owned_release, owned_release=owned_release)
         assert native_path in refs
         assert metrics['throughput_median' if owned else 'accuracy_pct'] == (21.0 if owned else 22.0)
 

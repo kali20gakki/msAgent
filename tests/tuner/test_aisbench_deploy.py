@@ -293,3 +293,37 @@ def test_single_baseline_passes_native_freeze_and_readiness(tmp_path, monkeypatc
     assert result["readiness"]["publication_targets"] == 1
     assert plan["execution"]["enable_cache_reset_api"] is False
     assert plan["policy"]["on_idle"] == "keep_service"
+
+
+@pytest.mark.parametrize("dp", [1, 2])
+def test_mixed_tp_dp_candidate_keeps_active_rank_layout(tmp_path, dp):
+    from domain_agents.optix.trial import apply_changes
+    from domain_agents.optix.delivery import update_resolved
+    from domain_agents.common.model_service.plan import from_resolved
+    from tuner.final_compose import _sync_serve_args
+    from copy import deepcopy
+
+    recipe = deepcopy(RESOLVED)
+    recipe["serve_command"] = ["vllm", "serve", recipe["model_path"], "--max-model-len", "5120",
+                               "--tensor-parallel-size", "2"]
+    baseline = from_resolved(recipe, host="local", workspace="/tmp/tuner/optix")
+    launch = tmp_path / "recipe.json"
+    launch.write_text(json.dumps(recipe), encoding="utf-8")
+    brief = {"objective": {"constraints": {}}, "resource_grant": None,
+             "process": {"read_only_paths": [str(launch)]},
+             "baseline_reference": {"launch": {"recipe_ref": str(launch)}}}
+    changes = {"model": {"flags": {"tensor-parallel-size": {"op": "set", "value": 1},
+                                     "data-parallel-size": {"op": "set", "value": dp}}}}
+    parameters = {"model": {"tensor-parallel-size": "value", "data-parallel-size": "value"}}
+    candidate = apply_changes(baseline, changes, parameters, brief)
+    assert candidate["nodes"][0]["cards"] == [2, 3]
+    assert candidate["services"][0]["cards"] == [2, 3][:dp]
+    original = deepcopy(recipe)
+    update_resolved(recipe, baseline, candidate)
+    _sync_serve_args(recipe, original, [])
+    request = _request(recipe)
+    plan, _ = deploy.to_plan(request, SITE)
+    instance = plan["deployment"]["instances"][0]
+    assert instance["placement"]["devices"] == [2, 3][:dp]
+    assert instance["launch"]["args"]["tensor-parallel-size"] == 1
+    assert instance["launch"]["args"]["data-parallel-size"] == dp

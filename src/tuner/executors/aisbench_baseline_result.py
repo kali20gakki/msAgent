@@ -96,13 +96,13 @@ def _accuracy(stage, stage_path, params):
             **accuracy_truncation_fields(acc)}, [evidence, validated, predictions]
 
 
-def collect(config, deadline, delivery, runtime, node, mode, task_id, service, params, *, retain):
+def collect(config, deadline, delivery, runtime, node, mode, task_id, service, params, *, retain, owned_release=False):
     doc, (metrics,), refs = collect_cases(config, deadline, delivery, runtime, node, mode, task_id,
-                                          service, params, retain=retain)
+                                          service, params, retain=retain, owned_release=owned_release)
     return doc, metrics, refs
 
 
-def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, service, params, *, retain, case_ids=None, pending_cleanup=False):
+def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, service, params, *, retain, case_ids=None, pending_cleanup=False, owned_release=False):
     binding = _read(config)["tasks"][task_id]
     # 解释器契约：新派单把 python 收编到顶层 envs（top_input 校验明确禁止
     # 节点声明 python），旧派单仍在节点上声明。收账只做"声明过才比对"——
@@ -140,7 +140,7 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
         case_ids = [event["data"].get("case_id") for event in completed]
     by_case = {event["data"].get("case_id"): event for event in completed}
     if (len(completed) != len(case_ids) or set(by_case) != set(case_ids)
-            or state.get("task_state") not in ("EVALUATED", "CANCELLED")):
+            or state.get("task_state") not in (("RELEASED",) if owned_release else ("EVALUATED", "CANCELLED"))):
         raise ValueError("AISBench results do not match the frozen evaluation cases")
 
     def boundary_ref(boundary):
@@ -150,7 +150,14 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
         return _path(runtime, ref)
 
     by_operation = {event["operation_id"]: event for event in completed}
-    if retain:
+    if owned_release:
+        release = events[-1] if events else {}
+        if (retain or state.get("task_state") != "RELEASED" or state.get("operation_id")
+                or state.get("offline") is not True or release.get("type") != "release.completed"
+                or release.get("data", {}).get("service_id") != service["service_id"]
+                or next((p["status"] for p in summary["phases"] if p["name"] == "stop-runtime"), None) != "succeeded"):
+            raise ValueError("AISBench owned deployment was not released and stopped")
+    elif retain:
         deployed = _read(runtime / "service.json") or {}
         release_events = [event for event in events if event["type"] == "release.completed"]
         released = bool(release_events) or aisbench_service_released(runtime)
