@@ -146,13 +146,22 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
 
     monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
     args = (config, time.monotonic() + 10, delivery, runtime, node, mode, task, original, params)
+    if owned_release:
+        from domain_agents.optix.aisbench import collect_released
+
+        def collect_result():
+            return collect_released(*args)
+    else:
+        def collect_result():
+            return aisbench_baseline_result.collect(*args, retain=owned)
+
     if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id',
                                    'renamed_handle', 'renamed_handle_loopback_alias',
                                    'default_generation_kwargs', 'owned_released'):
         with pytest.raises(ValueError):
-            aisbench_baseline_result.collect(*args, retain=owned and not owned_release, owned_release=owned_release)
+            collect_result()
     else:
-        _, metrics, refs = aisbench_baseline_result.collect(*args, retain=owned and not owned_release, owned_release=owned_release)
+        _, metrics, refs = collect_result()
         assert native_path in refs
         assert metrics['throughput_median' if owned else 'accuracy_pct'] == (21.0 if owned else 22.0)
 

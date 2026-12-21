@@ -725,7 +725,7 @@ def test_optix_aisbench_order_preserves_candidate(tmp_path, pd_recipe, monkeypat
     monkeypatch.setattr(optix, "_invoke", invoke)
     monkeypatch.setattr(optix, "Journal", lambda *_: SimpleNamespace(events=[
         {"type": "evaluation.completed", "data": {"result_ref": "results/operation/stage-result.json"}}]))
-    monkeypatch.setattr(optix.aisbench_baseline_result, "collect", lambda *_a, **_k: (
+    monkeypatch.setattr(optix, "collect_released", lambda *_a, **_k: (
         {"summary": {"task": {"frozen": {"directory": "frozen"}}}},
         {"throughput_median": 100, "latency": {}}, [evidence]))
     tuning.settings = {"metrics_enabled": False}

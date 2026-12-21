@@ -121,6 +121,39 @@ async def _invoke(root, folder, task, prompt, timeout):
                                   invocation_id=invocation, timeout_sec=timeout)
 
 
+def collect_released(config, deadline, delivery, runtime, node, mode, task_id, service, params):
+    """Collect one owned trial after its original AISBench service has been released."""
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.task_snapshot import runtime_stopped
+    from tuner.resources.aisbench_release import _read
+
+    binding = _read(config)["tasks"][task_id]
+    if (binding.get("self") is not True or binding.get("root") != str(runtime)
+            or binding.get("task_root") != str(delivery) or binding.get("host") != node["host"]
+            or binding.get("allowed_root") != node["allowed_root"]
+            or (node.get("python") is not None and binding.get("python") != node["python"])):
+        raise ValueError("AISBench control entry does not match the frozen task")
+    doc = aisbench_baseline_result._cli(config, deadline, "task-summary", "--task-ref", task_id)
+    summary = doc["summary"]
+    if doc.get("schema_version") != "task-summary/1" or summary["task"].get("id") != task_id:
+        raise ValueError("AISBench task-summary does not match the frozen task")
+    state = summary["state"]
+    events = Journal(runtime, task_id).events
+    release = events[-1] if events else {}
+    if (state.get("task_state") != "RELEASED" or state.get("operation_id")
+            or state.get("offline") is not True or release.get("type") != "release.completed"
+            or release.get("data", {}).get("service_id") != service["service_id"]
+            or not runtime_stopped(runtime)):
+        raise ValueError("AISBench owned deployment was not released and stopped")
+    completed = [event for event in events if event["type"] == "evaluation.completed"]
+    if len(completed) != 1:
+        raise ValueError("AISBench trial requires one evaluation case")
+    boundary = completed[0]
+    native = aisbench_baseline_result._path(runtime, boundary["data"]["result_ref"])
+    metrics, artifacts = aisbench_baseline_result._case_result(
+        boundary, native, delivery, runtime, mode, task_id, service, params)
+    return doc, metrics, [runtime / "task.jsonl", *artifacts]
+
+
 def execute(tuning, execution, folder, case):
     from .trial import read
     dispatch, request, plan, runtime, delivery, config, control = prepare_order(tuning, execution, folder, case)
@@ -155,9 +188,9 @@ def execute(tuning, execution, folder, case):
     service = read(runtime / "service.json")
     if service.get("task_id") != task or service.get("ownership") != "owned":
         raise ValueError("AISBench service identity differs from the trial")
-    summary, metrics, refs = aisbench_baseline_result.collect(
+    summary, metrics, refs = collect_released(
         config, time.monotonic() + ais.COLLECT_ALLOWANCE_SEC, delivery, runtime, control,
-        "perf", task, service, request["evaluation"]["params"], retain=False, owned_release=True)
+        "perf", task, service, request["evaluation"]["params"])
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.compiler import verify_frozen
     frozen = summary["summary"]["task"]["frozen"]["directory"]
     if Path(frozen).name != frozen:
