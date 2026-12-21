@@ -136,6 +136,8 @@ def validate_accuracy_result(folder, case, dataset, *, deadline=None, cancelled=
                      predictions_sha256=checksum, missing_artifacts=missing,
                      truncated_samples=truncated, max_out_len=case.get('max_out_len'),
                      scope='native predictions/results/log presence; evaluator metric forwarded')
+    if isinstance(dataset.get('api_mode'), str) and dataset['api_mode'].strip():
+        validated['api_mode'] = dataset['api_mode'].strip()
     atomic_json(root/'validated.json', validated)
     return validated
 
@@ -183,6 +185,8 @@ def summarize(folder, case, dataset, validated, *, deadline=None, cancelled=None
                   limitations=limitations, scope=scope)
     if num_prompts is not None:
         report['num_prompts'] = num_prompts
+    if isinstance(dataset.get('api_mode'), str) and dataset['api_mode'].strip():
+        report['api_mode'] = dataset['api_mode'].strip()
     atomic_json(root/'accuracy-evidence.json', report)
     result = dict(schema_version='1.0', status=status, task=dataset['task'],
                   dataset=dataset['dataset_name'], metric='accuracy', unit='percent',
@@ -194,4 +198,6 @@ def summarize(folder, case, dataset, validated, *, deadline=None, cancelled=None
                   scope=scope)
     if num_prompts is not None:
         result['num_prompts'] = num_prompts
+    if isinstance(dataset.get('api_mode'), str) and dataset['api_mode'].strip():
+        result['api_mode'] = dataset['api_mode'].strip()
     return result

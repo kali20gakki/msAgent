@@ -256,7 +256,7 @@ def validate(config, *, prompt_tokens=None, model_limit=None):
     if "port" in config and not 1 <= config["port"] <= 65535:
         errors.append("port must be in 1..65535")
     if not positive(prompt_tokens):
-        errors.append("prompt_tokens: provide measured GPQA/chat-template maximum or a documented conservative upper bound")
+        errors.append("prompt_tokens: provide measured GPQA prompt (chat-template or completion) maximum or a documented conservative upper bound")
     for cap in capacities:
         if not positive(cap):
             errors.append("max_model_len must be a positive integer for every model instance")
@@ -328,7 +328,7 @@ def build(intent):
             missing.append("recommendation_basis: official URL/version or local experience and applicability evidence")
         errors.extend(field_issues(recommendation))
         if set(recommendation) - {"serve_args", "extra_serve_args", "aisbench"} or (
-            set(recommendation.get("aisbench", {})) - {"perf", "accuracy_max_out_len", "accuracy_generation_kwargs", "performance_metric_stage"}
+            set(recommendation.get("aisbench", {})) - {"perf", "accuracy_max_out_len", "accuracy_api_mode", "accuracy_task", "accuracy_generation_kwargs", "performance_metric_stage"}
         ):
             errors.append("recommendation may only set serving/perf strategy; cannot change user target/path/runtime")
         apply(recommendation, "recommendation", intent.get("recommendation_basis"))
@@ -438,6 +438,24 @@ def build(intent):
                 errors.append(f"facts.{name}: historical recipe requires TP{recipe['tp']}; use a sourced recommendation for other widths")
     control = intent.get("control_node") or (targets[0].get("id") if targets else None)
     control_fact = facts.get(control) or {}
+    recommendation_ais = intent.get("recommendation") or {}
+    recommendation_ais = recommendation_ais.get("aisbench") if isinstance(recommendation_ais, dict) else None
+    user_config = intent.get("config") or {}
+    user_ais = user_config.get("aisbench") if isinstance(user_config, dict) else None
+    explicit_ais = {
+        **(recommendation_ais if isinstance(recommendation_ais, dict) else {}),
+        **(user_ais if isinstance(user_ais, dict) else {}),
+    }
+    detected_template = control_fact.get("chat_template_available")
+    if "accuracy_api_mode" not in explicit_ais and isinstance(detected_template, bool):
+        if detected_template:
+            mode, task = "chat", "gpqa_gen_0_shot_cot_chat_prompt"
+        else:
+            mode, task = "completion", "gpqa_gen_0_shot_str"
+        detected = {"accuracy_api_mode": mode}
+        if "accuracy_task" not in explicit_ais:
+            detected["accuracy_task"] = task
+        apply({"aisbench": detected}, "detected", "tokenizer chat_template capability probe")
     if control_fact.get("gpqa_dir") != cfg.get("aisbench", {}).get("gpqa_dataset_dir") or control_fact.get("gpqa_rows") != 198:
         missing.append("control facts: verify user GPQA directory is readable and contains all 198 records")
     cli_python = cfg.get("envs", {}).get("cli_runtime", {}).get("python")

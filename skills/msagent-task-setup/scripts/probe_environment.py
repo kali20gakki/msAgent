@@ -156,6 +156,36 @@ def probe(args):
             info["tokenizer_fingerprint"] = hashlib.sha256(json.dumps(assets, sort_keys=True).encode()).hexdigest()
     except OSError as exc:
         info["errors"].append("tokenizer: " + str(exc))
+    info["chat_template_available"] = None
+    try:
+        config_path = tokenizer / "tokenizer_config.json"
+        data = None
+        config_readable = False
+        if config_path.is_file():
+            try:
+                data = json.loads(config_path.read_text(encoding="utf-8"))
+                config_readable = isinstance(data, dict)
+            except (OSError, ValueError, TypeError):
+                data = None
+        if isinstance(data, dict):
+            template = data.get("chat_template")
+            if isinstance(template, str) and template.strip():
+                info["chat_template_available"] = True
+            elif isinstance(template, (list, dict)) and template:
+                info["chat_template_available"] = True
+        if info["chat_template_available"] is None:
+            for name in ("chat_template.jinja", "chat_template.json"):
+                path = tokenizer / name
+                try:
+                    if path.is_file() and path.stat().st_size > 0:
+                        info["chat_template_available"] = True
+                        break
+                except OSError:
+                    continue
+        if info["chat_template_available"] is None and config_readable:
+            info["chat_template_available"] = False
+    except (OSError, ValueError, TypeError):
+        info["chat_template_available"] = None
     if gpqa:
         try:
             with gpqa.open(encoding="utf-8-sig", newline="") as stream:

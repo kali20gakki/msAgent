@@ -41,6 +41,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from domain_agents.common.model_service.accuracy_profile import resolve_accuracy_profile
 from domain_agents.quant import release, round_usage
 
 __all__ = ["brief_to_goal", "work_to_result", "main"]
@@ -185,7 +186,7 @@ def _eval_modes(brief: dict[str, Any]) -> list[str]:
     return modes
 
 
-def _accuracy_datasets(brief: dict[str, Any]) -> list[dict[str, str]]:
+def _accuracy_datasets(brief: dict[str, Any], default_api_mode: str | None = None) -> list[dict[str, str]]:
     """出：精度工单要带的数据集。未点名时只有缺省那一条。
 
     brief 的 ``accuracy_datasets`` 是 ``{id, task, scope?}`` 列表。``id`` 与 ``task``
@@ -193,7 +194,10 @@ def _accuracy_datasets(brief: dict[str, Any]) -> list[dict[str, str]]:
     """
     named = brief.get("accuracy_datasets", None)
     if named is None:
-        return [dict(_DEFAULT_ACCURACY)]
+        entry = dict(_DEFAULT_ACCURACY)
+        if default_api_mode in ("chat", "completion"):
+            entry["api_mode"] = default_api_mode
+        return [entry]
     if not isinstance(named, list) or not named:
         raise MappingError("accuracy_datasets 应为非空列表（每项含 id 与 task）")
     seen: set[str] = set()
@@ -214,7 +218,11 @@ def _accuracy_datasets(brief: dict[str, Any]) -> list[dict[str, str]]:
         scope = item.get("scope", "full")
         if not isinstance(scope, str) or not scope.strip():
             raise MappingError(f"{where}.scope 应为非空字符串")
-        datasets.append({"id": dataset_id, "task": task, "scope": scope})
+        entry = {"id": dataset_id, "task": task, "scope": scope}
+        api_mode = item.get("api_mode")
+        if isinstance(api_mode, str) and api_mode.strip():
+            entry["api_mode"] = api_mode.strip()
+        datasets.append(entry)
     return datasets
 
 
@@ -243,7 +251,11 @@ def brief_to_goal(brief: dict[str, Any], workspace: Path) -> dict[str, Any]:
         )
 
     # 未点名时缺省一条；点了名则 id/task 原样进入工单，不在这里登记任务表。
-    datasets = _accuracy_datasets(brief)
+    profile = resolve_accuracy_profile(
+        "auto", "auto", model_path=str(model_path), tokenizer_path=str(model_path))
+    default_api_mode = (profile["accuracy_api_mode"]
+                        if profile.get("chat_template_available") is not None else None)
+    datasets = _accuracy_datasets(brief, default_api_mode)
     constraints = (brief.get("objective") or {}).get("constraints") or {}
 
     goal = {

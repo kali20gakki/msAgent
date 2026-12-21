@@ -11,6 +11,12 @@ import hashlib
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from domain_agents.common.model_service.accuracy_profile import (
+    normalize_accuracy_api_mode,
+    probe_chat_template,
+    resolve_accuracy_api_mode,
+)
+
 from .tasks import SUPPORTED_TASKS
 from .tasks._shared import DATASETS_MODULE, POSTPROCESS_MODULE
 from .tasks.gpqa_gen_0_shot_cot_chat_prompt import GPQA_COT_CHAT_PROMPT
@@ -172,11 +178,14 @@ def accuracy_dataset_for(dataset):
     # Bindings are POSIX paths even when the coordinator runs elsewhere.
     if not (Path(directory).is_absolute() or PurePosixPath(directory.replace('\\', '/')).is_absolute()):
         raise ValueError('AISBench task dataset path must be absolute: '+directory)
-    return dict(type='aisbench_task', task=task, path=directory, directory=directory,
-                layout=spec['layout'], file=spec.get('file'),
-                split_files=spec.get('split_files'), evaluated_split=spec.get('evaluated_split'),
-                dataset_abbr=spec['dataset_abbr'], dataset_name=spec['dataset_name'],
-                label=spec['label'])
+    result = dict(type='aisbench_task', task=task, path=directory, directory=directory,
+                  layout=spec['layout'], file=spec.get('file'),
+                  split_files=spec.get('split_files'), evaluated_split=spec.get('evaluated_split'),
+                  dataset_abbr=spec['dataset_abbr'], dataset_name=spec['dataset_name'],
+                  label=spec['label'])
+    if isinstance(dataset.get('api_mode'), str) and dataset['api_mode'].strip():
+        result['api_mode'] = dataset['api_mode'].strip()
+    return result
 
 
 def accuracy_sample_count(dataset, case):
@@ -249,9 +258,26 @@ def check_accuracy_dataset(dataset, num_prompts=None):
                 layout=dataset['layout'], split=dataset.get('evaluated_split'))
 
 
+def _accuracy_api_mode(spec, dataset, task_spec):
+    """Resolve the effective accuracy protocol without introducing errors."""
+    requested = normalize_accuracy_api_mode(
+        dataset.get('api_mode', task_spec.get('api_mode', 'auto'))
+    )
+    if requested == 'auto':
+        requested, _ = resolve_accuracy_api_mode(
+            requested, probe_chat_template(spec.get('model', {}).get('path'))
+        )
+    # Completion cannot consume a chat (role/message) prompt template.
+    # Keep a legacy chat compatible path instead of raising a new contract error.
+    if requested == 'completion' and task_spec.get('prompt_template'):
+        requested = 'chat'
+    return requested
+
+
 def write_accuracy_config(spec, case, dataset, service, folder):
     """Generate a self-contained native accuracy config; no install mutation."""
     task_spec = SUPPORTED_TASKS[dataset['task']]
+    api_mode = _accuracy_api_mode(spec, dataset, task_spec)
     endpoint = urlsplit(service['endpoint'])
     if endpoint.scheme not in ('http', 'https') or not endpoint.hostname:
         raise ValueError('Invalid service endpoint')
@@ -284,10 +310,11 @@ def write_accuracy_config(spec, case, dataset, service, folder):
     if task_spec.get('model_pred_postprocessor'):
         model_extra = ', pred_postprocessor=' + task_spec['model_pred_postprocessor']
     config = folder/'aisbench-config.py'
+    model_class = 'VLLMCustomAPIChat' if api_mode == 'chat' else 'VLLMCustomAPI'
     text = (
         'from mmengine.config import read_base\n'
         'with read_base():\n    from ais_bench.benchmark.configs.summarizers.example import summarizer\n'
-        'from ais_bench.benchmark.models import VLLMCustomAPIChat\n'
+        f'from ais_bench.benchmark.models import {model_class}\n'
         f'{model_imports}\n'
         f'{imports}\n'
         'from ais_bench.benchmark.openicl.icl_prompt_template import PromptTemplate\n'
@@ -304,12 +331,12 @@ def write_accuracy_config(spec, case, dataset, service, folder):
         f'        prompt_template=dict(type=PromptTemplate, template={template!r}),\n'
         '        retriever=dict(type=ZeroRetriever), inferencer=dict(type=GenInferencer)),\n'
         '    eval_cfg=dict('+', '.join(eval_parts)+'))]\n'
-        'models = [dict(type=VLLMCustomAPIChat, '+', '.join(f'{k}={v!r}' for k, v in fields.items())+model_extra+')]\n'
+        f'models = [dict(type={model_class}, '+', '.join(f'{k}={v!r}' for k, v in fields.items())+model_extra+')]\n'
         'infer = dict(partitioner=dict(type=NaivePartitioner), runner=dict(type=LocalRunner, '
         'max_num_workers=1, task=dict(type=OpenICLApiInferTask)))\n'
     )
     config.write_text(text, encoding='utf-8')
-    (folder/'dataset.json').write_text(json.dumps(dataset, indent=2), encoding='utf-8')
+    (folder/'dataset.json').write_text(json.dumps({**dataset, 'api_mode': api_mode}, indent=2), encoding='utf-8')
     return config
 
 

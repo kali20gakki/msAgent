@@ -27,10 +27,11 @@ description: 在 Claude Code 中为 MSAgent 单机混部、单机 PD 或双机 P
 1. 在指定容器内按[探测说明](references/environment.md)运行[只读探测脚本](scripts/probe_environment.py)。区分本机脚本路径和目标容器路径。逐端核对解释器、权重、分词器、卡和端口，在控制端核实 GPQA 198 条记录。保留失败或未知项，不能把缺失证据标为已验证。
 2. 按[经验索引](references/index.md)选择匹配的模型、精度、拓扑、芯片和版本。用[部署指引](references/deployment-policy.md)核对 TP、显存余量与专用参数。历史路径、卡号、端口和补丁只用于理解当时条件。
 3. 没有匹配配方时，可采用有来源的推荐值或用户已验证的完整配置。需要查证时优先查安装版本对应的 [vLLM-Ascend 模型教程](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/index.html)。记录实际查阅的 URL、版本、日期和适用条件。无法访问时说明限制。
-4. 按[评测规则](references/benchmark-policy.md)先确定 GPQA 输出预算及含模板的最大提示词长度，再推导上下文、批处理容量和性能负载。需要场景或分模型参数时查[评测参考](references/bench/guide.md)。向用户区分业务要求和推荐场景。
+4. 按[评测规则](references/benchmark-policy.md)先确定 GPQA 输出预算及对应提示词模板（chat 或 completion）的最大提示词长度，再推导上下文、批处理容量和性能负载。需要场景或分模型参数时查[评测参考](references/bench/guide.md)。向用户区分业务要求和推荐场景。
 5. 使用[环境探测说明](references/environment.md)中的内置 GPQA 测量工具。禁止临时编写测量或调试脚本、打印题目、安装包或修改环境。无法测量时记录原因和有依据的保守上界，缺少上界就保留待补项。
-6. AISBench 精度和性能评测的 `temperature` 固定为 `0`。外部推荐值不能覆盖此约束。用户明确指定非零温度时说明冲突，待用户接受固定值后更新意图并重新生成。
-7. 由你根据实测环境、模型架构、业务负载和查阅的资料提出完整的部署方案。逐项决定 `serve_args`、`extra_serve_args` 及 PD 各角色的参数，说明选用或排除的经验、替代方案及不确定性。缺少同型号配方时也要主动分析，不能把脚本缺省值或其他模型配方当成已验证结论。详见[输入规则](references/input.md)。
+6. 根据探测结果识别精度接口能力并写入可选配置 `aisbench.accuracy_api_mode` 与 `aisbench.accuracy_task`：tokenizer 有 `chat_template` 时推荐 `chat`（或默认 `auto`）；没有 `chat_template` 时推荐 `completion` + `gpqa_gen_0_shot_str`；无法判断时保留 `auto`/`chat` 并记 warning。**`completion` 只适合没有 `chat_template`、非对话微调的模型，不是通用默认**；一般 chat/instruct 模型保持 `chat`/`auto`。`auto` 只判断接口能力，不判断模型是否经过指令微调；需要在确认页和配置说明中写明这一限制。
+7. AISBench 精度和性能评测的 `temperature` 固定为 `0`。外部推荐值不能覆盖此约束。用户明确指定非零温度时说明冲突，待用户接受固定值后更新意图并重新生成。
+8. 由你根据实测环境、模型架构、业务负载和查阅的资料提出完整的部署方案。逐项决定 `serve_args`、`extra_serve_args` 及 PD 各角色的参数，说明选用或排除的经验、替代方案及不确定性。缺少同型号配方时也要主动分析，不能把脚本缺省值或其他模型配方当成已验证结论。详见[输入规则](references/input.md)。
 
 ## 3. 生成、复核和保存
 

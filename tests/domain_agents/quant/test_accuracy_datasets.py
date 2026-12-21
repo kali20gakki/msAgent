@@ -33,6 +33,21 @@ def test_unnamed_goal_is_a_single_gpqa(tmp_path):
     assert goal["eval_modes"] == ["acc"]
 
 
+def test_unnamed_goal_keeps_base_completion_mode(tmp_path):
+    brief = _brief(tmp_path)
+    (tmp_path / "model" / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}), encoding="utf-8")
+    goal = brief_to_goal(brief, tmp_path)
+    assert goal["accuracy_datasets"][0]["api_mode"] == "completion"
+
+
+def test_named_task_can_carry_completion_api_mode(tmp_path):
+    goal = brief_to_goal(_brief(tmp_path, [
+        {"id": "gpqa", "task": "gpqa_gen_0_shot_str", "scope": "full", "api_mode": "completion"},
+    ]), tmp_path)
+    assert goal["accuracy_datasets"][0]["api_mode"] == "completion"
+
+
 def test_named_task_is_copied_onto_the_order_fields(tmp_path):
     goal = brief_to_goal(
         _brief(tmp_path, [{"id": "future-set", "task": "future_task_added_by_aisbench"}]),

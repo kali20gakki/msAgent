@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -15,6 +16,7 @@ from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
 
+from domain_agents.common.model_service.accuracy_profile import resolve_accuracy_profile
 from tuner.executors import aisbench_baseline_result
 from tuner.executors.base import ERROR_CONTRACT, artifact, failed, run_coroutine, succeeded
 from tuner.executors.benchmark import MIN_STABLE_SAMPLES, _deployment_identity, _deployment_snapshot
@@ -387,7 +389,20 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
                                            **(generation_kwargs or {})}
         else:
             params = {**accuracy_load, "max_out_len": max_out}
-        tester["datasets"] = {"gpqa": {"type": "aisbench_task", "task": "gpqa_gen_0_shot_cot_chat_prompt", "path": str(gpqa)}}
+        profile = resolve_accuracy_profile(
+            ais.get("accuracy_api_mode", "auto"),
+            ais.get("accuracy_task", "auto"),
+            model_path=resolved.get("model_path"),
+            tokenizer_path=ais.get("model_path") or resolved.get("tokenizer"),
+        )
+        for warning in profile.get("warnings", []):
+            logging.getLogger(__name__).warning("accuracy protocol: %s", warning)
+        tester["datasets"] = {"gpqa": {
+            "type": "aisbench_task",
+            "task": profile["accuracy_task"],
+            "api_mode": profile["accuracy_api_mode"],
+            "path": str(gpqa),
+        }}
         evaluation["dataset"] = {"id": "gpqa", "split": "diamond", "scope": "full"}
     if timeout_seconds is not None:
         params["timeout_seconds"] = timeout_seconds

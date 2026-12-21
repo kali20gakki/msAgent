@@ -26,7 +26,14 @@ python3 "$SKILL_DIR/scripts/probe_environment.py" --model-path /user/model --gpq
 HF_HUB_OFFLINE=1 "$AISBENCH_PY" -I -B "$SKILL_DIR/scripts/measure_gpqa_prompt.py" --gpqa-dir "$GPQA_DIR" --tokenizer-path "$TOKENIZER_DIR"
 ```
 
-仅在本次任务使用相同的 GPQA CoT 模板、选项轮转和分词器时，将 198 题的 `max_tokens` 记为 `prompt_budget.tokens`，注明路径和测量依据。缺包、模板不匹配或必须执行自定义代码时，采用有来源的保守上界并标为 `conservative`，否则说明缺失项。
+- 默认 `--api-mode chat` 测量 GPQA CoT 对话模板（需要 tokenizer 有 chat_template）。
+- 没有 chat_template、非对话微调的模型使用 `--api-mode completion`，测量 `gpqa_gen_0_shot_str` 的原始字符串 prompt，不调用 `apply_chat_template`：
+
+```bash
+HF_HUB_OFFLINE=1 "$AISBENCH_PY" -I -B "$SKILL_DIR/scripts/measure_gpqa_prompt.py" --gpqa-dir "$GPQA_DIR" --tokenizer-path "$TOKENIZER_DIR" --api-mode completion
+```
+
+仅在本次任务使用相同的 GPQA 模板、选项轮转和分词器时，将 198 题的 `max_tokens` 记为 `prompt_budget.tokens`，注明路径和测量依据。`completion` 只适合没有 chat_template、非对话微调的模型，不是通用默认；一般 chat/instruct 模型使用 chat 测量。缺包、模板不匹配或必须执行自定义代码时，采用有来源的保守上界并标为 `conservative`，否则说明缺失项。
 
 ### 解释器核对
 

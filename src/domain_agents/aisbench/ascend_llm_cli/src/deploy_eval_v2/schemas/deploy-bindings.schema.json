@@ -178,6 +178,9 @@
                         "path": {
                           "type": "string",
                           "pattern": "^/"
+                        },
+                        "api_mode": {
+                          "type": "string"
                         }
                       }
                     }
@@ -431,6 +434,9 @@
             },
             "path": {
               "$ref": "#/$defs/path"
+            },
+            "api_mode": {
+              "type": "string"
             }
           }
         },

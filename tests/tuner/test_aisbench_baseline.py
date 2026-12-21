@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import time
@@ -277,6 +278,29 @@ def test_gpqa_dispatch_defaults_to_greedy_and_merges_overrides(dispatch_inputs):
     settings["accuracy_generation_kwargs"] = "bad"
     with pytest.raises(ValueError, match="accuracy_generation_kwargs"):
         baseline._request(root, "acc", resolved, session, spec=spec)
+
+
+def test_accuracy_api_mode_auto_selects_completion_without_chat_template(dispatch_inputs):
+    root, resolved, session = dispatch_inputs
+    settings = resolved["aisbench_args"]
+    (Path.cwd() / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}), encoding="utf-8")
+    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+    dataset = request["evaluation"]["tester"]["datasets"]["gpqa"]
+    assert dataset["task"] == "gpqa_gen_0_shot_str"
+    assert dataset["api_mode"] == "completion"
+    assert request["evaluation"]["dataset"] == {"id": "gpqa", "split": "diamond", "scope": "full"}
+
+
+def test_accuracy_mode_completion_normalizes_chat_task(dispatch_inputs):
+    root, resolved, session = dispatch_inputs
+    settings = resolved["aisbench_args"]
+    settings["accuracy_api_mode"] = "completion"
+    settings["accuracy_task"] = "gpqa_gen_0_shot_cot_chat_prompt"
+    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+    dataset = request["evaluation"]["tester"]["datasets"]["gpqa"]
+    assert dataset["task"] == "gpqa_gen_0_shot_str"
+    assert dataset["api_mode"] == "completion"
 
 
 def test_capacity_reads_deployment_argv_not_stale_top_level_serve_args(dispatch_inputs):

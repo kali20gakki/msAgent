@@ -30,6 +30,8 @@
 |---|---|
 | `aisbench.gpqa_dataset_dir` | 用户提供，核验控制端可读的 `gpqa_diamond.csv` 共 198 行数据。 |
 | `aisbench.accuracy_max_out_len` | 默认和下限 8192，上限 32768。先定输出预算，再核实服务容量。 |
+| `aisbench.accuracy_api_mode` | 可选：`auto`（默认）、`chat`、`completion`。`auto` 根据 tokenizer 是否有 `chat_template` 选择；`chat` 走 `/v1/chat/completions`；`completion` 走 `/v1/completions`、使用字符串 prompt。**`completion` 只适合没有 `chat_template`、非对话微调的模型，不是通用默认；一般 chat/instruct 模型保持 `chat` 或 `auto`。** `auto` 只判断接口能力，不判断模型是否经过指令微调。 |
+| `aisbench.accuracy_task` | 可选：`auto`（默认）或具体 task 名。`auto` 在 completion 模式选 `gpqa_gen_0_shot_str`，chat 模式选 `gpqa_gen_0_shot_cot_chat_prompt`；显式 task 与模式不兼容时运行时自动归一化并记录 warning。 |
 | `aisbench.accuracy_generation_kwargs` | GPQA 采样参数。向导显式写入 `temperature: 0`，其余参数按键合并；运行端默认含 `temperature: 0` 与 `repetition_penalty: 1.1`，显式配置可覆盖同名键。 |
 | `aisbench.performance_metric_stage` | 向导只生成 `stable`。 |
 | `aisbench.post_run_accuracy_timeout_seconds`、`aisbench.post_run_performance_timeout_seconds` | 角色后置测试超时，分别默认 7200、1800 秒，可填 1 到 86400 的整数。设置超时不会启用测试。 |

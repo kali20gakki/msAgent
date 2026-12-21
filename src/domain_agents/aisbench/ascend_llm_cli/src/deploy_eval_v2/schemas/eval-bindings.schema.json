@@ -184,6 +184,9 @@
             },
             "path": {
               "$ref": "#/$defs/path"
+            },
+            "api_mode": {
+              "type": "string"
             }
           }
         }

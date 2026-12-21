@@ -199,6 +199,15 @@ def run_accuracy_case(plan, tester, case, folder, argv, runner, environment,
                       deadline, cancelled, verified_local_host):
     """Accuracy evidence: native predictions/results; no metrics or cache reset."""
     dataset = aisbench_cli.accuracy_dataset_for(tester['datasets'][case['dataset_id']])
+    # Keep the effective protocol chosen by write_accuracy_config (the
+    # requested 'auto' mode may have resolved to chat/completion there).
+    try:
+        prepared = load_json(Path(folder)/'dataset.json', 1 << 20)
+        if isinstance(prepared, dict) and prepared.get('task') == dataset.get('task') \
+                and isinstance(prepared.get('api_mode'), str):
+            dataset = {**dataset, 'api_mode': prepared['api_mode']}
+    except (OSError, ValueError, TypeError):
+        pass
     # Preflight counted the bound data in the tester namespace; reuse that
     # runtime count instead of trusting a static catalog constant.
     dataset['samples'] = load_json(Path(folder)/'preflight.json', 1 << 20)['dataset']['samples']

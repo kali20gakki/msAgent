@@ -29,6 +29,8 @@
 
 `facts`布尔值只能在实际探测完成后填写，保留原始探测JSON及核验依据，不得为了让工具通过把unknown手动变true。默认脚本会保持runtime_verified/resource_verified=false；Agent 根据选定 Python 路径和包元数据，以及授权卡、设备映射和端口的轻量观测设置标记，并记录 host/container。captured_at 使用带时区的 ISO 8601。可以按任务指定 benchmark_scenario，long_cot 采用对应 bench 并发规则。GPQA prompt_budget.tokenizer_path 须与评测实际素材路径一致。
 
+控制节点探测结果可包含 `chat_template_available`（true/false/unknown）。可选配置 `aisbench.accuracy_api_mode`（`auto`/`chat`/`completion`）与 `aisbench.accuracy_task`（`auto` 或具体 task）用于精度评测：没有 `chat_template`、非对话微调的模型才使用 `completion` + `gpqa_gen_0_shot_str`；一般 chat/instruct 模型保持 `chat` 或 `auto`。`auto` 只判断 tokenizer 能力，不能判断模型是否经过指令微调；探测缺失时保留 `auto`/旧行为并记 warning，不能因此阻止配置生成。
+
 用户显式字段放config；环境探测输出映射到detected。`recipe_id`只适用已登记精确模型、精度、A2与v0.30范围；其他版本用`sourced recommendation`：`recommendation`对象承载serve_args/extra_serve_args/aisbench策略，并在`recommendation_basis`中给官网URL/版本、经验相对路径和适用性核验。它不能改用户目标和路径。用户config覆盖推荐值，但硬约束仍执行，不会偷偷“修正”用户错误输入。
 
 脚本的相对文件参数按调用时的工作目录解析。建议传入绝对路径。配方 ID 和适用条件见 [recipes.json](recipes.json)，字段取舍见[配置字段与处理规则](yaml-fields.md)。`benchmark_scenario` 可选 `general_decode`、`long_cot`、`prefill_long_context`。显式选择场景会覆盖配方的输入、输出长度和请求速率，`config` 中的用户设置优先。

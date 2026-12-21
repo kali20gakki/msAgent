@@ -192,10 +192,10 @@ python -m domain_agents.quant.mapping result --brief <handoff_brief.json> --roun
 
 ### 5.2 精度
 
-要测哪些，以 GOAL 的 `accuracy_requirement.per_dataset` 的 key 为准。每个 key 的 `id` 与 `task` 读 `work/goal.json` 的 `accuracy_datasets`，两边必须一致。
+要测哪些，以 GOAL 的 `accuracy_requirement.per_dataset` 的 key 为准。每个 key 的 `id`、`task` 与可选的 `api_mode` 读 `work/goal.json` 的 `accuracy_datasets`，两边必须一致。
 
-- 派单没点名数据集时只有一条：`id=gpqa`、`task=gpqa_gen_0_shot_str`、`scope` 为全量。
-- 派单点了名，就把 `evaluation.dataset.id` 和 `tester.datasets.<id>.task` 原样写进工单。一个精度 `deploy_and_eval` 只带一个数据集；清单里有多项就按同一拓扑、同一模型路径各派一次。
+- 派单没点名数据集时只有一条：`id=gpqa`、`task=gpqa_gen_0_shot_str`、`scope` 为全量；当 FP 模型的 tokenizer 能力可判定时 `goal.json` 会带 `api_mode`（无 chat_template 的 base 模型为 `completion`），否则可省略，由 AISBench 按 tokenizer 能力软选择。
+- 派单点了名，就把 `evaluation.dataset.id`、`tester.datasets.<id>.task` 和可选的 `tester.datasets.<id>.api_mode` 原样写进工单。一个精度 `deploy_and_eval` 只带一个数据集；清单里有多项就按同一拓扑、同一模型路径各派一次。
 - 本角色不维护数据集任务表。`validate-top-input` 拒绝的任务照实回报，不用别的数据集顶上，也不改 `scope`。
 - 数据文件是否齐、样本数是多少，以 aisbench 预检和 `task-summary` 为准。
 - 分数用 AISBench 评测器返回的百分制 `accuracy`，写进 `datasets.<id>.score`；`config_digest` 取该次 case 配置的 sha256。
@@ -220,7 +220,7 @@ python -m domain_agents.quant.mapping result --brief <handoff_brief.json> --roun
 
 ### 5.3 口径
 
-- 精度 case 绑定 `gpqa_gen_0_shot_cot_chat_prompt`，数据集目录须含 `gpqa_diamond.csv` 且为全量 198 题；
+- 精度 task 默认是 `gpqa_gen_0_shot_str`（字符串 prompt，可配 `api_mode=completion` 用于没有 chat_template 的非对话模型）；若 GOAL 显式给出 `task` 就原样使用，旧 chat task 仍兼容。数据集目录须含 `gpqa_diamond.csv` 且为全量 198 题；
 - 分数用 AISBench 评测器返回的**百分制** `accuracy`，写进 `datasets.gpqa.score`；
   `config_digest` 取该次 case 配置的 sha256；
 - `goal.json` 的 `dataset` 恒为 `gpqa`，`accuracy_requirement.per_dataset` 只有这一个键；

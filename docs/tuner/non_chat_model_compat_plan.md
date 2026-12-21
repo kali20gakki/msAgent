@@ -187,7 +187,7 @@ aisbench:
 
 1. 显式 `accuracy_api_mode` + 显式 `accuracy_task`；
 2. 显式 mode + `task=auto`：按 mode 选默认 task；
-3. `mode=auto` + 显式 task：按 task 的 prompt 形式推断 mode；
+3. `mode=auto` + 显式 task：显式 task 保留；mode 仍按 tokenizer 能力探测决定（探测未知时按旧 `chat`），只有能力为 completion 且 task 不兼容时才归一化 task；
 4. 两者都是 `auto`：按能力探测决定；
 5. 组合不兼容：自动归一化到兼容组合并记 warning，不报错。
 
@@ -357,9 +357,9 @@ Quant 的精度工单不是从 `aisbench_baseline._request()` 生成的，而是
 
 ### 6.1 Setup 向导
 
-**当前状态：`msagent-setup` 还不支持生成这两个新字段。** 当前 setup contract 的允许字段、配置生成器和示例里都没有 `accuracy_api_mode` / `accuracy_task`；直接手写时也可能被现有字段门当成未知字段。实现本方案时必须同步改造 setup，不能只改运行时。
+**实现状态：本次已适配 `msagent-setup`。** setup contract 已允许 `accuracy_api_mode` / `accuracy_task`，生成器默认写入 `auto`；探测到 tokenizer 有/没有 `chat_template` 时分别推荐 `chat`/`completion` 并写入对应 task。`probe_environment.py` 会输出 `chat_template_available`（true/false/unknown），引导页/文档会说明 completion 的适用限制。
 
-实现后，`e2e_config.yaml` 的新增内容是**两个可选字段**（旧配置不写仍然合法）：
+`e2e_config.yaml` 的新增内容是**两个可选字段**（旧配置不写仍然合法）：
 
 ```yaml
 aisbench:
