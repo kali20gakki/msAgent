@@ -70,6 +70,9 @@ def update_resolved(resolved, baseline, plan):
     if plan["mechanism"] == "single" and not resolved.get("deployment"):
         (service,) = plan["services"]
         resolved["serve_command"] = list(service["argv"])
+        flags = _flags_from_command(service["argv"])
+        resolved["tensor_parallel_size"] = int(flags.get("tensor-parallel-size", 1))
+        resolved["npu_devices"] = ",".join(map(str, service["cards"]))
         env = dict(resolved.get("env") or {})
         serving_env_delta = dict(resolved.get("serving_env_delta") or {})
         for key, pair in _flags_delta(service_env(baseline, baseline["services"][0]),
@@ -199,6 +202,11 @@ def export(tuning, stop_reason):
         result_ref = BENCHMARK_RESULT if (folder / BENCHMARK_RESULT).is_file() else "result.json"
         refs.extend((folder / name).relative_to(tuning.workspace).as_posix()
                     for name in ("trial.json", result_ref, "deployment.json", "execution-plan.json"))
+        for ref in read(folder / "trial.json").get("evidence", []):
+            path = Path(ref).resolve()
+            if path.is_relative_to(tuning.workspace.resolve()) and path.is_file():
+                refs.append(path.relative_to(tuning.workspace.resolve()).as_posix())
+    refs = list(dict.fromkeys(refs))
     proposal = {
         "id": "optix-best", "priority": 1, "title": "OptiX service tuning",
         "kind": kind, "change": change, "rationale": "AISBench repeat measurement at baseline and candidate concurrency",

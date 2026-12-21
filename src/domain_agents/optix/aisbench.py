@@ -1,0 +1,165 @@
+"""Dispatch a frozen OptiX trial through the existing AISBench agent contract."""
+import asyncio
+import os
+import logging
+import shutil
+import time
+from hashlib import sha256
+from importlib.resources import files
+from pathlib import Path
+from uuid import uuid4
+
+from domain_agents.common.model_service.aisbench_cleanup import DISPATCH, DELIVERY, kernel_task_id
+from domain_agents.common.model_service.manager import save
+from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.event_journal import Journal
+from tuner.executors import aisbench_baseline as ais, aisbench_deploy, aisbench_pd, aisbench_baseline_result
+
+
+def prepare_order(tuning, execution, folder, case):
+    from .delivery import update_resolved
+    from .trial import authorized, read
+
+    workspace = tuning.workspace
+    root = tuning.run_root
+    sequence = folder.name
+    task = kernel_task_id(workspace, sequence, shared=True)
+    dispatch = workspace / DISPATCH / sequence
+    delivery_root = workspace / DELIVERY
+    runtime = root / "a" / task
+    if len(os.fsencode(runtime / ".runtime/control.sock")) > 107:
+        raise ValueError("AISBench task socket path is too long")
+    if runtime.exists() or dispatch.exists():
+        raise ValueError("AISBench trial task already exists")
+    recipe = read(authorized(tuning.brief, tuning.brief["baseline_reference"]["launch"]["recipe_ref"]))
+    pd = execution["mechanism"] == "pd_disaggregated"
+    if not pd:
+        recipe.pop("deployment", None)
+    update_resolved(recipe, tuning.baseline, execution)
+    if not pd:
+        (service,) = execution["services"]
+        args = aisbench_deploy._parse_extra_args(service["argv"][3:], reject_duplicates=True)
+        for key in ("host", "port", "served-model-name"):
+            args.pop(key, None)
+        # Translate the actual candidate rather than the stale structured YAML.
+        recipe["serve_args"] = {k: v for k, v in args.items() if k not in aisbench_deploy.GENERATED_ARGS}
+        recipe["extra_serve_args"] = []
+        recipe["npu_devices"] = ",".join(map(str, service["cards"]))
+        recipe["tensor_parallel_size"] = args.get("tensor-parallel-size", 1)
+    site = ais._site(root, recipe, deliverables_dir=str(delivery_root))
+    if pd:
+        pd_order = aisbench_pd.prepare(recipe, site, task)
+    else:
+        pd_order = None
+    request = ais._request(root, "perf", recipe, {"id": task}, task_id=task,
+                           delivery=delivery_root, spec=case, deploy_site=site, pd_order=pd_order)
+    if not pd:
+        env = {**execution["nodes"][0].get("env", {}), **service.get("env", {})}
+        if "HCCL_IF_BASE_PORT" in env:
+            request["deployment"]["hccl_base_port"] = int(env["HCCL_IF_BASE_PORT"])
+    plan, bindings = ais._deployment_inputs(request, site, pd_order,
+                                             health_timeout_sec=recipe.get("kernel", {}).get("health_timeout_sec"))
+    if not pd:
+        (service,) = execution["services"]
+        (node,) = execution["nodes"]
+        (instance,) = plan["deployment"]["instances"]
+        instance["launch"]["args"] = args
+        instance["placement"]["devices"] = service["cards"]
+        instance["launch"]["env"].update({**node.get("env", {}), **service.get("env", {})})
+        if service.get("cwd"):
+            aisbench_pd._launch_cwd(instance["launch"], service)
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.deployment_compiler import compile_bound_deployment
+    compiled = compile_bound_deployment(plan, bindings)
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.owned_eval import owned_eval_inputs
+    owned_eval_inputs(plan, bindings, {"service_id": "reviewed-service", "endpoint": compiled["endpoint"],
+                                       "model": plan["deployment"]["model"]["served_name"],
+                                       "metrics": compiled["metric_instances"]})
+    validation = aisbench_deploy.validate(request)
+    if not validation["valid"]:
+        raise ValueError(f"Invalid AISBench trial order: {validation['issues']}")
+    control_id = request["task"]["control_node"]
+    control = request["nodes"][control_id]
+    delivery = delivery_root / task
+    from domain_agents.common.model_service.aisbench_dispatch import persist_dispatch
+    config = persist_dispatch(dispatch, request, plan, bindings)
+    return dispatch, request, plan, runtime, delivery, config, control
+
+
+async def _invoke(root, folder, task, prompt, timeout):
+    from domain_agents.common.agent_sdk.sdk import AgentSDK
+    config = Path(str(files("domain_agents.aisbench") / "agent-sdk.yaml"))
+    invocation = f"optix:{task}:{uuid4().hex}"
+    try:
+        trace = sha256(invocation.encode()).hexdigest()[:24]
+        save(root / "agent-sdk/invocations" / f"{trace}.invocation.json",
+             {"invocation_id": invocation, "role": "hyperparam", "task_id": task})
+    except OSError:
+        logging.getLogger(__name__).warning("Unable to register AISBench trace attribution")
+    async with AgentSDK(config_path=config) as sdk:
+        return await sdk.run_role("aisbench-agent", prompt=prompt, workspace=folder,
+                                  run_dir=root, run_id=root.name,
+                                  invocation_id=invocation, timeout_sec=timeout)
+
+
+def execute(tuning, execution, folder, case):
+    from .trial import read
+    dispatch, request, plan, runtime, delivery, config, control = prepare_order(tuning, execution, folder, case)
+    task = request["task"]["id"]
+    frozen_bindings = read(dispatch / "deploy-bindings.json")
+    timeout = (case["timeout_seconds"] + max(ais.STARTUP_ALLOWANCE_SEC, plan["execution"]["startup_timeout_seconds"])
+               + ais.COLLECT_ALLOWANCE_SEC)
+    package = files("domain_agents.aisbench")
+    prompt = (f"AISBench package root: {package}. Follow AGENTS.md and router. "
+              f"Use frozen top_input {dispatch / 'top_input.json'}, control {config}, "
+              f"plan {dispatch / 'deploy-plan.json'} and bindings {dispatch / 'deploy-bindings.json'} as written. "
+              "Deploy and evaluate the single frozen perf case. Use the installed CLI, --wait-terminal and record the native stage boundary. After evaluation, release the owned service, verify RELEASED, stop-runtime using the original nonce, and preserve native artifacts for host collection; "
+              "do not change task ID, inputs, authorization or workload. Copy native status, identity, node_root, artifact_ref and sha256 into each stage summary and collect task-summary.")
+    from contextlib import nullcontext
+    from .observability import observe, targets_for
+
+    targets = []
+    if tuning.settings["metrics_enabled"]:
+        try:
+            targets = targets_for(execution, tuning.inputs.get("pd_nodes"))
+        except (KeyError, TypeError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Unable to resolve metrics targets: %s", exc)
+    def benchmark():
+        paths = list(runtime.glob("results/*/benchmark"))
+        return paths[0] if len(paths) == 1 else None
+    observation = (observe(folder, benchmark, targets, interval=tuning.settings["metrics_interval_seconds"])
+                   if targets else nullcontext())
+    with observation:
+        asyncio.run(_invoke(tuning.run_root, dispatch, task, prompt, timeout))
+    service = read(runtime / "service.json")
+    if service.get("task_id") != task or service.get("ownership") != "owned":
+        raise ValueError("AISBench service identity differs from the trial")
+    summary, metrics, refs = aisbench_baseline_result.collect(
+        config, time.monotonic() + ais.COLLECT_ALLOWANCE_SEC, delivery, runtime, control,
+        "perf", task, service, request["evaluation"]["params"], retain=False, owned_release=True)
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.compiler import verify_frozen
+    frozen = summary["summary"]["task"]["frozen"]["directory"]
+    if Path(frozen).name != frozen:
+        raise ValueError("invalid AISBench frozen input directory")
+    values = verify_frozen(runtime / frozen, service["bundle_sha256"], service["runtime_sha256"])
+    if (values["plan.json"] != plan or values["bindings.json"] != frozen_bindings
+            or read(dispatch / "deploy-plan.json") != plan
+            or read(dispatch / "deploy-bindings.json") != frozen_bindings):
+        raise ValueError("AISBench deployment differs from the frozen trial")
+    completed = [e for e in Journal(runtime, task).events if e["type"] == "evaluation.completed"]
+    (event,) = completed
+    native = (runtime / event["data"]["result_ref"]).resolve()
+    if not native.is_relative_to(runtime.resolve()):
+        raise ValueError("AISBench evidence escapes the native task")
+    archive = folder / "benchmark"
+    archive.mkdir()
+    shutil.copyfile(native, archive / "result.json")
+    archived = []
+    for ref in refs:
+        ref = Path(ref).resolve()
+        if ref.is_relative_to(native.parent) and ref.is_file():
+            destination = archive / ref.relative_to(native.parent)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ref, destination)
+            archived.append(destination)
+    save(folder / "task-summary.json", summary)
+    return service["service_id"], metrics, [*refs, *archived, dispatch / "deploy-plan.json",
+                                            dispatch / "deploy-bindings.json", dispatch / "top_input.json"]

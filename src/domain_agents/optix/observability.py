@@ -169,7 +169,11 @@ def _sample(target, directory, stop, *, interval=SAMPLE_INTERVAL, benchmark=None
     # AISBench's marker is written immediately before invoking native benchmark CLI.
     # Wait locally; do not issue network requests during service/tester preparation.
     if benchmark is not None:
-        while not (benchmark / "metrics-before.json").is_file():
+        while True:
+            path = benchmark() if callable(benchmark) else benchmark
+            if path is not None and (path / "metrics-before.json").is_file():
+                benchmark = path
+                break
             if stop.wait(min(interval, 0.1)):
                 return
     sequence = 0
@@ -356,6 +360,8 @@ def observe(folder, benchmark, targets, *, interval=SAMPLE_INTERVAL):
         for worker in workers:
             worker.join()
         try:
-            _publish(directory, benchmark, targets, interval)
+            path = benchmark() if callable(benchmark) else benchmark
+            if path is not None:
+                _publish(directory, path, targets, interval)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             log.warning("Unable to publish OptiX metrics evidence: %s", exc)

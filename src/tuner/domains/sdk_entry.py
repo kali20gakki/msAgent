@@ -355,7 +355,7 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
             if brief.get("domain") == "hyperparam":
                 from domain_agents.common.model_service.manager import cleanup_workspace
 
-                cleanup_workspace(workspace)
+                cleanup_workspace(workspace, run_root)
                 from domain_agents.optix.cleanup import check_legacy_cleanup
 
                 check_legacy_cleanup(workspace)

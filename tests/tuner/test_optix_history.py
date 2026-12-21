@@ -66,7 +66,8 @@ def test_measure_updates_history_even_when_trial_fails(tmp_path, monkeypatch):
     tuning.binding = "bound"
     tuning.inputs = {}
     tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
-    tuning.manager = SimpleNamespace(read=lambda: None)
+    tuning.workspace = tuning.run_root = tmp_path
+    monkeypatch.setattr("domain_agents.optix.trial.cleanup_workspace", lambda *_: None)
 
     def fail(*_args):
         raise RuntimeError("failed measurement")
@@ -107,7 +108,8 @@ def test_failed_history_publication_does_not_mask_trial_error(tmp_path, monkeypa
     tuning.binding = "bound"
     tuning.inputs = {}
     tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
-    tuning.manager = SimpleNamespace(read=lambda: None)
+    tuning.workspace = tuning.run_root = tmp_path
+    monkeypatch.setattr("domain_agents.optix.trial.cleanup_workspace", lambda *_: None)
 
     def fail(*_args):
         raise RuntimeError("original failure")

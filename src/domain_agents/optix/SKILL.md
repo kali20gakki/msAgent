@@ -87,7 +87,7 @@ deployment.services. A mixed deployment generated from a single-service
 configuration uses model. The operation remove removes an option. Concurrency
 is an optional top-level integer when optix.allow_concurrency_search is enabled.
 
-Run the baseline, then read each candidate receipt before proposing another.
+Run the baseline, then read each candidate receipt before proposing another. The trial command delegates the frozen deployment and evaluation to AISBench Agent and confirms release before accepting its measurement.
 
     "$TUNER_PYTHON" -m domain_agents.optix.trial --brief handoff_brief.json --inputs trials/inputs.json measure candidate.json
 

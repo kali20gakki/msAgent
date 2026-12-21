@@ -175,9 +175,11 @@ def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeyp
     Path(brief["process"]["result_path"]).write_text(json.dumps(payload), encoding="utf-8")
     fake_sdk.answer = _FakeResult(data=dict(payload))
     monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
-    monkeypatch.setattr(manager, "cleanup_workspace", lambda *_: None)
+    cleaned = []
+    monkeypatch.setattr(manager, "cleanup_workspace", lambda ws, root: cleaned.append((ws, root)))
     monkeypatch.setattr(cleanup, "check_legacy_cleanup", lambda *_: None)
     assert entry.main(_argv(brief_path, role="optix")) == 0
+    assert cleaned == [(workspace, run_dir)]
     assert fake_sdk.calls[0]["tool_registry"].get("report_progress")
     with pytest.raises(ValueError, match="Application tool is not registered"):
         fake_sdk.calls[0]["tool_registry"].get("bind_optix_run")
