@@ -14,7 +14,7 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Recommend first-run msmodeling optix search ranges.
 
 Input is a JSON context. The script deliberately returns `need_more_info`
