@@ -16,6 +16,10 @@ from domain_agents.common.model_service.accuracy_profile import (
     probe_chat_template,
     resolve_accuracy_api_mode,
 )
+from domain_agents.common.model_service.trust_remote import (
+    normalize_trust_remote_code,
+    resolve_trust_remote_code,
+)
 
 from .tasks import SUPPORTED_TASKS
 from .tasks._shared import DATASETS_MODULE, POSTPROCESS_MODULE
@@ -44,7 +48,18 @@ def dataset_digest(path):
     return digest.hexdigest()
 
 
-def synthetic_config(case):
+def _spec_trust_remote_code(spec):
+    """Resolve the model-side flag for this case with a safe default."""
+    model = spec.get("model") if isinstance(spec, dict) else {}
+    raw = model.get("trust_remote_code") if isinstance(model, dict) else None
+    if raw is None and isinstance(spec, dict):
+        raw = spec.get("trust_remote_code")
+    path = model.get("path") if isinstance(model, dict) else None
+    value = resolve_trust_remote_code(raw, model_path=path)
+    return value["trust_remote_code"]
+
+
+def synthetic_config(case, trust_remote_code=False):
     """Translate confirmed targets only; AISBench owns all sample generation."""
     from decimal import Decimal
     import math
@@ -57,11 +72,12 @@ def synthetic_config(case):
     if type(ratio) not in (int,float) or not math.isfinite(ratio) or not 0 <= ratio <= 1:
         raise ValueError('Invalid synthetic shared_prefix_ratio')
     prefix=int(Decimal(size)*Decimal(str(ratio)))
-    return {'Type':'tokenid','RequestCount':count,'TrustRemoteCode':False,
+    trust = normalize_trust_remote_code(trust_remote_code)
+    return {'Type':'tokenid','RequestCount':count,'TrustRemoteCode':bool(trust) if trust is not None else False,
             'TokenIdConfig':{'RequestSize':size,'PrefixLen':prefix}}
 
 
-def check_synthetic_support(case):
+def check_synthetic_support(case, trust_remote_code=False):
     """Check the installed AISBench implementation, without generating another sample set."""
     import inspect
     try:
@@ -69,7 +85,7 @@ def check_synthetic_support(case):
     except ImportError:
         # 3.1.0 lazy-loads dataset modules, so the class only exists in the submodule.
         from ais_bench.benchmark.datasets.synthetic import SyntheticDataset
-    config=synthetic_config(case)
+    config=synthetic_config(case, trust_remote_code=trust_remote_code)
     SyntheticDataset._check_synthetic_config(config)
     source=inspect.getsource(SyntheticDataset.load)
     if 'PrefixLen' not in source:
@@ -80,13 +96,13 @@ def check_synthetic_support(case):
             'sample_generation':'PENDING_NATIVE_LOADER_VALIDATION'}
 
 
-def audit_synthetic_result(folder, case, model_path, tokenizer=None):
+def audit_synthetic_result(folder, case, model_path, tokenizer=None, trust_remote_code="auto"):
     """Compatibility entry point for the bounded postflight auditor."""
     from .native_postflight import audit
-    return audit(folder,case,model_path,tokenizer=tokenizer)
+    return audit(folder,case,model_path,tokenizer=tokenizer,trust_remote_code=trust_remote_code)
 
 
-def dataset_for(benchmark, case, *, check_files=True):
+def dataset_for(benchmark, case, *, check_files=True, trust_remote_code=False):
     key = case.get('dataset_id', 'default')
     datasets = benchmark.get('datasets', {})
     if key not in datasets:
@@ -95,7 +111,8 @@ def dataset_for(benchmark, case, *, check_files=True):
     if dataset.get('type') == 'aisbench_synthetic':
         if set(dataset) != {'type'}:
             raise ValueError('AISBench synthetic binding must not contain external paths or generator settings')
-        return {**dataset,'config':synthetic_config(case),'input_column':'question','output_column':'answer'}
+        return {**dataset,'config':synthetic_config(case, trust_remote_code=trust_remote_code),
+                'input_column':'question','output_column':'answer'}
     path = Path(dataset.get('path', ''))
     absolute = path.is_absolute() if check_files else PurePosixPath(str(path).replace('\\', '/')).is_absolute()
     if not absolute or (check_files and not path.is_file()) or path.suffix.lower() not in ('.jsonl', '.csv'):
@@ -278,6 +295,7 @@ def write_accuracy_config(spec, case, dataset, service, folder):
     """Generate a self-contained native accuracy config; no install mutation."""
     task_spec = SUPPORTED_TASKS[dataset['task']]
     api_mode = _accuracy_api_mode(spec, dataset, task_spec)
+    trust_remote_code = _spec_trust_remote_code(spec)
     endpoint = urlsplit(service['endpoint'])
     if endpoint.scheme not in ('http', 'https') or not endpoint.hostname:
         raise ValueError('Invalid service endpoint')
@@ -289,7 +307,7 @@ def write_accuracy_config(spec, case, dataset, service, folder):
                   retry=task_spec.get('retry', 1),
                   host_ip=endpoint.hostname, host_port=endpoint.port or (443 if endpoint.scheme == 'https' else 80),
                   url=service['endpoint'].rstrip('/')+'/', max_out_len=case['max_out_len'],
-                  batch_size=case['concurrency'], trust_remote_code=False,
+                  batch_size=case['concurrency'], trust_remote_code=trust_remote_code,
                   generation_kwargs=generation_kwargs)
     imports = '\n'.join('from '+module+' import '+', '.join(names)
                         for module, names in task_spec['imports'])
@@ -356,7 +374,9 @@ def write_config(spec, case, service, folder, *, check_files=True):
 
 def write_perf_config(spec, case, service, folder, *, check_files=True):
     require_supported_mode(case)
-    dataset = dataset_for(spec['benchmark'], case, check_files=check_files)
+    trust_remote_code = _spec_trust_remote_code(spec)
+    dataset = dataset_for(spec['benchmark'], case, check_files=check_files,
+                          trust_remote_code=trust_remote_code)
     synthetic=dataset.get('type')=='aisbench_synthetic'
     if check_files and not synthetic:
         check_dataset(dataset, case['formal_requests'])
@@ -370,7 +390,7 @@ def write_perf_config(spec, case, service, folder, *, check_files=True):
                   model=spec['model']['served_name'], stream=True, request_rate=case.get('request_rate', 0),
                   retry=1, host_ip=endpoint.hostname, host_port=endpoint.port or (443 if endpoint.scheme=='https' else 80),
                   url=service['endpoint'].rstrip('/')+'/', max_out_len=case['output_tokens'],
-                  batch_size=case['concurrency'], trust_remote_code=False,
+                  batch_size=case['concurrency'], trust_remote_code=trust_remote_code,
                   generation_kwargs={'temperature':0,'ignore_eos':True})
     dataset_class='SyntheticDataset' if synthetic else 'CustomDataset'
     dataset_args=(f'config={dataset["config"]!r}, model_path={spec["model"]["path"]!r}' if synthetic else

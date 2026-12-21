@@ -27,6 +27,7 @@ HF_HUB_OFFLINE=1 "$AISBENCH_PY" -I -B "$SKILL_DIR/scripts/measure_gpqa_prompt.py
 ```
 
 - 默认 `--api-mode chat` 测量 GPQA CoT 对话模板（需要 tokenizer 有 chat_template）。
+- tokenizer 配置含 `auto_map`、使用自定义 tokenizer 实现（如原始 ChatGLM）时追加 `--trust-remote-code`，否则无法加载分词器。
 - 没有 chat_template、非对话微调的模型使用 `--api-mode completion`，测量 `gpqa_gen_0_shot_str` 的原始字符串 prompt，不调用 `apply_chat_template`：
 
 ```bash

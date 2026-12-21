@@ -44,7 +44,7 @@ class BenchmarkPreflightTests(unittest.TestCase):
                 result=inspect_environment(tester,{'formal_requests':17})
                 self.assertEqual(result['status'],'VERIFIED')
                 self.assertEqual(result['distributions'][0]['version'],'test-version')
-                check.assert_called_once_with({'formal_requests':17})
+                check.assert_called_once_with({'formal_requests':17}, trust_remote_code=False)
 
     def test_missing_distribution_fails_before_dataset_work(self):
         with tempfile.TemporaryDirectory() as folder:

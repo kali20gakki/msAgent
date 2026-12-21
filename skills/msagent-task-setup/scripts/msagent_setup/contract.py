@@ -47,7 +47,7 @@ KEYS = {
     "envs.cli_runtime": {"python"},
     "envs.aisbench_env": {"python", "environment"},
     "serve_args": {"dtype", "gpu_memory_utilization", "max_model_len", "max_num_batched_tokens", "max_num_seqs", "block_size"},
-    "aisbench": {"gpqa_dataset_dir", "model_path", "accuracy_max_out_len", "accuracy_api_mode", "accuracy_task", "accuracy_generation_kwargs", "performance_metric_stage", "post_run_accuracy_timeout_seconds", "post_run_performance_timeout_seconds", "pd_guard_root", "model_sync", "perf", "perf_rounds", "noise_band_limit_pct", "accuracy_drift_threshold_pp"},
+    "aisbench": {"gpqa_dataset_dir", "model_path", "accuracy_max_out_len", "accuracy_api_mode", "accuracy_task", "trust_remote_code", "accuracy_generation_kwargs", "performance_metric_stage", "post_run_accuracy_timeout_seconds", "post_run_performance_timeout_seconds", "pd_guard_root", "model_sync", "perf", "perf_rounds", "noise_band_limit_pct", "accuracy_drift_threshold_pp"},
     "aisbench.perf": {"input_len", "output_len", "batch_size", "num_prompts", "num_warmups", "request_rate", "seed", "temperature", "timeout_sec", "shared_prefix_ratio"},
     "optix": {"search_trials", "allow_concurrency_search", "forbidden_changes", "ttft_limit_ms", "tpot_limit_ms", "metrics_enabled", "metrics_interval_seconds"},
     "knowledge": {"enabled", "root"},

@@ -54,6 +54,8 @@ def main():
     parser.add_argument("--tokenizer-path", type=Path, required=True)
     parser.add_argument("--api-mode", choices=("chat", "completion"), default="chat",
                         help="chat measures the CoT chat prompt; completion measures gpqa_gen_0_shot_str")
+    parser.add_argument("--trust-remote-code", action="store_true",
+                        help="allow a custom tokenizer implementation such as ChatGLM4Tokenizer")
     args = parser.parse_args()
     try:
         from transformers import AutoTokenizer
@@ -61,7 +63,8 @@ def main():
         if not args.tokenizer_path.is_dir():
             raise ValueError("Local tokenizer directory required")
         tokenizer = AutoTokenizer.from_pretrained(
-            str(args.tokenizer_path), local_files_only=True, trust_remote_code=False
+            str(args.tokenizer_path), local_files_only=True,
+            trust_remote_code=bool(args.trust_remote_code)
         )
         stats = measure(args.gpqa_dir / "gpqa_diamond.csv", tokenizer, args.api_mode)
     except Exception as exc:

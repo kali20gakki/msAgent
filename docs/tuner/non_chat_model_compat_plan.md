@@ -353,6 +353,15 @@ Quant 的精度工单不是从 `aisbench_baseline._request()` 生成的，而是
 - 当前各角色的 post-run 开关按现有配置决定，不因为非 chat 适配强制打开；
 - 不新增 post-run 的 chat_template 硬门。
 
+### 5.6 `trust_remote_code` 全阶段适配
+
+新增可选配置 `aisbench.trust_remote_code`（`auto`/`true`/`false`，默认 `auto`），统一解析后写入 `evaluation.tester.trust_remote_code`，复用该字段的各阶段不需要各自选择：
+
+- BASELINE / FINAL_BENCH / POST-RUN / HYPERPARAM(OptiX) / KERNEL：`aisbench_baseline._request()` 生成 tester，解析顺序为显式值 → 起服参数 `--trust-remote-code` → tokenizer/config `auto_map` → false；
+- AISBench CLI：`evaluate.py` 将 tester 字段解析为有效值；精度/性能配置的模型字段写 `trust_remote_code=<bool>`，synthetic 数据集配置写 `TrustRemoteCode=<bool>`；preflight、native postflight 与 setup prompt 测量同步使用；
+- QUANT：`mapping.py` 的 `goal.json` 同步 `trust_remote_code`，精度工单写入 `evaluation.tester.trust_remote_code`，量化/适配脚本（`quantize.py`、`adapt_ok.py`）也使用同一值；
+- 任意探测失败、非法值或缺失字段都回退 `auto`/false 并记 warning，不新增基于新字段的异常或流程中断。
+
 ## 6. Setup、模型和文档适配
 
 ### 6.1 Setup 向导

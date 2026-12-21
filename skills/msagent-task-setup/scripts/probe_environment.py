@@ -156,6 +156,19 @@ def probe(args):
             info["tokenizer_fingerprint"] = hashlib.sha256(json.dumps(assets, sort_keys=True).encode()).hexdigest()
     except OSError as exc:
         info["errors"].append("tokenizer: " + str(exc))
+    info["trust_remote_code_required"] = None
+    try:
+        tokenizer_config = json.loads(
+            (tokenizer / "tokenizer_config.json").read_text(encoding="utf-8")
+        )
+        model_config = info.get("model_config") or {}
+        info["trust_remote_code_required"] = any(
+            isinstance(config.get("auto_map"), dict) and config.get("auto_map")
+            for config in (tokenizer_config, model_config)
+            if isinstance(config, dict)
+        )
+    except (OSError, UnicodeError, ValueError, TypeError):
+        pass
     info["chat_template_available"] = None
     try:
         config_path = tokenizer / "tokenizer_config.json"

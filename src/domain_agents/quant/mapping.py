@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from domain_agents.common.model_service.accuracy_profile import resolve_accuracy_profile
+from domain_agents.common.model_service.trust_remote import resolve_trust_remote_code
 from domain_agents.quant import release, round_usage
 
 __all__ = ["brief_to_goal", "work_to_result", "main"]
@@ -256,6 +257,13 @@ def brief_to_goal(brief: dict[str, Any], workspace: Path) -> dict[str, Any]:
     default_api_mode = (profile["accuracy_api_mode"]
                         if profile.get("chat_template_available") is not None else None)
     datasets = _accuracy_datasets(brief, default_api_mode)
+    launch = (brief.get("baseline_reference") or {}).get("launch") or {}
+    launch_argv = launch.get("argv") if isinstance(launch, dict) else None
+    trust_remote_code = resolve_trust_remote_code(
+        brief.get("trust_remote_code", "auto"),
+        model_path=str(model_path),
+        serve_command=launch_argv,
+    )["trust_remote_code"]
     constraints = (brief.get("objective") or {}).get("constraints") or {}
 
     goal = {
@@ -265,6 +273,7 @@ def brief_to_goal(brief: dict[str, Any], workspace: Path) -> dict[str, Any]:
         "dataset": datasets[0]["id"],
         "eval_modes": _eval_modes(brief),
         "accuracy_datasets": datasets,
+        "trust_remote_code": trust_remote_code,
         # 精度门槛：brief 没给显式容差时用 1.0pp，并把来源写清楚（不冒充用户口径）
         "accuracy_requirement": {
             "mode": "relative" if constraints.get("golden_pass_required") else "none",

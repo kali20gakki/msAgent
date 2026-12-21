@@ -104,7 +104,7 @@ def review(result, yaml_hash, intent, yaml_text):
               "## 可调整配置", "", "| 字段 | 作用 |", "|---|---|",
               "| `serve_args`、`extra_serve_args` | 调整上下文容量、显存占比、调度和模型专用参数。 |",
               "| `deployment.services[].argv/env`、`deployment.health_timeout_seconds` | PD 各角色启动参数、环境和优先使用的就绪超时。 |",
-              "| `aisbench.accuracy_api_mode`、`accuracy_task` | 精度接口模式（`auto`/`chat`/`completion`）和任务。`completion` 仅适合没有 chat_template、非对话微调的模型；一般 chat/instruct 模型保持 `chat`/`auto`。 |",
+              "| `aisbench.accuracy_api_mode`、`accuracy_task`、`trust_remote_code` | 精度接口模式（`auto`/`chat`/`completion`）、任务和 AISBench tokenizer 自定义代码开关（`auto`/`true`/`false`）。`completion` 仅适合没有 chat_template、非对话微调的模型；一般 chat/instruct 模型保持 `chat`/`auto`。 |",
               "| `aisbench.accuracy_max_out_len`、`accuracy_generation_kwargs` | 精度输出预算及采样选项。向导固定精度和性能温度为 0。 |",
               "| `aisbench.perf` | 指定输入输出长度、并发、请求数、预热次数、到达率和种子。 |",
               "| `aisbench.model_sync.mode`、`post_run_accuracy_timeout_seconds`、`post_run_performance_timeout_seconds` | 对端权重同步和收尾复测时限。 |",

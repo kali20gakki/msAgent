@@ -280,6 +280,26 @@ def test_gpqa_dispatch_defaults_to_greedy_and_merges_overrides(dispatch_inputs):
         baseline._request(root, "acc", resolved, session, spec=spec)
 
 
+def test_tester_freezes_trust_remote_code_from_service_or_tokenizer(dispatch_inputs):
+    root, resolved, session = dispatch_inputs
+    resolved["serve_command"] = ["vllm", "serve", "/models/model", "--trust-remote-code"]
+    request = baseline._request(root, "perf", resolved, session, spec={
+        "concurrency": 4, "input_tokens": 128, "output_tokens": 32,
+        "formal_requests": 40, "steady_state": True,
+    })
+    assert request["evaluation"]["tester"]["trust_remote_code"] is True
+
+    resolved.pop("serve_command")
+    (Path.cwd() / "tokenizer_config.json").write_text(
+        json.dumps({"auto_map": {"AutoTokenizer": ["tokenization_chatglm.ChatGLM4Tokenizer", None]}}),
+        encoding="utf-8")
+    request = baseline._request(root, "perf", resolved, session, spec={
+        "concurrency": 4, "input_tokens": 128, "output_tokens": 32,
+        "formal_requests": 40, "steady_state": True,
+    })
+    assert request["evaluation"]["tester"]["trust_remote_code"] is True
+
+
 def test_accuracy_api_mode_auto_selects_completion_without_chat_template(dispatch_inputs):
     root, resolved, session = dispatch_inputs
     settings = resolved["aisbench_args"]

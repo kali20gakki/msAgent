@@ -66,6 +66,9 @@
         "model_path": {
           "$ref": "#/$defs/path"
         },
+        "trust_remote_code": {
+          "type": ["boolean", "string", "null"]
+        },
         "datasets": {
           "type": "object",
           "minProperties": 1,

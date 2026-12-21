@@ -34,6 +34,14 @@ class IndependentStageTests(unittest.TestCase):
             self.assertEqual(request,original)
             self.assertTrue(result['review_required'])
 
+    def test_tester_trust_remote_code_is_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            request=self.eval_request(Path(folder)/'prepared')
+            request['tester']['trust_remote_code']=True
+            result=prepare(request)
+            bindings=json.loads(Path(result['bindings']).read_text())
+            self.assertIs(bindings['testers']['tester']['trust_remote_code'],True)
+
     def test_deployment_service_is_usable_without_granting_release(self):
         with tempfile.TemporaryDirectory() as folder:
             request=self.eval_request(Path(folder)/'prepared')

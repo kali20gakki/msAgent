@@ -141,6 +141,7 @@ def resolve_inputs(work: Path) -> tuple[dict | None, dict]:
         "model_type": adapt.get("model_type") or goal.get("model_type"),
         "round": rnd,
         "timeout_sec": int(goal.get("timeout_sec") or 7200),
+        "trust_remote_code": bool(goal.get("trust_remote_code", False)),
     }
     indices = goal.get("device_indices") or []
     if indices:

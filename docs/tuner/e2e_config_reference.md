@@ -66,6 +66,7 @@
 | `aisbench.accuracy_max_out_len` | `int` | `512` | GPQA 评测最大输出长度。手写配置省略时使用 512，向导显式写入至少 8192。需满足 `max_model_len >= accuracy_max_out_len + prompt + 1024`。 |
 | `aisbench.accuracy_api_mode` | `str` | `"auto"` | 精度接口模式：`auto` 按 tokenizer 是否有 `chat_template` 软选择；`chat` 走 `/v1/chat/completions`；`completion` 走 `/v1/completions`、使用字符串 prompt。`completion` 仅适合没有 `chat_template`、非对话微调的模型，不是通用默认；一般 chat/instruct 模型保持 `chat`/`auto`。探测失败或未知时回退旧 chat 行为并记 warning，不新增中断。 |
 | `aisbench.accuracy_task` | `str` | `"auto"` | 精度任务名：`auto` 按有效模式选择（chat→`gpqa_gen_0_shot_cot_chat_prompt`，completion→`gpqa_gen_0_shot_str`）；显式 task 与模式不兼容时自动归一化并记 warning。 |
+| `aisbench.trust_remote_code` | `bool \| "auto"` | `"auto"` | AISBench 客户端加载 tokenizer 时是否允许自定义代码。`auto` 先看起服参数 `--trust-remote-code`，再看 tokenizer/config 的 `auto_map`，最后回退 false；原始 ChatGLM 等自定义 tokenizer 需要 true。只影响 AISBench 评测侧；vLLM 服务侧仍由 `--trust-remote-code` 控制。非法值回退自动探测并记 warning，不新增中断。 |
 | `aisbench.accuracy_generation_kwargs` | `object` | `{"temperature": 0, "repetition_penalty": 1.1}` | GPQA 采样参数按键合并。手写配置可覆盖默认值（含温度与重复惩罚），向导固定温度为 0。其余未指定的键沿用运行端默认值。 |
 | `aisbench.performance_metric_stage` | `str` | `"stable"` | 性能提取阶段：`stable`（稳态）或 `total` |
 | `aisbench.post_run_accuracy_timeout_seconds` | `int` | `7200` | 收尾精度评测超时（秒） |

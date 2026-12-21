@@ -7,11 +7,13 @@ from .durable import atomic_json
 from .json_io import load_json,unique_object,reject_constant
 from .native_results import LINE_LIMIT
 from .aisbench_cli import synthetic_config
+from domain_agents.common.model_service.trust_remote import resolve_trust_remote_code
 
 
-def audit(folder,case,model_path,*,tokenizer=None):
+def audit(folder,case,model_path,*,tokenizer=None,trust_remote_code="auto"):
     root=Path(folder).resolve()
-    report=dict(schema_version='1.0',status='UNVERIFIED',target=synthetic_config(case),
+    trust=resolve_trust_remote_code(trust_remote_code,model_path=model_path)['trust_remote_code']
+    report=dict(schema_version='1.0',status='UNVERIFIED',target=synthetic_config(case,trust_remote_code=trust),
                 scope='formal request text; excludes warmup',policy='diagnostic_only; no load or data changes')
     try:
         paths=iter((root/'outputs').glob('*/performances/*/*_details.jsonl'))
@@ -20,7 +22,7 @@ def audit(folder,case,model_path,*,tokenizer=None):
             raise ValueError('detail inventory')
         if tokenizer is None:
             from transformers import AutoTokenizer
-            tokenizer=AutoTokenizer.from_pretrained(model_path,trust_remote_code=False,local_files_only=True)
+            tokenizer=AutoTokenizer.from_pretrained(model_path,trust_remote_code=trust,local_files_only=True)
         count=total=0;low=None;high=0;common=None;checksum=hashlib.sha256()
         with path.open('rb') as stream:
             while line:=stream.readline(LINE_LIMIT+1):
@@ -60,7 +62,8 @@ def audit(folder,case,model_path,*,tokenizer=None):
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--request',required=True)
     args=parser.parse_args();value=load_json(args.request,65536)
-    audit(value['folder'],value['case'],value['model_path'])
+    audit(value['folder'],value['case'],value['model_path'],
+          trust_remote_code=value.get('trust_remote_code', 'auto'))
 
 
 if __name__=='__main__': main()

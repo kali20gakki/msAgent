@@ -328,7 +328,7 @@ def build(intent):
             missing.append("recommendation_basis: official URL/version or local experience and applicability evidence")
         errors.extend(field_issues(recommendation))
         if set(recommendation) - {"serve_args", "extra_serve_args", "aisbench"} or (
-            set(recommendation.get("aisbench", {})) - {"perf", "accuracy_max_out_len", "accuracy_api_mode", "accuracy_task", "accuracy_generation_kwargs", "performance_metric_stage"}
+            set(recommendation.get("aisbench", {})) - {"perf", "accuracy_max_out_len", "accuracy_api_mode", "accuracy_task", "trust_remote_code", "accuracy_generation_kwargs", "performance_metric_stage"}
         ):
             errors.append("recommendation may only set serving/perf strategy; cannot change user target/path/runtime")
         apply(recommendation, "recommendation", intent.get("recommendation_basis"))

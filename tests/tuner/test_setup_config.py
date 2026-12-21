@@ -299,6 +299,27 @@ def test_probe_reports_chat_template_capability(tmp_path, monkeypatch):
     assert probe.probe(args)["chat_template_available"] is True
 
 
+def test_probe_reports_trust_remote_code_requirement(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    spec = importlib.util.spec_from_file_location("setup_probe", SKILL / "scripts/probe_environment.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    monkeypatch.setattr(probe, "run", lambda *_: {"stdout": ""})
+    monkeypatch.setattr(probe, "candidates", lambda _: [])
+    tokenizer = tmp_path / "tokenizer"
+    tokenizer.mkdir()
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    (tokenizer / "tokenizer.json").write_text("tokenizer", encoding="utf-8")
+    args = SimpleNamespace(model_path=tmp_path, tokenizer_path=tokenizer, gpqa_dir=None,
+                           port=[], peer_ip=None, python_candidate=[])
+    assert probe.probe(args)["trust_remote_code_required"] is None
+    (tokenizer / "tokenizer_config.json").write_text(
+        json.dumps({"auto_map": {"AutoTokenizer": ["tokenization_chatglm.ChatGLM4Tokenizer", None]}}),
+        encoding="utf-8")
+    assert probe.probe(args)["trust_remote_code_required"] is True
+
+
 def test_gpqa_measurement_matches_task_without_dumping_questions(tmp_path):
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.tasks.gpqa_gen_0_shot_cot_chat_prompt import GPQA_COT_CHAT_PROMPT
     spec = importlib.util.spec_from_file_location("measure", SKILL / "scripts/measure_gpqa_prompt.py")

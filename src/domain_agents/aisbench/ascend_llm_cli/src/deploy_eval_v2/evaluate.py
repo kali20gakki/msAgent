@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit
 from . import aisbench_cli, accuracy_evidence
+from domain_agents.common.model_service.trust_remote import resolve_trust_remote_code
 from .plan_model import normalize_external_plan, validate_eval_bindings
 from .process_guard import remaining, run_logged
 from .protocol import ProtocolError, now
@@ -25,6 +26,14 @@ def require_linux():
         raise ProtocolError('INVALID_INPUT: production evaluator requires Linux')
 
 
+def _tester_trust_remote_code(tester):
+    value = resolve_trust_remote_code(
+        (tester or {}).get('trust_remote_code', 'auto'),
+        model_path=(tester or {}).get('model_path'),
+    )
+    return value['trust_remote_code']
+
+
 def prepare_case(plan, bindings, case_id, folder, check_files=True):
     normalized, derived = normalize_external_plan(plan)
     validate_eval_bindings(plan, bindings)
@@ -37,7 +46,8 @@ def prepare_case(plan, bindings, case_id, folder, check_files=True):
     tester = bindings['testers'][plan['test_binding']]
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=False)
-    spec = dict(model={'path': tester['model_path'], 'served_name': plan['service']['model']},
+    spec = dict(model={'path': tester['model_path'], 'served_name': plan['service']['model'],
+                       'trust_remote_code': _tester_trust_remote_code(tester)},
                 benchmark={'datasets': tester['datasets']})
     config = aisbench_cli.write_config(spec, case, plan['service'], folder, check_files=check_files)
     if aisbench_cli.task_mode(case) == aisbench_cli.ACC_MODE:
@@ -141,7 +151,8 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
     synthetic=None
     if tester['datasets'][case['dataset_id']]['type']=='aisbench_synthetic':
         postflight=folder/'postflight-request.json'
-        atomic_json(postflight,dict(folder=str(folder),case=case,model_path=tester['model_path']))
+        atomic_json(postflight,dict(folder=str(folder),case=case,model_path=tester['model_path'],
+                                    trust_remote_code=_tester_trust_remote_code(tester)))
         script='import sys; sys.path.insert(0, '+repr(str(Path(__file__).parent.parent))+'); from deploy_eval_v2.native_postflight import main; main()'
         code=runner([tester['python'],'-B','-c',script,'--request',str(postflight)],folder/'postflight.log',deadline,cancelled,env=environment)
         if not code and (folder/'synthetic-evidence.json').exists():

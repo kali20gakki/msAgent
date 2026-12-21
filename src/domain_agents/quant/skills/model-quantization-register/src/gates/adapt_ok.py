@@ -104,7 +104,7 @@ def main() -> int:
         ad = PluginModelFactory().create(
             model_type=model_type,
             model_path=Path(model_path),
-            trust_remote_code=False,
+            trust_remote_code=bool(goal.get("trust_remote_code", False)),
         )
     except Exception as exc:  # noqa: BLE001
         return emit(False, f"adapter load failed: {exc}")

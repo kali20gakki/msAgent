@@ -209,6 +209,24 @@ class AccuracyContractTests(unittest.TestCase):
             api_mode='completion'))
         self.assertEqual(dataset['api_mode'], 'completion')
 
+    def test_trust_remote_code_reaches_accuracy_and_perf_configs(self):
+        plan, bindings = accuracy_plan(), accuracy_bindings()
+        bindings['testers']['tester']['trust_remote_code'] = True
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prepare_case(plan, bindings, 'acc', root/'acc', check_files=False)
+            self.assertIn('trust_remote_code=True', (root/'acc'/'aisbench-config.py').read_text(encoding='utf-8'))
+        perf_plan = external_plan()
+        perf_plan, _ = normalize_external_plan(perf_plan)
+        perf_bindings = eval_bindings()
+        perf_bindings['testers']['tester']['trust_remote_code'] = 'true'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prepare_case(perf_plan, perf_bindings, 'c', root/'perf', check_files=False)
+            text = (root/'perf'/'aisbench-config.py').read_text(encoding='utf-8')
+            self.assertIn('trust_remote_code=True', text)
+            self.assertIn("'TrustRemoteCode': True", text)
+
     def test_official_gpqa_cot_chat_config(self):
         plan = accuracy_plan()
         plan['cases'][0].update(

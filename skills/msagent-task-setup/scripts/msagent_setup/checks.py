@@ -17,6 +17,7 @@ DEFAULT_AISBENCH = {
     "accuracy_max_out_len": 512,
     "accuracy_api_mode": "auto",
     "accuracy_task": "auto",
+    "trust_remote_code": "auto",
     "perf": {
         "num_prompts": 240,     # 每轮请求总数（配置向导要求 >= 15 x batch_size）
         "input_len": 128,       # 合成数据集输入长度（uniform Min=Max 定长）

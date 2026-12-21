@@ -17,6 +17,10 @@ from importlib.resources import files
 from pathlib import Path
 
 from domain_agents.common.model_service.accuracy_profile import resolve_accuracy_profile
+from domain_agents.common.model_service.trust_remote import (
+    resolve_trust_remote_code,
+    serve_commands_from_resolved,
+)
 from tuner.executors import aisbench_baseline_result
 from tuner.executors.base import ERROR_CONTRACT, artifact, failed, run_coroutine, succeeded
 from tuner.executors.benchmark import MIN_STABLE_SAMPLES, _deployment_identity, _deployment_snapshot
@@ -273,6 +277,13 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
         raise ValueError("Run AISBench evaluation inside the same Docker container as the model service")
     from domain_agents.common.model_service.inputs import benchmark_inputs
     ais = {**resolved["aisbench_args"], **benchmark_inputs(resolved, mode)}
+    trust = resolve_trust_remote_code(
+        ais.get("trust_remote_code", "auto"),
+        model_path=ais.get("model_path") or resolved.get("tokenizer") or resolved.get("model_path"),
+        serve_command=serve_commands_from_resolved(resolved),
+    )
+    for warning in trust.get("warnings", []):
+        logging.getLogger(__name__).warning("AISBench trust_remote_code: %s", warning)
     preflight = read(root / "baseline/preflight_report.json") or {}
     spec = spec if spec is not None else read(root / "bench_spec.json")["perf"]
     task_id = task_id or (pd_order[0]["task"]["id"] if pd_order else
@@ -314,7 +325,8 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
     host = socket.gethostname()
     # top_input 的 tester 只保留现场事实；解释器、ais_bench 与环境变量由 envs 派生。
     tester = {"host": host, "work_root": str(work),
-              "model_path": ais["model_path"], "machine_id": machine_id}
+              "model_path": ais["model_path"], "machine_id": machine_id,
+              "trust_remote_code": trust["trust_remote_code"]}
     service = {"service_id": service_id, "endpoint": f"http://{service_host}:{ais['port']}",
                "model": ais["model_name"], "health_path": health_path}
     if service_prefix in {"baseline", "final-bench"} and deploy_site is None:
