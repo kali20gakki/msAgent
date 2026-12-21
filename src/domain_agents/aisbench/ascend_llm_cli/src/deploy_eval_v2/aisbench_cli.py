@@ -11,12 +11,12 @@ import hashlib
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from domain_agents.common.model_service.accuracy_profile import (
+from .accuracy_profile import (
     normalize_accuracy_api_mode,
     probe_chat_template,
     resolve_accuracy_api_mode,
 )
-from domain_agents.common.model_service.trust_remote import (
+from .trust_remote import (
     normalize_trust_remote_code,
     resolve_trust_remote_code,
 )

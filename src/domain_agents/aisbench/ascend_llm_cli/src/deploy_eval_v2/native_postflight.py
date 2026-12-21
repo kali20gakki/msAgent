@@ -7,7 +7,7 @@ from .durable import atomic_json
 from .json_io import load_json,unique_object,reject_constant
 from .native_results import LINE_LIMIT
 from .aisbench_cli import synthetic_config
-from domain_agents.common.model_service.trust_remote import resolve_trust_remote_code
+from .trust_remote import resolve_trust_remote_code
 
 
 def audit(folder,case,model_path,*,tokenizer=None,trust_remote_code="auto"):

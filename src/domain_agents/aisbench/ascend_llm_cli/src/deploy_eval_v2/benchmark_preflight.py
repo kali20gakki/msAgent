@@ -9,7 +9,7 @@ from . import aisbench_cli
 from .durable import atomic_json
 from .json_io import load_json
 from .protocol import ProtocolError
-from domain_agents.common.model_service.trust_remote import resolve_trust_remote_code
+from .trust_remote import resolve_trust_remote_code
 
 
 def check_accuracy_imports(task):

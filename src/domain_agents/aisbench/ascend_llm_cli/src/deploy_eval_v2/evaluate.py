@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit
 from . import aisbench_cli, accuracy_evidence
-from domain_agents.common.model_service.trust_remote import resolve_trust_remote_code
+from .trust_remote import resolve_trust_remote_code
 from .plan_model import normalize_external_plan, validate_eval_bindings
 from .process_guard import remaining, run_logged
 from .protocol import ProtocolError, now
