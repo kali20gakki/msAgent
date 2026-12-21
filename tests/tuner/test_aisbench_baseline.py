@@ -251,20 +251,28 @@ def test_gpqa_dispatch_defaults_to_greedy_and_merges_overrides(dispatch_inputs):
     spec = {"concurrency": 4}
 
     default = baseline._request(root, "acc", resolved, session, spec=spec)
-    assert default["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0}
+    assert default["evaluation"]["params"]["generation_kwargs"] == {
+        "temperature": 0, "repetition_penalty": 1.1}
 
     settings["accuracy_generation_kwargs"] = {"temperature": 0.7}
     override = baseline._request(root, "acc", resolved, session, spec=spec)
-    assert override["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0.7}
+    assert override["evaluation"]["params"]["generation_kwargs"] == {
+        "temperature": 0.7, "repetition_penalty": 1.1}
 
     settings["accuracy_generation_kwargs"] = {"top_p": 0.8}
     merged = baseline._request(root, "acc", resolved, session, spec=spec)
-    assert merged["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0, "top_p": 0.8}
+    assert merged["evaluation"]["params"]["generation_kwargs"] == {
+        "temperature": 0, "repetition_penalty": 1.1, "top_p": 0.8}
+
+    settings["accuracy_generation_kwargs"] = {"repetition_penalty": 1.0}
+    overridden = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert overridden["evaluation"]["params"]["generation_kwargs"] == {
+        "temperature": 0, "repetition_penalty": 1.0}
 
     settings["accuracy_generation_kwargs"] = {"temperature": 1.0, "top_p": 0.95}
     explicit = baseline._request(root, "acc", resolved, session, spec=spec)
     assert explicit["evaluation"]["params"]["generation_kwargs"] == {
-        "temperature": 1.0, "top_p": 0.95}
+        "temperature": 1.0, "repetition_penalty": 1.1, "top_p": 0.95}
 
     settings["accuracy_generation_kwargs"] = "bad"
     with pytest.raises(ValueError, match="accuracy_generation_kwargs"):

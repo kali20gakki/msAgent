@@ -32,7 +32,7 @@ DEFAULT_ACCURACY_MAX_OUT_LEN = 512
 # 精度门用于判定"稳不稳"而非"摸多高"：未显式配置时按贪心解码，避免采样抖动
 # 淹没调优增量。AISBench 任务自身的默认仍是官方 GPQA 配方
 # （temperature=1.0 / top_p=0.95），这里只覆盖 tuner 自己的派单口径。
-DEFAULT_ACCURACY_GENERATION_KWARGS = {"temperature": 0}
+DEFAULT_ACCURACY_GENERATION_KWARGS = {"temperature": 0, "repetition_penalty": 1.1}
 # 原始服务「起服 + 性能基线」的派单身份；service.json 落在 <run>/a/<此值>/。
 DEPLOY_TASK_ID = AISBENCH_DEPLOY_TASK
 # deploy_and_eval 派单比 eval_only 多一条准备链 + 模型冷加载（27B 级实测 931s），

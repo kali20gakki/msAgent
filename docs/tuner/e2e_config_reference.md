@@ -64,7 +64,7 @@
 | `aisbench.gpqa_dataset_dir` | `str` | 无（**正式 run 必填**） | 包含 `gpqa_diamond.csv` 的目录，预检 `PF-8` 强制校验 |
 | `aisbench.model_path` | `str` | 继承顶层 `model_path` | 控制端压测使用的模型/Tokenizer 路径 |
 | `aisbench.accuracy_max_out_len` | `int` | `512` | GPQA 评测最大输出长度。手写配置省略时使用 512，向导显式写入至少 8192。需满足 `max_model_len >= accuracy_max_out_len + prompt + 1024`。 |
-| `aisbench.accuracy_generation_kwargs` | `object` | `{"temperature": 0}` | GPQA 采样参数按键合并。手写配置可覆盖默认温度，向导固定为 0。其余未指定的键沿用任务默认值。 |
+| `aisbench.accuracy_generation_kwargs` | `object` | `{"temperature": 0, "repetition_penalty": 1.1}` | GPQA 采样参数按键合并。手写配置可覆盖默认值（含温度与重复惩罚），向导固定温度为 0。其余未指定的键沿用运行端默认值。 |
 | `aisbench.performance_metric_stage` | `str` | `"stable"` | 性能提取阶段：`stable`（稳态）或 `total` |
 | `aisbench.post_run_accuracy_timeout_seconds` | `int` | `7200` | 收尾精度评测超时（秒） |
 | `aisbench.post_run_performance_timeout_seconds` | `int` | `1800` | 收尾性能评测超时（秒） |
