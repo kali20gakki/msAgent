@@ -419,7 +419,8 @@ aisbench:
   - `model_type=glm`、`GlmForCausalLM`；
   - `PreTrainedTokenizerFast`；
   - 无 `chat_template`；
-- 直接使用原始 `ZhipuAI/glm-4-9b` 的 `chatglm` 架构时，当前 vLLM 模型注册表不提供对应实现，不能只靠 msagent 兼容；
+- vLLM 0.30.0 的模型注册表包含 `ChatGLMModel`/`ChatGLMForConditionalGeneration` 架构映射，原始 `ZhipuAI/glm-4-9b` 可在 `--trust-remote-code` 下由 vLLM 加载（依赖其自定义 `tokenization_chatglm.py` / `ChatGLM4Tokenizer`）；但该 tokenizer 没有 `chat_template`，所以 vLLM 只能走 completion，msagent 还需同步处理 tokenizer 的 `trust_remote_code` 传递。HF 转换版 `ZhipuAI/glm-4-9b-hf` 仍是可选且更简单的格式；
+- 前述原始 `chatglm` 模型经实测可以部署并响应 `/v1/completions`，`/v1/chat/completions` 因无 chat_template 返回 400；不能把“未在 vllm-ascend 支持矩阵中单独收录”等同于“vLLM 没有实现”；
 - 下载模型后更新 `model_path` / `served_model_name`，先做 `/v1/completions` 冒烟；
 - base 模型没有指令微调，GPQA 精度可能很低；这属于结果质量，不在本方案的“不新增中断点”范围内。
 
