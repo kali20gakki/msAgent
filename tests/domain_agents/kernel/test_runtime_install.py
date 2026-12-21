@@ -45,6 +45,42 @@ def test_plan_prefers_serving_python_from_environment(tmp_path):
     assert nodes[0]['serving_python'] == '/serving/python'
 
 
+def test_serving_python_prefers_envs_over_environment_and_torch():
+    assert install._serving_python({
+        'envs': {'aisbench_env': {'python': '/envs/serving/python'}},
+        'environment': {'profiles': {'aisbench_env': {'python': '/profile/serving/python'}}},
+        'torch_npu_python': '/torch/serving/python',
+    }) == '/envs/serving/python'
+
+
+def test_serving_python_falls_back_when_envs_is_missing_or_malformed():
+    assert install._serving_python({
+        'environment': {'profiles': {'aisbench_env': {'python': '/profile/serving/python'}}},
+    }) == '/profile/serving/python'
+    assert install._serving_python({'torch_npu_python': '/torch/serving/python'}) == '/torch/serving/python'
+    assert install._serving_python({
+        'envs': {'aisbench_env': {'python': '   '}},
+        'torch_npu_python': '/torch/serving/python',
+    }) == '/torch/serving/python'
+    assert install._serving_python({}) == sys.executable
+
+
+def test_legacy_plan_prefers_envs_serving_python(tmp_path):
+    recipe = tmp_path / 'baseline/resolved.json'
+    resolved = {'serve_command': ['vllm', 'serve', '/data/models/test'], 'model_path': '/data/models/test',
+                'served_model_name': 'test', 'npu_devices': '0,1', 'port': 8017,
+                'envs': {'aisbench_env': {'python': '/envs/serving/python'}},
+                'torch_npu_python': '/torch/serving/python'}
+    atomic_json(recipe, resolved)
+    ctx = SimpleNamespace(scratch=PurePosixPath('/tmp/kernel/scratch'), brief={
+        'baseline_reference': {'launch': {'recipe_ref': str(recipe)}},
+        'resource_grant': {'nodes': [{'host': 'tester', 'cards': [0, 1]}], 'lease_window_s': 3600},
+    })
+    nodes = install._plan(ctx)
+    assert nodes[0]['serving_python'] == '/envs/serving/python'
+    assert nodes[0]['python'] == '/envs/serving/python'
+
+
 @pytest.mark.parametrize("serving_python", [None, "/container/serving/python"])
 def test_explicit_container_python_is_preserved(tmp_path, monkeypatch, serving_python):
     from domain_agents.common.model_service import plan

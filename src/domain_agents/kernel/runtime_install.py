@@ -65,19 +65,39 @@ print(json.dumps({'root':str(root),'files':{n:sha(p) for n,p in paths.items()},'
 '''
 
 
-def _legacy_serving_python(config):
-    """Resolve legacy single-node recipe keys used before environment/2."""
+def _envs_serving_python(config):
+    """Prefer envs.aisbench_env.python as the recorded serving environment."""
     if not isinstance(config, dict):
         return None
-    for value in (config.get('torch_npu_python'),
-                  ((config.get('envs') or {}).get('aisbench_env') or {}).get('python')):
-        if isinstance(value, str) and value.strip():
-            return value
-    return None
+    envs = config.get('envs')
+    aisbench = envs.get('aisbench_env') if isinstance(envs, dict) else None
+    python = aisbench.get('python') if isinstance(aisbench, dict) else None
+    return python.strip() if isinstance(python, str) and python.strip() else None
+
+
+def _torch_npu_serving_python(config):
+    if not isinstance(config, dict):
+        return None
+    python = config.get('torch_npu_python')
+    return python.strip() if isinstance(python, str) and python.strip() else None
+
+
+def _legacy_serving_python(config):
+    """Resolve legacy single-node recipe keys used before environment/2."""
+    return _envs_serving_python(config) or _torch_npu_serving_python(config)
 
 
 def _serving_python(config):
-    """Resolve the local serving environment from the recorded recipe."""
+    """Resolve the local serving environment from the recorded recipe.
+
+    Prefer the explicit ``envs.aisbench_env`` entry, then try older
+    environment/2 profiles and finally the legacy torch_npu hint. Missing or
+    malformed values fall back to ``sys.executable`` instead of aborting the
+    run.
+    """
+    envs_python = _envs_serving_python(config)
+    if envs_python:
+        return envs_python
     environment = config.get('environment') if isinstance(config, dict) else None
     profiles = environment.get('profiles') if isinstance(environment, dict) else None
     if isinstance(profiles, dict):
@@ -86,8 +106,8 @@ def _serving_python(config):
             if isinstance(profile, dict):
                 python = profile.get('python')
                 if isinstance(python, str) and python.strip():
-                    return python
-    return _legacy_serving_python(config) or sys.executable
+                    return python.strip()
+    return _torch_npu_serving_python(config) or sys.executable
 
 
 def _plan(context):
