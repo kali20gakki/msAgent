@@ -226,11 +226,12 @@ class DomainDecision:
 # ---------------------------------------------------------------- 预算账本（纯函数）
 
 # 先行扣除的两项保留（契约 §3 账本第 2 层——域轮永远碰不到的底仓）：
-# 收尾窗＝终报生成＋最终 pair；终审测量价＝起服＋pair 中位 3 跑＋golden。
-# 参考面 Hyperloom closing_reserve_sec/measurement_round_sec 同款形态，
-# 本次统一预留：最终测量20分钟，收尾10分钟。
+# 收尾窗＝终报生成＋最终 pair；终测测量价＝预热 1 + 计量 3 + 精度至多 3。
+# 参考面 Hyperloom closing_reserve_sec/measurement_round_sec 同款形态；
+# 测量预留与 ``domain_agents.common.budget.MEASUREMENT_RESERVE_S`` 同值
+# （3×3 口径下由 20 分钟上调至 90 分钟，D12 实测后校准）。
 CLOSING_RESERVE_SEC = 600
-MEASUREMENT_ROUND_SEC = 1200
+MEASUREMENT_ROUND_SEC = 5400
 
 # 进程纪律：验账拒/无卷退出/租约到期重试一次（契约 §2 failed 路「进程纪律
 # 内重试一次」）——初发＋一次重试
@@ -238,7 +239,7 @@ MAX_DOMAIN_SPAWN_ATTEMPTS = 2
 
 
 def disposable_budget_s(total_s: Any, elapsed_s: Any) -> float | None:
-    """可支配余量＝总量−已耗−两项先行扣除（收尾窗＋终审测量价）。
+    """可支配余量＝总量−已耗−两项先行扣除（收尾窗＋终测测量预留）。
 
     入：``total_s`` 预算总量秒（None＝本 run 不设预算墙——返回 None，
     门全部按开处理，调用方以 None 判「无预算面」）；``elapsed_s`` 已耗秒。

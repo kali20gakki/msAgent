@@ -186,6 +186,29 @@ def validate_baseline(data: Any, *, path: str) -> list[FieldError]:
                     )
                 )
 
+    # 3×3 与终测自适应的增量字段（SDD §4.6）：全可选，老 run 缺键不报错；
+    # 在场时必须是对外声明的类型——写错型会被下游静默当成「量不到」。
+    for key in ("noise_band_limit_pct", "accuracy_drift_threshold_pp", "perf_rounds",
+                "perf_warmup_rounds", "accuracy_rounds", "accuracy_rounds_used",
+                "accuracy_drift_pp", "throughput_delta_pct"):
+        value = data.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            errors.append(
+                FieldError(path, key, f"类型应为数值，实际为 {type(value).__name__}")
+            )
+    for key in ("accuracy_round_values", "accuracy_dropped_rounds", "accuracy_outlier_rule"):
+        value = data.get(key)
+        if value is None:
+            continue
+        expected = dict if key == "accuracy_outlier_rule" else list
+        if not isinstance(value, expected):
+            errors.append(
+                FieldError(path, key, f"类型应为 {'对象' if expected is dict else '列表'}，"
+                                       f"实际为 {type(value).__name__}")
+            )
+
     return errors
 
 

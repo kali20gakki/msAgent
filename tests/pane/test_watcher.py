@@ -1096,6 +1096,53 @@ def test_the_bench_line_counts_the_rounds_the_machine_gates_by(tmp_path: Path) -
     assert last["bench"] == {"perf": 2, "perfTotal": 5, "golden": 2, "goldenTotal": 3}
 
 
+def test_the_bench_denominator_comes_from_the_progress_account(tmp_path: Path) -> None:
+    """3×3：基线是 4 轮性能（预热 + 3 计量）与 3 轮精度，分母取 ``expect`` 预置的
+    ``rounds``，不再是单轮时代的常量 1（候选轮仍按 5/3 的老口径）。"""
+    (tmp_path / "events").mkdir()
+    (tmp_path / "events" / "events.jsonl").write_text(
+        "\n".join(
+            [
+                _phase(1, "BASELINE", 1),
+                _task_done(2, "r001-baseline.aisbench_perf-0001", "baseline.aisbench_perf", repeat=1),
+                _task_done(3, "r001-baseline.aisbench_perf-0002", "baseline.aisbench_perf", repeat=2),
+            ]
+        )
+        + "\n"
+    )
+    (tmp_path / "state.json").write_text(
+        json.dumps(
+            {
+                "current_stage": "BASELINE",
+                "status": "running",
+                "updated_at": 1,
+                "stages": [
+                    {
+                        "id": "BASELINE",
+                        "visit": 1,
+                        "status": "running",
+                        "steps": [
+                            {"id": "baseline.aisbench_perf", "status": "running", "rounds": 4,
+                             "rounds_done": 1},
+                            {"id": "baseline.aisbench_gpqa", "status": "pending", "rounds": 3,
+                             "rounds_done": 0},
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer), fresh=True, poll_seconds=0.01, transcript_grace=0.0)
+    watcher.emitter.emit("run_started")
+    watcher._poll()
+
+    last = _of(_rows(buffer), "run_state")[-1]
+
+    assert last["bench"] == {"aisbench": True, "perf": 2, "perfTotal": 4, "golden": 0, "goldenTotal": 3}
+
+
 def test_the_profile_line_starts_over_when_the_kernel_slot_remeasures(tmp_path: Path) -> None:
     """E' re-measures what PROFILE measured, and the machine counts them apart.
 

@@ -49,7 +49,7 @@
 
 ## 调优控制
 
-- 无用户要求时省略全局预算。`round_budget` 支持 `total_rounds/weights/exact_rounds`，与 `kernel.max_rounds` 冲突。`time_budget` 支持 `total_minutes/weights/exact_minutes`，有总时长时须留出 20 分钟测量和 10 分钟收尾。同一角色不同时指定权重和固定额度。
+- 无用户要求时省略全局预算。`round_budget` 支持 `total_rounds/weights/exact_rounds`，与 `kernel.max_rounds` 冲突。`time_budget` 支持 `total_minutes/weights/exact_minutes`，有总时长时须留出 90 分钟测量和 10 分钟收尾。同一角色不同时指定权重和固定额度。
 - `token_budget.total_tokens` 支持正整数或 k/m 后缀。`metric` 默认 `total`，`io` 不计缓存读取。
 - 向导写入 `kernel.max_rounds: null`、`no_gain_rounds: 3`、`no_gain_pct: 0.0`、`cann_auto_clone: true`、`health_timeout_sec: 3600`。调优时可自动获取 CANN 源码。AISBench 部署就绪等待默认一小时，显式 `deployment.health_timeout_seconds` 优先。`kernel.goal_throughput_pct` 已随 judge→goal 管道移除，不再接受。
 - 向导显式写入 `optix.search_trials=15` 和 `optix.allow_concurrency_search=true`。用户可以覆盖。`forbidden_changes` 使用非空名称组成的列表。正式比较使用冻结并发。

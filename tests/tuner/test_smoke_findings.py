@@ -35,6 +35,8 @@ from test_coordinator import (
     RESOLVED,
     FakeScripts,
     FakeService,
+    _write_aggregate,
+    _write_round,
     make_coordinator,
     make_plan_context,
 )
@@ -891,38 +893,52 @@ def test_baseline_replans_service_when_not_alive(tmp_path):
 
 
 def test_baseline_does_not_replan_when_service_alive(tmp_path):
-    """perf 成功后不重派——基线读数已落盘，重跑会覆盖基线（量具纪律）。"""
+    """轮件已落盘就不再重派该轮——轮号只由盘上合法轮件推导（SDD §6.2）。"""
+    from tuner import measurement
     from tuner.phases import handlers
 
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    for number in range(1, 5):
+        _write_round(run_dir, "baseline", measurement.PERF, number,
+                     role="warmup" if number == 1 else "measured")
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
-        done=[("baseline.aisbench_perf", 1)],
+        done=[("baseline.aisbench_perf", 4)],
         inputs={"service_healthy": True, "serve_pid_present": True},
         params={"custom_dataset_path": "qa.jsonl"},
     )
     planned = [t.kind for t in handlers.plan_tasks(context)]
     context.store.close()
-    assert planned == ["env.snapshot"]
+    assert planned == ["report.perf_aggregate"]
 
 
 def test_baseline_stops_replanning_after_repeated_starts(tmp_path):
-    """perf 成功后服务死了也不重派 perf：服务死活归 gpqa/后续轮次各自报「服务不健康」。
+    """性能轮齐且统计在场就不回头重派 perf：服务死活归后续轮次各自报「服务不健康」。
 
     旧设计的「重启上限 MAX_SERVICE_STARTS」随 service.start 派发一并退场——
     反复起不活现在由 perf 任务自身的失败计数熔断（L4），不再有单独的起服计数。
     """
+    from tuner import measurement
     from tuner.phases import handlers
 
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    for number in range(1, 5):
+        _write_round(run_dir, "baseline", measurement.PERF, number,
+                     role="warmup" if number == 1 else "measured")
+    _write_aggregate(run_dir, "baseline", measurement.PERF,
+                     [f"baseline/e2e/perf/r{number}.json" for number in range(2, 5)])
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
-        done=[("baseline.aisbench_perf", 1), ("env.snapshot", 1)],
+        done=[("baseline.aisbench_perf", 4), ("report.perf_aggregate", 1), ("env.snapshot", 1)],
         inputs={"service_healthy": False, "serve_pid_present": False},
     )
     planned = [t.kind for t in handlers.plan_tasks(context)]
     context.store.close()
-    assert planned == ["baseline.aisbench_gpqa"], "perf 成功过就往下走，不回头重派 perf"
+    assert planned == ["baseline.aisbench_gpqa"], "perf 齐了就往下走，不回头重派 perf"
 
 
 def test_golden_reports_service_unreachable_not_missing_artifacts(tmp_path):

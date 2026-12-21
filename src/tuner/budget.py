@@ -85,7 +85,9 @@ def ensure_plan(root, rounds, clock, registry, *, started_epoch=None, now=None):
     elapsed = max(0, now - started)
     pool = int(total * 60 - elapsed - MEASUREMENT_RESERVE_S - CLOSING_RESERVE_S) if total is not None else None
     if pool is not None and pool < 0:
-        raise BudgetInsufficient(f"budget_insufficient: total={total * 60}s elapsed={elapsed:.0f}s measurement=1200s closing=600s available={pool}s")
+        raise BudgetInsufficient(
+            f"budget_insufficient: total={total * 60}s elapsed={elapsed:.0f}s "
+            f"measurement={MEASUREMENT_RESERVE_S}s closing={CLOSING_RESERVE_S}s available={pool}s")
     explicit_zero |= zero_rounds
     clock_raw = without_zero(clock or {}, "exact_minutes")
     try:

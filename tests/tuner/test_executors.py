@@ -1559,10 +1559,12 @@ def test_round_summary_combines_band_and_comparison_basis(tmp_path):
 
     session = {"pid": 100, "started_at": "2026-11-07T05:00:00"}
 
-    def _summary(value, band, sessions):
+    def _summary(value, band, sessions, generation=None):
         payload = {"throughput_median": value}
         if band is not None:
             payload["noise_band_pct"] = band
+        if generation is not None:
+            payload["noise_band_generation"] = generation
         if sessions is not None:
             payload["serving_sessions"] = sessions
         return payload
@@ -1586,8 +1588,8 @@ def test_round_summary_combines_band_and_comparison_basis(tmp_path):
 
     # 同服同窗＋两侧带宽不同 → 取宽者；基准＝same_serving_session
     payload, result = _run(
-        _summary(100.0, 1.2, [session]),
-        _summary(103.0, 2.4, [session]),
+        _summary(100.0, 1.2, [session], generation="measured"),
+        _summary(103.0, 2.4, [session], generation="measured"),
         "same",
     )
     assert payload["e2e"]["noise_band_pct"] == 2.4
@@ -1595,14 +1597,24 @@ def test_round_summary_combines_band_and_comparison_basis(tmp_path):
     assert result.metrics["noise_band_pct"] == 2.4
     assert result.metrics["comparison_basis"] == "same_serving_session"
 
+    # 代际门（SDD §12）：任一侧未声明 measured → 带不参与判读（候选轮判定不变）
+    payload, _ = _run(
+        _summary(100.0, 1.2, [session]),
+        _summary(103.0, 2.4, [session], generation="measured"),
+        "no-generation",
+    )
+    assert "noise_band_pct" not in payload["e2e"]
+    assert payload["e2e"]["comparison_basis"] == "same_serving_session"
+
     # 跨窗（本轮换了服务会话）→ cross_session：读数间夹着会话间方差，
     # 判定面须带 caveat（记进 derived_state），但不拦轮（跨窗是今日常态）
     payload, _ = _run(
-        _summary(100.0, 1.2, [session]),
+        _summary(100.0, 1.2, [session], generation="measured"),
         _summary(
             103.0,
             1.2,
             [{"pid": 200, "started_at": "2026-11-07T07:00:00"}],
+            generation="measured",
         ),
         "cross",
     )
@@ -1611,7 +1623,7 @@ def test_round_summary_combines_band_and_comparison_basis(tmp_path):
     # 旧代码产物（一侧无带／无戳）→ 两键缺席，不硬造半边带
     payload, _ = _run(
         {"throughput_median": 100.0},
-        _summary(103.0, 2.4, [session]),
+        _summary(103.0, 2.4, [session], generation="measured"),
         "legacy",
     )
     assert "noise_band_pct" not in payload["e2e"]
@@ -1747,18 +1759,21 @@ def _final_report_fixture(
     verdict: dict[str, Any] | None = None,
     rounds: tuple[tuple[int, dict[str, Any]], ...] = (),
     hotspots: tuple[tuple[int, dict[str, Any]], ...] = (),
+    final_bench: dict[str, Any] | None = None,
 ) -> str:
     """落一份终报盘面夹具并生成终报，返回正文。
 
     只写约定件本体（终报按文件名取数，不跑产出链）；rounds 写轮摘要、
     hotspots 写候选池——两者按各自的存在判据独立扫描（close_non_operator
-    形态有归因产物而无轮摘要）。
+    形态有归因产物而无轮摘要）；final_bench 写优化后终测摘要（只读段数据源）。
     """
     from tuner.executors import report
 
     run_dir = tmp_path / "run"
     if baseline is not None:
         write_json(run_dir / "baseline" / "baseline.json", baseline)
+    if final_bench is not None:
+        write_json(run_dir / "final_bench" / "baseline.json", final_bench)
     if verdict is not None:
         write_json(run_dir / "state" / "verdict-1.json", verdict)
     for number, data in rounds:
@@ -2477,3 +2492,47 @@ def test_final_report_distinguishes_withheld_claim_from_no_measurement(tmp_path)
     assert ok, error
     text = (run_dir / "final_report.md").read_text(encoding="utf-8")
     assert "agent 声明" not in text
+
+# ------------------------------------------------- 终报「优化后终测」段（D5）
+
+
+def test_final_report_renders_the_final_bench_section(tmp_path):
+    """终测读数进终报（只读段）：吞吐/精度/差值/轮数/是否闭环 + 产物索引。"""
+    text = _final_report_fixture(
+        tmp_path,
+        baseline={"throughput_median": 100.0, "bench_lock": {}},
+        final_bench={
+            "throughput_median": 110.0, "throughput_delta_pct": 10.0,
+            "gpqa": {"accuracy_pct": 71.2}, "accuracy_drift_pp": 1.2,
+            "accuracy_within_threshold": True, "accuracy_rounds_used": 1,
+            "noise_band_pct": 0.4, "noise_band_limit_pct": 2.0,
+        },
+    )
+    assert "## 优化后终测（final_bench/baseline.json）" in text
+    assert "终测吞吐中位数：110" in text
+    assert "vs 基线 +10.0%" in text
+    assert "71.2" in text and "+1.2pp" in text
+    assert "闭环（|Δ| ≤ 门限）" in text
+    assert "- final_bench/baseline.json" in text
+
+
+def test_final_report_says_when_no_final_bench_was_run(tmp_path):
+    """baseline-only 收口：段内如实写「未做」，不猜值、不把产物塞进索引。"""
+    text = _final_report_fixture(
+        tmp_path, baseline={"throughput_median": 100.0, "bench_lock": {}})
+    assert "本 run 未做优化后终测" in text
+    assert "- final_bench/baseline.json" not in text
+
+
+def test_final_report_notes_a_drift_beyond_the_gate(tmp_path):
+    """超门限只记录：caveat 段追加一条带 drift 值的注记，不拦收口。"""
+    text = _final_report_fixture(
+        tmp_path,
+        baseline={"throughput_median": 100.0, "bench_lock": {}},
+        final_bench={
+            "throughput_median": 100.0, "accuracy_drift_pp": -2.4,
+            "accuracy_within_threshold": False, "accuracy_drift_threshold_pp": 2.0,
+        },
+    )
+    assert "超门限（仅记录，不拦截）" in text
+    assert "终测精度与基线差 -2.4 pp" in text

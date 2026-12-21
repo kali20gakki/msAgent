@@ -5,7 +5,7 @@ import math
 ORDER = ("quant", "kernel", "hyperparam")  # 链位序：量化前置（11-25 裁），tie-break 同向
 
 
-MEASUREMENT_RESERVE_S = 1200
+MEASUREMENT_RESERVE_S = 5400
 
 
 CLOSING_RESERVE_S = 600
@@ -44,5 +44,7 @@ def options(raw, *, time=False):
     if value is not None and fixed > value:
         raise ValueError(f"{exact} sum exceeds {total}")
     if time and value is not None and fixed * 60 + MEASUREMENT_RESERVE_S + CLOSING_RESERVE_S > value * 60:
-        raise ValueError("budget_insufficient: fixed role times plus 20-minute measurement and 10-minute closing exceed total")
+        raise ValueError(
+            f"budget_insufficient: fixed role times plus {MEASUREMENT_RESERVE_S // 60}-minute measurement "
+            f"and {CLOSING_RESERVE_S // 60}-minute closing exceed total")
     return result

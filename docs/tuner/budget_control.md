@@ -43,9 +43,13 @@ CLI `--total-rounds`、`--budget-minutes` 覆盖 YAML 的总量，保留权重�
 总时间从 run 首次创建开始，恢复不重置。基线完成后才冻结角色时间池：
 
 ```text
-角色时间池 = 总时间 − 模型准备和基线已耗时间 − 20分钟最终测量预留 − 10分钟收尾预留
+角色时间池 = 总时间 − 模型准备和基线已耗时间 − 终测测量预留 − 10分钟收尾预留
 各角色时间 = 时间池 × 归一化时间权重
 ```
+
+终测测量预留是**常量单源**（`domain_agents.common.budget.MEASUREMENT_RESERVE_S`，域侧
+`domain_machine.MEASUREMENT_ROUND_SEC` 同值）：3×3 口径下由 20 分钟上调到 **90 分钟**
+（预热 1 + 计量 3 + 精度至多 3 轮），等真机 D12 跑出实测耗时后再评估是否改成按轮估算。
 
 例如总240分钟，准备和基线耗60分钟，角色池150分钟：三个角色各50分钟；只有两个角色则各75分钟。
 
@@ -96,7 +100,7 @@ Kernel 沿用已有记录：
     "quant": {"allocation_id": "budget-example:quant", "assigned_rounds": 6, "max_s": 3000, "semantics": "cap", "skipped": false},
     "hyperparam": {"allocation_id": "budget-example:hyperparam", "assigned_rounds": 3, "max_s": 3000, "semantics": "cap", "skipped": false}
   },
-  "time": {"total_s": 14400, "started_epoch": 1800000000, "allocation_frozen_epoch": 1800003600, "deadline_epoch": 1800014400, "measurement_reserve_s": 1200, "closing_reserve_s": 600, "role_pool_s": 9000}
+  "time": {"total_s": 14400, "started_epoch": 1800000000, "allocation_frozen_epoch": 1800003600, "deadline_epoch": 1800014400, "measurement_reserve_s": 5400, "closing_reserve_s": 600, "role_pool_s": 9000}
 }
 ```
 

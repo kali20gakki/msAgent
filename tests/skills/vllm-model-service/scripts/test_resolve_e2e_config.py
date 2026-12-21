@@ -66,13 +66,14 @@ def test_round_defaults_and_cli_override(monkeypatch, tmp_path):
 
 
 def test_time_budget_cli_override_preserves_fixed_role_caps(monkeypatch, tmp_path):
+    # 3×3 口径的测量预留是 90 分钟：总预算必须能在固定时段之外容纳它
     resolved = _run_resolve(monkeypatch, tmp_path,
-        "time_budget:\n  total_minutes: 90\n  exact_minutes: {kernel: 50}\n",
-        extra_args=["--budget-minutes", "120"])
-    assert resolved["time_budget"]["total_minutes"] == 120
+        "time_budget:\n  total_minutes: 200\n  exact_minutes: {kernel: 50}\n",
+        extra_args=["--budget-minutes", "210"])
+    assert resolved["time_budget"]["total_minutes"] == 210
     assert resolved["time_budget"]["exact_minutes"] == {"kernel": 50}
     _run_resolve(monkeypatch, tmp_path,
-        "time_budget:\n  total_minutes: 60\n  exact_minutes: {kernel: 50}\n", expected_code=1)
+        "time_budget:\n  total_minutes: 100\n  exact_minutes: {kernel: 50}\n", expected_code=1)
 
 
 def test_optix_options_are_frozen_and_validated(monkeypatch, tmp_path):
@@ -332,3 +333,25 @@ def test_num_warmups_explicit_zero_respected(monkeypatch, tmp_path):
         monkeypatch, tmp_path,
         "aisbench:\n  perf:\n    num_warmups: 0\n")
     assert resolved["aisbench_args"]["perf"]["num_warmups"] == 0
+
+def test_measurement_keys_are_not_injected_into_resolved(monkeypatch, tmp_path):
+    """默认值单源在 tuner.measurement：用户没写，resolved 里就不出现。"""
+    resolved = _run_resolve(monkeypatch, tmp_path, "")
+    aisbench = resolved["aisbench_args"]
+    for key in ("perf_rounds", "noise_band_limit_pct", "accuracy_drift_threshold_pp"):
+        assert key not in aisbench, f"{key} 不应由解析器注入缺省"
+
+
+def test_measurement_overrides_pass_through_and_are_validated(monkeypatch, tmp_path):
+    resolved = _run_resolve(
+        monkeypatch, tmp_path,
+        "aisbench:\n  perf_rounds: 4\n  noise_band_limit_pct: 3.5\n"
+        "  accuracy_drift_threshold_pp: 1.5\n")
+    aisbench = resolved["aisbench_args"]
+    assert aisbench["perf_rounds"] == 4
+    assert aisbench["noise_band_limit_pct"] == 3.5
+    assert aisbench["accuracy_drift_threshold_pp"] == 1.5
+    # 非法输入由用户 YAML 契约（tuner.setup.contract）/ 解析器校验拒绝（返回 1）
+    _run_resolve(monkeypatch, tmp_path, "aisbench:\n  perf_rounds: 2\n", expected_code=1)
+    _run_resolve(monkeypatch, tmp_path, "aisbench:\n  accuracy_rounds: 4\n", expected_code=1)
+    _run_resolve(monkeypatch, tmp_path, "aisbench:\n  noise_band_limit_pct: null\n", expected_code=1)

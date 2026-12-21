@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any
 
 from tuner.executors import (
-    aisbench_baseline,
+    aisbench_rounds,
     benchmark,
     domain,
     env,
@@ -36,7 +36,7 @@ _MODULES = (
     benchmark,
     domain,
     report,
-    aisbench_baseline,
+    aisbench_rounds,
     post_run_verifier,
     final_compose,
 )

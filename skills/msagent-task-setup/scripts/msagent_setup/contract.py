@@ -30,6 +30,10 @@ RETIRED = {
     "kernel.accuracy_suite_error_codes": "no current Kernel consumer; declare suite errors in the operator test contract",
     "kernel.baseline_max_age_hours": "no current Kernel consumer",
     "kernel.env_tolerances": "no current Kernel consumer; environment comparison uses frozen evidence",
+    "aisbench.perf_warmup_rounds": "fixed measurement rule; not configurable",
+    "aisbench.accuracy_rounds": "fixed measurement rule; not configurable",
+    "aisbench.accuracy_outlier_pct": "fixed measurement rule; not configurable",
+    "aisbench.accuracy_outlier_spread_ratio": "fixed measurement rule; not configurable",
 }
 
 TOP = {
@@ -43,7 +47,7 @@ KEYS = {
     "envs.cli_runtime": {"python"},
     "envs.aisbench_env": {"python", "environment"},
     "serve_args": {"dtype", "gpu_memory_utilization", "max_model_len", "max_num_batched_tokens", "max_num_seqs", "block_size"},
-    "aisbench": {"gpqa_dataset_dir", "model_path", "accuracy_max_out_len", "accuracy_generation_kwargs", "performance_metric_stage", "post_run_accuracy_timeout_seconds", "post_run_performance_timeout_seconds", "pd_guard_root", "model_sync", "perf"},
+    "aisbench": {"gpqa_dataset_dir", "model_path", "accuracy_max_out_len", "accuracy_generation_kwargs", "performance_metric_stage", "post_run_accuracy_timeout_seconds", "post_run_performance_timeout_seconds", "pd_guard_root", "model_sync", "perf", "perf_rounds", "noise_band_limit_pct", "accuracy_drift_threshold_pp"},
     "aisbench.perf": {"input_len", "output_len", "batch_size", "num_prompts", "num_warmups", "request_rate", "seed", "temperature", "timeout_sec", "shared_prefix_ratio"},
     "optix": {"search_trials", "allow_concurrency_search", "forbidden_changes", "ttft_limit_ms", "tpot_limit_ms", "metrics_enabled", "metrics_interval_seconds"},
     "knowledge": {"enabled", "root"},
@@ -108,6 +112,12 @@ def field_issues(config: dict) -> list[str]:
             elif name in {"port", "tensor_parallel_size", "aisbench.accuracy_max_out_len", "serve_args.max_model_len", "serve_args.max_num_batched_tokens", "serve_args.max_num_seqs", "serve_args.block_size", "aisbench.perf.num_prompts", "aisbench.perf.batch_size", "aisbench.perf.input_len", "aisbench.perf.output_len"}:
                 if type(item) is not int or item < 1:
                     issues.append(f"{name}: expected positive integer")
+            elif name == "aisbench.perf_rounds":
+                if type(item) is not int or item < 3:
+                    issues.append(f"{name}: expected integer >= 3")
+            elif name in {"aisbench.noise_band_limit_pct", "aisbench.accuracy_drift_threshold_pp"}:
+                if type(item) not in (int, float) or not math.isfinite(item) or item <= 0:
+                    issues.append(f"{name}: expected positive finite number")
             elif name in {"optix.ttft_limit_ms", "optix.tpot_limit_ms"}:
                 if item is not None and (type(item) not in (int, float) or not math.isfinite(item) or item <= 0):
                     issues.append(f"{name} must be a positive number of milliseconds or null")

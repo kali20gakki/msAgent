@@ -353,6 +353,22 @@ def _summarize_baseline(
     band = _num(data.get("noise_band_pct"))
     if band is not None:
         metrics["noise_band_pct"] = band
+    # 终测读数（D5/§11）：基线阶段不显示差值，终测阶段显示「vs 基线」
+    delta_throughput = drift_pp = rounds_used = None
+    within = None
+    if scope == "final_bench":
+        delta_throughput = _num(data.get("throughput_delta_pct"))
+        drift_pp = _num(data.get("accuracy_drift_pp"))
+        rounds_used = _num(data.get("accuracy_rounds_used"))
+        within = data.get("accuracy_within_threshold")
+        if delta_throughput is not None:
+            metrics["throughput_delta_pct"] = delta_throughput
+        if drift_pp is not None:
+            metrics["accuracy_drift_pp"] = drift_pp
+        if isinstance(within, bool):
+            metrics["accuracy_within_threshold"] = within
+        if rounds_used is not None:
+            metrics["accuracy_rounds_used"] = rounds_used
     bits: list[str] = []
     if throughput is not None:
         bits.append(f"吞吐 {throughput:g} tok/s")
@@ -367,7 +383,16 @@ def _summarize_baseline(
         bits.append(f"TTFT {metrics['ttft_median_ms']:g} ms")
     if "tpot_median_ms" in metrics:
         bits.append(f"TPOT {metrics['tpot_median_ms']:g} ms")
-    summary = "基线：" + " · ".join(bits) if bits else "基线测量完成（无汇总读数）"
+    if scope == "final_bench":
+        if delta_throughput is not None:
+            bits.append(f"吞吐 {delta_throughput:+g}% vs 基线")
+        if drift_pp is not None:
+            text = f"精度 {drift_pp:+g}pp vs 基线"
+            if isinstance(within, bool):
+                text += "（闭环）" if within else "（超门限，仅记录）"
+            bits.append(text)
+    summary = ("终测：" if scope == "final_bench" else "基线：") + " · ".join(bits) \
+        if bits else "基线测量完成（无汇总读数）"
     return summary, metrics
 
 
@@ -933,6 +958,43 @@ class RunProgress:
             stage["steps"] = _fresh_checklist(key)
         self._doc["current_stage"] = phase
         self._doc["status"] = "running"
+        self._save()
+
+    def expect(self, kind: str, rounds: int, labels: list[str] | None = None) -> None:
+        """预置某步骤的轮数与轮次标签（相位入口调用，D4/G-07）。
+
+        轮数未知时 ``finish_step`` 只会收账轮次实例、不会把步骤置 done；相位
+        入口先把 ``rounds`` 与 ``rounds_detail`` 落进账本，pane 才能一次显示
+        4 轮（预热 + 3 计量）而非「盘上 4 个任务、界面 3 轮」。幂等：已有轮次
+        实例只补标签、不重置状态，断点恢复不会抹掉已完成的轮。
+        """
+        count = int(rounds)
+        entry = self._current_entry()
+        checklist = entry.get("steps") if entry is not None else None
+        if not isinstance(checklist, list) or not checklist or count <= 0:
+            return
+        item = _step_of(checklist, kind)
+        item["rounds"] = count
+        detail = item.get("rounds_detail")
+        detail = detail if isinstance(detail, list) else []
+        # 收缩（终测闭环：先预置 3 轮、首轮闭环后改 1 轮）：只裁未开始的轮，
+        # 已 done/failed 的轮保留为审计痕迹，pane 的「轮数」与列表同源
+        detail = [round_item for round_item in detail
+                  if int(round_item.get("no") or 0) <= count
+                  or round_item.get("status") != "pending"]
+        by_number = {int(entry_.get("no") or 0): entry_ for entry_ in detail}
+        for number in range(1, count + 1):
+            round_item = by_number.get(number)
+            if round_item is None:
+                round_item = {"no": number, "label": None, "status": "pending", "result": None}
+                detail.append(round_item)
+            if labels and number <= len(labels) and labels[number - 1]:
+                round_item["label"] = labels[number - 1]
+        detail.sort(key=lambda entry_: int(entry_.get("no") or 0))
+        item["rounds_detail"] = detail
+        item["rounds_done"] = sum(1 for entry_ in detail if entry_.get("status") == "done")
+        if item["rounds_done"] >= count and item.get("status") != "failed":
+            item["status"] = "done"
         self._save()
 
     def begin_step(self, kind: str, round_no: int | None = None) -> None:
