@@ -136,6 +136,8 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
     status = {'task_state': 'EVALUATED' if owned else 'CANCELLED', 'offline': not owned or problem == 'offline'}
 
     if owned_release:
+        from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import task_snapshot
+        monkeypatch.setattr(task_snapshot, 'runtime_stopped', lambda _: problem != 'owned_not_stopped')
         status = {'task_state': 'RELEASED', 'offline': True}
 
     def cli(bound, _deadline, action, *args):
@@ -358,3 +360,48 @@ def test_collect_waits_for_a_new_task_instead_of_contract_error(tmp_path, monkey
     args = (config, time.monotonic() - 1, delivery, runtime, node, "acc", task, {}, {})
     with pytest.raises(TimeoutError, match="did not reach a terminal state"):
         aisbench_baseline_result.collect_cases(*args, retain=False)
+
+
+@pytest.mark.parametrize("state, verified", [("RUNNING", True), ("RELEASED", True), ("RUNNING", False)])
+def test_owned_task_recovery_cancels_and_confirms_runtime(tmp_path, monkeypatch, state, verified):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import process_io, task_snapshot
+
+    runtime = tmp_path / "task"
+    runtime.mkdir()
+    config = tmp_path / "control.json"
+    atomic_json(config, {"tasks": {"task": {"self": True, "root": str(runtime)}}})
+    identity = {"task_id": "task", "nonce": "original"}
+    monkeypatch.setattr(aisbench_release, "_identity", lambda _: identity)
+    monkeypatch.setattr(process_io, "probe_identity", lambda *_a, **_k: {"identity": identity})
+    monkeypatch.setattr(task_snapshot, "runtime_stopped", lambda _: False)
+    current = {"task_id": "task", "task_state": state, "task_version": 1,
+               "operation_id": "eval" if state == "RUNNING" else None, "next_cursor": 1}
+    events = [{"type": "release.completed", "data": {}}] if state == "RELEASED" else []
+    monkeypatch.setattr(aisbench_release, "_events", lambda _: events)
+    calls = []
+
+    def cli(_config, _deadline, action, *args):
+        calls.append(action)
+        if action == "get-status":
+            return dict(current)
+        if action == "cancel":
+            request = aisbench_release._read(runtime / "tuner-cancel-task.json")
+            assert request["scope"] == "task" and request["expected_version"] == 1
+            current.update(task_state="CANCELLED", operation_id=None)
+            events.append({"type": "operation.cancelled", "data": {
+                "cleanup_status": "VERIFIED" if verified else "UNVERIFIED"}})
+            return {}
+        if action == "stop-runtime":
+            assert aisbench_release._read(runtime / "tuner-stop-runtime.json")["nonce"] == "original"
+            return {"runtime_stopped": True}
+        raise AssertionError(action)
+
+    monkeypatch.setattr(aisbench_release, "_cli", cli)
+    if verified:
+        aisbench_release.recover_owned_task(runtime, config)
+        assert calls[-1] == "stop-runtime"
+        assert ("cancel" in calls) == (state == "RUNNING")
+    else:
+        with pytest.raises(ValueError, match="did not verify"):
+            aisbench_release.recover_owned_task(runtime, config)
+        assert "stop-runtime" not in calls

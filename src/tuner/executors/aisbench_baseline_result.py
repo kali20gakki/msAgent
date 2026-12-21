@@ -151,11 +151,12 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
 
     by_operation = {event["operation_id"]: event for event in completed}
     if owned_release:
+        from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.task_snapshot import runtime_stopped
         release = events[-1] if events else {}
         if (retain or state.get("task_state") != "RELEASED" or state.get("operation_id")
                 or state.get("offline") is not True or release.get("type") != "release.completed"
                 or release.get("data", {}).get("service_id") != service["service_id"]
-                or next((p["status"] for p in summary["phases"] if p["name"] == "stop-runtime"), None) != "succeeded"):
+                or not runtime_stopped(runtime)):
             raise ValueError("AISBench owned deployment was not released and stopped")
     elif retain:
         deployed = _read(runtime / "service.json") or {}

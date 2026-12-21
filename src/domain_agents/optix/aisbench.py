@@ -46,6 +46,10 @@ def prepare_order(tuning, execution, folder, case):
         recipe["npu_devices"] = ",".join(map(str, service["cards"]))
         recipe["tensor_parallel_size"] = args.get("tensor-parallel-size", 1)
     site = ais._site(root, recipe, deliverables_dir=str(delivery_root))
+    if not pd:
+        site["serving_env_delta"] = {**site.get("serving_env_delta", {}),
+                                     **execution["nodes"][0].get("env", {}), **service.get("env", {})}
+        site["serving_cwd"] = service.get("cwd")
     if pd:
         pd_order = aisbench_pd.prepare(recipe, site, task)
     else:
@@ -58,15 +62,6 @@ def prepare_order(tuning, execution, folder, case):
             request["deployment"]["hccl_base_port"] = int(env["HCCL_IF_BASE_PORT"])
     plan, bindings = ais._deployment_inputs(request, site, pd_order,
                                              health_timeout_sec=recipe.get("kernel", {}).get("health_timeout_sec"))
-    if not pd:
-        (service,) = execution["services"]
-        (node,) = execution["nodes"]
-        (instance,) = plan["deployment"]["instances"]
-        instance["launch"]["args"] = args
-        instance["placement"]["devices"] = service["cards"]
-        instance["launch"]["env"].update({**node.get("env", {}), **service.get("env", {})})
-        if service.get("cwd"):
-            aisbench_pd._launch_cwd(instance["launch"], service)
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.deployment_compiler import compile_bound_deployment
     compiled = compile_bound_deployment(plan, bindings)
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.owned_eval import owned_eval_inputs
@@ -107,7 +102,7 @@ def execute(tuning, execution, folder, case):
     frozen_bindings = read(dispatch / "deploy-bindings.json")
     timeout = (case["timeout_seconds"] + max(ais.STARTUP_ALLOWANCE_SEC, plan["execution"]["startup_timeout_seconds"])
                + ais.COLLECT_ALLOWANCE_SEC)
-    package = files("domain_agents.aisbench")
+    package = Path(str(files("domain_agents.aisbench") / "AGENTS.md")).parent
     prompt = (f"AISBench package root: {package}. Follow AGENTS.md and router. "
               f"Use frozen top_input {dispatch / 'top_input.json'}, control {config}, "
               f"plan {dispatch / 'deploy-plan.json'} and bindings {dispatch / 'deploy-bindings.json'} as written. "
@@ -128,7 +123,9 @@ def execute(tuning, execution, folder, case):
     observation = (observe(folder, benchmark, targets, interval=tuning.settings["metrics_interval_seconds"])
                    if targets else nullcontext())
     with observation:
-        asyncio.run(_invoke(tuning.run_root, dispatch, task, prompt, timeout))
+        result = asyncio.run(_invoke(tuning.run_root, dispatch, task, prompt, timeout))
+    if result.status != "completed":
+        raise RuntimeError(f"AISBench Agent {result.status}: {result.error}")
     service = read(runtime / "service.json")
     if service.get("task_id") != task or service.get("ownership") != "owned":
         raise ValueError("AISBench service identity differs from the trial")
@@ -139,7 +136,7 @@ def execute(tuning, execution, folder, case):
     frozen = summary["summary"]["task"]["frozen"]["directory"]
     if Path(frozen).name != frozen:
         raise ValueError("invalid AISBench frozen input directory")
-    values = verify_frozen(runtime / frozen, service["bundle_sha256"], service["runtime_sha256"])
+    values = verify_frozen(delivery / frozen, service["bundle_sha256"], service["runtime_sha256"])
     if (values["plan.json"] != plan or values["bindings.json"] != frozen_bindings
             or read(dispatch / "deploy-plan.json") != plan
             or read(dispatch / "deploy-bindings.json") != frozen_bindings):
@@ -161,5 +158,25 @@ def execute(tuning, execution, folder, case):
             shutil.copyfile(ref, destination)
             archived.append(destination)
     save(folder / "task-summary.json", summary)
-    return service["service_id"], metrics, [*refs, *archived, dispatch / "deploy-plan.json",
+    return service["service_id"], metrics, [*refs, *archived, folder / "task-summary.json", dispatch / "deploy-plan.json",
                                             dispatch / "deploy-bindings.json", dispatch / "top_input.json"]
+
+
+def recover_trials(workspace, run_root):
+    """Recover only AISBench tasks bound to this OptiX workspace."""
+    from tuner.resources.aisbench_release import recover_owned_task
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.task_snapshot import runtime_stopped
+    from .trial import read
+
+    for path in (workspace / DISPATCH).glob("*/top_input.json"):
+        request = read(path)
+        task = request["task"]["id"]
+        if task != kernel_task_id(workspace, path.parent.name, shared=True):
+            raise ValueError("AISBench trial identity differs from workspace")
+        runtime = run_root / "a" / task
+        if not (runtime / ".runtime/launch-identity.json").is_file():
+            continue
+        if runtime_stopped(runtime):
+            continue
+        config = workspace / DELIVERY / task / "control.json"
+        recover_owned_task(runtime, config)

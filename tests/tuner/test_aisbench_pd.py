@@ -711,15 +711,20 @@ def test_optix_aisbench_order_preserves_candidate(tmp_path, pd_recipe, monkeypat
         assert task_id == task and folder == dispatch
         calls.append(prompt)
         if len(calls) == 1:
+            runtime_digest = "a" * 64
+            review = {"schema_version": "1.0", "status": "APPROVED",
+                      "inputs": compiler.review_inputs(plan, bindings, runtime_digest),
+                      "unresolved": [], "evidence_refs": ["deploy-plan.json"]}
+            bundle = compiler.freeze_inputs(delivery / "frozen", plan, bindings, review, runtime_digest)
             atomic_write_json(runtime / "service.json", {"task_id": task, "ownership": "owned", "service_id": "service",
-                                                        "bundle_sha256": "bundle", "runtime_sha256": "runtime"})
+                                                        "bundle_sha256": bundle["sha256"], "runtime_sha256": runtime_digest})
             atomic_write_json(native, {"performance_validity": "VERIFIED"})
             atomic_write_json(evidence, {"native": True})
+        return SimpleNamespace(status="completed", error=None)
     monkeypatch.setattr(optix, "prepare_order", lambda *_: prepared)
     monkeypatch.setattr(optix, "_invoke", invoke)
     monkeypatch.setattr(optix, "Journal", lambda *_: SimpleNamespace(events=[
         {"type": "evaluation.completed", "data": {"result_ref": "results/operation/stage-result.json"}}]))
-    monkeypatch.setattr(compiler, "verify_frozen", lambda *_: {"plan.json": plan, "bindings.json": bindings})
     monkeypatch.setattr(optix.aisbench_baseline_result, "collect", lambda *_a, **_k: (
         {"summary": {"task": {"frozen": {"directory": "frozen"}}}},
         {"throughput_median": 100, "latency": {}}, [evidence]))
@@ -730,5 +735,6 @@ def test_optix_aisbench_order_preserves_candidate(tmp_path, pd_recipe, monkeypat
     result = optix.execute(tuning, execution, folder, case)
     assert result[0] == "service" and result[1]["throughput_median"] == 100
     assert len(calls) == 1 and "Deploy and evaluate" in calls[0] and "release the owned service" in calls[0]
+    assert folder / "task-summary.json" in result[2]
     assert (folder / "benchmark/result.json").read_bytes() == native.read_bytes()
     assert (folder / "benchmark/benchmark/summary.json").read_bytes() == evidence.read_bytes()

@@ -374,6 +374,9 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
         launch = {"program": "vllm serve", "preserve_reference": True,
                   "args": {**copy.deepcopy(item.get("args") or {}), "tensor-parallel-size": _placement_tp(devices, item.get("args") or {})},
                   "env": dict(launch_env)}
+        if site.get("serving_cwd"):
+            from tuner.executors.aisbench_pd import _launch_cwd
+            _launch_cwd(launch, {"cwd": site["serving_cwd"]})
         instances.append({
             "id": item["id"], "role": role,
             "placement": {"node": item["node"], "devices": devices},

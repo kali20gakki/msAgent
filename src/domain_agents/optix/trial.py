@@ -311,6 +311,11 @@ class Tuning:
             self.latency_limits["tpot"] = latency_slo_source(brief)["tpot"]
         self.binding = fingerprint({"brief": brief, "inputs": self.inputs, "baseline": self.baseline})
 
+    def _cleanup(self):
+        from .aisbench import recover_trials
+        recover_trials(self.workspace, self.run_root)
+        cleanup_workspace(self.workspace, self.run_root)
+
     def rows(self):
         return [read(path) for path in sorted(self.output.glob("*/trial.json"))]
 
@@ -325,7 +330,7 @@ class Tuning:
             raise ValueError("search requires a rationale and method card references")
         folder = self.output / trial_id
         with self.trial_lock.exclusive():
-            cleanup_workspace(self.workspace, self.run_root)
+            self._cleanup()
             rows = self.rows()
             if any(row["binding"] != self.binding for row in rows):
                 raise ValueError("frozen tuning inputs changed")
@@ -421,12 +426,12 @@ class Tuning:
             raise
         finally:
             record["cleanup"] = "unconfirmed"
-            cleanup_workspace(self.workspace, self.run_root)
+            self._cleanup()
             record["cleanup"] = "stopped"
 
     def summarize(self, stop_reason, *, for_delivery=False):
         with self.trial_lock.exclusive():
-            cleanup_workspace(self.workspace, self.run_root)
+            self._cleanup()
             rows = self.rows()
             if any(row["binding"] != self.binding for row in rows):
                 raise ValueError("frozen tuning inputs changed")
@@ -497,7 +502,10 @@ def main():
         workspace = Path(brief["process"]["workspace_dir"]).resolve(strict=True)
         with DeploymentManager(workspace / "trials").exclusive():
             from tuner.domains.sdk_entry import _run_root
-            result = cleanup_workspace(workspace, _run_root(args.brief.resolve(), brief))
+            from .aisbench import recover_trials
+            root = _run_root(args.brief.resolve(), brief)
+            recover_trials(workspace, root)
+            result = cleanup_workspace(workspace, root)
     else:
         if args.inputs is None:
             parser.error("--inputs is required for measure and summarize")
