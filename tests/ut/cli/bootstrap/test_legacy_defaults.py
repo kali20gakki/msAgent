@@ -121,6 +121,47 @@ content
     assert skills[BASIC_SKILL_CATEGORY]["github-raw-fetch"].display_name == "basic/github-raw-fetch"
 
 
+@pytest.mark.asyncio
+async def test_skill_factory_loads_module_groups_without_changing_module_category(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    grouped = skills_root / "profiler" / "ascend" / "ascend-data-check"
+    future_group = skills_root / "profiler" / "A" / "new-profiler-skill"
+    legacy = skills_root / "profiler" / "legacy-profiler-skill"
+    for skill_dir, name in (
+        (grouped, "ascend-data-check"),
+        (future_group, "new-profiler-skill"),
+        (legacy, "legacy-profiler-skill"),
+    ):
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: test\n---\ncontent\n",
+            encoding="utf-8",
+        )
+
+    skills = await SkillFactory().load_skills(skills_root)
+    profiler_skills = list(skills["profiler"].values())
+
+    assert {(skill.group, skill.name) for skill in profiler_skills} == {
+        ("ascend", "ascend-data-check"),
+        ("A", "new-profiler-skill"),
+        (None, "legacy-profiler-skill"),
+    }
+    assert skills["profiler"]["ascend/ascend-data-check"].display_name == ("profiler/ascend/ascend-data-check")
+
+    grouped_only = Initializer._filter_skills_by_patterns(
+        profiler_skills,
+        patterns=["profiler/ascend:*"],
+    )
+    all_profiler = Initializer._filter_skills_by_patterns(profiler_skills, patterns=["profiler:*"])
+
+    assert [skill.name for skill in grouped_only] == ["ascend-data-check"]
+    assert {skill.name for skill in all_profiler} == {
+        "ascend-data-check",
+        "new-profiler-skill",
+        "legacy-profiler-skill",
+    }
+
+
 def test_initializer_resolves_default_skill_search_order(tmp_path: Path) -> None:
     app_paths = AppPaths.from_home(tmp_path / "global-home" / ".msagent")
     init = Initializer(app_paths)

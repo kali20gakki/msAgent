@@ -247,6 +247,29 @@ async def test_fetch_skills_returns_display_name_and_filters(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_fetch_skills_includes_group_metadata(tmp_path: Path) -> None:
+    skill = Skill(
+        name="grouped-skill",
+        description="Grouped skill",
+        category="operator",
+        group="msopprof",
+        path=tmp_path / "operator" / "msopprof" / "grouped-skill" / "SKILL.md",
+    )
+
+    payload = json.loads(await fetch_skills.coroutine(runtime=_make_runtime(skills=[skill]), pattern="grouped-skill"))
+
+    assert payload == [
+        {
+            "display_name": "operator/msopprof/grouped-skill",
+            "category": "operator",
+            "group": "msopprof",
+            "name": "grouped-skill",
+            "description": "Grouped skill",
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_fetch_skills_supports_dict_context_shape(tmp_path: Path) -> None:
     skills = [
         Skill(
@@ -386,6 +409,76 @@ async def test_get_skill_reads_selected_skill_content(tmp_path: Path) -> None:
     )
 
     assert "run steps" in result
+
+
+@pytest.mark.asyncio
+async def test_get_skill_selects_grouped_duplicate_by_group(tmp_path: Path) -> None:
+    grouped_dir = tmp_path / "operator" / "msopprof" / "shared-skill"
+    other_dir = tmp_path / "operator" / "A" / "shared-skill"
+    grouped_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+    grouped_path = grouped_dir / "SKILL.md"
+    other_path = other_dir / "SKILL.md"
+    grouped_path.write_text("---\nname: shared-skill\ndescription: grouped\n---\nmsopprof content", encoding="utf-8")
+    other_path.write_text("---\nname: shared-skill\ndescription: other\n---\nother content", encoding="utf-8")
+    skills = [
+        Skill(
+            name="shared-skill",
+            description="grouped",
+            category="operator",
+            group="msopprof",
+            path=grouped_path,
+        ),
+        Skill(
+            name="shared-skill",
+            description="other",
+            category="operator",
+            group="A",
+            path=other_path,
+        ),
+    ]
+
+    result = await get_skill.coroutine(
+        name="shared-skill",
+        category="operator",
+        group="msopprof",
+        runtime=_make_runtime(skills=skills),
+    )
+
+    assert "msopprof content" in result
+
+
+@pytest.mark.asyncio
+async def test_get_skill_requires_category_when_group_matches_multiple_modules(tmp_path: Path) -> None:
+    operator_path = tmp_path / "operator" / "msopprof" / "shared-skill" / "SKILL.md"
+    profiler_path = tmp_path / "profiler" / "msopprof" / "shared-skill" / "SKILL.md"
+    operator_path.parent.mkdir(parents=True)
+    profiler_path.parent.mkdir(parents=True)
+    operator_path.write_text("---\nname: shared-skill\n---\noperator content", encoding="utf-8")
+    profiler_path.write_text("---\nname: shared-skill\n---\nprofiler content", encoding="utf-8")
+    skills = [
+        Skill(
+            name="shared-skill",
+            description="operator skill",
+            category="operator",
+            group="msopprof",
+            path=operator_path,
+        ),
+        Skill(
+            name="shared-skill",
+            description="profiler skill",
+            category="profiler",
+            group="msopprof",
+            path=profiler_path,
+        ),
+    ]
+
+    with pytest.raises(ToolException, match="Specify category: operator, profiler"):
+        await get_skill.coroutine(
+            name="shared-skill",
+            group="msopprof",
+            runtime=_make_runtime(skills=skills),
+        )
 
 
 @pytest.mark.asyncio

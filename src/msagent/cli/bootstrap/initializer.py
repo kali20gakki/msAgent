@@ -23,7 +23,6 @@ import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,7 +48,7 @@ from msagent.configs import (
 from msagent.core.paths import AppPaths, ProjectPaths
 from msagent.llms.factory import LLMFactory
 from msagent.mcp.factory import MCPFactory
-from msagent.skills.factory import Skill, SkillFactory
+from msagent.skills.factory import Skill, SkillFactory, skill_matches_pattern
 from msagent.testing.fake_graph import FakeGraph
 from msagent.tools.factory import ToolFactory
 
@@ -363,18 +362,27 @@ class Initializer:
         if not positive_patterns:
             return []
 
-        def matches(pattern: str, *, category: str, name: str) -> bool:
-            parts = pattern.split(":")
-            if len(parts) != 2:
-                return False
-            category_p, name_p = parts
-            return fnmatch(category, category_p) and fnmatch(name, name_p)
-
         filtered: list[Skill] = []
         for skill in skills:
-            if not any(matches(pattern, category=skill.category, name=skill.name) for pattern in positive_patterns):
+            if not any(
+                skill_matches_pattern(
+                    pattern,
+                    category=skill.category,
+                    group=skill.group,
+                    name=skill.name,
+                )
+                for pattern in positive_patterns
+            ):
                 continue
-            if any(matches(pattern, category=skill.category, name=skill.name) for pattern in negative_patterns):
+            if any(
+                skill_matches_pattern(
+                    pattern,
+                    category=skill.category,
+                    group=skill.group,
+                    name=skill.name,
+                )
+                for pattern in negative_patterns
+            ):
                 continue
             filtered.append(skill)
         return filtered

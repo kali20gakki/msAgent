@@ -1555,6 +1555,49 @@ def test_resolve_existing_paths_keeps_category_and_grouped_layouts(tmp_path: Pat
     assert AgentFactory._resolve_existing_paths(tmp_path / "skills") == [str(category)]
 
 
+def test_resolve_existing_paths_discovers_skills_inside_new_group_directories(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    group = skills_root / "profiler" / "A"
+    skill = group / "new-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: new-skill\n---\n", encoding="utf-8")
+
+    assert AgentFactory._resolve_existing_paths(skills_root) == [str(group)]
+
+
+def test_agent_factory_filters_skills_by_module_group_and_name() -> None:
+    from msagent.skills.factory import Skill
+
+    skills = [
+        Skill(
+            name="msopprof-a",
+            description="grouped skill",
+            category="operator",
+            group="msopprof",
+            path=Path("/skills/operator/msopprof/msopprof-a/SKILL.md"),
+        ),
+        Skill(
+            name="other-skill",
+            description="other group",
+            category="operator",
+            group="A",
+            path=Path("/skills/operator/A/other-skill/SKILL.md"),
+        ),
+        Skill(
+            name="legacy-skill",
+            description="legacy layout",
+            category="operator",
+            path=Path("/skills/operator/legacy-skill/SKILL.md"),
+        ),
+    ]
+
+    selected = AgentFactory._filter_skills_by_patterns(skills, ["operator/msopprof:msopprof-*"])
+    legacy_compatible = AgentFactory._filter_skills_by_patterns(skills, ["operator:*"])
+
+    assert [skill.name for skill in selected] == ["msopprof-a"]
+    assert {skill.name for skill in legacy_compatible} == {"msopprof-a", "other-skill", "legacy-skill"}
+
+
 def test_resolve_memory_sources_keeps_path_when_file_is_missing(tmp_path: Path) -> None:
     sources = AgentFactory._resolve_memory_sources(tmp_path)
 

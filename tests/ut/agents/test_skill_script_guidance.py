@@ -124,3 +124,31 @@ def test_filtered_skills_middleware_prefers_runtime_skill_catalog() -> None:
     )
 
     assert filtered == [{"name": "new-skill", "description": "new description"}]
+
+
+def test_filtered_skills_middleware_keeps_only_allowed_group_for_duplicate_names() -> None:
+    allowed = Skill(
+        name="shared-skill",
+        description="allowed",
+        category="profiler",
+        group="ascend",
+        path=Path("/repo/skills/profiler/ascend/shared-skill/SKILL.md"),
+    )
+    middleware = _FilteredSkillsMiddleware(backend=None, sources=[], allowed_skills=[allowed])
+
+    filtered = middleware._filter_skills_metadata(
+        [
+            {
+                "name": "shared-skill",
+                "description": "allowed",
+                "path": "/repo/skills/profiler/ascend/shared-skill/SKILL.md",
+            },
+            {
+                "name": "shared-skill",
+                "description": "blocked",
+                "path": "/repo/skills/profiler/A/shared-skill/SKILL.md",
+            },
+        ]
+    )
+
+    assert [item["description"] for item in filtered] == ["allowed"]
