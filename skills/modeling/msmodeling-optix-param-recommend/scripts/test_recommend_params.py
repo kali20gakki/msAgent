@@ -14,7 +14,7 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-﻿import importlib.util
+import importlib.util
 import json
 import shlex
 import subprocess
