@@ -66,14 +66,15 @@ def test_measure_updates_history_even_when_trial_fails(tmp_path, monkeypatch):
     tuning.binding = "bound"
     tuning.inputs = {}
     tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
-    tuning.manager = SimpleNamespace(read=lambda: None)
+    tuning.workspace = tuning.run_root = tmp_path
+    monkeypatch.setattr("domain_agents.optix.trial.cleanup_workspace", lambda *_: None)
 
     def fail(*_args):
         raise RuntimeError("failed measurement")
 
-    monkeypatch.setattr(tuning, "_measure", fail)
+    monkeypatch.setattr(tuning, "_dispatch", fail)
     with pytest.raises(RuntimeError, match="failed measurement"):
-        tuning.measure({"id": "search-01", "phase": "search", "changes": {},
+        tuning.dispatch({"id": "search-01", "phase": "search", "changes": {},
                         "reason": "hypothesis", "method_cards": ["new-method.md"]})
     result = json.loads((tmp_path / "method-history.json").read_text(encoding="utf-8"))
     assert result["methods"] == {"new-method.md": ["search-01"]}
@@ -107,7 +108,8 @@ def test_failed_history_publication_does_not_mask_trial_error(tmp_path, monkeypa
     tuning.binding = "bound"
     tuning.inputs = {}
     tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
-    tuning.manager = SimpleNamespace(read=lambda: None)
+    tuning.workspace = tuning.run_root = tmp_path
+    monkeypatch.setattr("domain_agents.optix.trial.cleanup_workspace", lambda *_: None)
 
     def fail(*_args):
         raise RuntimeError("original failure")
@@ -115,10 +117,10 @@ def test_failed_history_publication_does_not_mask_trial_error(tmp_path, monkeypa
     def disk_error(*_args):
         raise OSError("history write failed")
 
-    monkeypatch.setattr(tuning, "_measure", fail)
+    monkeypatch.setattr(tuning, "_dispatch", fail)
     monkeypatch.setattr(history, "save", disk_error)
     with pytest.raises(RuntimeError, match="original failure"):
-        tuning.measure({"id": "search", "phase": "search", "changes": {},
+        tuning.dispatch({"id": "search", "phase": "search", "changes": {},
                         "reason": "hypothesis", "method_cards": ["methods/a.md"]})
     trial = json.loads((tmp_path / "search/trial.json").read_text())
     assert trial["error"] == "original failure"

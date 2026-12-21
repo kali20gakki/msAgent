@@ -130,6 +130,62 @@ def require_no_unregistered_resources(runtime):
     raise ValueError(f'AISBench deployment has no service record or verified cleanup: {runtime}')
 
 
+def recover_owned_task(runtime, config, timeout_sec=180.0):
+    """Cancel an unfinished owned task via its original authenticated runtime."""
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.process_io import probe_identity
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.task_snapshot import runtime_stopped
+
+    identity = _identity(runtime)
+    task = identity["task_id"]
+    binding = _read(config)["tasks"][task]
+    if binding.get("self") is not True or Path(binding["root"]) != runtime:
+        raise ValueError("AISBench recovery binding differs from task identity")
+    deadline = time.monotonic() + timeout_sec
+    events = _events(runtime)
+    terminal = events[-1] if events else {}
+    verified = (terminal.get("type") == "release.completed"
+                or terminal.get("type") == "operation.cancelled"
+                and terminal.get("data", {}).get("cleanup_status") == "VERIFIED")
+    if verified and runtime_stopped(runtime):
+        return
+    live = probe_identity(runtime, task, timeout=2)
+    if live.get("identity") != identity:
+        raise ValueError("AISBench recovery socket belongs to another task")
+
+    def status():
+        result = _cli(config, deadline, "get-status", "--task-ref", task)
+        if result.get("task_id") != task:
+            raise ValueError("AISBench recovery status belongs to another task")
+        return result
+
+    current = status()
+    if current["task_state"] not in {"RELEASED", "CANCELLED"}:
+        request = runtime / "tuner-cancel-task.json"
+        # Reuse a submitted request after a retry; the runtime deduplicates request IDs.
+        if not request.exists():
+            atomic_write_json(request, {"task_ref": task, "request_id": "tuner-cancel-task",
+                                        "expected_version": current["task_version"], "wait_ms": 0,
+                                        "scope": "task"})
+        _cli(config, deadline, "cancel", "--request", str(request))
+        while True:
+            current = status()
+            if not current.get("operation_id"):
+                break
+            _cli(config, deadline, "wait-event", "--task-ref", task,
+                 "--after-seq", str(current["next_cursor"]), "--wait-ms", "1000")
+    events = _events(runtime)
+    terminal = events[-1] if events else {}
+    if (current.get("operation_id") or not (
+            current["task_state"] == "RELEASED" and terminal.get("type") == "release.completed"
+            or current["task_state"] == "CANCELLED" and terminal.get("type") == "operation.cancelled"
+            and terminal.get("data", {}).get("cleanup_status") == "VERIFIED")):
+        raise ValueError("AISBench recovery did not verify resource cleanup")
+    request = runtime / "tuner-stop-runtime.json"
+    atomic_write_json(request, {"task_ref": task, "nonce": identity["nonce"]})
+    if _cli(config, deadline, "stop-runtime", "--request", str(request)).get("runtime_stopped") is not True:
+        raise ValueError("AISBench recovery did not confirm runtime stop")
+
+
 def stop_owned(runtime, service, *, config=None):
     """Use normal release if reachable, or the frozen AISBench executor after a crash."""
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.process_io import probe_identity
@@ -145,6 +201,13 @@ def stop_owned(runtime, service, *, config=None):
         raise ValueError(f'AISBench state does not match the registered service: {runtime}')
     if state.get('state') == 'RELEASED':
         return
+    if state.get('state') == 'CANCELLED':
+        from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.task_snapshot import runtime_stopped
+        events = _events(runtime)
+        if (events and events[-1]['type'] == 'operation.cancelled'
+                and events[-1]['data'].get('cleanup_status') == 'VERIFIED'
+                and not state.get('operation_id') and runtime_stopped(runtime)):
+            return
     try:
         live = probe_identity(runtime, identity['task_id'], timeout=2)
     except (FileNotFoundError, ConnectionRefusedError):

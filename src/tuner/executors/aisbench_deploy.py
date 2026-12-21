@@ -217,11 +217,6 @@ def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -
     devices = [int(v) for v in str(resolved.get("npu_devices") or "").split(",") if v.strip() != ""]
     if not devices:
         raise TranslateError("resolved.npu_devices 缺失")
-    tp = int(resolved.get("tensor_parallel_size") or len(devices))
-    if tp != len(devices):
-        raise TranslateError(
-            f"tensor_parallel_size={tp} 与 npu_devices 数量 {len(devices)} 不一致——AISBench 按 devices 派生 TP"
-        )
     if container_id and not re.fullmatch(r"[a-f0-9]{64}", container_id):
         raise TranslateError("container_id 必须是 64 位小写十六进制的完整容器 ID")
     if not re.fullmatch(r"[a-f0-9]{32}", str(site["machine_id"])):
@@ -236,6 +231,10 @@ def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -
             "model.served_name 决定，请改用 e2e_config.yaml 的对应字段，不要写在 extra_serve_args 里"
         )
     args.update(extra)
+    tp = _placement_tp(devices, args)
+    declared_tp = resolved.get("tensor_parallel_size")
+    if declared_tp is not None and int(declared_tp) != tp:
+        raise TranslateError(f"tensor_parallel_size={declared_tp} 与 npu_devices 数量 {len(devices)} 不一致（考虑 DP/PCP）")
     if "max-model-len" not in args and "max_model_len" not in args:
         raise TranslateError("起服参数缺 max-model-len：AISBench 用它校验上下文上限，不能省略")
 
@@ -295,6 +294,15 @@ def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -
         "deliverables": {"local_dir": str(site["deliverables_dir"])},
         "constraints": [],
     }
+
+
+def _placement_tp(devices, args):
+    """The AISBench topology derives TP from active devices, DP and PCP."""
+    dp = args.get("data-parallel-size", 1)
+    pcp = args.get("prefill-context-parallel-size", 1)
+    if type(dp) is not int or type(pcp) is not int or min(dp, pcp) < 1 or len(devices) % (dp * pcp):
+        raise TranslateError("DP/PCP 不匹配实例卡数")
+    return len(devices) // (dp * pcp)
 
 
 def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str = "/v1/models") -> tuple[dict[str, Any], dict[str, Any]]:
@@ -362,10 +370,13 @@ def to_plan(request: dict[str, Any], site: dict[str, Any], *, health_path: str =
         # top_input 层禁止写 tensor-parallel-size（GENERATED_ARGS），但 plan 的
         # 语义校验按 ``launch.args['tensor-parallel-size']`` 核对 DP/TP/PCP 与
         # devices 数量是否匹配、缺省按 1 算——派生表说的「派生」正是指在这里
-        # 按 ``len(devices)`` 写入。
+        # 按实例卡数与 DP/PCP 派生 TP。
         launch = {"program": "vllm serve", "preserve_reference": True,
-                  "args": {**copy.deepcopy(item.get("args") or {}), "tensor-parallel-size": len(devices)},
+                  "args": {**copy.deepcopy(item.get("args") or {}), "tensor-parallel-size": _placement_tp(devices, item.get("args") or {})},
                   "env": dict(launch_env)}
+        if site.get("serving_cwd"):
+            from tuner.executors.aisbench_pd import _launch_cwd
+            _launch_cwd(launch, {"cwd": site["serving_cwd"]})
         instances.append({
             "id": item["id"], "role": role,
             "placement": {"node": item["node"], "devices": devices},

@@ -2,30 +2,25 @@
 
 import argparse
 import copy
-from contextlib import nullcontext
 import hashlib
 import json
-import logging
 import re
 import time
 from pathlib import Path
 from statistics import median
-from threading import Event
 from urllib.parse import urlsplit
 
-from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.evaluate import execute_external_case
 from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.executor_factory import local_machine_id
 from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.plan_model import (
     normalize_external_plan,
     validate_eval_bindings,
 )
-from domain_agents.common.model_service.manager import DeploymentManager, save
+from domain_agents.common.model_service.manager import DeploymentManager, cleanup_workspace, save
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
 from .history import refresh_history
-from .observability import OBSERVATION_REF, observe, targets_for
+from .observability import OBSERVATION_REF
 from .settings import latency_slo_source, optix_settings
 from tuner.domains.handoff import PROTECTED_ENV, validate_domain_brief
-from tuner.executors.aisbench_baseline_result import _perf
 
 PROTECTED_FLAGS = {
     "model", "host", "port", "served-model-name", "pipeline-parallel-size",
@@ -36,7 +31,6 @@ PROTECTED_FLAGS = {
     "api-key", "ssl-keyfile", "ssl-certfile", "ssl-ca-certs", "middleware",
     "allowed-local-media-path", "allowed-media-domains", "help", "version", "headless",
 }
-log = logging.getLogger(__name__)
 DEFAULT_SEARCH_TRIALS = 20
 BENCHMARK_RESULT = "benchmark/result.json"
 PHASES = {"baseline", "search", "verify_baseline", "verify_winner"}
@@ -208,6 +202,9 @@ def apply_changes(baseline, changes, parameters, brief):
                 raise ValueError("decode context parallel size must divide TP")
             if min(tp, dp, local_dp, pcp, pp) < 1 or local_dp > dp or tp * pp * pcp * local_dp > len(service["cards"]):
                 raise ValueError("TP and local DP exceed the service's leased cards")
+            if deployment["mechanism"] == "single":
+                # AISBench places the active ranks; the node still owns the whole lease.
+                service["cards"] = service["cards"][:tp * pp * pcp * local_dp]
             if deployment["mechanism"] == "pd_disaggregated":
                 if local_dp != dp or tp * dp * pcp != len(service["cards"]):
                     raise ValueError("explicit PD service requires TP × DP × PCP to match its assigned cards")
@@ -264,7 +261,8 @@ class Tuning:
             raise ValueError("invalid Hyperparam brief")
         self.workspace = Path(brief["process"]["workspace_dir"]).resolve(strict=True)
         self.output = self.workspace / "trials"
-        self.manager = DeploymentManager(self.workspace / "evidence" / "model-service")
+        from tuner.domains.sdk_entry import _run_root
+        self.run_root = _run_root(Path(brief_path).resolve(), brief)
         self.trial_lock = DeploymentManager(self.output)
         self.grant = brief["resource_grant"]
         self.settings = optix_settings(brief)
@@ -313,10 +311,15 @@ class Tuning:
             self.latency_limits["tpot"] = latency_slo_source(brief)["tpot"]
         self.binding = fingerprint({"brief": brief, "inputs": self.inputs, "baseline": self.baseline})
 
+    def _cleanup(self):
+        from .aisbench import recover_trials
+        recover_trials(self.workspace, self.run_root)
+        cleanup_workspace(self.workspace, self.run_root)
+
     def rows(self):
         return [read(path) for path in sorted(self.output.glob("*/trial.json"))]
 
-    def measure(self, candidate):
+    def dispatch(self, candidate):
         trial_id, phase = candidate["id"], candidate["phase"]
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", trial_id) or phase not in PHASES:
             raise ValueError("invalid trial identity or phase")
@@ -327,10 +330,10 @@ class Tuning:
             raise ValueError("search requires a rationale and method card references")
         folder = self.output / trial_id
         with self.trial_lock.exclusive():
-            previous = self.manager.read()
-            if previous and previous["state"] != "stopped":
-                raise ValueError("previous deployment cleanup is unconfirmed")
             rows = self.rows()
+            if any(row["status"] == "dispatched" for row in rows):
+                raise ValueError("collect or abort the outstanding trial before dispatching another")
+            self._cleanup()
             if any(row["binding"] != self.binding for row in rows):
                 raise ValueError("frozen tuning inputs changed")
             folder.mkdir(parents=True, exist_ok=False)
@@ -338,7 +341,7 @@ class Tuning:
             record = {"id": trial_id, "binding": self.binding, "phase": phase, "status": "rejected",
                       "started": False, "cleanup": "not_started", "changes": changes}
             try:
-                self._measure(candidate, rows, folder, record)
+                self._dispatch(candidate, rows, folder, record)
             except Exception as error:
                 record["error"] = str(error)
                 raise
@@ -359,7 +362,7 @@ class Tuning:
         if attempts < self.limit and not deadline_reached:
             raise ValueError(f"Search has started {attempts}/{self.limit} trials; continue before verification or delivery")
 
-    def _measure(self, candidate, rows, folder, record):
+    def _dispatch(self, candidate, rows, folder, record):
         phase = candidate["phase"]
         attempts, deadline_reached = self._search_progress(rows)
         if phase in {"search", "baseline"} and deadline_reached:
@@ -410,54 +413,53 @@ class Tuning:
         save(folder / "execution-plan.json", execution)
         record.update(status="interrupted", started=True, digest=digest, concurrency=concurrency)
         save(folder / "trial.json", record)
-        try:
-            state = self.manager.start(execution, grant=self.grant)
-            if state["state"] != "ready":
-                raise ValueError("deployment did not become ready")
-            record["session_id"] = state["session_id"]
-            save(folder / "trial.json", record)
-            result_path = folder / BENCHMARK_RESULT
-            targets = []
-            if self.settings["metrics_enabled"]:
+        from .aisbench import dispatch_trial
+        receipt = dispatch_trial(self, execution, folder, case)
+        record.update(receipt, status="dispatched", cleanup="unconfirmed")
+
+    def collect(self, trial_id, *, abort=False):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", trial_id):
+            raise ValueError("invalid trial identity")
+        folder = self.output / trial_id
+        with self.trial_lock.exclusive():
+            record = read(folder / "trial.json")
+            if record["binding"] != self.binding or record["status"] != "dispatched":
+                raise ValueError("trial is not awaiting collection")
+            try:
+                if abort:
+                    record.update(status="failed", error="AISBench Agent invocation failed or was interrupted")
+                else:
+                    from .aisbench import collect_trial
+                    session, metrics, refs = collect_trial(self, folder, record)
+                    record.update(session_id=session, status="measured", metrics=metrics,
+                                  evidence=[str(ref) for ref in refs],
+                                  meets_slo=all(0 < metrics["latency"].get(f"{axis}_median_ms", float("inf")) <= limit
+                                                for axis, limit in self.latency_limits.items()))
+            except Exception as error:
+                record.update(status="failed", error=str(error))
+                raise
+            finally:
+                record["cleanup"] = "unconfirmed"
                 try:
-                    targets = targets_for(execution, self.inputs["pd_nodes"]
-                                          if deployment["mechanism"] == "pd_disaggregated" else None)
-                except (KeyError, TypeError, ValueError) as exc:
-                    log.warning("Unable to resolve OptiX metrics targets: %s", exc)
-                    record["observation_status"] = {"status": "skipped", "reason": str(exc)}
-            else:
-                record["observation_status"] = {"status": "skipped", "reason": "metrics disabled"}
-            if self.settings["metrics_enabled"] and not targets:
-                record.setdefault("observation_status", {"status": "skipped", "reason": "no metrics targets"})
-            if targets:
-                plan["service"]["metrics"] = targets
-            observation = (observe(folder, result_path.parent, targets,
-                                   interval=self.settings["metrics_interval_seconds"])
-                           if targets else nullcontext())
-            with observation:
-                result = execute_external_case(plan, self.bindings, case["case_id"], result_path.parent, Event(),
-                                               verified_local_host=self.tester["host"])
-            if result["performance_validity"] != "VERIFIED":
-                raise ValueError("AISBench performance evidence is unverified")
-            metrics, refs = _perf(result, result_path, case)
-            record.update(status="measured", metrics=metrics, evidence=[str(ref) for ref in refs],
-                          meets_slo=all(0 < metrics["latency"].get(f"{axis}_median_ms", float("inf")) <= limit
-                                        for axis, limit in self.latency_limits.items()))
-        except Exception:
-            record["status"] = "failed"
-            raise
-        finally:
-            record["cleanup"] = "unconfirmed"
-            if self.manager.stop()["state"] != "stopped":
-                raise ValueError("trial deployment cleanup is unconfirmed")
-            record["cleanup"] = "stopped"
+                    self._cleanup()
+                    record["cleanup"] = "stopped"
+                finally:
+                    from .observability import finish_observer
+                    finish_observer(folder)
+                    if (folder / OBSERVATION_REF).is_file():
+                        record["observation_ref"] = f"trials/{trial_id}/{OBSERVATION_REF}"
+                    else:
+                        record["observation_status"] = {"status": "skipped", "reason": "metrics evidence unavailable"}
+                    save(folder / "trial.json", record)
+                    refresh_history(self.output, knowledge_root=self.inputs.get("knowledge_root"))
+            return record
 
     def summarize(self, stop_reason, *, for_delivery=False):
         with self.trial_lock.exclusive():
-            state = self.manager.read()
-            if state and state["state"] != "stopped":
-                raise ValueError("deployment cleanup is unconfirmed")
             rows = self.rows()
+            if any(row["status"] == "dispatched" for row in rows):
+                raise ValueError("collect or abort the outstanding trial before delivery")
+            self._cleanup()
             if any(row["binding"] != self.binding for row in rows):
                 raise ValueError("frozen tuning inputs changed")
             attempts, deadline_reached = self._search_progress(rows)
@@ -511,7 +513,9 @@ def main():
     parser.add_argument("--inputs", type=Path)
     command = parser.add_subparsers(dest="action", required=True)
     command.add_parser("prepare")
-    command.add_parser("measure").add_argument("candidate", type=Path)
+    command.add_parser("dispatch").add_argument("candidate", type=Path)
+    command.add_parser("collect").add_argument("trial_id")
+    command.add_parser("abort").add_argument("trial_id")
     command.add_parser("summarize").add_argument("--stop-reason", required=True)
     command.add_parser("deliver").add_argument("--stop-reason", required=True)
     command.add_parser("cleanup")
@@ -526,13 +530,19 @@ def main():
             raise ValueError("invalid Hyperparam brief")
         workspace = Path(brief["process"]["workspace_dir"]).resolve(strict=True)
         with DeploymentManager(workspace / "trials").exclusive():
-            result = DeploymentManager(workspace / "evidence" / "model-service").stop()
+            from tuner.domains.sdk_entry import _run_root
+            from .aisbench import recover_trials
+            root = _run_root(args.brief.resolve(), brief)
+            recover_trials(workspace, root)
+            result = cleanup_workspace(workspace, root)
     else:
         if args.inputs is None:
-            parser.error("--inputs is required for measure and summarize")
+            parser.error("--inputs is required for dispatch, collect, abort and delivery")
         tuner = Tuning(args.brief, args.inputs)
-        if args.action == "measure":
-            result = tuner.measure(read(args.candidate))
+        if args.action == "dispatch":
+            result = tuner.dispatch(read(args.candidate))
+        elif args.action in {"collect", "abort"}:
+            result = tuner.collect(args.trial_id, abort=args.action == "abort")
         elif args.action == "deliver":
             from .delivery import export
 

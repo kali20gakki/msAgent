@@ -625,3 +625,129 @@ def test_kernel_uses_short_root_for_reported_socket_length():
     assert len(str(root / 'a' / task / '.runtime/control.sock').encode()) <= 107
     context.workspace = run / 'kernel/c0-r2'
     assert _deployment_location(context, 'o0') != (root, task)
+
+
+@pytest.mark.parametrize("topology", ["mixed", "single_node_pd", "dual_node_pd"])
+def test_optix_aisbench_order_preserves_candidate(tmp_path, pd_recipe, monkeypatch, topology):
+    from domain_agents.optix import aisbench as optix
+    from domain_agents.common.model_service.plan import from_resolved, validate_plan
+    from types import SimpleNamespace
+    from copy import deepcopy
+
+    recipe, site = deepcopy(pd_recipe)
+    if topology == "mixed":
+        recipe.pop("deployment")
+        recipe.update(model_path="/models/model", port=8100, tensor_parallel_size=2,
+                      served_model_name="model", npu_devices="4,5", serve_args={"max_model_len": 4096},
+                      serve_command=["vllm", "serve", "/models/model", "--max-model-len", "4096", "--tensor-parallel-size", "2"],
+                      env={"REMOVE_ME": "old"})
+    elif topology == "single_node_pd":
+        deployment = recipe["deployment"]
+        prefill, decode = deployment["nodes"]
+        prefill["cards"] = [4, 5]
+        prefill["runtime_device_ids"] = [4, 5]
+        prefill["ports"] = sorted(set(prefill["ports"]) | set(decode["ports"]))
+        deployment["nodes"] = [prefill]
+        for service in deployment["services"]:
+            if service["role"] == "prefill":
+                service["cards"] = [4]
+            elif service["role"] == "decode":
+                service["cards"] = [5]
+                service["node"] = "prefill"
+        router = deployment["services"][-1]
+        router["argv"][router["argv"].index("--decoder-hosts") + 1] = site["ip"]
+    baseline = from_resolved(recipe, host="compute-prefill", workspace="/work/tuner/optix")
+    execution = deepcopy(baseline)
+    model = next(s for s in execution["services"] if s["role"] != "router")
+    model["argv"].extend(["--api-server-count", "2"])
+    model.setdefault("env", {})["TEST_CANDIDATE"] = "on"
+    if topology == "mixed":
+        execution["nodes"][0]["env"].pop("REMOVE_ME")
+        model["argv"][model["argv"].index("--tensor-parallel-size") + 1] = "1"
+        model["argv"].extend(["--data-parallel-size", "2"])
+        structured = {
+            "compilation-config": {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
+            "speculative-config": {"method": "mtp", "num_speculative_tokens": 2},
+            "cudagraph-capture-sizes": [1, 2, 4],
+        }
+        for key, value in structured.items():
+            model["argv"].extend([f"--{key}", json.dumps(value)])
+    launch = tmp_path / "resolved.json"
+    atomic_write_json(launch, recipe)
+    workspace = tmp_path / "domain"
+    workspace.mkdir()
+    tuning = SimpleNamespace(workspace=workspace, run_root=tmp_path, baseline=baseline,
+                             brief={"process": {"read_only_paths": [str(launch)]},
+                                    "baseline_reference": {"launch": {"recipe_ref": str(launch)}}})
+    case = {"concurrency": 4, "input_tokens": 32, "output_tokens": 16, "formal_requests": 20,
+            "steady_state": False, "num_warmups": 1, "timeout_seconds": 120}
+    def site_for(root, resolved, **kwargs):
+        return {**site, **kwargs, "serving_env_delta": resolved.get("serving_env_delta", {})}
+    def request(root, mode, resolved, session, *, task_id, delivery, spec, deploy_site, pd_order):
+        order = pd_order[0] if pd_order else aisbench_deploy.translate(resolved, task_id=task_id, site=deploy_site)
+        order["task"]["eval_mode"] = "perf"
+        _add_perf(order)
+        order["evaluation"]["params"] = case
+        return order
+    monkeypatch.setattr(optix.ais, "_site", site_for)
+    monkeypatch.setattr(optix.ais, "_request", request)
+    monkeypatch.setattr(optix.os, "fsencode", lambda _: b"short")
+    native_validate = aisbench_deploy.validate
+    monkeypatch.setattr(aisbench_deploy, "validate", lambda order: native_validate({**order, "deliverables": {"local_dir": "/srv/delivery"}}))
+    prepared = optix.prepare_order(tuning, execution, workspace / "trial", case)
+    dispatch, order, plan, runtime, delivery, config, control = prepared
+    bindings = json.loads((dispatch / "deploy-bindings.json").read_text(encoding="utf-8"))
+    actual = compile_bound_deployment(plan, bindings)
+    group = "control/model" if topology == "mixed" else "prefill/model"
+    command = actual["groups"][group]["commands"][0]
+    assert command["argv"][command["argv"].index("--api-server-count") + 1] == "2"
+    assert command["env"]["TEST_CANDIDATE"] == "on"
+    assert plan["evaluation"]["cases"][0]["concurrency"] == 4
+    if topology == "mixed":
+        assert "REMOVE_ME" not in command["env"]
+        assert command["argv"][command["argv"].index("--tensor-parallel-size") + 1] == "1"
+        assert command["argv"][command["argv"].index("--data-parallel-size") + 1] == "2"
+        launch_args = plan["deployment"]["instances"][0]["launch"]["args"]
+        for key, expected in structured.items():
+            assert launch_args[key] == expected
+            assert json.loads(command["argv"][command["argv"].index(f"--{key}") + 1]) == expected
+
+    # Drive the same dispatch through the real OptiX agent adapter with a fake SDK and native receipt.
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import compiler
+    task = order["task"]["id"]
+    native = runtime / "results/operation/stage-result.json"
+    evidence = native.parent / "benchmark/summary.json"
+    calls = []
+    def invoke(prompt):
+        calls.append(prompt)
+        if len(calls) == 1:
+            runtime_digest = "a" * 64
+            review = {"schema_version": "1.0", "status": "APPROVED",
+                      "inputs": compiler.review_inputs(plan, bindings, runtime_digest),
+                      "unresolved": [], "evidence_refs": ["deploy-plan.json"]}
+            bundle = compiler.freeze_inputs(delivery / "frozen", plan, bindings, review, runtime_digest)
+            atomic_write_json(runtime / "service.json", {"task_id": task, "ownership": "owned", "service_id": "service",
+                                                        "bundle_sha256": bundle["sha256"], "runtime_sha256": runtime_digest})
+            atomic_write_json(native, {"performance_validity": "VERIFIED"})
+            atomic_write_json(evidence, {"native": True})
+        return SimpleNamespace(status="completed", error=None)
+    monkeypatch.setattr(optix, "prepare_order", lambda *_: prepared)
+    monkeypatch.setattr(optix, "Journal", lambda *_: SimpleNamespace(events=[
+        {"type": "evaluation.completed", "data": {"result_ref": "results/operation/stage-result.json"}}]))
+    monkeypatch.setattr(optix, "collect_released", lambda *_a, **_k: (
+        {"summary": {"task": {"frozen": {"directory": "frozen"}}}},
+        {"throughput_median": 100, "latency": {}}, [evidence]))
+    tuning.settings = {"metrics_enabled": False}
+    tuning.inputs = {}
+    folder = workspace / "trial"
+    folder.mkdir()
+    receipt = optix.dispatch_trial(tuning, execution, folder, case)
+    invoke(receipt["prompt"])
+    result = optix.collect_trial(tuning, folder, receipt)
+    assert result[0] == "service" and result[1]["throughput_median"] == 100
+    assert len(calls) == 1 and "Deploy and evaluate" in calls[0] and "Release the owned service" in calls[0]
+    assert folder / "task-summary.json" in result[2]
+    assert (folder / "benchmark/result.json").read_bytes() == native.read_bytes()
+    assert (folder / "benchmark/benchmark/summary.json").read_bytes() == evidence.read_bytes()
+    with pytest.raises(ValueError, match="dispatch changed"):
+        optix.collect_trial(tuning, folder, {**receipt, "dispatch_sha256": "invalid"})

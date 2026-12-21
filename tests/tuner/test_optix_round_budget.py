@@ -30,72 +30,45 @@ def test_search_requires_configured_attempts_unless_deadline_passed():
     tuning._require_search_finished(5, True)
 
 
-@pytest.mark.parametrize("metrics_enabled", [True, False])
-def test_trial_passes_fresh_directory_to_aisbench(tmp_path, monkeypatch, metrics_enabled):
-    from types import SimpleNamespace
+@pytest.mark.parametrize("phase", ["baseline", "search", "verify_baseline", "verify_winner"])
+def test_trial_delegates_each_phase_to_aisbench(tmp_path, monkeypatch, phase):
+    from domain_agents.optix import trial, aisbench
 
-    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import evaluate
-    from domain_agents.optix import trial
-
-    folder = tmp_path / "trials" / "base"
+    folder = tmp_path / "trials" / phase
     folder.mkdir(parents=True)
-    (folder / "candidate.json").write_text("{}", encoding="utf-8")
     tuning = object.__new__(trial.Tuning)
+    tuning.workspace = tuning.run_root = tmp_path
     tuning.brief = {"process": {}}
-    tuning.baseline = {
-        "mechanism": "single", "endpoint": {"host": "127.0.0.1", "port": 8100},
-        "services": [{"id": "model", "node": "local", "role": "model",
-                      "argv": ["vllm", "serve", "model", "--port", "8100"], "ports": [8100]}],
-    }
+    tuning.baseline = {"mechanism": "single"}
     tuning.grant = {}
+    tuning.limit = 1
     tuning.inputs = {"parameters": {}}
-    tuning.settings = {"metrics_enabled": metrics_enabled, "metrics_interval_seconds": 2}
+    tuning.settings = {"metrics_enabled": False, "allow_concurrency_search": True}
     tuning.latency_limits = {}
-    tuning.plan = {"unresolved": [], "test_binding": "tester", "service": {"model": "model"},
-                   "cases": [{"case_id": "perf", "concurrency": 16, "dataset_id": "synthetic"}]}
-    tuning.tester = {"host": "local", "model_path": str(tmp_path), "datasets": {}, "aisbench": "ais_bench"}
-    tuning.bindings = {"testers": {"tester": tuning.tester}}
-    tuning.manager = SimpleNamespace(start=lambda *_args, **_kwargs: {"state": "ready", "session_id": "s"},
-                                     stop=lambda: {"state": "stopped"})
-    from contextlib import nullcontext
-    observation_calls = []
-    def observe(*_, **kwargs):
-        observation_calls.append(kwargs["interval"])
-        return nullcontext()
-    monkeypatch.setattr(trial, "observe", observe)
+    tuning.plan = {"cases": [{"case_id": "perf", "concurrency": 16, "formal_requests": 80}]}
+    rows = [{"id": "base", "phase": "baseline", "status": "measured", "started": True, "digest": "baseline"}]
+    if phase.startswith("verify"):
+        rows.append({"id": "winner", "phase": "search", "status": "measured", "started": True,
+                     "cleanup": "stopped", "changes": {}, "concurrency": 20})
+    candidate = {"phase": phase, "changes": {}, "source_id": "winner"}
+    if phase == "search":
+        candidate["concurrency"] = 20
+    calls = []
+    def dispatch(owner, deployment, target, case):
+        assert owner is tuning and deployment == tuning.baseline and target == folder
+        calls.append(case["concurrency"])
+        return {"prompt": "delegate", "dispatch_sha256": "test"}
     monkeypatch.setattr(trial, "apply_changes", lambda *_: tuning.baseline)
     monkeypatch.setattr(trial, "normalize_external_plan", lambda plan: (plan, []))
-    monkeypatch.setattr(evaluate, "normalize_external_plan", trial.normalize_external_plan)
-    monkeypatch.setattr(evaluate, "validate_eval_bindings", lambda *_: None)
-    monkeypatch.setattr(evaluate.aisbench_cli, "write_config", lambda *args, **kwargs: "config")
-    monkeypatch.setattr(evaluate.aisbench_cli, "commands", lambda *_: [("perf", [])])
-
-    def execute(plan, bindings, case_id, target, *_args, **_kwargs):
-        if metrics_enabled:
-            assert plan["service"]["metrics"][0]["url"] == "http://127.0.0.1:8100/metrics"
-        else:
-            assert "metrics" not in plan["service"]
-        evaluate.prepare_case(plan, bindings, case_id, target, check_files=False)
-        (target / "result.json").write_text("{}", encoding="utf-8")
-        return {"performance_validity": "VERIFIED"}
-
-    def perf(_result, path, _case):
-        assert path == folder / "benchmark" / "result.json"
-        assert path.is_file()
-        return {"latency": {}}, [path]
-
-    monkeypatch.setattr(trial, "execute_external_case", execute)
-    monkeypatch.setattr(trial, "_perf", perf)
+    monkeypatch.setattr(trial, "cleanup_workspace", lambda *_: None)
+    monkeypatch.setattr(aisbench, "dispatch_trial", dispatch)
     record = {}
-    tuning._measure({"phase": "baseline", "changes": {}}, [], folder, record)
-    assert record["status"] == "measured"
-    assert record["cleanup"] == "stopped"
-    assert record["evidence"] == [str(folder / "benchmark" / "result.json")]
-    assert observation_calls == ([2] if metrics_enabled else [])
-    if not metrics_enabled:
-        assert record["observation_status"]["status"] == "skipped"
+    tuning._dispatch(candidate, rows, folder, record)
+    assert record["status"] == "dispatched" and record["cleanup"] == "unconfirmed"
+    assert calls == [20 if phase in {"search", "verify_winner"} else 16]
 
-def test_joint_summary_does_not_select_mismatched_verification(tmp_path):
+
+def test_joint_summary_does_not_select_mismatched_verification(tmp_path, monkeypatch):
     from contextlib import nullcontext
     from types import SimpleNamespace
     from domain_agents.optix.trial import Tuning
@@ -104,7 +77,8 @@ def test_joint_summary_does_not_select_mismatched_verification(tmp_path):
     tuning.brief = {"process": {}}
     tuning.baseline = {"mechanism": "single"}
     tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
-    tuning.manager = SimpleNamespace(read=lambda: None)
+    tuning.workspace = tuning.run_root = tmp_path
+    monkeypatch.setattr("domain_agents.optix.trial.cleanup_workspace", lambda *_: None)
     tuning.binding = "bound"
     tuning.limit = 2
     tuning.output = tmp_path
@@ -276,3 +250,110 @@ def test_summary_does_not_use_partial_latency_repeats(reverse):
     summary = _summarize_side(rows)
     assert summary["metrics"]["throughput_median"] == 110
     assert summary["metrics"]["latency"] == {"tpot_median_ms": 12}
+
+
+def test_trial_cleanup_failure_keeps_measurement_ineligible(tmp_path, monkeypatch):
+    from domain_agents.optix import aisbench, trial
+
+    tuning = object.__new__(trial.Tuning)
+    tuning.workspace = tuning.run_root = tmp_path
+    tuning.baseline = {"mechanism": "single"}
+    tuning.brief = {"process": {}}
+    tuning.inputs = {"parameters": {}}
+    tuning.limit = 1
+    tuning.grant = {}
+    tuning.settings = {"metrics_enabled": False}
+    tuning.latency_limits = {}
+    tuning.plan = {"cases": [{"concurrency": 16}]}
+    monkeypatch.setattr(trial, "apply_changes", lambda *_: tuning.baseline)
+    monkeypatch.setattr(trial, "normalize_external_plan", lambda plan: (plan, []))
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    tuning.output = tmp_path
+    tuning.binding = "bound"
+    tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
+    folder = tmp_path / "baseline"
+    folder.mkdir()
+    trial.save(folder / "trial.json", {"binding": "bound", "status": "dispatched"})
+    monkeypatch.setattr(aisbench, "collect_trial", lambda *_: ("owned", {"latency": {}, "throughput_median": 100}, []))
+    def fail_cleanup(*_):
+        raise ValueError("release unconfirmed")
+    monkeypatch.setattr(trial, "cleanup_workspace", fail_cleanup)
+    with pytest.raises(ValueError, match="release unconfirmed"):
+        tuning.collect("baseline")
+    assert trial.read(folder / "trial.json")["cleanup"] == "unconfirmed"
+
+
+
+@pytest.mark.parametrize("mechanism,repeats", [("single", 1), ("pd_disaggregated", 2)])
+def test_tuning_closed_loop_with_aisbench_trials(tmp_path, monkeypatch, mechanism, repeats):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from domain_agents.optix import aisbench, trial
+
+    tuning = object.__new__(trial.Tuning)
+    tuning.workspace = tuning.run_root = tmp_path
+    tuning.output = tmp_path / "trials"
+    tuning.binding = "bound"
+    tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
+    tuning.baseline = {"mechanism": mechanism}
+    tuning.brief = {"process": {}}
+    tuning.inputs = {"parameters": {}, "pd_nodes": {}}
+    tuning.limit = 1
+    tuning.grant = {}
+    tuning.settings = {"metrics_enabled": False, "allow_concurrency_search": True}
+    tuning.latency_limits = {}
+    tuning.plan = {"cases": [{"concurrency": 16, "formal_requests": 80}]}
+    monkeypatch.setattr(trial, "apply_changes", lambda base, edits, *_: {**base, "edits": edits})
+    monkeypatch.setattr(trial, "pd_execution_plan", lambda deployment, *_: deployment)
+    monkeypatch.setattr(trial, "normalize_external_plan", lambda plan: (plan, []))
+    monkeypatch.setattr(trial, "cleanup_workspace", lambda *_: None)
+    calls = []
+    def dispatch(owner, deployment, folder, case):
+        calls.append((folder.name, case["concurrency"]))
+        return {"prompt": "delegate", "dispatch_sha256": "test"}
+    def collect(owner, folder, record):
+        throughput = 120 if trial.read(folder / "deployment.json")["edits"] else 100
+        return folder.name, {"throughput_median": throughput, "latency": {}}, []
+    monkeypatch.setattr(aisbench, "dispatch_trial", dispatch)
+    monkeypatch.setattr(aisbench, "collect_trial", collect)
+    def measure(candidate):
+        tuning.dispatch(candidate)
+        return tuning.collect(candidate["id"])
+    changes = {"model": {"flags": {"max-num-seqs": {"op": "set", "value": 32}}}}
+    assert measure({"id": "base", "phase": "baseline", "changes": {}})["cleanup"] == "stopped"
+    assert measure({"id": "winner", "phase": "search", "changes": changes,
+                           "concurrency": 20, "reason": "test", "method_cards": ["method.md"]})["cleanup"] == "stopped"
+    for i in range(repeats):
+        measure({"id": f"base-{i}", "phase": "verify_baseline", "changes": {}})
+        measure({"id": f"winner-{i}", "phase": "verify_winner", "changes": changes, "source_id": "winner"})
+    summary = tuning.summarize("search target reached", for_delivery=True)
+    assert summary["status"] == "improved"
+    assert summary["candidate"]["concurrency"] == 20
+    assert summary["output_token_gain_pct"] == pytest.approx(20)
+    assert len(calls) == 2 + 2 * repeats
+    assert all(row["cleanup"] == "stopped" for row in tuning.rows())
+
+
+def test_dispatched_trial_must_be_collected_or_aborted(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from domain_agents.optix import trial
+
+    tuning = object.__new__(trial.Tuning)
+    tuning.workspace = tuning.run_root = tmp_path
+    tuning.output = tmp_path / "trials"
+    tuning.binding = "bound"
+    tuning.inputs = {}
+    tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
+    folder = tuning.output / "pending"
+    folder.mkdir(parents=True)
+    trial.save(folder / "trial.json", {"id": "pending", "binding": "bound", "status": "dispatched",
+                                      "phase": "baseline", "started": True, "cleanup": "unconfirmed"})
+    monkeypatch.setattr(tuning, "_cleanup", lambda: None)
+    with pytest.raises(ValueError, match="outstanding trial"):
+        tuning.dispatch({"id": "another", "phase": "baseline", "changes": {}})
+    with pytest.raises(ValueError, match="outstanding trial"):
+        tuning.summarize("done")
+    result = tuning.collect("pending", abort=True)
+    assert result["status"] == "failed" and result["cleanup"] == "stopped"
