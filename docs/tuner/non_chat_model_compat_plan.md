@@ -140,7 +140,7 @@ AISBench CLI 的配置生成器 [aisbench_cli.py](../../src/domain_agents/aisben
 字段含义：
 
 - `chat_template_available`：`true` / `false` / `null`（未知）；
-- `accuracy_api_mode`：`chat` / `completion` / `unknown`；
+- `accuracy_api_mode`：最终生效模式，只有 `chat` / `completion`；配置层的 `auto` 在解析阶段展开，探测无法判断时回退到 `chat` 并记 warning，不把 `unknown` 写进最终配置；
 - `accuracy_task`：effective task 名；
 - `source`：`explicit` / `auto` / `legacy`；
 - `warnings`：兼容性探测或归一化产生的非致命提示。
@@ -181,6 +181,8 @@ aisbench:
   accuracy_task: auto          # auto 或具体 task 名
 ```
 
+这里的 `auto` **不是运行时“先试 chat，失败再重试 completion”**。它是在冻结配置前，根据 tokenizer 能力做一次预选择；选中后本 run 固定使用该模式，结果里带有效模式，便于审计。
+
 解析规则：
 
 1. 显式 `accuracy_api_mode` + 显式 `accuracy_task`；
@@ -214,6 +216,30 @@ unknown + 任意 task
 - 旧 run 已有冻结 `top_input.json`：resume 时直接复用冻结件，不重新做能力探测、不改变原 task/mode；
 - 新逻辑只在生成新 top_input / 新 run 的冻结阶段生效；
 - 不新增必填字段，因此旧 top_input 仍应通过 schema。
+
+### 3.5 `accuracy_api_mode` 的三种配置值
+
+`accuracy_api_mode` 是精度评测调用模型服务时使用的接口模式。它最容易和“prompt 模板是什么”混淆，实际区别如下：
+
+| 值 | 含义 | 请求接口 | 适用场景 |
+|---|---|---|---|
+| `auto` | 根据 tokenizer 能力自动预选择；无法判断时按旧行为 `chat` 并记 warning | 由最终 effective 模式决定 | 默认值；不确定模型类型时使用 |
+| `chat` | 使用对话接口：消息按角色（user/assistant）发送，由服务端按 tokenizer 的 `chat_template` 渲染成对话格式 | `/v1/chat/completions` | 有 `chat_template` 的 chat/instruct 模型；保持现有行为 |
+| `completion` | 使用补全接口：直接发送原始文本 prompt，不使用对话角色和 chat_template | `/v1/completions` | 没有 `chat_template` 的 base 模型，或非对话微调模型 |
+
+说明：
+
+- **`auto`**：不是运行时重试策略；只在配置冻结前探测一次。它不能判断模型是否经过指令微调，只能判断 tokenizer 是否有 chat_template。
+- **`chat`**：当前精度路径的默认模式。它要求模型服务能按 chat_template 渲染消息；没有 chat_template 的 base 模型会在这里失败。
+- **`completion`**：用于没有 `chat_template` 的模型。它要求使用字符串 prompt 的 task（例如 `gpqa_gen_0_shot_str`），不要把 chat prompt task 直接配在 completion 下；本方案会自动归一化并记录 warning。
+- **`unknown` 不是 e2e_config 的配置值**，只是能力探测内部结果；最终 effective 配置只有 `chat` / `completion`。
+
+**`completion` 只适合没有 `chat_template`、非对话微调的模型，不是通用推荐值。**
+
+- 一般 chat/instruct 模型应继续使用 `chat`，不要为了“看起来简单”改成 `completion`；
+- base 模型即使 tokenizer 恰好带了 chat_template，也不代表它经过指令微调；如果明确要走 completion，应显式写 `accuracy_api_mode: completion`；
+- `completion` 与 `chat` 的 prompt、采样默认值、判分方式可能不同，两者的 accuracy 不可直接横向比较；
+- 无论选哪种模式，性能测试仍使用 AISBench perf 的 completions 协议，不受该字段影响。
 
 ## 4. AISBench CLI 的适配
 
@@ -331,6 +357,52 @@ Quant 的精度工单不是从 `aisbench_baseline._request()` 生成的，而是
 
 ### 6.1 Setup 向导
 
+**当前状态：`msagent-setup` 还不支持生成这两个新字段。** 当前 setup contract 的允许字段、配置生成器和示例里都没有 `accuracy_api_mode` / `accuracy_task`；直接手写时也可能被现有字段门当成未知字段。实现本方案时必须同步改造 setup，不能只改运行时。
+
+实现后，`e2e_config.yaml` 的新增内容是**两个可选字段**（旧配置不写仍然合法）：
+
+```yaml
+aisbench:
+  accuracy_api_mode: auto      # auto | chat | completion
+  accuracy_task: auto          # auto 或具体 task 名
+```
+
+给 base 模型的显式配置示例：
+
+```yaml
+aisbench:
+  accuracy_api_mode: completion
+  accuracy_task: gpqa_gen_0_shot_str
+  accuracy_max_out_len: 16384
+  accuracy_generation_kwargs:
+    temperature: 0
+  gpqa_dataset_dir: /workspace/datasets
+  perf:
+    num_prompts: 240
+    input_len: 128
+    output_len: 128
+    batch_size: 16
+    request_rate: 0
+    seed: 0
+    temperature: 0
+    num_warmups: 16
+  performance_metric_stage: stable
+```
+
+`msagent-setup` 的适配要求：
+
+- setup contract、配置校验允许 `accuracy_api_mode` / `accuracy_task` 两个可选字段；缺省合法，旧配置不受影响；
+- 向导探测 tokenizer 是否有 chat_template，给出推荐值：
+  - 有 chat_template：默认/推荐 `chat`；
+  - 没有 chat_template：推荐 `completion` + `gpqa_gen_0_shot_str`；
+  - 探测失败：保留 `auto`/旧行为 `chat` 并显示 warning，不阻止配置生成；
+- 生成 YAML 时写入这两个字段（或在采用旧值时可省略但展示 effective 模式）；确认页展示最终 effective 的 `api_mode`、`accuracy_task` 和 warnings；
+- **必须在向导说明中写明限制**：
+  - `completion` 适合没有 `chat_template`、非对话微调的模型；
+  - 一般 chat/instruct 模型应使用 `chat` 或 `auto`，不要为了简化改成 `completion`；
+  - `auto` 只根据 tokenizer 的 chat_template 判断技术接口，不能判断模型是否经过指令微调；
+  - base 模型如果自带 chat_template 但仍希望非对话评测，需要显式选择 `completion`；
+- 向导/文档中提供两种典型配置示例（chat 模型、base 模型），避免用户误把 completion 当成通用默认值；
 - [measure_gpqa_prompt.py](../../skills/msagent-task-setup/scripts/measure_gpqa_prompt.py) 增加 completion 模式测量：
   - 使用 `gpqa_gen_0_shot_str` 的原始字符串 prompt；
   - 直接 `tokenizer.encode()`，不调用 `apply_chat_template()`；
@@ -339,8 +411,7 @@ Quant 的精度工单不是从 `aisbench_baseline._request()` 生成的，而是
   - 允许用户提供有来源的保守 token 上界；
   - 不因为“没有 chat_template”直接判定配置非法；
 - `probe_environment.py` 记录 tokenizer 是否有 chat_template；
-- setup contract 允许新增的可选配置；
-- 更新 `benchmark-policy.md`、`input.md`、`environment.md` 等项目内文档中的 chat-template 假设。
+- 更新 `benchmark-policy.md`、`input.md`、`environment.md`、`e2e_config_reference.md` 等项目内文档中的 chat-template 假设和字段说明。
 
 ### 6.2 模型侧
 
@@ -380,7 +451,7 @@ Quant 的精度工单不是从 `aisbench_baseline._request()` 生成的，而是
 | FINAL_BENCH / post-run | 继承有效配置 | 与 baseline 同源；不新增独立拒绝条件 |
 | QUANT | goal/top_input 透传 `api_mode` | 缺省时软 auto；不新增 chat_template 必填校验 |
 | KERNEL / HYPERPARAM | 性能路径不变 | 不新增精度/chat 必填校验；post-run 仍按开关 |
-| Setup | completion prompt 测量 | 测量失败允许 unavailable/保守上界；不因无 chat_template 直接判定失败 |
+| Setup | 探测推荐 mode/task，生成可选配置，completion prompt 测量 | 探测失败保留 auto/旧行为并记 warning；测量失败允许 unavailable/保守上界；不因无 chat_template 直接判定失败 |
 | 结果收集 | 记录 task/mode | 不一致先记 warning/limitation，不新增 fatal 校验 |
 | 旧 run | 不重算画像 | 复用冻结 top_input；旧 chat 行为不变 |
 
@@ -418,9 +489,13 @@ Quant 的精度工单不是从 `aisbench_baseline._request()` 生成的，而是
   - 默认 task 与文档一致；
   - 无显式 mode 时仍能软回退。
 - Setup：
+  - 有 chat_template → 推荐/保持 `chat`；
+  - 无 chat_template → 推荐 `completion` + `gpqa_gen_0_shot_str`；
+  - 生成的 `e2e_config.yaml` 包含两个可选字段，旧配置不写仍合法；
   - completion prompt 测量不调用 `apply_chat_template`；
   - 测量失败返回 warning/unavailable；
-  - 保守上界路径可用。
+  - 保守上界路径可用；
+  - 向导/文档渲染出“completion 仅适合没有 chat_template、非对话微调的模型”的说明。
 
 ### 8.2 回归与集成
 
