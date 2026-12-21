@@ -354,10 +354,11 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
                 )
             if brief.get("domain") == "hyperparam":
                 from domain_agents.common.model_service.manager import cleanup_workspace
-
-                cleanup_workspace(workspace, run_root)
+                from domain_agents.optix.aisbench import recover_trials
                 from domain_agents.optix.cleanup import check_legacy_cleanup
 
+                recover_trials(workspace, run_root)
+                cleanup_workspace(workspace, run_root)
                 check_legacy_cleanup(workspace)
             if progress_store is not None:
                 progress_store.safe(

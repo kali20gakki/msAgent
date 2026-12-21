@@ -163,7 +163,7 @@ def test_completed_and_matching_delivery_exits_zero(
 def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeypatch):
     from tuner.domains.brief import build_domain_brief
     from domain_agents.common.model_service import manager
-    from domain_agents.optix import cleanup
+    from domain_agents.optix import aisbench, cleanup
 
     run_dir = tmp_path / "tuner-demo-run"
     brief = build_domain_brief(_sources(run_dir=str(run_dir), slot="hyperparam"))
@@ -176,10 +176,11 @@ def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeyp
     fake_sdk.answer = _FakeResult(data=dict(payload))
     monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
     cleaned = []
-    monkeypatch.setattr(manager, "cleanup_workspace", lambda ws, root: cleaned.append((ws, root)))
+    monkeypatch.setattr(aisbench, "recover_trials", lambda ws, root: cleaned.append(("recover", ws, root)))
+    monkeypatch.setattr(manager, "cleanup_workspace", lambda ws, root: cleaned.append(("cleanup", ws, root)))
     monkeypatch.setattr(cleanup, "check_legacy_cleanup", lambda *_: None)
     assert entry.main(_argv(brief_path, role="optix")) == 0
-    assert cleaned == [(workspace, run_dir)]
+    assert cleaned == [("recover", workspace, run_dir), ("cleanup", workspace, run_dir)]
     assert fake_sdk.calls[0]["tool_registry"].get("report_progress")
     with pytest.raises(ValueError, match="Application tool is not registered"):
         fake_sdk.calls[0]["tool_registry"].get("bind_optix_run")
@@ -247,6 +248,29 @@ def test_hyperparam_progress_write_failure_does_not_block_delivery(tmp_path, fak
     monkeypatch.setattr(progress, "atomic_json", unavailable)
     assert entry.main(_argv(brief_path, role="optix")) == 0
     assert fake_sdk.calls[0]["tool_registry"].get("report_progress")
+
+
+def test_hyperparam_interrupted_session_recovers_before_cleanup(tmp_path, fake_sdk, monkeypatch):
+    from tuner.domains.brief import build_domain_brief
+    from domain_agents.common.model_service import manager
+    from domain_agents.optix import aisbench, cleanup
+
+    run_dir = tmp_path / "tuner-demo-run"
+    brief = build_domain_brief(_sources(run_dir=str(run_dir), slot="hyperparam"))
+    workspace = Path(brief["process"]["workspace_dir"])
+    workspace.mkdir(parents=True)
+    brief_path = workspace / "handoff_brief.json"
+    brief_path.write_text(json.dumps(brief), encoding="utf-8")
+    fake_sdk.answer = RuntimeError("agent interrupted")
+    monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
+    calls = []
+    monkeypatch.setattr(aisbench, "recover_trials", lambda ws, root: calls.append(("recover", ws, root)))
+    monkeypatch.setattr(manager, "cleanup_workspace", lambda ws, root: calls.append(("cleanup", ws, root)))
+    monkeypatch.setattr(cleanup, "check_legacy_cleanup", lambda *_: None)
+
+    with pytest.raises(RuntimeError, match="agent interrupted"):
+        entry.main(_argv(brief_path, role="optix"))
+    assert calls == [("recover", workspace, run_dir), ("cleanup", workspace, run_dir)]
 
 
 def test_hyperparam_cleanup_failure_is_reported_without_marking_success(tmp_path, fake_sdk, monkeypatch):
