@@ -46,7 +46,7 @@ from msagent.core.constants import CONFIG_CONVERSATION_HISTORY_DIR
 from msagent.llms.factory import LLMFactory
 from msagent.middlewares.model_retry import LoggingModelRetryMiddleware
 from msagent.middlewares.tool_result_eviction import ToolResultEvictionMiddleware
-from msagent.skills.factory import DEFAULT_SKILL_CATEGORY
+from msagent.skills.factory import DEFAULT_SKILL_CATEGORY, skill_matches_pattern
 from msagent.tools.catalog import (
     fetch_skills,
     fetch_tools,
@@ -91,7 +91,7 @@ _FILTERED_SKILLS_SYSTEM_PROMPT_PREFIX = """
 
 ## Skills
 
-Use only the skills listed below. Call `get_skill(name, category)` before using a skill, then follow the SKILL.md workflow.
+Use only the skills listed below. Call `get_skill(name, category[, group])` before using a skill, then follow the SKILL.md workflow.
 """
 _COMPACT_BASE_AGENT_PROMPT = """You are a tool-using agent. Be concise, accurate, and action-oriented.
 
@@ -255,19 +255,27 @@ class _FilteredSkillsMiddleware(SkillsMiddleware):
     def __init__(self, *, backend: Any, sources: list[str], allowed_skills: list[Any] | None) -> None:
         super().__init__(backend=backend, sources=sources)
         self._default_allowed_skill_names = {
-            str(getattr(skill, "name", "")).strip()
+            (
+                str(getattr(skill, "category", DEFAULT_SKILL_CATEGORY)).strip(),
+                str(getattr(skill, "group", "") or "").strip(),
+                str(getattr(skill, "name", "")).strip(),
+            )
             for skill in (allowed_skills or [])
             if str(getattr(skill, "name", "")).strip()
         }
         self.system_prompt_prefix = _FILTERED_SKILLS_SYSTEM_PROMPT_PREFIX
 
-    def _allowed_skill_names(self, runtime: Any | None = None) -> set[str]:
+    def _allowed_skill_names(self, runtime: Any | None = None) -> set[tuple[str, str, str]]:
         context = getattr(runtime, "context", None)
         runtime_skills = getattr(context, "skill_catalog", None)
         if not isinstance(runtime_skills, list) or not runtime_skills:
             return set(self._default_allowed_skill_names)
         return {
-            str(getattr(skill, "name", "")).strip()
+            (
+                str(getattr(skill, "category", DEFAULT_SKILL_CATEGORY)).strip(),
+                str(getattr(skill, "group", "") or "").strip(),
+                str(getattr(skill, "name", "")).strip(),
+            )
             for skill in runtime_skills  # pylint: disable=not-an-iterable
             if str(getattr(skill, "name", "")).strip()
         }
@@ -277,10 +285,47 @@ class _FilteredSkillsMiddleware(SkillsMiddleware):
         skills_metadata: list[dict[str, Any]],
         runtime: Any | None = None,
     ) -> list[dict[str, Any]]:
-        allowed_skill_names = self._allowed_skill_names(runtime)
-        if not allowed_skill_names:
+        allowed_skills = self._allowed_skill_names(runtime)
+        if not allowed_skills:
             return []
-        return [skill for skill in skills_metadata if str(skill.get("name", "")).strip() in allowed_skill_names]
+        filtered: list[dict[str, Any]] = []
+        for metadata in skills_metadata:
+            name = str(metadata.get("name", "")).strip()
+            category = str(metadata.get("category", "")).strip()
+            metadata_group = metadata.get("group")
+            candidates = [item for item in allowed_skills if item[2] == name]
+            category_candidates = [item for item in candidates if item[0] == category]
+            if category_candidates:
+                candidates = category_candidates
+            if metadata_group is not None:
+                candidates = [item for item in candidates if item[1] == str(metadata_group).strip()]
+
+            same_name_metadata_count = sum(str(item.get("name", "")).strip() == name for item in skills_metadata)
+            metadata_path = str(metadata.get("path", "")).replace("\\", "/").rstrip("/").casefold()
+            if metadata_path:
+                path_candidates = []
+                for module, skill_group, skill_name in candidates:
+                    suffixes = (
+                        (f"/{module}/{skill_group}/{skill_name}/skill.md", f"/{skill_group}/{skill_name}/skill.md")
+                        if skill_group
+                        else (f"/{module}/{skill_name}/skill.md", f"/{skill_name}/skill.md")
+                    )
+                    if any(metadata_path.endswith(suffix.casefold()) for suffix in suffixes):
+                        path_candidates.append((module, skill_group, skill_name))
+                if path_candidates:
+                    candidates = path_candidates
+                elif same_name_metadata_count > 1 and any(item[1] for item in candidates):
+                    continue
+
+            if not candidates or (len(candidates) > 1 and same_name_metadata_count > 1):
+                continue
+            selected = candidates[0]
+            enriched_metadata = dict(metadata)
+            if selected[1]:
+                enriched_metadata.setdefault("category", selected[0])
+                enriched_metadata.setdefault("group", selected[1])
+            filtered.append(enriched_metadata)
+        return filtered
 
     def _sorted_filtered_skills(
         self,
@@ -291,6 +336,7 @@ class _FilteredSkillsMiddleware(SkillsMiddleware):
             self._filter_skills_metadata(skills_metadata, runtime),
             key=lambda skill: (
                 str(skill.get("category", "default")).casefold(),
+                str(skill.get("group", "") or "").casefold(),
                 str(skill.get("name", "")).casefold(),
             ),
         )
@@ -303,7 +349,13 @@ class _FilteredSkillsMiddleware(SkillsMiddleware):
         lines: list[str] = []
         for skill in sorted_skills:
             category = str(skill.get("category", "default"))
-            display_name = skill["name"] if category == DEFAULT_SKILL_CATEGORY else f"{category}/{skill['name']}"
+            group = str(skill.get("group", "") or "").strip()
+            if category == DEFAULT_SKILL_CATEGORY:
+                display_name = skill["name"]
+            elif group:
+                display_name = f"{category}/{group}/{skill['name']}"
+            else:
+                display_name = f"{category}/{skill['name']}"
             lines.append(f"- `{display_name}`: {skill['description']}")
             lines.append(f"  Read `{skill['path']}` for full instructions.")
         return "\n".join(lines)
@@ -1350,26 +1402,16 @@ class AgentFactory:
             if not path.is_dir():
                 continue
 
-            # DeepAgents scans only ``source/<skill>/SKILL.md``. Built-in
-            # skills are grouped as ``skills/<category>/<skill>/SKILL.md``,
-            # so expose each category as an individual source.
-            child_dirs = sorted(
-                (child for child in path.iterdir() if child.is_dir()),
-                key=lambda item: item.name,
-            )
-            if any((child / "SKILL.md").is_file() for child in child_dirs):
-                sources.append(str(path))
-            sources.extend(
-                str(child)
-                for child in child_dirs
-                if any((skill_dir / "SKILL.md").is_file() for skill_dir in child.iterdir() if skill_dir.is_dir())
-            )
-            # A directory that is itself one skill is not a scan root. deepagents
-            # reads ``source/<skill>/SKILL.md``, so expose the parent instead.
-            if (path / "SKILL.md").is_file() and str(path) not in sources:
-                parent = str(path.parent)
-                if parent not in sources:
-                    sources.append(parent)
+            # DeepAgents scans ``source/<skill>/SKILL.md``. For arbitrary
+            # module/group depth, expose each directory containing skill dirs.
+            for skill_file in sorted(path.rglob("SKILL.md")):
+                source = skill_file.parent.parent
+                if source == path.parent:
+                    # The input path itself is one skill directory.
+                    source = path.parent
+                source_text = str(source)
+                if source_text not in sources:
+                    sources.append(source_text)
         return sources
 
     @staticmethod
@@ -1445,20 +1487,20 @@ class AgentFactory:
         if not positive_patterns:
             return []
 
-        def matches(pattern: str, *, category: str, name: str) -> bool:
-            parts = pattern.split(":")
-            if len(parts) != 2:
-                return False
-            category_p, name_p = parts
-            return fnmatch(category, category_p) and fnmatch(name, name_p)
-
         filtered: list[Any] = []
         for skill in skills:
             category = str(getattr(skill, "category", "default"))
+            group = str(getattr(skill, "group", "") or "")
             name = str(getattr(skill, "name", ""))
-            if not any(matches(pattern, category=category, name=name) for pattern in positive_patterns):
+            if not any(
+                skill_matches_pattern(pattern, category=category, group=group, name=name)
+                for pattern in positive_patterns
+            ):
                 continue
-            if any(matches(pattern, category=category, name=name) for pattern in negative_patterns):
+            if any(
+                skill_matches_pattern(pattern, category=category, group=group, name=name)
+                for pattern in negative_patterns
+            ):
                 continue
             filtered.append(skill)
         return filtered

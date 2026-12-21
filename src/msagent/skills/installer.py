@@ -47,12 +47,15 @@ class SkillInstallResult:
     pattern: str
     source_root: Path
     target_root: Path
+    group: str | None = None
     warnings: list[str] = field(default_factory=list)
 
     @property
     def display_name(self) -> str:
         if self.category == DEFAULT_SKILL_CATEGORY:
             return self.name
+        if self.group:
+            return f"{self.category}/{self.group}/{self.name}"
         return f"{self.category}/{self.name}"
 
 
@@ -88,11 +91,13 @@ class SkillInstaller:
                 "The skill will still be installed."
             )
 
-        category = self._infer_category(source_root)
-        pattern = f"{category}:{name}"
+        category, group = self._infer_location(source_root)
+        pattern = f"{category}/{group}:{name}" if group else f"{category}:{name}"
         target_dir_name = self._build_target_dir_name(name)
         if category == DEFAULT_SKILL_CATEGORY:
             target_root = self.skills_dir / target_dir_name
+        elif group:
+            target_root = self.skills_dir / category / group / target_dir_name
         else:
             target_root = self.skills_dir / category / target_dir_name
         target_skill_file = target_root / "SKILL.md"
@@ -107,7 +112,8 @@ class SkillInstaller:
 
         try:
             installed_skills = await self.skill_factory.load_skills(self.skills_dir)
-            installed = installed_skills.get(category, {}).get(name)
+            catalog_key = f"{group}/{name}" if group else name
+            installed = installed_skills.get(category, {}).get(catalog_key)
             if installed is None or installed.path.resolve() != target_skill_file.resolve():
                 raise SkillInstallError("Installed skill could not be loaded from the destination directory")
         except Exception:
@@ -118,6 +124,7 @@ class SkillInstaller:
             name=name,
             description=description,
             category=category,
+            group=group,
             pattern=pattern,
             source_root=source_root,
             target_root=target_root,
@@ -168,8 +175,14 @@ class SkillInstaller:
             return
 
         existing = await self.skill_factory.load_skills(shadowing_dirs)
-        category, name = pattern.split(":", 1)
-        shadowed_skill = existing.get(category, {}).get(name)
+        category_group, name = pattern.split(":", 1)
+        if "/" in category_group:
+            category, group = category_group.split("/", 1)
+            catalog_key = f"{group}/{name}"
+        else:
+            category = category_group
+            catalog_key = name
+        shadowed_skill = existing.get(category, {}).get(catalog_key)
         if shadowed_skill is not None:
             raise SkillInstallError(
                 f"Skill '{pattern}' is already provided by a higher-priority directory: "
@@ -184,8 +197,18 @@ class SkillInstaller:
 
     @staticmethod
     def _infer_category(source_root: Path) -> str:
-        parent = source_root.parent
-        grandparent = parent.parent
-        if grandparent.name == "skills" and parent.name:
-            return parent.name
-        return DEFAULT_SKILL_CATEGORY
+        return SkillInstaller._infer_location(source_root)[0]
+
+    @staticmethod
+    def _infer_location(source_root: Path) -> tuple[str, str | None]:
+        """Infer module/group when installing from a skills/<module>/<group>/<skill> tree."""
+        parts = source_root.parts
+        for index in range(len(parts) - 2, -1, -1):
+            if parts[index].casefold() != "skills":
+                continue
+            location = parts[index + 1 : -1]
+            if len(location) == 1:
+                return location[0], None
+            if len(location) >= 2:
+                return location[0], "/".join(location[1:])
+        return DEFAULT_SKILL_CATEGORY, None

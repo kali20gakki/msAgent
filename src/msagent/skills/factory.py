@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from pathlib import Path
 
 import yaml  # type: ignore[import-untyped]
@@ -31,6 +32,24 @@ DEFAULT_SKILL_CATEGORY = "default"
 BASIC_SKILL_CATEGORY = "basic"
 
 
+def skill_matches_pattern(pattern: str, *, category: str, group: str | None, name: str) -> bool:
+    """Match ``module[/group]:skill`` while keeping legacy module patterns valid."""
+    parts = pattern.split(":")
+    if len(parts) != 2:
+        return False
+
+    module_group_pattern, name_pattern = parts
+    if "/" in module_group_pattern:
+        module_pattern, group_pattern = module_group_pattern.split("/", 1)
+        group_value = group or ""
+        if not fnmatch(category, module_pattern) or not fnmatch(group_value, group_pattern):
+            return False
+    elif not fnmatch(category, module_group_pattern):
+        return False
+
+    return fnmatch(name, name_pattern)
+
+
 @dataclass(frozen=True, slots=True)
 class Skill:
     """Serializable view of a skill used by CLI and catalog tools."""
@@ -39,6 +58,7 @@ class Skill:
     description: str
     category: str
     path: Path
+    group: str | None = None
 
     @property
     def root_dir(self) -> Path:
@@ -48,11 +68,20 @@ class Skill:
     def display_name(self) -> str:
         if self.category == DEFAULT_SKILL_CATEGORY:
             return self.name
+        if self.group:
+            return f"{self.category}/{self.group}/{self.name}"
         return f"{self.category}/{self.name}"
 
     @property
     def welcome_name(self) -> str:
+        if self.group:
+            return f"{self.category}/{self.group}:{self.name}"
         return f"{self.category}:{self.name}"
+
+    @property
+    def catalog_key(self) -> str:
+        """Unique key within the module, including its optional group path."""
+        return f"{self.group}/{self.name}" if self.group else self.name
 
     def get_script_relative_paths(self, limit: int = 8) -> list[str]:
         scripts_dir = self.root_dir / "scripts"
@@ -91,8 +120,8 @@ class SkillFactory:
 
                 loaded.setdefault(skill.category, {})
                 # First one wins to avoid unstable duplicate ordering.
-                loaded[skill.category].setdefault(skill.name, skill)
-                self._module_map[f"{skill.category}:{skill.name}"] = skill.category
+                loaded[skill.category].setdefault(skill.catalog_key, skill)
+                self._module_map[skill.welcome_name] = skill.category
 
         return loaded
 
@@ -152,12 +181,25 @@ class SkillFactory:
         if not name:
             return None
 
-        parent = skill_file.parent.parent
-        category = parent.name if parent != base_dir and parent.exists() else DEFAULT_SKILL_CATEGORY
+        try:
+            relative_parts = skill_file.relative_to(base_dir).parts
+        except ValueError:
+            relative_parts = ()
+
+        category = DEFAULT_SKILL_CATEGORY
+        group: str | None = None
+        if len(relative_parts) >= 3:
+            # Layouts rooted at skills/: module/skill/SKILL.md or
+            # module/group/.../skill/SKILL.md. Any directory between the
+            # module and skill directory is treated as a group path.
+            category = relative_parts[0]
+            if len(relative_parts) >= 4:
+                group = "/".join(relative_parts[1:-2])
 
         return Skill(
             name=name,
             description=description,
             category=category,
             path=skill_file,
+            group=group,
         )

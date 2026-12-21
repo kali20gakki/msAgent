@@ -83,15 +83,24 @@ async def _fallback_skill_catalog() -> list[Any]:
 
 def _skill_payload(skill: Any) -> dict[str, str]:
     category = str(getattr(skill, "category", DEFAULT_SKILL_CATEGORY))
+    group = str(getattr(skill, "group", "") or "").strip()
     name = str(getattr(skill, "name", ""))
     description = str(getattr(skill, "description", ""))
-    display_name = name if category == DEFAULT_SKILL_CATEGORY else f"{category}/{name}"
-    return {
+    if category == DEFAULT_SKILL_CATEGORY:
+        display_name = name
+    elif group:
+        display_name = f"{category}/{group}/{name}"
+    else:
+        display_name = f"{category}/{name}"
+    payload = {
         "display_name": display_name,
         "category": category,
         "name": name,
         "description": description,
     }
+    if group:
+        payload["group"] = group
+    return payload
 
 
 class FetchSkillsInput(BaseModel):
@@ -115,6 +124,7 @@ async def fetch_skills(*, pattern: str = ".*", runtime: Any = None) -> str:
         catalog,
         key=lambda skill: (
             str(getattr(skill, "category", DEFAULT_SKILL_CATEGORY)).casefold(),
+            str(getattr(skill, "group", "") or "").casefold(),
             str(getattr(skill, "name", "")).casefold(),
         ),
     ):
@@ -128,10 +138,17 @@ async def fetch_skills(*, pattern: str = ".*", runtime: Any = None) -> str:
 class GetSkillInput(BaseModel):
     name: str = Field(description="Skill name")
     category: str | None = Field(default=None, description="Optional skill category")
+    group: str | None = Field(default=None, description="Optional skill group path")
 
 
 @tool("get_skill", args_schema=GetSkillInput)
-async def get_skill(*, name: str, category: str | None = None, runtime: Any = None) -> str:
+async def get_skill(
+    *,
+    name: str,
+    category: str | None = None,
+    group: str | None = None,
+    runtime: Any = None,
+) -> str:
     """Return SKILL.md content for a selected skill."""
     catalog = _runtime_skill_catalog(runtime)
     if not catalog:
@@ -145,9 +162,27 @@ async def get_skill(*, name: str, category: str | None = None, runtime: Any = No
         skills = [skill for skill in skills if getattr(skill, "category", None) == category]
         if not skills:
             raise ToolException(f"Skill '{name}' not found in category '{category}'")
-    elif len(skills) > 1:
-        categories = ", ".join(sorted({getattr(skill, "category", "") for skill in skills}))
-        raise ToolException(f"Multiple skills named '{name}' found. Specify category: {categories}")
+    if group is not None:
+        skills = [skill for skill in skills if getattr(skill, "group", None) == group]
+        if not skills:
+            raise ToolException(f"Skill '{name}' not found in group '{group}'")
+    if len(skills) > 1:
+        categories = sorted({str(getattr(skill, "category", "")) for skill in skills})
+        if category is None and group is not None:
+            raise ToolException(
+                f"Multiple skills named '{name}' found in group '{group}'. Specify category: {', '.join(categories)}"
+            )
+        if category is None and all(not getattr(skill, "group", None) for skill in skills):
+            raise ToolException(f"Multiple skills named '{name}' found. Specify category: {', '.join(categories)}")
+        if category is not None and group is None:
+            groups = sorted({str(getattr(skill, "group", "") or "") for skill in skills})
+            raise ToolException(
+                f"Multiple skills named '{name}' found in category '{category}'. Specify group: {', '.join(groups)}"
+            )
+        locations = ", ".join(
+            sorted(f"{getattr(skill, 'category', '')}/{getattr(skill, 'group', '')}".rstrip("/") for skill in skills)
+        )
+        raise ToolException(f"Multiple skills named '{name}' found. Specify category and group: {locations}")
 
     selected = skills[0]
     path = getattr(selected, "path", None)

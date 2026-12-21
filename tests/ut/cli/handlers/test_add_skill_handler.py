@@ -150,6 +150,21 @@ async def test_skill_installer_preserves_category_for_skills_tree_sources(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_skill_installer_preserves_module_group_for_grouped_sources(tmp_path: Path) -> None:
+    skill_dir = tmp_path / "incoming" / "skills" / "operator" / "msopprof" / "grouped-skill"
+    _write_skill(skill_dir, name="grouped-skill")
+
+    result = await SkillInstaller(tmp_path).install(str(skill_dir))
+
+    assert result.category == "operator"
+    assert result.group == "msopprof"
+    assert result.pattern == "operator/msopprof:grouped-skill"
+    assert result.display_name == "operator/msopprof/grouped-skill"
+    assert result.target_root == tmp_path / ".msagent" / "skills" / "operator" / "msopprof" / "grouped-skill"
+    assert (result.target_root / "SKILL.md").exists()
+
+
+@pytest.mark.asyncio
 async def test_skill_installer_surfaces_invalid_frontmatter_errors(tmp_path: Path) -> None:
     skill_dir = tmp_path / "broken-skill"
     skill_dir.mkdir(parents=True)

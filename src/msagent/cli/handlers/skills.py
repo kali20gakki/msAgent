@@ -220,7 +220,8 @@ class SkillsHandler:
         category_matches = [
             skill
             for skill in skills
-            if cls._normalize_skill_ref(f"{skill.category}:{skill.name}") == normalized_ref
+            if cls._normalize_skill_ref(skill.welcome_name) == normalized_ref
+            or cls._normalize_skill_ref(f"{skill.category}:{skill.name}") == normalized_ref
             or cls._normalize_skill_ref(f"{skill.category}/{skill.name}") == normalized_ref
         ]
         if len(category_matches) == 1:
@@ -274,10 +275,11 @@ class SkillsHandler:
     @staticmethod
     def _build_skill_task_prompt(skill: Skill, task: str | None = None) -> str:
         task_suffix = task.strip() if task else ""
+        group_argument = f', group="{skill.group}"' if skill.group else ""
         return (
             f"Use the skill `{skill.display_name}` for the next task.\n\n"
             f"Before you apply it, call `get_skill(name=\"{skill.name}\", "
-            f"category=\"{skill.category}\")` to read the full instructions and "
+            f"category=\"{skill.category}\"{group_argument})` to read the full instructions and "
             "follow that skill closely.\n\n"
             f"Task:\n{task_suffix}"
         )
@@ -287,9 +289,9 @@ class SkillsHandler:
         same_name_count = sum(
             1 for other in skills if cls._normalize_skill_ref(other.name) == cls._normalize_skill_ref(skill.name)
         )
-        if same_name_count == 1:
+        if same_name_count == 1 and not skill.group:
             return skill.name
-        return f"{skill.category}:{skill.name}"
+        return skill.welcome_name
 
     @classmethod
     def _build_shortcut_input(
