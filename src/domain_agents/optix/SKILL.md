@@ -87,9 +87,20 @@ deployment.services. A mixed deployment generated from a single-service
 configuration uses model. The operation remove removes an option. Concurrency
 is an optional top-level integer when optix.allow_concurrency_search is enabled.
 
-Run the baseline, then read each candidate receipt before proposing another. The trial command delegates the frozen deployment and evaluation to AISBench Agent and confirms release before accepting its measurement.
+Run the baseline, then read each candidate receipt before proposing another.
+Prepare the frozen trial with:
 
-    "$TUNER_PYTHON" -m domain_agents.optix.trial --brief handoff_brief.json --inputs trials/inputs.json measure candidate.json
+    "$TUNER_PYTHON" -m domain_agents.optix.trial --brief handoff_brief.json --inputs trials/inputs.json dispatch candidate.json
+
+Delegate the returned prompt directly to the registered aisbench-agent subagent.
+Wait for it to complete deployment, evaluation and release. Then collect:
+
+    "$TUNER_PYTHON" -m domain_agents.optix.trial --brief handoff_brief.json --inputs trials/inputs.json collect <trial-id>
+
+If delegation fails or is interrupted, run abort <trial-id> with the same
+brief and inputs. Do not dispatch another candidate before collecting or
+aborting the outstanding trial. Resume a dispatched trial by inspecting its
+original native receipts; never start a replacement deployment for that task.
 
 Read trials/<id>/trial.json for measured metrics, failure reasons and cleanup status. A started search attempt counts even when it fails. Complete the configured search_trials before independent verification or delivery. It already includes the default when optix.search_trials was omitted. Use convergence to choose another legal direction. If the Tuner search deadline has passed, finish the in-flight trial and proceed to verification and delivery with available evidence. Stop dispatching when cleanup is uncertain. Reconcile a leftover deployment using the owner's workspace:
 

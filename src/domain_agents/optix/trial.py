@@ -319,7 +319,7 @@ class Tuning:
     def rows(self):
         return [read(path) for path in sorted(self.output.glob("*/trial.json"))]
 
-    def measure(self, candidate):
+    def dispatch(self, candidate):
         trial_id, phase = candidate["id"], candidate["phase"]
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", trial_id) or phase not in PHASES:
             raise ValueError("invalid trial identity or phase")
@@ -330,8 +330,10 @@ class Tuning:
             raise ValueError("search requires a rationale and method card references")
         folder = self.output / trial_id
         with self.trial_lock.exclusive():
-            self._cleanup()
             rows = self.rows()
+            if any(row["status"] == "dispatched" for row in rows):
+                raise ValueError("collect or abort the outstanding trial before dispatching another")
+            self._cleanup()
             if any(row["binding"] != self.binding for row in rows):
                 raise ValueError("frozen tuning inputs changed")
             folder.mkdir(parents=True, exist_ok=False)
@@ -339,7 +341,7 @@ class Tuning:
             record = {"id": trial_id, "binding": self.binding, "phase": phase, "status": "rejected",
                       "started": False, "cleanup": "not_started", "changes": changes}
             try:
-                self._measure(candidate, rows, folder, record)
+                self._dispatch(candidate, rows, folder, record)
             except Exception as error:
                 record["error"] = str(error)
                 raise
@@ -360,7 +362,7 @@ class Tuning:
         if attempts < self.limit and not deadline_reached:
             raise ValueError(f"Search has started {attempts}/{self.limit} trials; continue before verification or delivery")
 
-    def _measure(self, candidate, rows, folder, record):
+    def _dispatch(self, candidate, rows, folder, record):
         phase = candidate["phase"]
         attempts, deadline_reached = self._search_progress(rows)
         if phase in {"search", "baseline"} and deadline_reached:
@@ -411,28 +413,53 @@ class Tuning:
         save(folder / "execution-plan.json", execution)
         record.update(status="interrupted", started=True, digest=digest, concurrency=concurrency)
         save(folder / "trial.json", record)
-        try:
-            from .aisbench import execute
+        from .aisbench import dispatch_trial
+        receipt = dispatch_trial(self, execution, folder, case)
+        record.update(receipt, status="dispatched", cleanup="unconfirmed")
 
-            session, metrics, refs = execute(self, execution, folder, case)
-            if not (folder / OBSERVATION_REF).is_file():
-                record["observation_status"] = {"status": "skipped", "reason": "metrics evidence unavailable" if self.settings["metrics_enabled"] else "metrics disabled"}
-            record.update(session_id=session, status="measured", metrics=metrics,
-                          evidence=[str(ref) for ref in refs],
-                          meets_slo=all(0 < metrics["latency"].get(f"{axis}_median_ms", float("inf")) <= limit
-                                        for axis, limit in self.latency_limits.items()))
-        except Exception:
-            record["status"] = "failed"
-            raise
-        finally:
-            record["cleanup"] = "unconfirmed"
-            self._cleanup()
-            record["cleanup"] = "stopped"
+    def collect(self, trial_id, *, abort=False):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", trial_id):
+            raise ValueError("invalid trial identity")
+        folder = self.output / trial_id
+        with self.trial_lock.exclusive():
+            record = read(folder / "trial.json")
+            if record["binding"] != self.binding or record["status"] != "dispatched":
+                raise ValueError("trial is not awaiting collection")
+            try:
+                if abort:
+                    record.update(status="failed", error="AISBench Agent invocation failed or was interrupted")
+                else:
+                    from .aisbench import collect_trial
+                    session, metrics, refs = collect_trial(self, folder, record)
+                    record.update(session_id=session, status="measured", metrics=metrics,
+                                  evidence=[str(ref) for ref in refs],
+                                  meets_slo=all(0 < metrics["latency"].get(f"{axis}_median_ms", float("inf")) <= limit
+                                                for axis, limit in self.latency_limits.items()))
+            except Exception as error:
+                record.update(status="failed", error=str(error))
+                raise
+            finally:
+                record["cleanup"] = "unconfirmed"
+                try:
+                    self._cleanup()
+                    record["cleanup"] = "stopped"
+                finally:
+                    from .observability import finish_observer
+                    finish_observer(folder)
+                    if (folder / OBSERVATION_REF).is_file():
+                        record["observation_ref"] = f"trials/{trial_id}/{OBSERVATION_REF}"
+                    else:
+                        record["observation_status"] = {"status": "skipped", "reason": "metrics evidence unavailable"}
+                    save(folder / "trial.json", record)
+                    refresh_history(self.output, knowledge_root=self.inputs.get("knowledge_root"))
+            return record
 
     def summarize(self, stop_reason, *, for_delivery=False):
         with self.trial_lock.exclusive():
-            self._cleanup()
             rows = self.rows()
+            if any(row["status"] == "dispatched" for row in rows):
+                raise ValueError("collect or abort the outstanding trial before delivery")
+            self._cleanup()
             if any(row["binding"] != self.binding for row in rows):
                 raise ValueError("frozen tuning inputs changed")
             attempts, deadline_reached = self._search_progress(rows)
@@ -486,7 +513,9 @@ def main():
     parser.add_argument("--inputs", type=Path)
     command = parser.add_subparsers(dest="action", required=True)
     command.add_parser("prepare")
-    command.add_parser("measure").add_argument("candidate", type=Path)
+    command.add_parser("dispatch").add_argument("candidate", type=Path)
+    command.add_parser("collect").add_argument("trial_id")
+    command.add_parser("abort").add_argument("trial_id")
     command.add_parser("summarize").add_argument("--stop-reason", required=True)
     command.add_parser("deliver").add_argument("--stop-reason", required=True)
     command.add_parser("cleanup")
@@ -508,10 +537,12 @@ def main():
             result = cleanup_workspace(workspace, root)
     else:
         if args.inputs is None:
-            parser.error("--inputs is required for measure and summarize")
+            parser.error("--inputs is required for dispatch, collect, abort and delivery")
         tuner = Tuning(args.brief, args.inputs)
-        if args.action == "measure":
-            result = tuner.measure(read(args.candidate))
+        if args.action == "dispatch":
+            result = tuner.dispatch(read(args.candidate))
+        elif args.action in {"collect", "abort"}:
+            result = tuner.collect(args.trial_id, abort=args.action == "abort")
         elif args.action == "deliver":
             from .delivery import export
 

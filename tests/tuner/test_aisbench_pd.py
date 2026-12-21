@@ -707,8 +707,7 @@ def test_optix_aisbench_order_preserves_candidate(tmp_path, pd_recipe, monkeypat
     native = runtime / "results/operation/stage-result.json"
     evidence = native.parent / "benchmark/summary.json"
     calls = []
-    async def invoke(root, folder, task_id, prompt, timeout):
-        assert task_id == task and folder == dispatch
+    def invoke(prompt):
         calls.append(prompt)
         if len(calls) == 1:
             runtime_digest = "a" * 64
@@ -722,7 +721,6 @@ def test_optix_aisbench_order_preserves_candidate(tmp_path, pd_recipe, monkeypat
             atomic_write_json(evidence, {"native": True})
         return SimpleNamespace(status="completed", error=None)
     monkeypatch.setattr(optix, "prepare_order", lambda *_: prepared)
-    monkeypatch.setattr(optix, "_invoke", invoke)
     monkeypatch.setattr(optix, "Journal", lambda *_: SimpleNamespace(events=[
         {"type": "evaluation.completed", "data": {"result_ref": "results/operation/stage-result.json"}}]))
     monkeypatch.setattr(optix, "collect_released", lambda *_a, **_k: (
@@ -732,9 +730,13 @@ def test_optix_aisbench_order_preserves_candidate(tmp_path, pd_recipe, monkeypat
     tuning.inputs = {}
     folder = workspace / "trial"
     folder.mkdir()
-    result = optix.execute(tuning, execution, folder, case)
+    receipt = optix.dispatch_trial(tuning, execution, folder, case)
+    invoke(receipt["prompt"])
+    result = optix.collect_trial(tuning, folder, receipt)
     assert result[0] == "service" and result[1]["throughput_median"] == 100
-    assert len(calls) == 1 and "Deploy and evaluate" in calls[0] and "release the owned service" in calls[0]
+    assert len(calls) == 1 and "Deploy and evaluate" in calls[0] and "Release the owned service" in calls[0]
     assert folder / "task-summary.json" in result[2]
     assert (folder / "benchmark/result.json").read_bytes() == native.read_bytes()
     assert (folder / "benchmark/benchmark/summary.json").read_bytes() == evidence.read_bytes()
+    with pytest.raises(ValueError, match="dispatch changed"):
+        optix.collect_trial(tuning, folder, {**receipt, "dispatch_sha256": "invalid"})

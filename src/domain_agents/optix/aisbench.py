@@ -1,13 +1,10 @@
 """Dispatch a frozen OptiX trial through the existing AISBench agent contract."""
-import asyncio
 import os
 import logging
 import shutil
 import time
-from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
-from uuid import uuid4
 
 from domain_agents.common.model_service.aisbench_cleanup import DISPATCH, DELIVERY, kernel_task_id
 from domain_agents.common.model_service.manager import save
@@ -105,22 +102,6 @@ def prepare_order(tuning, execution, folder, case):
     return dispatch, request, plan, runtime, delivery, config, control
 
 
-async def _invoke(root, folder, task, prompt, timeout):
-    from domain_agents.common.agent_sdk.sdk import AgentSDK
-    config = Path(str(files("domain_agents.optix") / "agent-sdk.yaml"))
-    invocation = f"optix:{task}:{uuid4().hex}"
-    try:
-        trace = sha256(invocation.encode()).hexdigest()[:24]
-        save(root / "agent-sdk/invocations" / f"{trace}.invocation.json",
-             {"invocation_id": invocation, "role": "hyperparam", "task_id": task})
-    except OSError:
-        logging.getLogger(__name__).warning("Unable to register AISBench trace attribution")
-    async with AgentSDK(config_path=config) as sdk:
-        return await sdk.run_role("aisbench-agent", prompt=prompt, workspace=folder,
-                                  run_dir=root, run_id=root.name,
-                                  invocation_id=invocation, timeout_sec=timeout)
-
-
 def collect_released(config, deadline, delivery, runtime, node, mode, task_id, service, params):
     """Collect one owned trial after its original AISBench service has been released."""
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.task_snapshot import runtime_stopped
@@ -154,37 +135,48 @@ def collect_released(config, deadline, delivery, runtime, node, mode, task_id, s
     return doc, metrics, [runtime / "task.jsonl", *artifacts]
 
 
-def execute(tuning, execution, folder, case):
-    from .trial import read
+def dispatch_trial(tuning, execution, folder, case):
     dispatch, request, plan, runtime, delivery, config, control = prepare_order(tuning, execution, folder, case)
-    task = request["task"]["id"]
-    frozen_bindings = read(dispatch / "deploy-bindings.json")
-    timeout = (case["timeout_seconds"] + max(ais.STARTUP_ALLOWANCE_SEC, plan["execution"]["startup_timeout_seconds"])
-               + ais.COLLECT_ALLOWANCE_SEC)
     package = Path(str(files("domain_agents.aisbench") / "AGENTS.md")).parent
     prompt = (f"AISBench package root: {package}. Follow AGENTS.md and router. "
               f"Use frozen top_input {dispatch / 'top_input.json'}, control {config}, "
               f"plan {dispatch / 'deploy-plan.json'} and bindings {dispatch / 'deploy-bindings.json'} as written. "
-              "Deploy and evaluate the single frozen perf case. Use the installed CLI, --wait-terminal and record the native stage boundary. After evaluation, release the owned service, verify RELEASED, stop-runtime using the original nonce, and preserve native artifacts for host collection; "
-              "do not change task ID, inputs, authorization or workload. Copy native status, identity, node_root, artifact_ref and sha256 into each stage summary and collect task-summary.")
-    from contextlib import nullcontext
-    from .observability import observe, targets_for
-
-    targets = []
+              "Deploy and evaluate the single frozen perf case. Use the installed CLI and --wait-terminal. "
+              "Release the owned service, verify RELEASED, stop-runtime using the original nonce, "
+              "and preserve native artifacts for host collection. Collect task-summary and record native status, identity, artifact_ref, node_root and sha256. Do not change task ID, inputs, authorization or workload.")
     if tuning.settings["metrics_enabled"]:
+        from .observability import start_observer, targets_for
         try:
             targets = targets_for(execution, tuning.inputs.get("pd_nodes"))
-        except (KeyError, TypeError, ValueError) as exc:
-            logging.getLogger(__name__).warning("Unable to resolve metrics targets: %s", exc)
-    def benchmark():
-        paths = list(runtime.glob("results/*/benchmark"))
-        return paths[0] if len(paths) == 1 else None
-    observation = (observe(folder, benchmark, targets, interval=tuning.settings["metrics_interval_seconds"])
-                   if targets else nullcontext())
-    with observation:
-        result = asyncio.run(_invoke(tuning.run_root, dispatch, task, prompt, timeout))
-    if result.status != "completed":
-        raise RuntimeError(f"AISBench Agent {result.status}: {result.error}")
+            timeout = (case["timeout_seconds"] + plan["execution"]["startup_timeout_seconds"]
+                       + ais.COLLECT_ALLOWANCE_SEC)
+            if targets:
+                start_observer(folder, runtime, targets, tuning.settings["metrics_interval_seconds"], timeout)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Unable to start metrics observer: %s", exc)
+    from .trial import read
+    from domain_agents.common.model_service.plan import fingerprint
+    return {"task_id": request["task"]["id"], "prompt": prompt,
+            "dispatch_sha256": fingerprint([request, plan, read(dispatch / "deploy-bindings.json"), read(config)])}
+
+
+def collect_trial(tuning, folder, record):
+    from .trial import read
+    from domain_agents.common.model_service.plan import fingerprint
+
+    dispatch = tuning.workspace / DISPATCH / folder.name
+    request = read(dispatch / "top_input.json")
+    plan = read(dispatch / "deploy-plan.json")
+    frozen_bindings = read(dispatch / "deploy-bindings.json")
+    task = request["task"]["id"]
+    if task != kernel_task_id(tuning.workspace, folder.name, shared=True):
+        raise ValueError("AISBench trial has an invalid task identity")
+    runtime = tuning.run_root / "a" / task
+    delivery = tuning.workspace / DELIVERY / task
+    config = delivery / "control.json"
+    control = request["nodes"][request["task"]["control_node"]]
+    if fingerprint([request, plan, frozen_bindings, read(config)]) != record["dispatch_sha256"]:
+        raise ValueError("AISBench dispatch changed after preparation")
     service = read(runtime / "service.json")
     if service.get("task_id") != task or service.get("ownership") != "owned":
         raise ValueError("AISBench service identity differs from the trial")
@@ -233,9 +225,8 @@ def recover_trials(workspace, run_root):
         if task != kernel_task_id(workspace, path.parent.name, shared=True):
             raise ValueError("AISBench trial identity differs from workspace")
         runtime = run_root / "a" / task
-        if not (runtime / ".runtime/launch-identity.json").is_file():
-            continue
-        if runtime_stopped(runtime):
-            continue
-        config = workspace / DELIVERY / task / "control.json"
-        recover_owned_task(runtime, config)
+        if (runtime / ".runtime/launch-identity.json").is_file() and not runtime_stopped(runtime):
+            config = workspace / DELIVERY / task / "control.json"
+            recover_owned_task(runtime, config)
+        from .observability import finish_observer
+        finish_observer(workspace / "trials" / path.parent.name)

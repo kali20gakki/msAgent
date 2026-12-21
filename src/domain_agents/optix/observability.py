@@ -365,3 +365,49 @@ def observe(folder, benchmark, targets, *, interval=SAMPLE_INTERVAL):
                 _publish(directory, path, targets, interval)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             log.warning("Unable to publish OptiX metrics evidence: %s", exc)
+
+
+def start_observer(folder, runtime, targets, interval, timeout):
+    import subprocess
+    import sys
+
+    request = folder / "observation-request.json"
+    save(request, {"runtime": str(runtime), "targets": targets, "interval": interval,
+                   "deadline": time.time() + timeout})
+    with (folder / "observation.log").open("ab") as log_file:
+        subprocess.Popen([sys.executable, "-m", __name__, str(request)],
+                         stdin=subprocess.DEVNULL, stdout=log_file, stderr=log_file,
+                         start_new_session=True)
+
+
+def finish_observer(folder):
+    if not (folder / "observation-request.json").is_file():
+        return
+    (folder / "observation-stop").touch()
+    deadline = time.monotonic() + 10
+    while not (folder / "observation-done").exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+
+def _run_observer(request):
+    from pathlib import Path
+    spec = json.loads(request.read_text(encoding="utf-8"))
+    folder = request.parent
+    runtime = Path(spec["runtime"])
+
+    def benchmark():
+        paths = list(runtime.glob("results/*/benchmark"))
+        return paths[0] if len(paths) == 1 else None
+
+    try:
+        with observe(folder, benchmark, spec["targets"], interval=spec["interval"]):
+            while not (folder / "observation-stop").exists() and time.time() < spec["deadline"]:
+                time.sleep(0.2)
+    finally:
+        (folder / "observation-done").touch()
+
+
+if __name__ == "__main__":
+    from pathlib import Path
+    import sys
+    _run_observer(Path(sys.argv[1]))

@@ -54,18 +54,17 @@ def test_trial_delegates_each_phase_to_aisbench(tmp_path, monkeypatch, phase):
     if phase == "search":
         candidate["concurrency"] = 20
     calls = []
-    def execute(owner, deployment, target, case):
+    def dispatch(owner, deployment, target, case):
         assert owner is tuning and deployment == tuning.baseline and target == folder
         calls.append(case["concurrency"])
-        return "owned-service", {"throughput_median": 100, "latency": {}}, []
+        return {"prompt": "delegate", "dispatch_sha256": "test"}
     monkeypatch.setattr(trial, "apply_changes", lambda *_: tuning.baseline)
     monkeypatch.setattr(trial, "normalize_external_plan", lambda plan: (plan, []))
     monkeypatch.setattr(trial, "cleanup_workspace", lambda *_: None)
-    monkeypatch.setattr(aisbench, "execute", execute)
+    monkeypatch.setattr(aisbench, "dispatch_trial", dispatch)
     record = {}
-    tuning._measure(candidate, rows, folder, record)
-    assert record["status"] == "measured" and record["cleanup"] == "stopped"
-    assert record["session_id"] == "owned-service"
+    tuning._dispatch(candidate, rows, folder, record)
+    assert record["status"] == "dispatched" and record["cleanup"] == "unconfirmed"
     assert calls == [20 if phase in {"search", "verify_winner"} else 16]
 
 
@@ -268,14 +267,22 @@ def test_trial_cleanup_failure_keeps_measurement_ineligible(tmp_path, monkeypatc
     tuning.plan = {"cases": [{"concurrency": 16}]}
     monkeypatch.setattr(trial, "apply_changes", lambda *_: tuning.baseline)
     monkeypatch.setattr(trial, "normalize_external_plan", lambda plan: (plan, []))
-    monkeypatch.setattr(aisbench, "execute", lambda *_: ("owned", {"latency": {}, "throughput_median": 100}, []))
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    tuning.output = tmp_path
+    tuning.binding = "bound"
+    tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
+    folder = tmp_path / "baseline"
+    folder.mkdir()
+    trial.save(folder / "trial.json", {"binding": "bound", "status": "dispatched"})
+    monkeypatch.setattr(aisbench, "collect_trial", lambda *_: ("owned", {"latency": {}, "throughput_median": 100}, []))
     def fail_cleanup(*_):
         raise ValueError("release unconfirmed")
     monkeypatch.setattr(trial, "cleanup_workspace", fail_cleanup)
-    record = {}
     with pytest.raises(ValueError, match="release unconfirmed"):
-        tuning._measure({"phase": "baseline", "changes": {}}, [], tmp_path, record)
-    assert record["cleanup"] == "unconfirmed"
+        tuning.collect("baseline")
+    assert trial.read(folder / "trial.json")["cleanup"] == "unconfirmed"
+
 
 
 @pytest.mark.parametrize("mechanism,repeats", [("single", 1), ("pd_disaggregated", 2)])
@@ -302,21 +309,51 @@ def test_tuning_closed_loop_with_aisbench_trials(tmp_path, monkeypatch, mechanis
     monkeypatch.setattr(trial, "normalize_external_plan", lambda plan: (plan, []))
     monkeypatch.setattr(trial, "cleanup_workspace", lambda *_: None)
     calls = []
-    def execute(owner, deployment, folder, case):
+    def dispatch(owner, deployment, folder, case):
         calls.append((folder.name, case["concurrency"]))
-        throughput = 120 if deployment["edits"] else 100
+        return {"prompt": "delegate", "dispatch_sha256": "test"}
+    def collect(owner, folder, record):
+        throughput = 120 if trial.read(folder / "deployment.json")["edits"] else 100
         return folder.name, {"throughput_median": throughput, "latency": {}}, []
-    monkeypatch.setattr(aisbench, "execute", execute)
+    monkeypatch.setattr(aisbench, "dispatch_trial", dispatch)
+    monkeypatch.setattr(aisbench, "collect_trial", collect)
+    def measure(candidate):
+        tuning.dispatch(candidate)
+        return tuning.collect(candidate["id"])
     changes = {"model": {"flags": {"max-num-seqs": {"op": "set", "value": 32}}}}
-    assert tuning.measure({"id": "base", "phase": "baseline", "changes": {}})["cleanup"] == "stopped"
-    assert tuning.measure({"id": "winner", "phase": "search", "changes": changes,
+    assert measure({"id": "base", "phase": "baseline", "changes": {}})["cleanup"] == "stopped"
+    assert measure({"id": "winner", "phase": "search", "changes": changes,
                            "concurrency": 20, "reason": "test", "method_cards": ["method.md"]})["cleanup"] == "stopped"
     for i in range(repeats):
-        tuning.measure({"id": f"base-{i}", "phase": "verify_baseline", "changes": {}})
-        tuning.measure({"id": f"winner-{i}", "phase": "verify_winner", "changes": changes, "source_id": "winner"})
+        measure({"id": f"base-{i}", "phase": "verify_baseline", "changes": {}})
+        measure({"id": f"winner-{i}", "phase": "verify_winner", "changes": changes, "source_id": "winner"})
     summary = tuning.summarize("search target reached", for_delivery=True)
     assert summary["status"] == "improved"
     assert summary["candidate"]["concurrency"] == 20
     assert summary["output_token_gain_pct"] == pytest.approx(20)
     assert len(calls) == 2 + 2 * repeats
     assert all(row["cleanup"] == "stopped" for row in tuning.rows())
+
+
+def test_dispatched_trial_must_be_collected_or_aborted(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from domain_agents.optix import trial
+
+    tuning = object.__new__(trial.Tuning)
+    tuning.workspace = tuning.run_root = tmp_path
+    tuning.output = tmp_path / "trials"
+    tuning.binding = "bound"
+    tuning.inputs = {}
+    tuning.trial_lock = SimpleNamespace(exclusive=nullcontext)
+    folder = tuning.output / "pending"
+    folder.mkdir(parents=True)
+    trial.save(folder / "trial.json", {"id": "pending", "binding": "bound", "status": "dispatched",
+                                      "phase": "baseline", "started": True, "cleanup": "unconfirmed"})
+    monkeypatch.setattr(tuning, "_cleanup", lambda: None)
+    with pytest.raises(ValueError, match="outstanding trial"):
+        tuning.dispatch({"id": "another", "phase": "baseline", "changes": {}})
+    with pytest.raises(ValueError, match="outstanding trial"):
+        tuning.summarize("done")
+    result = tuning.collect("pending", abort=True)
+    assert result["status"] == "failed" and result["cleanup"] == "stopped"

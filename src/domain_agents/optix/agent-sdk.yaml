@@ -14,7 +14,8 @@ roles:
       builtin: [read_file, search, write_file, edit_file, shell]
       application: [report_progress]
     limits: {}
-    subagents: {}
+    subagents:
+    - aisbench-agent
 
   aisbench-agent:
     description: >-

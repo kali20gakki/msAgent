@@ -1,6 +1,6 @@
 # Tuner Hyperparam 联调说明
 
-Hyperparam 通过同一个 OptiX 域入口启动。每次搜索和独立复测通过 AISBench Agent 完成起服、压测和释放。OptiX 方法卡和组合规则以独立知识目录提供。
+Hyperparam 通过同一个 OptiX 域入口启动。每次搜索和独立复测使用 dispatch 准备工单，由 OptiX Agent 原生委派 AISBench Agent 完成起服、压测和释放，再使用 collect 验账。OptiX 方法卡和组合规则以独立知识目录提供。
 
 | 文件 | 职责 |
 | --- | --- |
