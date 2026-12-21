@@ -267,9 +267,22 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
     if runtime.is_symlink() or runtime.exists() or config.is_symlink() or config.exists():
         raise ContractError('AISBench task already exists; use the original dispatch')
 
-    from domain_agents.common.model_service.aisbench_dispatch import persist_dispatch
-    config = persist_dispatch(folder, request, plan, bindings, write=atomic_json)
+    control_id = request['task']['control_node']
+
+    def target(name, node):
+        return {'host': node['host'], 'root': str(Path(node['allowed_root']) / task_id),
+                'allowed_root': node['allowed_root'],
+                'python': environments.node_python(request['envs'], name, control_id)}
+
+    entry = {**target(control_id, control), 'task_root': str(delivery), 'self': True}
+    if len(request['nodes']) > 1:
+        entry['nodes'] = {name: {**target(name, node), 'container': node['container']}
+                          for name, node in request['nodes'].items() if name != control_id}
     plan_path, bindings_path = folder / 'deploy-plan.json', folder / 'deploy-bindings.json'
+    atomic_json(plan_path, plan)
+    atomic_json(bindings_path, bindings)
+    atomic_json(config, {'tasks': {task_id: entry}})
+    atomic_json(top, request)
     package = files('domain_agents.aisbench')
     return {'task_id': task_id, 'scenario': validation['scenario'], 'top_input': str(top),
             'plan': str(plan_path), 'bindings': str(bindings_path), 'control': str(config),
