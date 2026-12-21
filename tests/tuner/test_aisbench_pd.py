@@ -665,6 +665,13 @@ def test_optix_aisbench_order_preserves_candidate(tmp_path, pd_recipe, monkeypat
         execution["nodes"][0]["env"].pop("REMOVE_ME")
         model["argv"][model["argv"].index("--tensor-parallel-size") + 1] = "1"
         model["argv"].extend(["--data-parallel-size", "2"])
+        structured = {
+            "compilation-config": {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
+            "speculative-config": {"method": "mtp", "num_speculative_tokens": 2},
+            "cudagraph-capture-sizes": [1, 2, 4],
+        }
+        for key, value in structured.items():
+            model["argv"].extend([f"--{key}", json.dumps(value)])
     launch = tmp_path / "resolved.json"
     atomic_write_json(launch, recipe)
     workspace = tmp_path / "domain"
@@ -700,6 +707,10 @@ def test_optix_aisbench_order_preserves_candidate(tmp_path, pd_recipe, monkeypat
         assert "REMOVE_ME" not in command["env"]
         assert command["argv"][command["argv"].index("--tensor-parallel-size") + 1] == "1"
         assert command["argv"][command["argv"].index("--data-parallel-size") + 1] == "2"
+        launch_args = plan["deployment"]["instances"][0]["launch"]["args"]
+        for key, expected in structured.items():
+            assert launch_args[key] == expected
+            assert json.loads(command["argv"][command["argv"].index(f"--{key}") + 1]) == expected
 
     # Drive the same dispatch through the real OptiX agent adapter with a fake SDK and native receipt.
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import compiler

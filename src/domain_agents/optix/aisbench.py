@@ -1,5 +1,6 @@
 """Dispatch a frozen OptiX trial through the existing AISBench agent contract."""
 import os
+import json
 import logging
 import shutil
 import time
@@ -64,9 +65,17 @@ def prepare_order(tuning, execution, folder, case):
         args = aisbench_deploy._parse_extra_args(service["argv"][3:], reject_duplicates=True)
         for key in ("host", "port", "served-model-name"):
             args.pop(key, None)
-        # Translate the actual candidate rather than the stale structured YAML.
-        recipe["serve_args"] = {k: v for k, v in args.items() if k not in aisbench_deploy.GENERATED_ARGS}
+        # The existing extra-args parser preserves JSON objects and arrays.
+        # serve_args coercion treats them as strings, so keep structured values on that path.
+        recipe["serve_args"] = {}
         recipe["extra_serve_args"] = []
+        for key, value in args.items():
+            if key in aisbench_deploy.GENERATED_ARGS:
+                continue
+            if isinstance(value, (dict, list)):
+                recipe["extra_serve_args"].extend([f"--{key}", json.dumps(value, ensure_ascii=False)])
+            else:
+                recipe["serve_args"][key] = value
         recipe["npu_devices"] = ",".join(map(str, service["cards"]))
         recipe["tensor_parallel_size"] = args.get("tensor-parallel-size", 1)
     site = ais._site(root, recipe, deliverables_dir=str(delivery_root))
