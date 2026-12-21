@@ -81,7 +81,7 @@ def prepare_order(tuning, execution, folder, case):
 
 async def _invoke(root, folder, task, prompt, timeout):
     from domain_agents.common.agent_sdk.sdk import AgentSDK
-    config = Path(str(files("domain_agents.aisbench") / "agent-sdk.yaml"))
+    config = Path(str(files("domain_agents.optix") / "agent-sdk.yaml"))
     invocation = f"optix:{task}:{uuid4().hex}"
     try:
         trace = sha256(invocation.encode()).hexdigest()[:24]
