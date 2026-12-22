@@ -13,10 +13,14 @@ def _apply_recommended_concurrency(spec, concurrency):
     recommends a different concurrency for FINAL_BENCH, keep the measurement a
     minimum of 15 requests per concurrent slot (and at least one warmup wave),
     while preserving any larger explicitly configured request/warmup count.
+    Invalid recommendation data is ignored and the frozen workload is kept.
     """
+    if not isinstance(spec, dict):
+        return spec
+    updated = {**spec}
     if type(concurrency) is not int or concurrency < 1:
-        raise ValueError("recommended workload concurrency must be a positive integer")
-    updated = {**spec, "concurrency": concurrency}
+        return updated
+    updated["concurrency"] = concurrency
     required_requests = concurrency * _FORMAL_REQUESTS_FACTOR
     current_requests = updated.get("formal_requests")
     if type(current_requests) is not int or current_requests < required_requests:
@@ -42,7 +46,7 @@ def recommendation_for(root):
     if workload["bench_spec_sha256"] != sha256(spec_bytes).hexdigest():
         raise ValueError("accepted workload differs from the frozen benchmark")
     return workload["ref"], _apply_recommended_concurrency(
-        json.loads(spec_bytes)["perf"], workload["concurrency"]
+        json.loads(spec_bytes)["perf"], workload.get("concurrency")
     )
 
 

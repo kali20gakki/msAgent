@@ -204,3 +204,22 @@ def test_final_workload_preserves_larger_explicit_requests(tmp_path):
     perf = recommendation_for(tmp_path)[1]
     assert perf["formal_requests"] == 4000
     assert perf["num_warmups"] == 500
+
+
+def test_final_workload_invalid_concurrency_falls_back_to_frozen_spec(tmp_path):
+    import json
+    from hashlib import sha256
+    from tuner.executors.final_workload import recommendation_for
+
+    frozen = {"concurrency": 16, "formal_requests": 240, "num_warmups": 16}
+    spec_path = tmp_path / "bench_spec.json"
+    spec_path.write_text(json.dumps({"perf": frozen}))
+    composition = tmp_path / "final_bench" / "composition.json"
+    composition.parent.mkdir(parents=True)
+    composition.write_text(json.dumps({"roles": {"hyperparam": {"workload": {
+        "ref": "domains/hyperparam/c0-r1/workload-recommendation.json",
+        "concurrency": "not-an-int",
+        "bench_spec_sha256": sha256(spec_path.read_bytes()).hexdigest(),
+    }}}}))
+
+    assert recommendation_for(tmp_path)[1] == frozen
