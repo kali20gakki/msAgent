@@ -23,6 +23,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from tuner import measurement
 from tuner.executors.base import (
     ERROR_CONTRACT,
     ERROR_SCRIPT,
@@ -36,8 +37,10 @@ from tuner.state.bench_lock import CALIBER_KEYS, build_bench_lock
 from tuner.tasks.model import RunnerContext, TaskResult
 
 __all__ = [
+    "accuracy_aggregate",
     "baseline_summary",
     "golden_compare",
+    "perf_aggregate",
     "projection",
     "register",
     "round_summary",
@@ -138,7 +141,30 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed("AISBench 基线缺少有效的性能统计口径，请核对原生证据后重建基线", ERROR_CONTRACT)
     payload.update(baseline_protocol=PROTOCOL, metric_stage=stage,
                    gpqa=gpqa, perf_evidence_refs=perf["evidence_refs"],
-                   comparison_threshold_pct=2.0)
+                   comparison_threshold_pct=2.0,
+                   # 3×3 口径的增量字段（全可选：老 run 缺键时写 None，读侧不报错）
+                   noise_band_limit_pct=perf.get("noise_band_limit_pct"),
+                   noise_band_generation=perf.get("noise_band_generation"),
+                   perf_rounds=perf.get("rounds"),
+                   perf_warmup_rounds=measurement.DEFAULT_WARMUP_ROUNDS,
+                   accuracy_rounds=gpqa.get("rounds"),
+                   accuracy_rounds_used=gpqa.get("accuracy_rounds_used"),
+                   accuracy_rounds_total=gpqa.get("accuracy_rounds_total"),
+                   accuracy_round_values=gpqa.get("round_values"),
+                   accuracy_dropped_rounds=gpqa.get("dropped_rounds"),
+                   accuracy_outlier_rule=gpqa.get("outlier_rule"),
+                   # 绝对百分点（pp），与历史 comparison_threshold_pct（相对百分比）
+                   # 单位不同名近，刻意拆成两个键（G-12）
+                   accuracy_drift_threshold_pp=float(params.get(
+                       "accuracy_drift_threshold_pp", measurement.DEFAULT_ACCURACY_DRIFT_PP)))
+    if scope == measurement.FINAL:
+        # 终测读数（D5/§11）：与基线的差值只作记录，不参与任何判定
+        reference_baseline = _read_json_dict(deps.run_dir / "baseline" / "baseline.json") or {}
+        reference = reference_baseline.get("throughput_median")
+        if isinstance(reference, (int, float)) and not isinstance(reference, bool) and reference:
+            payload["throughput_delta_pct"] = round(100 * (throughput / reference - 1), 2)
+        payload["accuracy_drift_pp"] = gpqa.get("accuracy_drift_pp")
+        payload["accuracy_within_threshold"] = gpqa.get("accuracy_within_threshold")
     rel = f"{scope}/baseline.json"
     errors = schema.validate_baseline(payload, path=rel)
     if errors:
@@ -160,6 +186,215 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "bench_lock_keys": sorted(bench_lock),
         },
         evidence=[{"path": rel, "fields": ["throughput_median", "bench_lock"]}],
+    )
+
+
+def _round_error(rounds) -> str | None:
+    """出：坏轮件的一句话清单（路径 + 原因）；无坏件时为 None。"""
+    if not rounds.skipped:
+        return None
+    return "；".join(f"{item.path}（{item.reason}）" for item in rounds.skipped)
+
+
+def _perf_outlier_note(stats) -> str | None:
+    """出：离群轮与预热弃轮的处置注记（无事为 None，终报按无注记占位）。"""
+    parts: list[str] = []
+    if stats.warmup_dropped:
+        parts.append(f"预热轮 r{stats.warmup_dropped['round']} 已弃"
+                     f"（吞吐={stats.warmup_dropped['throughput']:g}，不计入统计）")
+    if stats.outlier_rounds:
+        detail = "、".join(f"r{item['round']}={item['throughput']:g}" for item in stats.outlier_rounds)
+        parts.append(f"离群轮只注记不剔除：{detail}（1.5×IQR 栅外）")
+    return "；".join(parts) or None
+
+
+def perf_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """性能统计：读本范围的性能轮件，写 ``e2e/perf_summary.json``（唯一写方）。
+
+    入统计的是计量轮（当前无独立预热轮）；中位数、``band=max(IQR%,MAD%)``、1.5×IQR 栅外
+    只注记。轮数/会话/口径不成立或带超阈值时**不写聚合件**、失败并
+    ``human_required``——判定类失败不重试，重测会掩盖现场问题。
+    """
+    params: dict[str, Any] = context.task.params
+    scope = str(params.get("scope") or measurement.BASELINE)
+    from tuner.executors.aisbench_baseline import PROTOCOL
+
+    rounds = measurement.read_rounds(deps.run_dir, scope, measurement.PERF, protocol=PROTOCOL)
+    back = _round_error(rounds)
+    if back:
+        return failed(
+            f"{scope} 性能轮件不合法：{back}——按报错处置该轮后重提本汇总",
+            ERROR_CONTRACT,
+            metrics={"human_required": "perf_round_rejected"},
+        )
+    limit_pct = float(params.get("noise_band_limit_pct", measurement.DEFAULT_NOISE_BAND_LIMIT_PCT))
+    try:
+        stats = measurement.perf_stats(
+            rounds,
+            warmup_rounds=int(params.get("perf_warmup_rounds", measurement.DEFAULT_WARMUP_ROUNDS)),
+            perf_rounds=int(params.get("perf_rounds", measurement.DEFAULT_PERF_ROUNDS)),
+            limit_pct=limit_pct,
+        )
+    except measurement.MeasurementError as exc:
+        return failed(f"{scope} 性能汇总未通过：{exc}——按报错核对轮件后重跑本汇总",
+                      ERROR_CONTRACT,
+                      metrics={"human_required": "perf_aggregate_rejected"})
+
+    loads: list[float] = []
+    for record in rounds:
+        load = record.data.get("host_load")
+        if record.role == measurement.MEASURED and isinstance(load, dict) and isinstance(
+                load.get("loadavg_1m"), (int, float)):
+            loads.append(float(load["loadavg_1m"]))
+    payload = {
+        "throughput_median": stats.throughput_median,
+        "throughput_rounds": stats.throughput_rounds,
+        "rounds": stats.rounds,
+        "spread_pct": stats.spread_pct,
+        "metric": "output_throughput",
+        "noise_band_pct": stats.noise_band_pct,
+        "iqr_pct": stats.iqr_pct,
+        "mad_pct": stats.mad_pct,
+        # 代际字段：下游据此决定读旧口径（无带）还是实测带（§12）
+        "noise_band_generation": "measured",
+        "noise_band_limit_pct": stats.noise_band_limit_pct,
+        "baseline_valid": stats.baseline_valid,
+        "warmup_dropped": stats.warmup_dropped,
+        "outlier_rounds": stats.outlier_rounds,
+        "perf_outlier_note": _perf_outlier_note(stats),
+        # 轮件布局在本版只有一种形态，桥字段常驻写 null（终报按无注记占位）
+        "json_layout_bridge": None,
+        "ttft_gate_note": None,
+        "latency": stats.latency,
+        # 会话面由 service_session.id 单值表达：统计入口已强制各计量轮同会话
+        # （不一致即失败），因此基线不产出集合面，也不写 restart_detected——
+        # 那两个键是候选轮聚合件的口径，这里没有读者。
+        "host_loadavg_rounds": loads or None,
+        "metric_stage": stats.metric_stage,
+        "baseline_protocol": PROTOCOL,
+        "service_session": {"id": stats.service_session},
+        "evidence_refs": stats.evidence_refs,
+        "sources": stats.sources,
+    }
+    if scope == measurement.FINAL:
+        measured = [record for record in rounds if record.role == measurement.MEASURED]
+        concurrencies = [record.data.get("concurrency") for record in measured
+                         if type(record.data.get("concurrency")) is int]
+        if concurrencies:
+            baseline_spec = _read_json_dict(deps.run_dir / "bench_spec.json") or {}
+            baseline_perf = baseline_spec.get("perf")
+            baseline_concurrency = (baseline_perf.get("concurrency")
+                                    if isinstance(baseline_perf, dict) else None)
+            payload.update(concurrency=concurrencies[0],
+                           baseline_concurrency=baseline_concurrency,
+                           same_concurrency_as_baseline=concurrencies[0] == baseline_concurrency)
+        recommendations = [record.data.get("workload_recommendation") for record in rounds
+                           if isinstance(record.data.get("workload_recommendation"), str)]
+        if recommendations:
+            payload["workload_recommendation"] = recommendations[0]
+    path = measurement.paths(deps.run_dir, scope, measurement.PERF)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    rel = path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        metrics={
+            "throughput_median": stats.throughput_median,
+            "rounds": stats.rounds,
+            "noise_band_pct": stats.noise_band_pct,
+            "noise_band_limit_pct": stats.noise_band_limit_pct,
+        },
+        artifacts=[artifact(rel, "perf_summary")],
+        evidence=[{"path": rel,
+                   "fields": ["throughput_median", "throughput_rounds", "noise_band_pct",
+                              "baseline_valid"]}],
+    )
+
+
+def accuracy_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """精度统计：读本范围的精度轮件，写 ``e2e/accuracy/gpqa.json``（唯一写方）。
+
+    基线（``trim=True``）只接受 3 轮并按规则剔除至多 1 轮取均值；终测
+    （``trim=False``）接受 1 或 3 轮、不剔除；终测另算与基线的绝对百分点差值
+    与是否闭环（超门限只记录，不拦截）。
+    """
+    params: dict[str, Any] = context.task.params
+    scope = str(params.get("scope") or measurement.BASELINE)
+    from tuner.executors.aisbench_baseline import PROTOCOL
+
+    rounds = measurement.read_rounds(deps.run_dir, scope, measurement.ACCURACY, protocol=PROTOCOL)
+    back = _round_error(rounds)
+    if back:
+        return failed(
+            f"{scope} 精度轮件不合法：{back}——按报错处置该轮后重提本汇总",
+            ERROR_CONTRACT,
+            metrics={"human_required": "accuracy_round_rejected"},
+        )
+    trim = bool(params.get("trim", scope == measurement.BASELINE))
+    try:
+        stats = measurement.accuracy_stats(
+            rounds,
+            trim=trim,
+            outlier_pct=float(params.get("accuracy_outlier_pct",
+                                        measurement.DEFAULT_ACCURACY_OUTLIER_PCT)),
+            spread_ratio=float(params.get("accuracy_outlier_spread_ratio",
+                                          measurement.DEFAULT_ACCURACY_OUTLIER_SPREAD_RATIO)),
+        )
+    except measurement.MeasurementError as exc:
+        return failed(f"{scope} 精度汇总未通过：{exc}——按报错核对轮件后重跑本汇总",
+                      ERROR_CONTRACT,
+                      metrics={"human_required": "accuracy_aggregate_rejected"})
+
+    session: dict[str, Any] = {"id": stats.service_session}
+    if stats.relaunched:
+        session["relaunched"] = True
+    payload: dict[str, Any] = {
+        "dataset": stats.dataset,
+        "accuracy_pct": stats.accuracy_pct,
+        "num_samples": stats.num_samples,
+        "max_out_len": stats.max_out_len,
+        "rounds": stats.rounds,
+        "round_values": stats.round_values,
+        "spread_pct": stats.spread_pct,
+        "dropped_rounds": stats.dropped_rounds,
+        "outlier_rule": stats.outlier_rule,
+        # 均值实际用了几轮（剔除后），与总轮数分开——展示面不能把 3 轮说成用了 3 轮
+        "accuracy_rounds_used": stats.rounds - len(stats.dropped_rounds),
+        "accuracy_rounds_total": stats.rounds,
+        "service_session": session,
+        "baseline_protocol": PROTOCOL,
+        "truncation_ratio": stats.truncation_ratio,
+        "truncation_warning": stats.truncation_warning,
+        "evidence_refs": stats.evidence_refs,
+        "sources": stats.sources,
+    }
+    if scope == measurement.FINAL:
+        baseline = _read_json_dict(deps.run_dir / "baseline" / "baseline.json") or {}
+        reference = (baseline.get("gpqa") or {}).get("accuracy_pct")
+        if not isinstance(reference, (int, float)) or isinstance(reference, bool):
+            return failed(
+                "终测精度汇总缺少基线参照：baseline/baseline.json 无 gpqa.accuracy_pct"
+                "——先完成基线再重提本汇总",
+                ERROR_CONTRACT,
+                metrics={"human_required": "accuracy_aggregate_rejected"},
+            )
+        threshold = float(params.get("accuracy_drift_threshold_pp",
+                                     measurement.DEFAULT_ACCURACY_DRIFT_PP))
+        result = measurement.drift(stats.accuracy_pct, float(reference), threshold_pp=threshold)
+        payload.update(accuracy_drift_pp=result.delta_pp,
+                       accuracy_within_threshold=result.within_threshold,
+                       accuracy_drift_threshold_pp=threshold)
+    path = measurement.paths(deps.run_dir, scope, measurement.ACCURACY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    rel = path.relative_to(deps.run_dir).as_posix()
+    # pane 词表用 ``gpqa_accuracy_pct``（与基线摘要同词，避免跨域歧义）；
+    # 产物字段仍是 ``accuracy_pct``（数据契约，老口径沿用）。
+    return succeeded(
+        metrics={"gpqa_accuracy_pct": stats.accuracy_pct, "rounds": stats.rounds,
+                 "dropped_rounds": len(stats.dropped_rounds)},
+        artifacts=[artifact(rel, "accuracy_summary")],
+        evidence=[{"path": rel,
+                   "fields": ["accuracy_pct", "round_values", "dropped_rounds"]}],
     )
 
 
@@ -832,18 +1067,55 @@ def _non_operator_lines(
     return lines
 
 
+def _final_bench_section(run_dir: Path) -> list[str]:
+    """出：终报的「优化后终测」只读段（SDD §11 / D5）。
+
+    全部读 ``final_bench/baseline.json``，零 LLM；产物缺席（baseline-only 收口
+    从未进入 FINAL_BENCH）如实说明、不猜值；frontmatter 三键不动。终测超门限
+    只记录，段内写明「仅记录」，判定面不据此拦任何东西。
+    """
+    lines = ["", "## 优化后终测（final_bench/baseline.json）", ""]
+    data = _read_json_dict(run_dir / "final_bench" / "baseline.json")
+    if data is None:
+        lines.append("本 run 未做优化后终测（final_bench/baseline.json 不在盘上）。")
+        return lines
+
+    def shown(value: Any, suffix: str = "") -> str:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return f"{float(value):+.{1}f}{suffix}" if suffix else f"{float(value):g}"
+        return "—"
+
+    gpqa = data.get("gpqa") if isinstance(data.get("gpqa"), dict) else {}
+    within = data.get("accuracy_within_threshold")
+    lines += [
+        f"- 终测吞吐中位数：{shown(data.get('throughput_median'))}"
+        f"（vs 基线 {shown(data.get('throughput_delta_pct'), '%')}）",
+        f"- 终测精度：{shown(gpqa.get('accuracy_pct'))}"
+        f"（vs 基线 {shown(data.get('accuracy_drift_pp'), 'pp')}）",
+        f"- 精度轮数：{data.get('accuracy_rounds_used') or '—'}；"
+        + ("闭环（|Δ| ≤ 门限）" if within is True
+           else "超门限（仅记录，不拦截）" if within is False else "—"),
+        f"- 测量口径：噪声带 {shown(data.get('noise_band_pct'))}%"
+        f" / 阈值 {shown(data.get('noise_band_limit_pct'))}%"
+        + (f"；测量时间 {data['measured_at']}" if data.get("measured_at") else ""),
+    ]
+    return lines
+
+
 def _caveat_lines(
     baseline: dict[str, Any] | None,
     hotspots: list[tuple[int, dict[str, Any]]],
+    final_bench: dict[str, Any] | None = None,
 ) -> list[str]:
-    """入：``baseline`` 基线摘要（可 None）、``hotspots`` 各轮候选池。
-    出：限制与 caveat 段。
+    """入：``baseline`` 基线摘要（可 None）、``hotspots`` 各轮候选池、
+    ``final_bench`` 终测摘要（可 None）。出：限制与 caveat 段。
 
-    现阶段两路供给、全取盘上产物：基线三注记位（刀② (f)：离群轮处置／布局
+    现阶段三路供给、全取盘上产物：基线三注记位（刀② (f)：离群轮处置／布局
     口径桥／延迟锚降级理由——落了档而无人读的口径级偏差）＋各轮 hotspots
     注记段（刀③ 刀D：采集 rank 截断等机器面事实，schema 注释明言「给后续
-    轮次与终报读」——本段就是那个读者）。轮摘要 method_note/caveats（C1
-    字号面）进场后在此接通。全无时明写「无注记」——占位语义：段在、话没有。
+    轮次与终报读」——本段就是那个读者）＋终测超门限声明（只记录，不拦截）。
+    轮摘要 method_note/caveats（C1 字号面）进场后在此接通。全无时明写
+    「无注记」——占位语义：段在、话没有。
     """
     entries: list[str] = []
     if baseline is not None:
@@ -851,6 +1123,12 @@ def _caveat_lines(
             note = baseline.get(key)
             if isinstance(note, str) and note.strip():
                 entries.append(f"- 基线·{label}：{note}")
+    if isinstance(final_bench, dict) and final_bench.get("accuracy_within_threshold") is False:
+        entries.append(
+            f"- 终测精度与基线差 {final_bench.get('accuracy_drift_pp', '—')} pp，"
+            f"超出 {final_bench.get('accuracy_drift_threshold_pp', '—')} pp 门限"
+            "——终测值如实记录，判定面不据此回退任何候选"
+        )
     for number, data in hotspots:
         notes = data.get("notes")
         if not isinstance(notes, list):
@@ -923,6 +1201,7 @@ def write_final_report(
         derived = verdict.get("derived_state") if verdict else None
         derived = derived if isinstance(derived, dict) else {}
         baseline = _read_json_dict(run_dir / "baseline" / "baseline.json")
+        final_bench = _read_json_dict(run_dir / "final_bench" / "baseline.json")
 
         def _pct(value: Any) -> str:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -1005,6 +1284,10 @@ def write_final_report(
         else:
             lines += ["", "## 基线", "", "baseline/baseline.json 不在盘上。"]
 
+        # D5：终测读数是终报唯一没覆盖的「实测读数」段，只读盘上产物、不改
+        # frontmatter 三键；产物缺席时如实写「未做」，不猜值（G-15）
+        lines += _final_bench_section(run_dir)
+
         rounds = _final_report_rounds(run_dir)
         hotspots = _final_report_hotspots(run_dir)
         kernel_deliveries = _kernel_deliveries(run_dir)
@@ -1046,7 +1329,7 @@ def write_final_report(
         lines += _non_operator_lines(
             hotspots, kernel_delivered=bool(kernel_deliveries)
         )
-        lines += _caveat_lines(baseline, hotspots)
+        lines += _caveat_lines(baseline, hotspots, final_bench)
 
         lines += _domain_skip_lines(run_dir)
         lines += _post_run_lines(run_dir)
@@ -1059,6 +1342,8 @@ def write_final_report(
         lines += ["", "## 产物索引", ""]
         if baseline is not None:
             lines.append("- baseline/baseline.json")
+        if final_bench is not None:
+            lines.append("- final_bench/baseline.json")
         if verdict is not None:
             lines.append(f"- state/verdict-{based_on_round}.json")
         for number, _data in rounds:
@@ -1134,6 +1419,11 @@ def _combined_noise_band(
     """
     values: list[float] = []
     for summary in (baseline_perf, round_perf):
+        # 代际门（SDD §12）：实测带只在新旧两侧都声明 ``measured`` 时参与判读。
+        # 协议代际没翻之前，基线实测带只有展示/归因价值，不得激活候选轮 keep 门
+        # ——否则一次紧带的基线就会悄悄改变收益判定。
+        if summary.get("noise_band_generation") != "measured":
+            return None
         value = summary.get("noise_band_pct")
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             values.append(float(value))
@@ -1287,6 +1577,8 @@ def register(registry: Any, deps: ExecutorDeps) -> None:
     registry.register(
         "report.baseline_summary", lambda ctx: baseline_summary(ctx, deps)
     )
+    registry.register("report.perf_aggregate", lambda ctx: perf_aggregate(ctx, deps))
+    registry.register("report.accuracy_aggregate", lambda ctx: accuracy_aggregate(ctx, deps))
     registry.register("report.golden_compare", lambda ctx: golden_compare(ctx, deps))
     registry.register("report.round_summary", lambda ctx: round_summary(ctx, deps))
     registry.register("report.projection", lambda ctx: projection(ctx, deps))

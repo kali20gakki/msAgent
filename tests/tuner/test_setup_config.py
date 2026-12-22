@@ -62,7 +62,8 @@ def test_standalone_skill_without_checkout(tmp_path, pd):
     data = pd_intent() if pd else intent()
     data["benchmark_scenario"] = "long_cot"
     data["config"]["aisbench"]["perf"] = {"input_len": 257}
-    data["config"]["time_budget"] = {"total_minutes": 60}
+    # 3×3 口径的测量预留是 90 分钟：总预算须容纳固定时段 + 测量 + 收尾
+    data["config"]["time_budget"] = {"total_minutes": 200}
     data["config"]["optix"] = {"ttft_limit_ms": 1000, "tpot_limit_ms": 40.5 if pd else None}
     data["config"]["token_budget"] = {"total_tokens": "2M"}
     (work / "input.json").write_text(json.dumps(data), encoding="utf-8")

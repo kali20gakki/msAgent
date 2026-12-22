@@ -263,6 +263,10 @@ def probe(request):
     ports = {}
     for value in node["ports"]:
         with socket.socket() as sock:
+            # 与 tuner.executors.probe.port_bind_available 同一判据：只问「服务能否
+            # 绑定」，不把 TIME_WAIT 残留（如 KV 端口刚停服后的收尾连接）当成他人占用——
+            # 不然停服后紧接着进 FINAL_BENCH 时，五查会把自家刚释放的端口误判为外部抢占。
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind(("0.0.0.0", value))
                 ports[str(value)] = True

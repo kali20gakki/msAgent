@@ -33,11 +33,13 @@ def test_preflight_skeleton() -> None:
 
 def test_baseline_skeleton() -> None:
     # 起服并入 baseline.aisbench_perf（AISBench deploy_and_eval）；env.snapshot 排在
-    # perf 之后——它采服务常驻内存与显存，服务没起时读数无意义
+    # perf 统计之后——它采服务常驻内存与显存，服务没起时读数无意义；两个统计
+    # 步骤各只有一份聚合件，排在各自轮次之后（SDD §6.1）
     assert _keys("baseline") == [
-        "baseline.aisbench_perf", "env.snapshot",
-        "baseline.aisbench_gpqa", "report.baseline_summary",
+        "baseline.aisbench_perf", "report.perf_aggregate", "env.snapshot",
+        "baseline.aisbench_gpqa", "report.accuracy_aggregate", "report.baseline_summary",
     ]
+    # 轮数由配置决定（盘上轮件推进），运行时由 progress.expect 预置
     assert _rounds("baseline", "baseline.aisbench_perf") is None
 
 

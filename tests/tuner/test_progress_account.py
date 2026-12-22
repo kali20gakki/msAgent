@@ -271,10 +271,61 @@ def test_enter_seeds_the_checklist_from_the_catalog(tmp_path: Path) -> None:
     progress.enter("BASELINE")
     checklist = _checklist_of(tmp_path, "baseline")
     assert [item["id"] for item in checklist] == [
-        "baseline.aisbench_perf", "env.snapshot",
-        "baseline.aisbench_gpqa", "report.baseline_summary",
+        "baseline.aisbench_perf", "report.perf_aggregate", "env.snapshot",
+        "baseline.aisbench_gpqa", "report.accuracy_aggregate", "report.baseline_summary",
     ]
     assert all(item["status"] == "pending" and item["rounds"] is None for item in checklist)
+
+
+def test_expect_seeds_rounds_and_labels(tmp_path: Path) -> None:
+    """D4/G-07：相位入口预置轮数与标签，3 个计量轮；全轮收账后置 done。"""
+    progress = _progress(tmp_path)
+    progress.enter("BASELINE")
+    progress.expect("baseline.aisbench_perf", 3, ["计量1", "计量2", "计量3"])
+    item = _item_of(tmp_path, "baseline", "baseline.aisbench_perf")
+    assert item["rounds"] == 3
+    assert [round_item["label"] for round_item in item["rounds_detail"]] == [
+        "计量1", "计量2", "计量3",
+    ]
+    for number in range(1, 4):
+        progress.begin_step("baseline.aisbench_perf", round_no=number)
+        progress.finish_step("baseline.aisbench_perf", "done", f"第 {number} 轮", round_no=number)
+    item = _item_of(tmp_path, "baseline", "baseline.aisbench_perf")
+    assert item["rounds_done"] == 3
+    assert item["status"] == "done"
+
+
+def test_expect_shrinks_pending_rounds_when_final_closes(tmp_path: Path) -> None:
+    """D13：终测先按 3 轮预置，首轮闭环后改 1 轮——多余的 pending 行要裁掉，
+    否则界面显示「1 轮」却挂着 2 行空轮次；已完成的轮保留为审计痕迹。"""
+    progress = _progress(tmp_path)
+    progress.enter("FINAL_BENCH")
+    progress.expect("baseline.aisbench_gpqa", 3, ["精度1", "精度2", "精度3"])
+    progress.begin_step("baseline.aisbench_gpqa", round_no=1)
+    progress.finish_step("baseline.aisbench_gpqa", "done", "精度 68.5", round_no=1)
+
+    progress.expect("baseline.aisbench_gpqa", 1, ["精度1"])
+
+    item = _item_of(tmp_path, "final_bench", "baseline.aisbench_gpqa")
+    assert item["rounds"] == 1
+    assert [round_item["no"] for round_item in item["rounds_detail"]] == [1]
+    assert item["rounds_detail"][0]["status"] == "done"
+
+
+def test_expect_keeps_finished_rounds_above_the_new_count(tmp_path: Path) -> None:
+    """收缩只裁 pending：已经跑过的轮（补测到 3 轮后再判闭环）不能从账本消失。"""
+    progress = _progress(tmp_path)
+    progress.enter("FINAL_BENCH")
+    progress.expect("baseline.aisbench_gpqa", 3)
+    for number in (1, 2):
+        progress.begin_step("baseline.aisbench_gpqa", round_no=number)
+        progress.finish_step("baseline.aisbench_gpqa", "done", f"第 {number} 轮", round_no=number)
+
+    progress.expect("baseline.aisbench_gpqa", 1)
+
+    item = _item_of(tmp_path, "final_bench", "baseline.aisbench_gpqa")
+    assert item["rounds"] == 1
+    assert [round_item["no"] for round_item in item["rounds_detail"]] == [1, 2]
 
 
 def _seed_round_catalog(monkeypatch):

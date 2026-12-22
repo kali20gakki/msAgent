@@ -192,6 +192,10 @@ class RunState:
     bench_round: int | None = None
     perf_done: int = 0
     golden_done: int = 0
+    # 分母优先取进度账里的 ``rounds``（``progress.expect`` 预置的真值：基线 4 轮、
+    # 终测 1～3 轮）；账本读不到时回落到旧常量。
+    perf_total: int | None = None
+    golden_total: int | None = None
     aisbench_baseline: bool = False
     profile_phase: str = ""
     profile_round: int | None = None
@@ -230,9 +234,9 @@ class RunState:
             "bench": {
                 **({"aisbench": True} if self.aisbench_baseline else {}),
                 "perf": self.perf_done,
-                "perfTotal": 1 if self.aisbench_baseline else PERF_ROUNDS,
+                "perfTotal": self.perf_total or (1 if self.aisbench_baseline else PERF_ROUNDS),
                 "golden": self.golden_done,
-                "goldenTotal": 1 if self.aisbench_baseline else GOLDEN_ROUNDS,
+                "goldenTotal": self.golden_total or (1 if self.aisbench_baseline else GOLDEN_ROUNDS),
             },
             "profile": {"collected": self.collected, "parsed": self.parsed, "loads": self.loads},
         }
@@ -710,6 +714,8 @@ class Watcher:
             json.dumps(state.kernel, sort_keys=True),
             state.perf_done,
             state.golden_done,
+            state.perf_total,
+            state.golden_total,
             state.aisbench_baseline,
             state.collected,
             state.parsed,
@@ -793,6 +799,9 @@ class Watcher:
         if doc is None:
             return
 
+        if self._note_measure_totals(doc):
+            self._emit_state()
+
         if not isinstance(doc.get("steps"), dict):
             return
 
@@ -831,6 +840,31 @@ class Watcher:
             updatedAt=doc.get("updated_at"),
             at=_iso(),
         )
+
+    def _note_measure_totals(self, doc: dict[str, Any]) -> bool:
+        """轮次分母取进度账里的 ``rounds``：基线 4 轮（预热 + 3 计量）、终测
+        1～3 轮，由 ``progress.expect`` 预置。读不到时 ``as_event`` 回落旧常量。
+        出：是否更新了分母（调用方据此补发一次状态，不额外读进度账）。
+        """
+        stages = doc.get("steps")
+        if not isinstance(stages, dict):
+            return False
+        changed = False
+        wanted = {"baseline.aisbench_perf": "perf_total",
+                  "baseline.aisbench_gpqa": "golden_total"}
+        for stage in stages.values():
+            checklist = stage.get("checklist") if isinstance(stage, dict) else None
+            if not isinstance(checklist, list):
+                continue
+            for item in checklist:
+                if not isinstance(item, dict):
+                    continue
+                attr = wanted.get(str(item.get("key") or ""))
+                rounds = item.get("rounds")
+                if attr and type(rounds) is int and rounds > 0 and getattr(self.state, attr) != rounds:
+                    setattr(self.state, attr, rounds)
+                    changed = True
+        return changed
 
     def _read_progress(self) -> dict[str, Any] | None:
         """The run's progress account: the ``stages`` array at the run root's
@@ -915,6 +949,8 @@ class Watcher:
         "bench.perf": "吞吐压测",
         "baseline.aisbench_perf": "AISBench 稳态性能基线",
         "baseline.aisbench_gpqa": "AISBench GPQA 精度基线",
+        "report.perf_aggregate": "性能统计",
+        "report.accuracy_aggregate": "精度统计",
         "domain.post_run_verifier": "调优后置验证",
         "bench.aggregate": "性能汇总",
         "report.golden_compare": "golden 结果比较",

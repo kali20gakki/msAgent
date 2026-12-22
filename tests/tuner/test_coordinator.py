@@ -445,17 +445,135 @@ def test_preflight_plans_nothing_when_complete(tmp_path):
     context.store.close()
 
 
+def _write_round(run_dir, scope, kind, number, **fields):
+    """写一份合法轮件（规划器只看盘上合法轮件，不看任务账本）。"""
+    from tuner import measurement
+    from tuner.executors.aisbench_baseline import PROTOCOL
+
+    path = measurement.paths(run_dir, scope, kind, number)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    role = fields.pop("role", "measured")
+    payload = {"round": number, "role": role, "baseline_protocol": PROTOCOL,
+               "service_session": {"id": "svc-1"}, "evidence_refs": []}
+    if kind == measurement.PERF:
+        payload.update({"output_throughput": 1000.0, "metric_stage": "stable"})
+    else:
+        payload.update({"dataset": "gpqa_diamond", "accuracy_pct": 70.0,
+                        "num_samples": 198, "max_out_len": 512})
+    payload.update(fields)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _write_aggregate(run_dir, scope, kind, sources):
+    from tuner import measurement
+
+    path = measurement.paths(run_dir, scope, kind)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"sources": sources}), encoding="utf-8")
+    return path
+
+
+def _seed_measurement(run_dir, *, scope="baseline", perf=3, accuracy=3):
+    """预写一轮完整测量产物：性能轮件 + 两份聚合件（sources 指向本批轮件）。"""
+    from tuner import measurement
+
+    for number in range(1, perf + 1):
+        _write_round(run_dir, scope, measurement.PERF, number, role="measured")
+    for number in range(1, accuracy + 1):
+        _write_round(run_dir, scope, measurement.ACCURACY, number)
+    _write_aggregate(run_dir, scope, measurement.PERF,
+                     [f"{scope}/e2e/perf/r{number}.json" for number in range(1, perf + 1)])
+    _write_aggregate(run_dir, scope, measurement.ACCURACY,
+                     [f"{scope}/e2e/accuracy/r{number}.json" for number in range(1, accuracy + 1)])
+
+
 def test_baseline_follows_fixed_order(tmp_path):
+    """基线派发序：计量 3 轮 → 性能统计 → 快照 → 精度 3 轮 → 精度统计 → 总摘要。
+
+    轮号只由盘上合法轮件推导（SDD §6.1/§6.2），任务账本只回答「这一步是否做过」。
+    """
+    from tuner import measurement
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
     progress: list[tuple[str, int]] = []
-    for step in ("baseline.aisbench_perf", "env.snapshot",
-                 "baseline.aisbench_gpqa", "report.baseline_summary"):
+
+    def plan():
         context = make_plan_context(tmp_path, pm.BASELINE, done=list(progress))
-        assert kinds_of(handlers.plan_tasks(context)) == [step]
-        context.store.close()
-        _bump(progress, step)
-    context = make_plan_context(tmp_path, pm.BASELINE, done=progress)
-    assert handlers.plan_tasks(context) == []
-    context.store.close()
+        try:
+            return handlers.plan_tasks(context)
+        finally:
+            context.store.close()
+
+    for number in range(1, 4):
+        tasks = plan()
+        assert kinds_of(tasks) == ["baseline.aisbench_perf"]
+        assert tasks[0].params["round"] == number
+        assert tasks[0].params["role"] == "measured"
+        assert tasks[0].params["repeat"] == number
+        assert bool(tasks[0].params["eval_only"]) is (number > 1)
+        _write_round(run_dir, "baseline", measurement.PERF, number,
+                     role=tasks[0].params["role"])
+    assert kinds_of(plan()) == ["report.perf_aggregate"]
+    _bump(progress, "report.perf_aggregate")
+    _write_aggregate(run_dir, "baseline", measurement.PERF,
+                     [f"baseline/e2e/perf/r{number}.json" for number in range(1, 4)])
+    assert kinds_of(plan()) == ["env.snapshot"]
+    _bump(progress, "env.snapshot")
+    for number in range(1, 4):
+        tasks = plan()
+        assert kinds_of(tasks) == ["baseline.aisbench_gpqa"]
+        assert tasks[0].params["round"] == number
+        assert tasks[0].params["eval_only"] is True
+        _write_round(run_dir, "baseline", measurement.ACCURACY, number)
+    assert kinds_of(plan()) == ["report.accuracy_aggregate"]
+    _bump(progress, "report.accuracy_aggregate")
+    _write_aggregate(run_dir, "baseline", measurement.ACCURACY,
+                     [f"baseline/e2e/accuracy/r{number}.json" for number in range(1, 4)])
+    assert kinds_of(plan()) == ["report.baseline_summary"]
+    _bump(progress, "report.baseline_summary")
+    assert plan() == []
+
+
+def test_final_bench_accuracy_follows_the_two_point_gate(tmp_path):
+    """终测精度轮数自适应（SDD §6.3）：首轮闭环即统计，未闭环补满 3 轮。"""
+    from tuner import measurement
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    for number in range(1, 4):
+        _write_round(run_dir, "final_bench", measurement.PERF, number, role="measured")
+    _write_aggregate(run_dir, "final_bench", measurement.PERF,
+                     [f"final_bench/e2e/perf/r{number}.json" for number in range(1, 4)])
+    (run_dir / "baseline").mkdir(exist_ok=True)
+    (run_dir / "baseline/baseline.json").write_text(
+        json.dumps({"throughput_median": 100.0, "gpqa": {"accuracy_pct": 70.0}}),
+        encoding="utf-8")
+
+    def plan():
+        context = make_plan_context(
+            tmp_path, pm.FINAL_BENCH,
+            done=[("baseline.aisbench_perf", 3), ("report.perf_aggregate", 1),
+                  ("env.snapshot", 1)])
+        try:
+            return handlers.plan_tasks(context)
+        finally:
+            context.store.close()
+
+    tasks = plan()
+    assert kinds_of(tasks) == ["baseline.aisbench_gpqa"]
+    assert tasks[0].params["round"] == 1
+
+    _write_round(run_dir, "final_bench", measurement.ACCURACY, 1, accuracy_pct=71.0)
+    tasks = plan()
+    assert kinds_of(tasks) == ["report.accuracy_aggregate"], "闭环：直接进精度统计"
+    assert tasks[0].params["trim"] is False
+
+    _write_round(run_dir, "final_bench", measurement.ACCURACY, 1, accuracy_pct=75.0)
+    tasks = plan()
+    assert kinds_of(tasks) == ["baseline.aisbench_gpqa"], "未闭环：补第 2 轮"
+    assert tasks[0].params["round"] == 2
 
 
 def _bump(progress: list[tuple[str, int]], kind: str) -> None:
@@ -474,13 +592,16 @@ def test_baseline_summary_has_no_run_level_latency_declaration(tmp_path):
     ``latency_slo``，再由 kernel/quant/hyperparam 共享；新实现删掉了这条
     声明链，baseline 摘要任务不再携带 ``latency_slo``。
     """
+    _seed_measurement(tmp_path / "tuner-demo")
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
         done=[
-            ("baseline.aisbench_perf", 1),
+            ("baseline.aisbench_perf", 3),
+            ("report.perf_aggregate", 1),
             ("env.snapshot", 1),
-            ("baseline.aisbench_gpqa", 1),
+            ("baseline.aisbench_gpqa", 3),
+            ("report.accuracy_aggregate", 1),
         ],
         params={
             "ttft_limit_ms": 2500.0,
@@ -494,13 +615,16 @@ def test_baseline_summary_has_no_run_level_latency_declaration(tmp_path):
 
 
 def test_baseline_summary_has_no_latency_declaration_without_params(tmp_path):
+    _seed_measurement(tmp_path / "tuner-demo")
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
         done=[
-            ("baseline.aisbench_perf", 1),
+            ("baseline.aisbench_perf", 3),
+            ("report.perf_aggregate", 1),
             ("env.snapshot", 1),
-            ("baseline.aisbench_gpqa", 1),
+            ("baseline.aisbench_gpqa", 3),
+            ("report.accuracy_aggregate", 1),
         ],
     )
     task = handlers.plan_tasks(context)[0]

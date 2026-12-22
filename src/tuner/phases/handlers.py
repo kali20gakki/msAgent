@@ -356,17 +356,63 @@ def _run_baseline_eval(
     snapshot_phase: str,
     resolved: dict[str, Any] | None = None,
 ) -> list[Task]:
-    """AISBench 起服并测性能 → 环境快照 → GPQA → 基线摘要（BASELINE / FINAL_BENCH 共用）。"""
+    """AISBench 多轮测量 → 统计 → 快照 → 精度轮 → 统计 → 总摘要（BASELINE / FINAL_BENCH 共用）。
+
+    一个 tick 只推进一步；轮号只由盘上合法轮件推导（不看内存），断点重启后可
+    从盘上恢复。性能按 ``perf_rounds`` 个计量轮推进（当前无独立预热轮）；精度基线固定 3 轮，终测首轮后按
+    2pp（绝对百分点）门限决定是否补满（§6.3）。
+    """
+    from tuner import measurement
+    from tuner.executors.aisbench_baseline import PROTOCOL
+
     resolved = resolved if isinstance(resolved, dict) else context.resolved
-    params = {"resolved": resolved, "scope": scope}
-    if not context.done("baseline.aisbench_perf"):
-        return [context.task("baseline.aisbench_perf", params, resources=["service", "port"],
-                             side_effects=["evaluation", "service_lifecycle"], timeout_sec=86400)]
+    plan = measurement.round_plan(resolved)
+    params = {"resolved": resolved, "scope": scope, **plan}
+    run_dir = context.store.run_dir
+
+    perf_rounds = measurement.read_rounds(run_dir, scope, measurement.PERF, protocol=PROTOCOL)
+    specs = measurement.round_roles(plan["perf_warmup_rounds"], plan["perf_rounds"])
+    missing = next((spec for spec in specs if spec.number not in perf_rounds.numbers), None)
+    if missing is not None:
+        return [
+            context.task(
+                "baseline.aisbench_perf",
+                {**params, "round": missing.number, "role": missing.role,
+                 "repeat": missing.number, "eval_only": missing.number > 1},
+                resources=["service", "port"],
+                side_effects=["evaluation", "service_lifecycle"],
+                timeout_sec=86400,
+            )
+        ]
+    if not context.done("report.perf_aggregate") or not measurement.sources_match(
+            run_dir, scope, measurement.PERF, protocol=PROTOCOL):
+        return [context.task("report.perf_aggregate", params)]
     if not context.done("env.snapshot"):
         return [context.task("env.snapshot", {"scope": scope, "phase": snapshot_phase})]
-    if not context.done("baseline.aisbench_gpqa"):
-        return [context.task("baseline.aisbench_gpqa", params, resources=["service"],
-                             side_effects=["evaluation"], timeout_sec=86400)]
+
+    accuracy_rounds = measurement.read_rounds(run_dir, scope, measurement.ACCURACY, protocol=PROTOCOL)
+    missing_accuracy = next(
+        (number for number in range(1, plan["accuracy_rounds"] + 1)
+         if number not in accuracy_rounds.numbers), None)
+    if scope == measurement.FINAL and accuracy_rounds.numbers and measurement.final_closed(
+            run_dir, threshold_pp=plan["accuracy_drift_threshold_pp"]) is True:
+        # 终测分叉是纯读盘判断：首轮与基线差 ≤ 阈值即闭环，不再补轮
+        missing_accuracy = None
+    if missing_accuracy is not None:
+        return [
+            context.task(
+                "baseline.aisbench_gpqa",
+                {**params, "round": missing_accuracy, "repeat": missing_accuracy,
+                 "role": measurement.MEASURED, "eval_only": True},
+                resources=["service"],
+                side_effects=["evaluation"],
+                timeout_sec=86400,
+            )
+        ]
+    if not context.done("report.accuracy_aggregate") or not measurement.sources_match(
+            run_dir, scope, measurement.ACCURACY, protocol=PROTOCOL):
+        return [context.task("report.accuracy_aggregate",
+                             {**params, "trim": scope == measurement.BASELINE})]
     if not context.done("report.baseline_summary"):
         return [context.task("report.baseline_summary", params)]
     return []

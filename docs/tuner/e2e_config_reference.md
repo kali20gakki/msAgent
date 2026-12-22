@@ -64,7 +64,7 @@
 | `aisbench.gpqa_dataset_dir` | `str` | 无（**正式 run 必填**） | 包含 `gpqa_diamond.csv` 的目录，预检 `PF-8` 强制校验 |
 | `aisbench.model_path` | `str` | 继承顶层 `model_path` | 控制端压测使用的模型/Tokenizer 路径 |
 | `aisbench.accuracy_max_out_len` | `int` | `512` | GPQA 评测最大输出长度。手写配置省略时使用 512，向导显式写入至少 8192。需满足 `max_model_len >= accuracy_max_out_len + prompt + 1024`。 |
-| `aisbench.accuracy_generation_kwargs` | `object` | `{"temperature": 0}` | GPQA 采样参数按键合并。手写配置可覆盖默认温度，向导固定为 0。其余未指定的键沿用任务默认值。 |
+| `aisbench.accuracy_generation_kwargs` | `object` | `{"temperature": 0, "repetition_penalty": 1.1}` | GPQA 采样参数按键合并。手写配置可覆盖默认值（含温度与重复惩罚），向导固定温度为 0。其余未指定的键沿用运行端默认值。 |
 | `aisbench.performance_metric_stage` | `str` | `"stable"` | 性能提取阶段：`stable`（稳态）或 `total` |
 | `aisbench.post_run_accuracy_timeout_seconds` | `int` | `7200` | 收尾精度评测超时（秒） |
 | `aisbench.post_run_performance_timeout_seconds` | `int` | `1800` | 收尾性能评测超时（秒） |
@@ -78,6 +78,16 @@
 | `aisbench.perf.request_rate` | `int \| float` | `0` | 发压速率，`0` 表示满并发一次性全发 |
 | `aisbench.perf.seed` | `int` | `0` | 随机种子 |
 | `aisbench.perf.temperature` | `int \| float` | `0` | 采样温度 |
+| `aisbench.perf_rounds` | `int` | `3` | 计量轮数，≥3；当前无独立轮级预热（轮内 `num_warmups` 仍生效）；性能统计取中位数 + 实测噪声带 |
+| `aisbench.noise_band_limit_pct` | `float` | `2.0` | 性能实测噪声带阈值：`band > 该值` 即基线无效、停泊等人工 |
+| `aisbench.accuracy_drift_threshold_pp` | `float` | `2.0` | 终测闭环门限（**绝对百分点**）；首轮 |Δ| ≤ 门限即闭环，否则补满 3 次 |
+
+> 这三项**只在用户显式配置时写进 `resolved.aisbench_args`**；默认值单源在
+> `tuner.measurement`（`round_plan` 读取时补），解析器不再自建一份缺省——避免两处默认漂移。
+> 它们**不支持 CLI 覆盖**，只从 YAML 配置。
+>
+> 轮级预热固定为 0（不单烧预热轮，轮内 `aisbench.perf.num_warmups` 保留）；精度轮数、两个精度剔除参数是**规则本身**，固化为常量：配置里写这些键会被拒绝
+> （显式写 `null` 同样报错）。
 
 ---
 

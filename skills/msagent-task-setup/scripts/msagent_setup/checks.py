@@ -508,6 +508,8 @@ def _model_instance(service, node, target, served):
             or not isinstance(kv.get('engine_id'), str) or not kv['engine_id']):
         raise TranslateError(f"{service['id']}: 需要显式的 KV connector、角色、端口和 engine_id")
     ports = {'http': http, 'kv': _port(kv.get('kv_port'), service)}
+    if 'data-parallel-rpc-port' in args:
+        ports['rpc'] = _port(args['data-parallel-rpc-port'], service)
     env = _launch_env(target, service)
     # preserve_reference 下 AISBench 编译器不会补网络环境；多网卡宿主上 HCCL
     # 自动选网卡会失败，必须按节点网络显式绑定。显式冲突值直接拒绝。
@@ -526,8 +528,10 @@ def _model_instance(service, node, target, served):
         raise TranslateError(f"{service['id']}: 启动端口与冻结的服务端口不一致")
     devices = service['cards']
     tp = args.pop('tensor-parallel-size', 1)
-    if type(tp) is not int or tp != len(devices) or not devices:
-        raise TranslateError(f"{service['id']}: TP 必须等于实例获配的容器卡数")
+    dp = args.get('data-parallel-size', 1)
+    pcp = args.get('prefill-context-parallel-size', 1)
+    if any(type(value) is not int or value < 1 for value in (tp, dp, pcp)) or tp * dp * pcp != len(devices):
+        raise TranslateError(f"{service['id']}: TP × DP × PCP 必须等于实例获配的容器卡数")
     if service.get('depends_on'):
         raise TranslateError(f"{service['id']}: AISBench 不支持模型实例的自定义启动依赖")
     legacy_readiness_model = service['readiness'].get('model', served)

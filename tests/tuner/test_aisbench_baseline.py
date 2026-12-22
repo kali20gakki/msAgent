@@ -251,20 +251,28 @@ def test_gpqa_dispatch_defaults_to_greedy_and_merges_overrides(dispatch_inputs):
     spec = {"concurrency": 4}
 
     default = baseline._request(root, "acc", resolved, session, spec=spec)
-    assert default["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0}
+    assert default["evaluation"]["params"]["generation_kwargs"] == {
+        "temperature": 0, "repetition_penalty": 1.1}
 
     settings["accuracy_generation_kwargs"] = {"temperature": 0.7}
     override = baseline._request(root, "acc", resolved, session, spec=spec)
-    assert override["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0.7}
+    assert override["evaluation"]["params"]["generation_kwargs"] == {
+        "temperature": 0.7, "repetition_penalty": 1.1}
 
     settings["accuracy_generation_kwargs"] = {"top_p": 0.8}
     merged = baseline._request(root, "acc", resolved, session, spec=spec)
-    assert merged["evaluation"]["params"]["generation_kwargs"] == {"temperature": 0, "top_p": 0.8}
+    assert merged["evaluation"]["params"]["generation_kwargs"] == {
+        "temperature": 0, "repetition_penalty": 1.1, "top_p": 0.8}
+
+    settings["accuracy_generation_kwargs"] = {"repetition_penalty": 1.0}
+    overridden = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert overridden["evaluation"]["params"]["generation_kwargs"] == {
+        "temperature": 0, "repetition_penalty": 1.0}
 
     settings["accuracy_generation_kwargs"] = {"temperature": 1.0, "top_p": 0.95}
     explicit = baseline._request(root, "acc", resolved, session, spec=spec)
     assert explicit["evaluation"]["params"]["generation_kwargs"] == {
-        "temperature": 1.0, "top_p": 0.95}
+        "temperature": 1.0, "repetition_penalty": 1.1, "top_p": 0.95}
 
     settings["accuracy_generation_kwargs"] = "bad"
     with pytest.raises(ValueError, match="accuracy_generation_kwargs"):
@@ -410,6 +418,35 @@ def test_relaunch_service_applies_aisbench_launch_env(dispatch_inputs, monkeypat
     session = baseline._relaunch_service(deps, resolved, root=root)
     assert session == {"id": "relaunched-env", "deployment": None, "relaunched": True}
     assert manager.seen["env"] == {**resolved["env"], **launch_env}
+
+
+def test_service_session_checks_registry_with_aisbench_launch_env(dispatch_inputs, monkeypatch):
+    """精度批次内复用重起服务时，登记配方比对也要并入 AISBench 派生 env。"""
+    from tuner.executors import aisbench_deploy
+
+    root, resolved, _ = dispatch_inputs
+    resolved["serve_command"] = ["vllm", "serve", "model", "--port", "8000"]
+    resolved["env"] = {"ASCEND_RT_VISIBLE_DEVICES": "0,1"}
+    launch_env = {"HCCL_IF_BASE_PORT": "64023", "HCCL_IF_IP": "192.0.2.10",
+                  "VLLM_HOST_IP": "192.0.2.10", "HCCL_SOCKET_IFNAME": "eth0"}
+    monkeypatch.setattr(baseline, "_site", lambda _root, _resolved: {"site": True})
+    monkeypatch.setattr(aisbench_deploy, "translate",
+                        lambda _resolved, *, task_id, site: {"task_id": task_id})
+    monkeypatch.setattr(aisbench_deploy, "to_plan",
+                        lambda _request, _site: ({"deployment": {"instances": [
+                            {"launch": {"env": launch_env}}]}}, {}))
+    seen = {}
+
+    def fake_snapshot(_deps, use_resolved):
+        seen["env"] = use_resolved.get("env")
+        return {"session_id": "relaunched-env", "plan_sha256": "p", "receipts": {}}
+
+    monkeypatch.setattr(baseline, "_deployment_snapshot", fake_snapshot)
+    deps = SimpleNamespace(run_dir=root, service_ok=lambda _port: True)
+    session = baseline._service_session(deps, resolved, root=root, relaunch=False)
+    assert session == {"id": "relaunched-env", "deployment": {"session_id": "relaunched-env",
+                                                               "plan_sha256": "p", "services": {}}}
+    assert seen["env"] == {**resolved["env"], **launch_env}
 
 
 @pytest.mark.parametrize("prior", [None, "draft", "envelope", "runtime", "delivery", "workload"])

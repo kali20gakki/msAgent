@@ -45,6 +45,30 @@ def pd_task_id(run_dir: Path, *, scope: str = "baseline") -> str:
     return prefix + sha256(str(run_dir.resolve()).encode()).hexdigest()[:12]
 
 
+# 评测轮任务号前缀：范围 × 模式。与部署轮号（bd-/fb-/pd-/fpd-）区分开，
+# 每轮再加轮号后缀，保证同一 run 的多轮、跨 run 的同号轮互不撞 marker。
+_EVAL_TASK_PREFIX = {
+    ("baseline", "perf"): "bp",
+    ("baseline", "acc"): "ba",
+    ("final_bench", "perf"): "fbp",
+    ("final_bench", "acc"): "fba",
+}
+
+
+def eval_task_id(run_dir: Path, *, scope: str = "baseline", mode: str = "perf",
+                 round_no: int = 1) -> str:
+    """出：某一轮评测的 AISBench 任务号（``bp|ba|fbp|fba-<runhash>-<k>``）。
+
+    轮号后缀让同一 mode 的多轮各有独立工作目录与任务标识：不然第二轮会读到
+    第一轮冻结单，误报「口径不一致」。
+    """
+    try:
+        prefix = _EVAL_TASK_PREFIX[(scope, mode)]
+    except KeyError:
+        raise ValueError(f"未知的评测任务范围/模式：{scope}/{mode}") from None
+    return f"{prefix}-{sha256(str(run_dir.resolve()).encode()).hexdigest()[:12]}-{int(round_no)}"
+
+
 def owned_aisbench_service(runtime: Path) -> dict[str, Any] | None:
     try:
         data = json.loads((runtime / "service.json").read_text(encoding="utf-8"))

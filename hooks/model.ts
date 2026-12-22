@@ -2311,12 +2311,22 @@ const METRIC_WORDS: readonly { key: string; say: (value: number | string) => str
   { key: 'measured_tpot_ms', say: value => `TPOT ${briefMs(value)} ms` },
   { key: 'cumulative_vs_session_baseline_pct', say: value => `对基线累计 ${signedPct(value)}` },
   { key: 'cumulative_gain_pct', say: value => `累计收益 ${signedPct(value)}` },
+  // 终测读数（D5/§11）：吞吐与精度「相对基线」的差值。pp 是绝对百分点，
+  // 与相对百分比用不同格式函数，避免把 2pp 读成 2%。
+  { key: 'throughput_delta_pct', say: value => `吞吐 vs 基线 ${signedPct(value)}` },
+  { key: 'accuracy_drift_pp', say: value => `精度 vs 基线 ${signedPp(value)}` },
 ]
 
 const signedPct = (value: number | string): string => {
   const held = typeof value === 'number' ? value : Number(value)
 
   return Number.isFinite(held) ? `${held > 0 ? '+' : ''}${oneDecimal(held)}%` : String(value)
+}
+
+const signedPp = (value: number | string): string => {
+  const held = typeof value === 'number' ? value : Number(value)
+
+  return Number.isFinite(held) ? `${held > 0 ? '+' : ''}${oneDecimal(held)}pp` : String(value)
 }
 
 const oneDecimal = (value: number | string): string => {

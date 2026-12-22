@@ -18,10 +18,11 @@ def registry():
 def test_post_baseline_pool_and_different_default_weights(tmp_path):
     plan = ensure_plan(tmp_path, {"total_rounds": 12}, {"total_minutes": 240}, registry(),
                        started_epoch=1000, now=4600)
-    assert plan["time"]["role_pool_s"] == 9000
+    # 终测预留 90 分钟（3×3）：240 − 60(已耗) − 90 − 10 = 80 分钟池子
+    assert plan["time"]["role_pool_s"] == 4800
     assert {k: a["assigned_rounds"] for k, a in plan["allocations"].items()} == {
         "kernel": 3, "quant": 6, "hyperparam": 3}
-    assert {a["max_s"] for a in plan["allocations"].values()} == {3000}
+    assert {a["max_s"] for a in plan["allocations"].values()} == {1600}
     assert "serving" not in plan["allocations"]
 
 
@@ -37,8 +38,9 @@ def test_fixed_times_exclude_preparation_and_never_shrink(tmp_path):
 def test_fixed_time_conflict_detected_before_and_after_baseline(tmp_path):
     with pytest.raises(ValueError, match="budget_insufficient"):
         options({"total_minutes": 60, "exact_minutes": {"kernel": 40}}, time=True)
+    # 3×3 口径的终测预留是 90 分钟：固定时段仍要能在池子里放得下才算通过
     with pytest.raises(BudgetInsufficient, match="shortfall=600"):
-        ensure_plan(tmp_path, {}, {"total_minutes": 120, "exact_minutes": {"kernel": 60}},
+        ensure_plan(tmp_path, {}, {"total_minutes": 200, "exact_minutes": {"kernel": 70}},
                     registry(), started_epoch=1000, now=3400)
     assert not (tmp_path / "state/budget-plan.json").exists()
 
@@ -57,7 +59,7 @@ def test_retry_and_cache_loss_keep_original_deadline(tmp_path):
 
 
 def test_global_cutoff_tightens_late_role_but_does_not_finish_it(tmp_path):
-    ensure_plan(tmp_path, {}, {"total_minutes": 120}, registry(), started_epoch=1000, now=1000)
+    ensure_plan(tmp_path, {}, {"total_minutes": 190}, registry(), started_epoch=1000, now=1000)
     grant = control(tmp_path, "kernel", start=True, now=6300)
     assert grant["max_s"] == 1800
     assert grant["deadline_epoch"] == 6400
@@ -69,7 +71,7 @@ def test_global_cutoff_tightens_late_role_but_does_not_finish_it(tmp_path):
 
 def test_zero_role_is_skipped_and_shares_renormalized(tmp_path):
     plan = ensure_plan(tmp_path, {"total_rounds": 8, "exact_rounds": {"kernel": 0}},
-                       {"total_minutes": 90}, registry(), started_epoch=1000, now=1000)
+                       {"total_minutes": 160}, registry(), started_epoch=1000, now=1000)
     assert plan["allocations"]["kernel"]["skipped"] is True
     assert [plan["allocations"][s]["assigned_rounds"] for s in ("quant", "hyperparam")] == [5, 3]
     assert [plan["allocations"][s]["max_s"] for s in ("quant", "hyperparam")] == [1800, 1800]
@@ -79,7 +81,7 @@ def test_zero_role_is_skipped_and_shares_renormalized(tmp_path):
 
 
 def test_time_default_renormalizes_over_registered_roles():
-    assert distribute({"total_minutes": 40}, ("kernel", "hyperparam"), time=True, pool=600) == {
+    assert distribute({"total_minutes": 150}, ("kernel", "hyperparam"), time=True, pool=600) == {
         "kernel": 300, "hyperparam": 300}
 
 

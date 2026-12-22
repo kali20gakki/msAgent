@@ -827,7 +827,8 @@ class Coordinator:
         from tuner.budget import ensure_plan as unified_plan
         created = self.store.get_run()
         started = datetime.fromisoformat(created["created_at"]).timestamp() if created else None
-        return unified_plan(self.run_dir, raw, clock, builtin_registry(skip=self._skip_domains() | {"serving"}), started_epoch=started)
+        return unified_plan(self.run_dir, raw, clock, builtin_registry(skip=self._skip_domains() | {"serving"}),
+                            started_epoch=started)
 
     @staticmethod
     def _entry_domain_phase(registry: Any) -> str:
@@ -1454,6 +1455,30 @@ class Coordinator:
             code_since=str(self._code.get("since") or ""),
         )
 
+    def _expect_rounds(self, context: handlers.PlanContext) -> None:
+        """相位入口预置测量轮次账（D4/G-07）：按规划轮数与标签预置。
+
+        步骤目录的轮数来自 ``context.count`` 与常量的比较，而多轮测量按盘上
+        轮件推进、轮数随配置走——预置是让 pane 一次显示正确轮数与标签的
+        唯一入口；``finish_step`` 只有在 ``rounds`` 已知时才会把步骤置 done。
+        """
+        if context.phase not in {pm.BASELINE, pm.FINAL_BENCH}:
+            return
+        from tuner import measurement
+
+        plan = measurement.round_plan(context.resolved or {})
+        specs = measurement.round_roles(plan["perf_warmup_rounds"], plan["perf_rounds"])
+        self.progress.expect("baseline.aisbench_perf", len(specs), [spec.label for spec in specs])
+        if context.phase == pm.BASELINE:
+            accuracy_rounds = int(plan["accuracy_rounds"])
+        else:
+            # 终测精度轮数自适应：首轮闭环即 1，未闭环按计划补满（§6.3）
+            closed = measurement.final_closed(
+                self.store.run_dir, threshold_pp=plan["accuracy_drift_threshold_pp"])
+            accuracy_rounds = 1 if closed is True else int(plan["accuracy_rounds"])
+        self.progress.expect("baseline.aisbench_gpqa", accuracy_rounds,
+                             [f"精度{number}" for number in range(1, accuracy_rounds + 1)])
+
     def _dispatch_planned(
         self, outcome: TickOutcome, context: handlers.PlanContext
     ) -> str:
@@ -1472,6 +1497,7 @@ class Coordinator:
         """
         ran_any = False
         any_ok = False
+        self._expect_rounds(context)
         for task in handlers.plan_tasks(context):
             ran_any = True
             # 在途去重：同类任务已有排队中的实例时不再新排。规划器只回答"下一步
