@@ -899,13 +899,12 @@ def test_baseline_does_not_replan_when_service_alive(tmp_path):
 
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir(exist_ok=True)
-    for number in range(1, 5):
-        _write_round(run_dir, "baseline", measurement.PERF, number,
-                     role="warmup" if number == 1 else "measured")
+    for number in range(1, 4):
+        _write_round(run_dir, "baseline", measurement.PERF, number, role="measured")
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
-        done=[("baseline.aisbench_perf", 4)],
+        done=[("baseline.aisbench_perf", 3)],
         inputs={"service_healthy": True, "serve_pid_present": True},
         params={"custom_dataset_path": "qa.jsonl"},
     )
@@ -925,15 +924,14 @@ def test_baseline_stops_replanning_after_repeated_starts(tmp_path):
 
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir(exist_ok=True)
-    for number in range(1, 5):
-        _write_round(run_dir, "baseline", measurement.PERF, number,
-                     role="warmup" if number == 1 else "measured")
+    for number in range(1, 4):
+        _write_round(run_dir, "baseline", measurement.PERF, number, role="measured")
     _write_aggregate(run_dir, "baseline", measurement.PERF,
-                     [f"baseline/e2e/perf/r{number}.json" for number in range(2, 5)])
+                     [f"baseline/e2e/perf/r{number}.json" for number in range(1, 4)])
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
-        done=[("baseline.aisbench_perf", 4), ("report.perf_aggregate", 1), ("env.snapshot", 1)],
+        done=[("baseline.aisbench_perf", 3), ("report.perf_aggregate", 1), ("env.snapshot", 1)],
         inputs={"service_healthy": False, "serve_pid_present": False},
     )
     planned = [t.kind for t in handlers.plan_tasks(context)]

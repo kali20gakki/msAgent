@@ -58,12 +58,12 @@ python3 src/run.py tuner run \
 # 前台跑：加 --foreground，Ctrl-C 停（产物保留可 resume）；缺省（不加旗标）＝后台 detached
 ```
 
-预期时间线（按单轮耗时估算：基线 = 4 轮性能 + 3 轮精度）：
+预期时间线（按单轮耗时估算：基线 = 3 轮性能 + 3 轮精度）：
 | 段 | 耗时 | 看什么 |
 |---|---|---|
 | INIT/PREFLIGHT | ~1 min | 全绿 PF-1~PF-10 |
 | BASELINE service.start | ~7 min | vllm 冷加载 |
-| BASELINE aisbench_perf | 4 × 单轮（预热 1 + 计量 3） | `perf/r1..r4.json` 逐轮落盘；`perf_summary.json` 的 `rounds=3`、`warmup_dropped`、实测噪声带 ≤ 2.0% |
+| BASELINE aisbench_perf | 3 × 单轮（计量 3，无独立预热轮） | `perf/r1..r3.json` 逐轮落盘；`perf_summary.json` 的 `rounds=3`、`warmup_dropped=null`、实测噪声带 ≤ 2.0% |
 | BASELINE report.perf_aggregate + env.snapshot | ~1 min | 统计与现场快照 |
 | BASELINE aisbench_gpqa | 3 × 单轮（198 题） | `accuracy/r1..r3.json`；`gpqa.json` 的 `rounds=3`、`dropped_rounds`、`outlier_rule` |
 | BASELINE report.accuracy_aggregate + baseline_summary | ~1 min | `baseline.json` 落盘 |

@@ -278,20 +278,20 @@ def test_enter_seeds_the_checklist_from_the_catalog(tmp_path: Path) -> None:
 
 
 def test_expect_seeds_rounds_and_labels(tmp_path: Path) -> None:
-    """D4/G-07：相位入口预置轮数与标签，4 轮里首轮标「预热」；全轮收账后置 done。"""
+    """D4/G-07：相位入口预置轮数与标签，3 个计量轮；全轮收账后置 done。"""
     progress = _progress(tmp_path)
     progress.enter("BASELINE")
-    progress.expect("baseline.aisbench_perf", 4, ["预热", "计量1", "计量2", "计量3"])
+    progress.expect("baseline.aisbench_perf", 3, ["计量1", "计量2", "计量3"])
     item = _item_of(tmp_path, "baseline", "baseline.aisbench_perf")
-    assert item["rounds"] == 4
+    assert item["rounds"] == 3
     assert [round_item["label"] for round_item in item["rounds_detail"]] == [
-        "预热", "计量1", "计量2", "计量3",
+        "计量1", "计量2", "计量3",
     ]
-    for number in range(1, 5):
+    for number in range(1, 4):
         progress.begin_step("baseline.aisbench_perf", round_no=number)
         progress.finish_step("baseline.aisbench_perf", "done", f"第 {number} 轮", round_no=number)
     item = _item_of(tmp_path, "baseline", "baseline.aisbench_perf")
-    assert item["rounds_done"] == 4
+    assert item["rounds_done"] == 3
     assert item["status"] == "done"
 
 

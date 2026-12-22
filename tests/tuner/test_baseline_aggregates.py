@@ -43,14 +43,14 @@ def accuracy_round(deps, number, value, *, scope="baseline", session="svc-1", **
     return path
 
 
-def perf_state(deps, throughputs, *, warmup=1):
+def perf_state(deps, throughputs, *, warmup=0):
     for index, value in enumerate(throughputs, start=1):
         perf_round(deps, index, value, role="warmup" if index <= warmup else "measured")
 
 
 def perf_context(**params):
     return make_context("report.perf_aggregate",
-                        {"scope": "baseline", "perf_rounds": 3, "perf_warmup_rounds": 1,
+                        {"scope": "baseline", "perf_rounds": 3, "perf_warmup_rounds": 0,
                          "noise_band_limit_pct": 2.0, **params})
 
 
@@ -65,7 +65,7 @@ def accuracy_context(**params):
 
 def test_perf_aggregate_writes_the_measured_band_and_sources(tmp_path):
     deps = make_deps(tmp_path)
-    perf_state(deps, [1000, 1000, 1002, 998])
+    perf_state(deps, [1000, 1002, 998])
     result = report.perf_aggregate(perf_context(), deps)
     assert result.ok, result.error
     payload = json.loads((deps.run_dir / "baseline/e2e/perf_summary.json").read_text("utf-8"))
@@ -75,17 +75,17 @@ def test_perf_aggregate_writes_the_measured_band_and_sources(tmp_path):
     assert payload["noise_band_limit_pct"] == 2.0
     assert payload["noise_band_generation"] == "measured"
     assert payload["baseline_valid"] is True
-    assert payload["warmup_dropped"]["round"] == 1
+    assert payload["warmup_dropped"] is None
     assert payload["metric_stage"] == "stable"
     assert payload["baseline_protocol"] == PROTOCOL
     assert payload["service_session"] == {"id": "svc-1"}
-    assert payload["sources"] == [f"baseline/e2e/perf/r{number}.json" for number in (2, 3, 4)]
+    assert payload["sources"] == [f"baseline/e2e/perf/r{number}.json" for number in (1, 2, 3)]
     assert payload["host_loadavg_rounds"] == [0.5, 0.5, 0.5]
 
 
 def test_perf_aggregate_refuses_to_write_when_band_exceeds_limit(tmp_path):
     deps = make_deps(tmp_path)
-    perf_state(deps, [1000, 900, 1000, 1100])
+    perf_state(deps, [900, 1000, 1100])
     result = report.perf_aggregate(perf_context(), deps)
     assert result.status == "failed"
     assert result.metrics["human_required"] == "perf_aggregate_rejected"
@@ -95,7 +95,7 @@ def test_perf_aggregate_refuses_to_write_when_band_exceeds_limit(tmp_path):
 
 def test_perf_aggregate_reports_bad_round_artifacts_by_name(tmp_path):
     deps = make_deps(tmp_path)
-    perf_state(deps, [1000, 1000, 1000, 1000])
+    perf_state(deps, [1000, 1000, 1000])
     measurement.paths(deps.run_dir, "baseline", "perf", 3).write_text("{broken", "utf-8")
     result = report.perf_aggregate(perf_context(), deps)
     assert result.status == "failed"
@@ -105,10 +105,9 @@ def test_perf_aggregate_reports_bad_round_artifacts_by_name(tmp_path):
 
 def test_perf_aggregate_rejects_a_cross_session_baseline(tmp_path):
     deps = make_deps(tmp_path)
-    perf_round(deps, 1, 1000, role="warmup", session="svc-1")
-    perf_round(deps, 2, 1000, session="svc-1")
-    perf_round(deps, 3, 1000, session="svc-2")
-    perf_round(deps, 4, 1000, session="svc-1")
+    perf_round(deps, 1, 1000, session="svc-1")
+    perf_round(deps, 2, 1000, session="svc-2")
+    perf_round(deps, 3, 1000, session="svc-1")
     result = report.perf_aggregate(perf_context(), deps)
     assert result.status == "failed"
     assert "svc-2" in result.error
@@ -210,8 +209,8 @@ def test_accuracy_aggregate_keeps_the_relaunch_flag(tmp_path):
 
 def test_sources_match_drives_the_recompute_decision(tmp_path):
     deps = make_deps(tmp_path)
-    perf_state(deps, [1000, 1000, 1000, 1000])
+    perf_state(deps, [1000, 1000, 1000])
     assert report.perf_aggregate(perf_context(), deps).ok
     assert measurement.sources_match(deps.run_dir, "baseline", "perf", protocol=PROTOCOL)
-    perf_round(deps, 5, 1000)
+    perf_round(deps, 4, 1000)
     assert not measurement.sources_match(deps.run_dir, "baseline", "perf", protocol=PROTOCOL)

@@ -1097,7 +1097,7 @@ def test_the_bench_line_counts_the_rounds_the_machine_gates_by(tmp_path: Path) -
 
 
 def test_the_bench_denominator_comes_from_the_progress_account(tmp_path: Path) -> None:
-    """3×3：基线是 4 轮性能（预热 + 3 计量）与 3 轮精度，分母取 ``expect`` 预置的
+    """3×3：基线是 3 轮性能（无独立预热轮）与 3 轮精度，分母取 ``expect`` 预置的
     ``rounds``，不再是单轮时代的常量 1（候选轮仍按 5/3 的老口径）。"""
     (tmp_path / "events").mkdir()
     (tmp_path / "events" / "events.jsonl").write_text(
@@ -1122,7 +1122,7 @@ def test_the_bench_denominator_comes_from_the_progress_account(tmp_path: Path) -
                         "visit": 1,
                         "status": "running",
                         "steps": [
-                            {"id": "baseline.aisbench_perf", "status": "running", "rounds": 4,
+                            {"id": "baseline.aisbench_perf", "status": "running", "rounds": 3,
                              "rounds_done": 1},
                             {"id": "baseline.aisbench_gpqa", "status": "pending", "rounds": 3,
                              "rounds_done": 0},
@@ -1140,7 +1140,7 @@ def test_the_bench_denominator_comes_from_the_progress_account(tmp_path: Path) -
 
     last = _of(_rows(buffer), "run_state")[-1]
 
-    assert last["bench"] == {"aisbench": True, "perf": 2, "perfTotal": 4, "golden": 0, "goldenTotal": 3}
+    assert last["bench"] == {"aisbench": True, "perf": 2, "perfTotal": 3, "golden": 0, "goldenTotal": 3}
 
 
 def test_the_profile_line_starts_over_when_the_kernel_slot_remeasures(tmp_path: Path) -> None:

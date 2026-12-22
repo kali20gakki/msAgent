@@ -68,7 +68,7 @@ def test_round_document_shapes():
 def test_anchored_session_perf_requires_same_session_as_r1(tmp_path, monkeypatch):
     root = tmp_path
     atomic_write_json(measurement.paths(root, "baseline", measurement.PERF, 1), {
-        "round": 1, "role": "warmup", "output_throughput": 20, "metric_stage": "stable",
+        "round": 1, "role": "measured", "output_throughput": 20, "metric_stage": "stable",
         "service_session": {"id": "svc-a"}, "baseline_protocol": baseline.PROTOCOL,
         "evidence_refs": [],
     })

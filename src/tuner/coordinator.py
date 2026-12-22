@@ -1456,7 +1456,7 @@ class Coordinator:
         )
 
     def _expect_rounds(self, context: handlers.PlanContext) -> None:
-        """相位入口预置测量轮次账（D4/G-07）：4 轮里首轮标「预热」。
+        """相位入口预置测量轮次账（D4/G-07）：按规划轮数与标签预置。
 
         步骤目录的轮数来自 ``context.count`` 与常量的比较，而多轮测量按盘上
         轮件推进、轮数随配置走——预置是让 pane 一次显示正确轮数与标签的

@@ -474,23 +474,22 @@ def _write_aggregate(run_dir, scope, kind, sources):
     return path
 
 
-def _seed_measurement(run_dir, *, scope="baseline", perf=4, accuracy=3):
+def _seed_measurement(run_dir, *, scope="baseline", perf=3, accuracy=3):
     """预写一轮完整测量产物：性能轮件 + 两份聚合件（sources 指向本批轮件）。"""
     from tuner import measurement
 
     for number in range(1, perf + 1):
-        _write_round(run_dir, scope, measurement.PERF, number,
-                     role="warmup" if number == 1 else "measured")
+        _write_round(run_dir, scope, measurement.PERF, number, role="measured")
     for number in range(1, accuracy + 1):
         _write_round(run_dir, scope, measurement.ACCURACY, number)
     _write_aggregate(run_dir, scope, measurement.PERF,
-                     [f"{scope}/e2e/perf/r{number}.json" for number in range(2, perf + 1)])
+                     [f"{scope}/e2e/perf/r{number}.json" for number in range(1, perf + 1)])
     _write_aggregate(run_dir, scope, measurement.ACCURACY,
                      [f"{scope}/e2e/accuracy/r{number}.json" for number in range(1, accuracy + 1)])
 
 
 def test_baseline_follows_fixed_order(tmp_path):
-    """基线派发序：预热+计量 4 轮 → 性能统计 → 快照 → 精度 3 轮 → 精度统计 → 总摘要。
+    """基线派发序：计量 3 轮 → 性能统计 → 快照 → 精度 3 轮 → 精度统计 → 总摘要。
 
     轮号只由盘上合法轮件推导（SDD §6.1/§6.2），任务账本只回答「这一步是否做过」。
     """
@@ -507,11 +506,11 @@ def test_baseline_follows_fixed_order(tmp_path):
         finally:
             context.store.close()
 
-    for number in range(1, 5):
+    for number in range(1, 4):
         tasks = plan()
         assert kinds_of(tasks) == ["baseline.aisbench_perf"]
         assert tasks[0].params["round"] == number
-        assert tasks[0].params["role"] == ("warmup" if number == 1 else "measured")
+        assert tasks[0].params["role"] == "measured"
         assert tasks[0].params["repeat"] == number
         assert bool(tasks[0].params["eval_only"]) is (number > 1)
         _write_round(run_dir, "baseline", measurement.PERF, number,
@@ -519,7 +518,7 @@ def test_baseline_follows_fixed_order(tmp_path):
     assert kinds_of(plan()) == ["report.perf_aggregate"]
     _bump(progress, "report.perf_aggregate")
     _write_aggregate(run_dir, "baseline", measurement.PERF,
-                     [f"baseline/e2e/perf/r{number}.json" for number in range(2, 5)])
+                     [f"baseline/e2e/perf/r{number}.json" for number in range(1, 4)])
     assert kinds_of(plan()) == ["env.snapshot"]
     _bump(progress, "env.snapshot")
     for number in range(1, 4):
@@ -543,11 +542,10 @@ def test_final_bench_accuracy_follows_the_two_point_gate(tmp_path):
 
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir(exist_ok=True)
-    for number in range(1, 5):
-        _write_round(run_dir, "final_bench", measurement.PERF, number,
-                     role="warmup" if number == 1 else "measured")
+    for number in range(1, 4):
+        _write_round(run_dir, "final_bench", measurement.PERF, number, role="measured")
     _write_aggregate(run_dir, "final_bench", measurement.PERF,
-                     [f"final_bench/e2e/perf/r{number}.json" for number in range(2, 5)])
+                     [f"final_bench/e2e/perf/r{number}.json" for number in range(1, 4)])
     (run_dir / "baseline").mkdir(exist_ok=True)
     (run_dir / "baseline/baseline.json").write_text(
         json.dumps({"throughput_median": 100.0, "gpqa": {"accuracy_pct": 70.0}}),
@@ -556,7 +554,7 @@ def test_final_bench_accuracy_follows_the_two_point_gate(tmp_path):
     def plan():
         context = make_plan_context(
             tmp_path, pm.FINAL_BENCH,
-            done=[("baseline.aisbench_perf", 4), ("report.perf_aggregate", 1),
+            done=[("baseline.aisbench_perf", 3), ("report.perf_aggregate", 1),
                   ("env.snapshot", 1)])
         try:
             return handlers.plan_tasks(context)
@@ -599,7 +597,7 @@ def test_baseline_summary_has_no_run_level_latency_declaration(tmp_path):
         tmp_path,
         pm.BASELINE,
         done=[
-            ("baseline.aisbench_perf", 4),
+            ("baseline.aisbench_perf", 3),
             ("report.perf_aggregate", 1),
             ("env.snapshot", 1),
             ("baseline.aisbench_gpqa", 3),
@@ -622,7 +620,7 @@ def test_baseline_summary_has_no_latency_declaration_without_params(tmp_path):
         tmp_path,
         pm.BASELINE,
         done=[
-            ("baseline.aisbench_perf", 4),
+            ("baseline.aisbench_perf", 3),
             ("report.perf_aggregate", 1),
             ("env.snapshot", 1),
             ("baseline.aisbench_gpqa", 3),

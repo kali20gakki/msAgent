@@ -49,7 +49,7 @@ CLI `--total-rounds`、`--budget-minutes` 覆盖 YAML 的总量，保留权重�
 
 终测测量预留是**常量单源**（`domain_agents.common.budget.MEASUREMENT_RESERVE_S`，域侧
 `domain_machine.MEASUREMENT_ROUND_SEC` 同值）：3×3 口径下由 20 分钟上调到 **90 分钟**
-（预热 1 + 计量 3 + 精度至多 3 轮），等真机 D12 跑出实测耗时后再评估是否改成按轮估算。
+（计量 3 + 精度至多 3 轮），等真机 D12 跑出实测耗时后再评估是否改成按轮估算。
 
 例如总240分钟，准备和基线耗60分钟，角色池150分钟：三个角色各50分钟；只有两个角色则各75分钟。
 

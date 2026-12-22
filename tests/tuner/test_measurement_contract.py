@@ -441,7 +441,7 @@ def test_round_plan_reads_the_resolved_section_with_defaults():
     plan = measurement.round_plan({})
     assert plan == {
         "perf_rounds": 3,
-        "perf_warmup_rounds": 1,
+        "perf_warmup_rounds": 0,
         "accuracy_rounds": 3,
         "noise_band_limit_pct": 2.0,
         "accuracy_outlier_pct": 5.0,
@@ -457,7 +457,7 @@ def test_round_plan_reads_the_resolved_section_with_defaults():
     rules = measurement.round_plan({"aisbench_args": {
         "perf_warmup_rounds": 0, "accuracy_rounds": 4,
         "accuracy_outlier_pct": 9.0, "accuracy_outlier_spread_ratio": 2.0}})
-    assert rules["perf_warmup_rounds"] == 1
+    assert rules["perf_warmup_rounds"] == 0
     assert rules["accuracy_rounds"] == 3
     assert rules["accuracy_outlier_pct"] == 5.0
     assert rules["accuracy_outlier_spread_ratio"] == 4.0

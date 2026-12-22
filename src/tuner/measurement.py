@@ -71,7 +71,7 @@ PERF = "perf"
 ACCURACY = "accuracy"
 KINDS = (PERF, ACCURACY)
 
-# 轮件角色：预热轮不进统计；计量轮进统计。
+# 轮件角色：预热轮不进统计；计量轮进统计（当前规则预热轮数为 0，保留角色词表兼容旧轮件/测试）。
 WARMUP = "warmup"
 MEASURED = "measured"
 ROLES = (WARMUP, MEASURED)
@@ -81,7 +81,8 @@ _ROUND_FILE = re.compile(r"r(\d+)\.json")
 # 测量计划的缺省值（单源）：规划器、统计步骤与配置校验都从这里取，避免
 # 「规划器认为 3 轮、统计认为 2 轮」的双口径。
 DEFAULT_PERF_ROUNDS = 3
-DEFAULT_WARMUP_ROUNDS = 1
+# 轮内已有 AISBench 请求级预热（num_warmups），轮级不再单独烧一轮预热。
+DEFAULT_WARMUP_ROUNDS = 0
 DEFAULT_ACCURACY_ROUNDS = 3
 DEFAULT_NOISE_BAND_LIMIT_PCT = 2.0
 DEFAULT_ACCURACY_OUTLIER_PCT = 5.0
@@ -326,7 +327,7 @@ def session_of(data: dict[str, Any]) -> str:
 
 
 def round_roles(warmup_rounds: int, perf_rounds: int) -> list[RoundSpec]:
-    """出：性能轮派单规格（预热 r1 标「预热」，计量 r2..N+1 标「计量k」，D4）。"""
+    """出：性能轮派单规格（预热轮为 0 时计量从 r1 开始；兼容显式预热轮数）。"""
     specs = [RoundSpec(number=index, role=WARMUP, label="预热")
              for index in range(1, int(warmup_rounds) + 1)]
     specs += [RoundSpec(number=int(warmup_rounds) + index, role=MEASURED, label=f"计量{index}")
@@ -370,7 +371,8 @@ def perf_stats(
     """
     rounds = list(records)
     total = int(warmup_rounds) + int(perf_rounds)
-    expectation = f"预热{int(warmup_rounds)} + 计量{int(perf_rounds)}"
+    expectation = (f"计量{int(perf_rounds)}" if int(warmup_rounds) == 0
+                   else f"预热{int(warmup_rounds)} + 计量{int(perf_rounds)}")
     if not rounds:
         raise MeasurementError(f"性能统计缺少轮件：期望 {total} 轮（{expectation}），实际 0 轮")
     _require_contiguous(rounds, "性能", expectation)
@@ -629,7 +631,8 @@ def round_plan(resolved: dict[str, Any]) -> dict[str, Any]:
     唯一来源）：``perf_rounds``、``noise_band_limit_pct``、
     ``accuracy_drift_threshold_pp``。
     其余四项是**规则本身**，固化为常量、不接受配置：
-    ``perf_warmup_rounds``（预热不省）、``accuracy_rounds``（剔除规则需要 n=3）、
+    ``perf_warmup_rounds``（当前固定 0：轮内已有请求级预热，不再单烧轮级预热）、
+    ``accuracy_rounds``（剔除规则需要 n=3）、
     ``accuracy_outlier_pct`` / ``accuracy_outlier_spread_ratio``（剔除定义）。
     """
     section = (resolved or {}).get("aisbench_args")

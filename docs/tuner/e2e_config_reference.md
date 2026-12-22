@@ -78,7 +78,7 @@
 | `aisbench.perf.request_rate` | `int \| float` | `0` | 发压速率，`0` 表示满并发一次性全发 |
 | `aisbench.perf.seed` | `int` | `0` | 随机种子 |
 | `aisbench.perf.temperature` | `int \| float` | `0` | 采样温度 |
-| `aisbench.perf_rounds` | `int` | `3` | 计量轮数（预热之外），≥3；性能统计取中位数 + 实测噪声带 |
+| `aisbench.perf_rounds` | `int` | `3` | 计量轮数，≥3；当前无独立轮级预热（轮内 `num_warmups` 仍生效）；性能统计取中位数 + 实测噪声带 |
 | `aisbench.noise_band_limit_pct` | `float` | `2.0` | 性能实测噪声带阈值：`band > 该值` 即基线无效、停泊等人工 |
 | `aisbench.accuracy_drift_threshold_pp` | `float` | `2.0` | 终测闭环门限（**绝对百分点**）；首轮 |Δ| ≤ 门限即闭环，否则补满 3 次 |
 
@@ -86,7 +86,7 @@
 > `tuner.measurement`（`round_plan` 读取时补），解析器不再自建一份缺省——避免两处默认漂移。
 > 它们**不支持 CLI 覆盖**，只从 YAML 配置。
 >
-> 预热轮数、精度轮数、两个精度剔除参数是**规则本身**，固化为常量：配置里写这些键会被拒绝
+> 轮级预热固定为 0（不单烧预热轮，轮内 `aisbench.perf.num_warmups` 保留）；精度轮数、两个精度剔除参数是**规则本身**，固化为常量：配置里写这些键会被拒绝
 > （显式写 `null` 同样报错）。
 
 ---

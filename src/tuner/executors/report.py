@@ -146,7 +146,7 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                    noise_band_limit_pct=perf.get("noise_band_limit_pct"),
                    noise_band_generation=perf.get("noise_band_generation"),
                    perf_rounds=perf.get("rounds"),
-                   perf_warmup_rounds=1 if perf.get("warmup_dropped") else 0,
+                   perf_warmup_rounds=measurement.DEFAULT_WARMUP_ROUNDS,
                    accuracy_rounds=gpqa.get("rounds"),
                    accuracy_rounds_used=gpqa.get("accuracy_rounds_used"),
                    accuracy_rounds_total=gpqa.get("accuracy_rounds_total"),
@@ -211,7 +211,7 @@ def _perf_outlier_note(stats) -> str | None:
 def perf_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """性能统计：读本范围的性能轮件，写 ``e2e/perf_summary.json``（唯一写方）。
 
-    入统计的是计量轮（预热轮弃）；中位数、``band=max(IQR%,MAD%)``、1.5×IQR 栅外
+    入统计的是计量轮（当前无独立预热轮）；中位数、``band=max(IQR%,MAD%)``、1.5×IQR 栅外
     只注记。轮数/会话/口径不成立或带超阈值时**不写聚合件**、失败并
     ``human_required``——判定类失败不重试，重测会掩盖现场问题。
     """

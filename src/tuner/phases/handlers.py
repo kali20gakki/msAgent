@@ -359,7 +359,7 @@ def _run_baseline_eval(
     """AISBench 多轮测量 → 统计 → 快照 → 精度轮 → 统计 → 总摘要（BASELINE / FINAL_BENCH 共用）。
 
     一个 tick 只推进一步；轮号只由盘上合法轮件推导（不看内存），断点重启后可
-    从盘上恢复。性能固定「预热 1 + 计量 N」；精度基线固定 3 轮，终测首轮后按
+    从盘上恢复。性能按 ``perf_rounds`` 个计量轮推进（当前无独立预热轮）；精度基线固定 3 轮，终测首轮后按
     2pp（绝对百分点）门限决定是否补满（§6.3）。
     """
     from tuner import measurement
