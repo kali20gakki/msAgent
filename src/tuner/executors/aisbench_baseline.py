@@ -447,6 +447,21 @@ def _relaunch_env(resolved, root):
     return dict(plan["deployment"]["instances"][0]["launch"].get("env") or {})
 
 
+def _service_resolved(resolved, root):
+    """补全服务会话校验用的配方：单机形态并入 AISBench 派单派生的 launch env。
+
+    ``_deployment_snapshot`` 用 ``from_resolved(resolved)`` 比对已登记配方；首次
+    AISBench 部署与重起都会把网络/HCCL 派生项并进 env，校验侧不补同一组派生项
+    会把仍然健康的登记服务误判为「配方已释放」。
+    """
+    if root is None or resolved.get("deployment") is not None:
+        return resolved
+    launch_env = _relaunch_env(resolved, root)
+    if not launch_env:
+        return resolved
+    return {**resolved, "env": {**(resolved.get("env") or {}), **launch_env}}
+
+
 def _relaunch_service(deps, resolved, *, root=None):
     """按冻结配方重起基线服务，出：新会话身份；配方不在场或缺依赖时 None。
 
@@ -465,11 +480,8 @@ def _relaunch_service(deps, resolved, *, root=None):
     manager = deps.service_manager()
     from domain_agents.common.model_service import PlanError
 
-    request = dict(resolved)
+    request = _service_resolved(resolved, root)
     try:
-        launch_env = _relaunch_env(resolved, root)
-        if launch_env:
-            request["env"] = {**(resolved.get("env") or {}), **launch_env}
         result = manager.start_resolved(request)
     except (PlanError, OSError, ValueError):
         return None
@@ -498,7 +510,7 @@ def _service_session(deps, resolved, *, root=None, relaunch=True):
             return {"id": record[1]["service_id"], "deployment": None}
     registry_released = False
     try:
-        identity = _deployment_identity(_deployment_snapshot(deps, resolved))
+        identity = _deployment_identity(_deployment_snapshot(deps, _service_resolved(resolved, root)))
     except ValueError:
         registry_released = True
     if not registry_released and identity is not None:

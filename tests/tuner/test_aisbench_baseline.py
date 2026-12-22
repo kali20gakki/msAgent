@@ -420,6 +420,35 @@ def test_relaunch_service_applies_aisbench_launch_env(dispatch_inputs, monkeypat
     assert manager.seen["env"] == {**resolved["env"], **launch_env}
 
 
+def test_service_session_checks_registry_with_aisbench_launch_env(dispatch_inputs, monkeypatch):
+    """精度批次内复用重起服务时，登记配方比对也要并入 AISBench 派生 env。"""
+    from tuner.executors import aisbench_deploy
+
+    root, resolved, _ = dispatch_inputs
+    resolved["serve_command"] = ["vllm", "serve", "model", "--port", "8000"]
+    resolved["env"] = {"ASCEND_RT_VISIBLE_DEVICES": "0,1"}
+    launch_env = {"HCCL_IF_BASE_PORT": "64023", "HCCL_IF_IP": "192.0.2.10",
+                  "VLLM_HOST_IP": "192.0.2.10", "HCCL_SOCKET_IFNAME": "eth0"}
+    monkeypatch.setattr(baseline, "_site", lambda _root, _resolved: {"site": True})
+    monkeypatch.setattr(aisbench_deploy, "translate",
+                        lambda _resolved, *, task_id, site: {"task_id": task_id})
+    monkeypatch.setattr(aisbench_deploy, "to_plan",
+                        lambda _request, _site: ({"deployment": {"instances": [
+                            {"launch": {"env": launch_env}}]}}, {}))
+    seen = {}
+
+    def fake_snapshot(_deps, use_resolved):
+        seen["env"] = use_resolved.get("env")
+        return {"session_id": "relaunched-env", "plan_sha256": "p", "receipts": {}}
+
+    monkeypatch.setattr(baseline, "_deployment_snapshot", fake_snapshot)
+    deps = SimpleNamespace(run_dir=root, service_ok=lambda _port: True)
+    session = baseline._service_session(deps, resolved, root=root, relaunch=False)
+    assert session == {"id": "relaunched-env", "deployment": {"session_id": "relaunched-env",
+                                                               "plan_sha256": "p", "services": {}}}
+    assert seen["env"] == {**resolved["env"], **launch_env}
+
+
 @pytest.mark.parametrize("prior", [None, "draft", "envelope", "runtime", "delivery", "workload"])
 def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, monkeypatch, prior):
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import top_input
