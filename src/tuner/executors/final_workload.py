@@ -3,6 +3,29 @@
 import json
 from hashlib import sha256
 
+_FORMAL_REQUESTS_FACTOR = 15
+
+
+def _apply_recommended_concurrency(spec, concurrency):
+    """Apply the setup-skill load floor when final bench changes concurrency.
+
+    The frozen setup load only describes the baseline concurrency. If OptiX
+    recommends a different concurrency for FINAL_BENCH, keep the measurement a
+    minimum of 15 requests per concurrent slot (and at least one warmup wave),
+    while preserving any larger explicitly configured request/warmup count.
+    """
+    if type(concurrency) is not int or concurrency < 1:
+        raise ValueError("recommended workload concurrency must be a positive integer")
+    updated = {**spec, "concurrency": concurrency}
+    required_requests = concurrency * _FORMAL_REQUESTS_FACTOR
+    current_requests = updated.get("formal_requests")
+    if type(current_requests) is not int or current_requests < required_requests:
+        updated["formal_requests"] = required_requests
+    current_warmups = updated.get("num_warmups")
+    if type(current_warmups) is not int or current_warmups < concurrency:
+        updated["num_warmups"] = concurrency
+    return updated
+
 
 def recommendation_for(root):
     composition = root / "final_bench/composition.json"
@@ -18,7 +41,9 @@ def recommendation_for(root):
     spec_bytes = (root / "bench_spec.json").read_bytes()
     if workload["bench_spec_sha256"] != sha256(spec_bytes).hexdigest():
         raise ValueError("accepted workload differs from the frozen benchmark")
-    return workload["ref"], {**json.loads(spec_bytes)["perf"], "concurrency": workload["concurrency"]}
+    return workload["ref"], _apply_recommended_concurrency(
+        json.loads(spec_bytes)["perf"], workload["concurrency"]
+    )
 
 
 def performance_spec_for(root):
