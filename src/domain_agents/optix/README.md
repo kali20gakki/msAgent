@@ -7,6 +7,7 @@ Hyperparam 通过同一个 OptiX 域入口启动。每次搜索和独立复测�
 | `entry.py`、`agent-sdk.yaml`、`SKILL.md` | Hyperparam 入口、角色注册和候选生成流程 |
 | `prepare.py`、`settings.py` | 从 brief 和部署配方读取基线、压测口径及寻优配置 |
 | `capabilities.py` | 从各服务实际运行环境探测 vLLM 参数类型 |
+| `metrics-diagnosis.md` | 指标证据、瓶颈假设、鉴别条件及已有方法卡路由，由角色配置加载 |
 | `observability.py` | 复用 AISBench Metrics 采集，按服务实例汇总压测窗口内的指标 |
 | `history.py` | 从已有候选和实测记录重建方法卡探索历史 |
 | `trial.py` | 应用候选差异，调用 Tuner 起停服务和 AISBench，记录搜索及复测结果 |

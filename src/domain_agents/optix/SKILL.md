@@ -50,7 +50,10 @@ by the main deployment plan. Respect all brief prohibitions.
    other relevant symptoms. Label the suspected bottleneck as a hypothesis
    when those signals are missing. Use failed trials to rule out incompatible
    combinations or inform recovery.
-2. Use the knowledge base's diagnosis and method routing to find a mechanism
+2. Apply the Metrics-guided diagnosis and method routing reference supplied with this role.
+   Match actual metric families to diagnosis modes and check counterevidence before
+   routing to applicable cards. Revise contradicted hypotheses using prior results.
+   Use the knowledge base's diagnosis and method routing to find a mechanism
    that fits the observed symptom, model, topology and workload. Read the
    applicable method cards and check their prerequisites and the knowledge
    base's combination rules. Choose the highest-information experiment that
