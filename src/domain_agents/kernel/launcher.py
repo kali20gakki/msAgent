@@ -232,11 +232,13 @@ async def _finish_delivery(context, result_data, total_turns, sdk_status, review
 
     from .artifacts import inspect_output
     check = inspect_output(context, result_data)
+    for warning in check.get("warnings", []):
+        print(f"kernel delivery warning: {warning}", file=sys.stderr)
     if not check["contract_validated"]:
         raise ContractError(f"invalid domain delivery: {check}")
     review_result = None
     install_receipt = None
-    if result_data["status"] in {"completed", "partial"}:
+    if result_data.get("status") in {"completed", "partial"}:
         if review is None:
             raise ContractError("positive delivery requires an independent review callback")
         # Only the delivery/evidence goes to the reviewer, never the model transcript.
@@ -258,6 +260,7 @@ async def _finish_delivery(context, result_data, total_turns, sdk_status, review
         "sdk_status": sdk_status,
         "framework_accepted": True,
         "domain_status": result_data.get("status"),
+        "contract_warnings": list(check.get("warnings", [])),
         "runtime_install": (
             "installed" if isinstance(install_receipt, dict)
             and install_receipt.get("state") == "installed"

@@ -89,7 +89,7 @@ def _kernel_result(brief, *, completed, assigned):
                             "state_ref": "states/"}}
 
 
-def _drive_full(capsys, ws, brief_path, brief, *, assigned=5):
+def _drive_full(capsys, ws, brief_path, brief, *, assigned=5, result_mutator=None):
     """模拟 Agent：setup(launcher 已 init draft) → 两轮迭代 → 末轮强制 E2E → deliver。"""
     fill(ws, "setup.json", **_setup_sections(ws))
     code, out = cli(capsys, ws, "next", "--to", "plan", brief=brief_path)
@@ -122,8 +122,10 @@ def _drive_full(capsys, ws, brief_path, brief, *, assigned=5):
                                         "observed": "+6.18%"},
                 "reversible": True, "artifacts": ["final_report.md"]}  # artifacts 相对 evidence/
     ev(ws, "proposals/final_snapshot.json", json.dumps(proposal))
-    ev(ws, "kernel_result.json", json.dumps(
-        _kernel_result(brief, completed=completed, assigned=assigned)))
+    result = _kernel_result(brief, completed=completed, assigned=assigned)
+    if result_mutator is not None:
+        result_mutator(result)
+    ev(ws, "kernel_result.json", json.dumps(result))
     fill(ws, "deliver.json",
          thinking={"executive_summary": "2 轮累积 +6.18%，已整网验收",
                    "remaining_opportunities_for_other_domains": "量化空间未探索",
@@ -228,6 +230,80 @@ def test_t9_full_loop_outer_contracts(tmp_path, capsys, monkeypatch):
     assert launcher_receipt["framework_accepted"] is True
     assert launcher_receipt["sdk_status"] == "completed"
     assert launcher_receipt["domain_status"] == "completed"
+
+
+def test_t9_identity_mismatch_warns_but_still_installs(tmp_path, capsys, monkeypatch):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    events = []
+
+    def install_stub(context, result, *, completion=None):
+        events.append("install")
+        return {"state": "installed"}
+
+    async def cleanup(context):
+        events.append("cleanup")
+
+    async def approve(context, result, check):
+        assert any("identity_echo differs" in w for w in check["warnings"])
+        events.append("review")
+        return {"verdict": "approve", "findings": []}
+
+    monkeypatch.setattr("domain_agents.kernel.runtime_install.install_best", install_stub)
+
+    def mutate(result):
+        result["identity_echo"]["framework_version"] = "wrong-version"
+
+    sdk = FakeSDK(capsys, ws, brief_path, brief,
+                  drive=lambda *a: _drive_full(*a, result_mutator=mutate))
+    result = asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                       config_path=None, run_dir=tmp_path, cleanup=cleanup,
+                                       sdk=sdk, review=approve))
+    assert result.status == "completed"
+    assert events == ["cleanup", "review", "install"]
+    receipt = read_json(ws / "evidence/workflow/launcher-delivery.json")
+    assert receipt["framework_accepted"] is True
+    assert any("identity_echo differs" in w for w in receipt["contract_warnings"])
+
+
+def test_t9_field_validation_warnings_do_not_block_install(tmp_path):
+    from domain_agents.kernel.artifacts import inspect_output
+    from domain_agents.kernel.context import KernelContext
+
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    context = KernelContext.load(brief_path, tmp_path)
+    proposal = {
+        "id": "p1", "priority": 1, "title": "最终源码快照", "kind": "config_snapshot",
+        "change": {"serving_flags": {"max-num-seqs": "64"}, "env": {}, "files": []},
+        "rationale": "整网验收通过的累积改动", "evidence_refs": [],
+        "expected_effect": {"metric": "throughput_qps", "delta_pct": 1.0,
+                            "confidence": "high", "conditions": ""},
+        "internal_validation": {"self_tested": False, "protocol": None, "observed": None},
+        "reversible": True, "artifacts": [],
+    }
+    ev(ws, "proposals/final_snapshot.json", json.dumps(proposal))
+    result = _kernel_result(brief, completed=5, assigned=5)
+    del result["provenance"]
+    result["brief_id"] = "wrong-brief"
+    result["identity_echo"]["framework_name"] = "other-framework"
+    result["claimed_summary"]["best_proposal_id"] = "missing-proposal"
+    check = inspect_output(context, result)
+    assert check["contract_validated"] is True
+    assert any("result field validation failed" in w for w in check["warnings"])
+    assert any("brief_id differs" in w for w in check["warnings"])
+    assert any("identity_echo differs" in w for w in check["warnings"])
+    assert any("best_proposal_id" in w for w in check["warnings"])
+
+
+def test_t9_unusable_proposal_still_blocks_delivery(tmp_path):
+    from domain_agents.kernel.artifacts import inspect_output
+    from domain_agents.kernel.context import KernelContext
+
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    context = KernelContext.load(brief_path, tmp_path)
+    result = _kernel_result(brief, completed=5, assigned=5)
+    check = inspect_output(context, result)
+    assert check["contract_validated"] is False
+    assert any("readable proposal" in e for e in check["errors"])
 
 
 def test_delivery_committed_requires_launcher_receipt(tmp_path):

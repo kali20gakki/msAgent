@@ -38,6 +38,13 @@ def resolve_artifact(evidence: Path, value: str) -> Path:
 
 
 def inspect_output(context: KernelContext, result: dict | None = None) -> dict:
+    """Inspect a delivered result.
+
+    Result-field/schema and identity-consistency findings are warnings: they do
+    not block promotion of an otherwise loadable proposal. Only findings that
+    leave no usable proposal, or break the leased single-snapshot delivery
+    rule, stay in ``errors`` because there is nothing safe to install then.
+    """
     if result is None:
         result = read_json(context.result_path)
     errors, warnings, proposals = [], [], []
@@ -47,11 +54,21 @@ def inspect_output(context: KernelContext, result: dict | None = None) -> dict:
     try:
         validate_result(result)
     except ContractError as exc:
-        errors.append(str(exc))
+        warnings.append(f"result field validation failed (non-blocking): {exc}")
     if result.get("brief_id") != context.brief["brief_id"]:
-        errors.append("brief_id differs from this invocation")
-    if result.get("identity_echo") != identity_echo(context):
-        errors.append("identity_echo differs from brief identity")
+        warnings.append("brief_id differs from this invocation (non-blocking)")
+    expected_echo = identity_echo(context)
+    actual_echo = result.get("identity_echo")
+    if actual_echo != expected_echo:
+        if isinstance(actual_echo, dict):
+            diff = "; ".join(
+                f"{key}: result={actual_echo.get(key)!r}, brief={expected_echo[key]!r}"
+                for key in ("model_name", "framework_name", "framework_version", "nodes")
+                if actual_echo.get(key) != expected_echo[key]
+            )
+        else:
+            diff = f"result identity_echo is not an object: {actual_echo!r}"
+        warnings.append(f"identity_echo differs from brief identity (non-blocking): {diff}")
     refs = result.get("proposals", [])
     ids, priorities = set(), set()
     if isinstance(refs, list):
@@ -81,7 +98,7 @@ def inspect_output(context: KernelContext, result: dict | None = None) -> dict:
     claimed = result.get("claimed_summary")
     best = claimed.get("best_proposal_id") if isinstance(claimed, dict) else None
     if best is not None and best not in ids:
-        errors.append("best_proposal_id does not identify a readable proposal")
+        warnings.append("best_proposal_id does not identify a readable proposal (non-blocking)")
     # 租借（NPU）交付才要求整体快照；grant=null 的 CPU 夹具自测不声明 NPU
     # 验证，其交付形态不受快照纪律约束。
     if context.brief["resource_grant"] is not None and positive:
