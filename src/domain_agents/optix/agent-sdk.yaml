@@ -9,7 +9,7 @@ roles:
     post_run_accuracy_test: false
     post_run_performance_test: false
     system_prompt:
-      files: [SKILL.md]
+      files: [SKILL.md, metrics-diagnosis.md]
     tools:
       builtin: [read_file, search, write_file, edit_file, shell]
       application: [report_progress]

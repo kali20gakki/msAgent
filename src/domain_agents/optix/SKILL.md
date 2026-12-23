@@ -50,12 +50,10 @@ by the main deployment plan. Respect all brief prohibitions.
    other relevant symptoms. Label the suspected bottleneck as a hypothesis
    when those signals are missing. Use failed trials to rule out incompatible
    combinations or inform recovery.
-2. Use the knowledge base's diagnosis and method routing to find a mechanism
-   that fits the observed symptom, model, topology and workload. Read the
-   applicable method cards and check their prerequisites and the knowledge
-   base's combination rules. Choose the highest-information experiment that
-   fits the remaining budget. Include a reversible switch only when there is
-   evidence or a specific diagnostic question that justifies testing it.
+2. Follow the Metrics-guided diagnosis and method routing reference supplied with this role.
+   Choose a mechanism and method cards appropriate to the workload, model, topology,
+   active objective and remaining budget. Check prerequisites and combination rules.
+   Include a reversible switch when evidence or a diagnostic question justifies it.
 3. Treat a candidate as one hypothesis. Group related changes when they must
    work together or jointly address the same bottleneck. Explain what each
    change contributes and where a regression may show up. Use a single-change
