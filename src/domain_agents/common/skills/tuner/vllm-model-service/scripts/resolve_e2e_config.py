@@ -561,7 +561,7 @@ def main() -> int:
     if deployment is not None:
         # Opaque target paths never resolve against the controller's filesystem.
         endpoint = deployment["endpoint"]
-        compute = next((s for s in deployment["services"] if s["role"] in {"prefill", "decode", "model", "head"}), deployment["services"][0])
+        compute = next((s for s in deployment["services"] if s["role"] in {"prefill", "decode", "model", "head", "mixed"}), deployment["services"][0])
         resolved.update({"deployment": deployment}, serve_command=list(compute["argv"]),
                         port=endpoint["port"], served_model_name=endpoint["model"],
                         env={}, npu_devices=",".join(map(str, first["cards"])))

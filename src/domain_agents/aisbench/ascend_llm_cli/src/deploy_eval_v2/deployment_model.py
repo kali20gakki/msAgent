@@ -3,6 +3,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 from .json_io import load_json
 from .protocol import ProtocolError
+from .topology import placement_entries
 
 
 def validate_deploy_plan(plan):
@@ -27,7 +28,7 @@ def validate_deploy_plan(plan):
         else:
             if launch.get('program') != 'vllm serve' or 'adapter' in launch or 'proxy_program_key' in launch:
                 raise ProtocolError('INVALID_INPUT: model launch')
-            if not item['placement']['devices']:
+            if any(not entry['devices'] for entry in placement_entries(item)):
                 raise ProtocolError('INVALID_INPUT: model devices missing')
     connections = deployment['connections']
     for link in connections.get('kv_transfer', []):

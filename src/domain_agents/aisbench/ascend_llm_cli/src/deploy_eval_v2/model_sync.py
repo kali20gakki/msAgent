@@ -26,24 +26,40 @@ def sync_mode(plan: dict) -> str:
     return "auto"
 
 
-def _hosts(plan: dict) -> set:
+def _applicable_hosts(plan: dict) -> set:
+    """Nodes that make weight sync applicable for the plan's topology.
+
+    PD sync applies across the two model hosts; colocated sync applies only to a
+    single logical mixed instance declared across two nodes (dual-host TP).
+    """
+    from .topology import placement_entries
     deployment = plan.get("deployment") or {}
-    return {item.get("placement", {}).get("node")
-            for item in deployment.get("instances", [])
-            if isinstance(item, dict)}
+    topology = deployment.get("topology")
+    instances = [item for item in deployment.get("instances", []) if isinstance(item, dict)]
+    if topology == "pd":
+        return {entry["node"] for item in instances for entry in placement_entries(item)}
+    if topology == "colocated":
+        hosts = set()
+        for item in instances:
+            if item.get("role") != "mixed":
+                continue
+            entries = placement_entries(item)
+            if len(entries) > 1:
+                hosts.update(entry["node"] for entry in entries)
+        return hosts
+    return set()
 
 
 def is_applicable(plan: dict) -> bool:
-    """Sync applies only to existing dual-host PD.
+    """Sync applies to existing dual-host PD and dual-host colocated plans.
 
     Every other shape ignores ``deployment.model_sync`` completely, so a stale
     field can neither enable sync on a single host nor fail an owned deployment.
     """
     deployment = plan.get("deployment") or {}
-    return (deployment.get("topology") == "pd"
+    return (sync_mode(plan) != "off"
             and (deployment.get("runtime") or {}).get("mode") == "existing_container"
-            and sync_mode(plan) != "off"
-            and len(_hosts(plan)) == 2)
+            and len(_applicable_hosts(plan)) == 2)
 
 
 def derive_spec(plan: dict, bindings: dict):
@@ -64,8 +80,11 @@ def derive_spec(plan: dict, bindings: dict):
     model_id = str((deployment.get("model") or {}).get("id") or "")
     if not model_id:
         raise ProtocolError("MODEL_SYNC_MODEL_ID")
-    model_nodes = {item.get("placement", {}).get("node") for item in deployment.get("instances", [])
-                   if item.get("role") in ("prefill", "decode")}
+    from .topology import placement_entries
+    model_nodes = {entry["node"]
+                   for item in deployment.get("instances", [])
+                   if item.get("role") in ("prefill", "decode", "mixed")
+                   for entry in placement_entries(item)}
     if source not in model_nodes:
         raise ProtocolError("MODEL_SYNC_SOURCE")
     targets = sorted(model_nodes - {source})

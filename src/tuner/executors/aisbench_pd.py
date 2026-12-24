@@ -73,7 +73,7 @@ def _router_args(service):
     return values[1], values[2:]
 
 
-def local_node_id(targets, site, probe_hosts=None):
+def local_node_id(targets, site, probe_hosts=None, *, label='PD'):
     """Find the frozen target whose container hosts this process.
 
     The self node is never re-entered through docker, so it needs no container
@@ -89,7 +89,7 @@ def local_node_id(targets, site, probe_hosts=None):
         # 目标声明了容器 ID 却都与现场不符，说明配方与当前容器不是同一套，
         # 不能靠单目标/hostname 回退掩盖；目标完全未声明 ID 时才允许继续回退。
         if any((node.get('container') or {}).get('id') for node in targets.values()):
-            raise TranslateError('当前容器 ID 不在 PD 目标中，无法确定控制节点')
+            raise TranslateError(f'当前容器 ID 不在 {label} 目标中，无法确定控制节点')
     if len(targets) == 1:
         return next(iter(targets))
     host = str((site or {}).get('host') or '').strip()
@@ -97,7 +97,7 @@ def local_node_id(targets, site, probe_hosts=None):
     matched = [key for key in targets if host and hosts.get(key) == host]
     if len(matched) == 1:
         return matched[0]
-    raise TranslateError('无法确定 Tuner 所在的 PD 目标容器：容器 ID 缺失且 hostname 不唯一')
+    raise TranslateError(f'无法确定 Tuner 所在的 {label} 目标容器：容器 ID 缺失且 hostname 不唯一')
 
 
 def _remote_site(node, python):

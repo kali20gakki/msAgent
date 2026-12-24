@@ -87,7 +87,7 @@ def bind_model(resolved, model=None):
             raise PlanError("model.nodes must reference declared deployment nodes")
         if any(not isinstance(entry, dict) for entry in overrides.values()):
             raise PlanError("model.nodes entries must be objects")
-        compute = {"model", "head", "worker", "prefill", "decode"}
+        compute = {"model", "head", "worker", "prefill", "decode", "mixed"}
         rebound = set()
         for service in plan["services"]:
             if service["role"] not in compute:

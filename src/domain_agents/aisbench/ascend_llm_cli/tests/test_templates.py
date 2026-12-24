@@ -149,6 +149,7 @@ EXAMPLE_NAMES = {
     "colocated-existing-deploy-eval-perf.json",
     "colocated-existing-deploy-eval-acc.json",
     "colocated-owned-deploy-eval-acc.json",
+    "colocated-dual-host-existing-deploy-eval-perf.json",
     "pd-dual-host-existing-deploy-only.json",
     "eval-only-external-acc.json",
 }

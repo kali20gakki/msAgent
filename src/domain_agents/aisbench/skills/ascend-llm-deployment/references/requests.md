@@ -48,7 +48,7 @@
 
 ## model-sync
 
-existing 双机 PD 默认在 `deploy` 前执行 `mode=sync`；`deployment.model_sync.mode=off` 时跳过。`mode=check` 只读，`mode=sync` 幂等复制：
+existing 双机 PD / 双机混部默认在 `deploy` 前执行 `mode=sync`；`deployment.model_sync.mode=off` 时跳过。`mode=check` 只读，`mode=sync` 幂等复制：
 
 ```json
 {

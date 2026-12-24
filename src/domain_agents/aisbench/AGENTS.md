@@ -9,7 +9,7 @@
 一套“部署 / 评测 / 释放”技能包，加一个受信 CLI（`deploy-eval-v2`）。三个维度组合出任务形态：
 
 - **容器模式**：`owned_container`（CLI 创建、启动、释放时删除）或 `existing_container`（借用已有容器，只 inspect / cp / exec，不建、不停、不删）。全任务级，不能混用。
-- **拓扑**：`colocated`（单实例混部）或 `pd`（prefill / decode / proxy，可单机可双机）。
+- **拓扑**：`colocated`（单实例混部；支持单机或**双机跨节点 TP**——同一 `mixed` 实例跨两台机器，两台各一个 `vllm serve`，leader 为 node-rank 0、peer 为 headless worker）或 `pd`（prefill / decode / proxy，可单机可双机）。
 - **动作**：`deploy_and_eval`、`deploy_only`、`eval_only`、`release_only`。
 
 前置条件：目标节点为 Linux + 昇腾 NPU；`existing` 需要宿主 SSH 与 docker CLI，`owned` 需要宿主可执行 python。环境只有两个入口：`envs.cli_runtime`（控制面 + 控制节点 worker，Python≥3.11 + `jsonschema` + `deploy-eval-v2`）与 `envs.aisbench_env`（部署与评测共用，需能 import `vllm`/`torch_npu`/`ais_bench`/`mmengine`/`transformers`/`jsonschema`）；节点与 tester 内不再声明解释器（PD proxy 另需 `launch.imports`）。控制面位置随模式而定：`owned` 在各节点宿主，`existing` 在各自容器内（self 节点本地执行，其余经 SSH + `docker exec`）。
@@ -32,6 +32,7 @@
 | 单机混部 + 评测 | `deploy_and_eval` / `colocated` | `eval_mode`；existing 的容器三项 | 服务 + perf/acc 结果与有效性 + 清理回执 + `task-summary` |
 | 单机 PD + 评测 | `deploy_and_eval` / `pd` | `kv_transfer.connector`（随镜像 tag）、proxy 节点 `paths.proxy_program` | 同上 + PD 启动与 KV 证据 |
 | 双机 PD + 评测 | `deploy_and_eval` / `pd` | 同上，外加两侧 `network` 与各自 `model_paths` | 同上 + 两侧绑定与跨机 KV 证据 |
+| 双机混部 + 评测 | `deploy_and_eval` / `colocated` | 2 节点、1 个跨节点 `mixed` 实例（`instances[].nodes`），端口含 `http`+`master`；existing 两侧容器/network/model_paths | 同上 + 两侧绑定与跨机 TP 证据 |
 | 单机混部只部署 | `deploy_only` / `colocated` | `on_idle=keep_service` | 保留服务 + 健康/冒烟证据 + `task-summary`（无评测） |
 | 单机 PD 只部署 | `deploy_only` / `pd` | `on_idle=keep_service`、connector、proxy `paths` | 同上 + PD 证据 |
 | 双机 PD 只部署 | `deploy_only` / `pd` | 同上，外加两侧 `network` 与 `model_paths` | 同上 + 跨机 KV 证据 |
@@ -40,7 +41,7 @@
 
 场景与入口的完整对应见 [contract.md](skills/ascend-llm-router/references/top-input/contract.md#action-与拓扑约束)；可复制示例在 [references/examples/](skills/ascend-llm-router/references/examples/)。PD 场景另需 `network`：existing 可由执行方现场取证，owned 必须由派单方给出。
 
-existing 双机 PD 默认自动探测 `deployment.model_sync`：源固定为 self 节点容器内的 `model_paths`，目标为对端节点的同名路径；`mode: off` 是唯一运维开关，用于跳过同步。同步是独立的 `model-sync` 阶段工具，不改变 `deploy` 的单次尝试语义；目标不存在才复制，已存在且一致跳过，其余直接失败，不覆盖、不删除。单机 / owned / 非双机 PD 忽略该字段。
+existing 双机 PD 或双机混部默认自动探测 `deployment.model_sync`：源固定为 self 节点容器内的 `model_paths`，目标为对端节点的同名路径；`mode: off` 是唯一运维开关，用于跳过同步。同步是独立的 `model-sync` 阶段工具，不改变 `deploy` 的单次尝试语义；目标不存在才复制，已存在且一致跳过，其余直接失败，不覆盖、不删除。其余形态（单机 / owned / 非适用）忽略该字段。
 
 ## 4. 输入：四层与缺失处理
 
@@ -97,11 +98,11 @@ deploy-eval-v2 --config <task_root>/control.json task-summary --task-ref <task.i
 ```text
 prepare-inputs（deploy_only / eval_only）
   → package-runtime → draft-review → freeze-inputs → check-ready
-  → publish-task → start-task → model-sync（existing 双机 PD 默认，mode=sync）
+  → publish-task → start-task → model-sync（existing 双机 PD / 双机混部默认，mode=sync）
   → deploy →（eval）→ release → stop-runtime
 ```
 
-`model-sync` 是独立 stage tool，不属于下方固定 phase 枚举；existing 双机 PD 在 `start-task` 之后、`deploy` 之前执行 `mode=sync`（`deployment.model_sync.mode=off` 时跳过），`deploy` 只校验其 marker/证据。
+`model-sync` 是独立 stage tool，不属于下方固定 phase 枚举；existing 双机 PD / 双机混部在 `start-task` 之后、`deploy` 之前执行 `mode=sync`（`deployment.model_sync.mode=off` 时跳过），`deploy` 只校验其 marker/证据。
 
 `deploy_and_eval` 自行组装 plan/bindings，不经过 `prepare-inputs`。未完成冻结与 readiness 不进入部署；结果未知时恢复查询，不更换请求身份盲重跑。每个阶段完成（含失败）向 `task_root/progress.log` 追加：
 
