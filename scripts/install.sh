@@ -871,16 +871,6 @@ NPM_REGISTRY_CANDIDATES=(
   "https://mirrors.huaweicloud.com/repository/npm"
   "https://registry.npmjs.org"
 )
-# ---------------------------------------------------------------------------
-# 公司内网（华为）npm 镜像，仅作为"最后兜底"候选：
-#   * 排在公网候选链与外部注入的兜底源之后，只有前面全部失败（典型就是内网
-#     环境）才会被访问，公网用户不会因此多花任何时间，也不参与首选源探测；
-#   * 置空即可去掉这个内置兜底（例如对外发布时）；
-#   * 内网地址变更时只需改这一行；
-#   * 更通用的做法（脚本不含内网地址）：MSAGENT_NPM_REGISTRY_FALLBACKS 或
-#     ~/.msagent/npm-mirrors（见 npm_extra_registries）。
-# ---------------------------------------------------------------------------
-INTRANET_NPM_REGISTRY="http://cmc-cd-mirror.rnd.huawei.com/npm"
 HWCLOUD_NODE_MIRROR="https://mirrors.huaweicloud.com/nodejs"
 HWCLOUD_NPM_REGISTRY="https://mirrors.huaweicloud.com/repository/npm"
 NODE_BIN_DIR=""
@@ -1005,7 +995,7 @@ npm_extra_registries() {
   #   1) MSAGENT_NPM_REGISTRY_FALLBACKS（逗号/分号/空格分隔，可多个）
   #   2) 站点/用户配置文件（每行一个源，# 开头为注释）：
   #        $MSAGENT_NPM_MIRRORS_FILE > ~/.msagent/npm-mirrors > /etc/msagent/npm-mirrors
-  # 这些源排在公网候选链之后：公网能装成功时完全不会被访问。
+  # 这些源与公网源并行探测，安装时排在公网源之后。
   local file line
   if [ -n "${MSAGENT_NPM_REGISTRY_FALLBACKS:-}" ]; then
     printf '%s\n' "${MSAGENT_NPM_REGISTRY_FALLBACKS}" | tr ',;' '\n' | tr -s '[:space:]' '\n'
@@ -1024,13 +1014,10 @@ npm_extra_registries() {
 npm_registry_candidates() {
   # 依次尝试的 npm 源（按顺序、去重，每行一个）：
   #   显式指定 → 本机 npm 配置 → npmmirror → 华为云 → npmjs
-  #   → 外部注入的兜底源 → 内置的内网兜底源（INTRANET_NPM_REGISTRY）
+  #   → 外部注入的兜底源（见 npm_extra_registries）
   #
   # 注意：显式指定只是"优先"，不是"只用"。公司内网源在外网不可达时，必须能
   # 自动回退到公网源；确实只想用指定源时，设置 MSAGENT_NPM_REGISTRY_ONLY=1。
-  #
-  # 兜底源放在最后有两个好处：内网机器（公网源都不通）能用上公司镜像，
-  # 公网用户则因为前面的源已经成功而完全不会去访问它，不增加任何耗时。
   local candidate configured explicit listed=""
   explicit="${MSAGENT_NPM_REGISTRY:-}"
   configured="$(configured_npm_registry || true)"
@@ -1042,8 +1029,7 @@ npm_registry_candidates() {
     ${explicit:+"${explicit}"} \
     ${configured:+"${configured}"} \
     "${NPM_REGISTRY_CANDIDATES[@]}" \
-    $(npm_extra_registries) \
-    ${INTRANET_NPM_REGISTRY:+"${INTRANET_NPM_REGISTRY}"}; do
+    $(npm_extra_registries); do
     [ -n "${candidate}" ] || continue
     case "|${listed}|" in
       *"|${candidate}|"*) continue ;;

@@ -28,6 +28,8 @@ The following methods is also supported [source code installation](#32-source-co
 
 The installer uses a domestic mirror by default for fast installation. If the mirror has not synchronized the latest version, the installer automatically switches to the official PyPI to obtain the latest version.
 
+> If your intranet cannot access public npm registries, configure intranet npm mirror registries before installation. See [FAQ 9](../support/faq.md#how-do-i-configure-intranet-npm-mirrors).
+
 **Linux/macOS/WSL:**
 
 ```shell

@@ -87,27 +87,32 @@ if ($probe.ExitCode -eq 0 -and (($probe.Output -join ' ') -match 'pydantic UserW
   Write-Ko 'captures native stderr without throwing'
 }
 
-# Registry candidate order: explicit -> configured -> public chain -> injected
-# fallbacks -> built-in intranet mirror (last resort only).
+# Registry candidate order: explicit -> configured -> public chain -> injected fallbacks.
 foreach ($fn in $parseAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and @('Get-NpmRegistryCandidates', 'Get-ExtraNpmRegistries') -contains $n.Name }, $true)) {
   Invoke-Expression $fn.Extent.Text
 }
 $candidateAssignments = @($parseAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true) |
-  Where-Object { $_.Extent.Text -match '^\$script:(NpmRegistryCandidates|IntranetNpmRegistry)\s*=' })
+  Where-Object { $_.Extent.Text -match '^\$script:NpmRegistryCandidates\s*=' })
 foreach ($assignment in $candidateAssignments) { Invoke-Expression $assignment.Extent.Text }
 function Get-ConfiguredNpmRegistry([string]$NpmCmd) { return 'http://configured.example/npm' }
 $env:MSAGENT_NPM_REGISTRY = 'http://explicit.example/npm'
+$env:MSAGENT_NPM_REGISTRY_FALLBACKS = 'https://fallback.example/npm'
 $order = @(Get-NpmRegistryCandidates 'npm.cmd')
 $expectedOrder = @(
   'http://explicit.example/npm',
-  'http://configured.example/npm'
-) + @($script:NpmRegistryCandidates) + @($script:IntranetNpmRegistry)
+  'http://configured.example/npm',
+  'https://registry.npmmirror.com',
+  'https://mirrors.huaweicloud.com/repository/npm',
+  'https://registry.npmjs.org',
+  'https://fallback.example/npm'
+)
 if (($order -join '|') -eq ($expectedOrder -join '|')) {
-  Write-Ok 'registry candidate order (intranet mirror last)'
+  Write-Ok 'registry candidate order (injected fallback last)'
 } else {
   Write-Ko "registry candidate order (got '$($order -join '|')')"
 }
 Remove-Item Env:MSAGENT_NPM_REGISTRY -ErrorAction SilentlyContinue
+Remove-Item Env:MSAGENT_NPM_REGISTRY_FALLBACKS -ErrorAction SilentlyContinue
 
 # Node archive ranking: newest version first, so a mirror directory carrying
 # several patch releases never resolves to the first (or oldest) match.

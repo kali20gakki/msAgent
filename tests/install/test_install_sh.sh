@@ -228,6 +228,18 @@ cleanup_env() {
 # 0. Helper unit checks (functions extracted from the installer)
 # ---------------------------------------------------------------------------
 printf '== Helper checks ==\n'
+REGISTRIES="$(
+  unset MSAGENT_NPM_REGISTRY
+  configured_npm_registry() { :; }
+  npm_extra_registries() { :; }
+  # shellcheck disable=SC1090
+  source <(sed -n '/^NPM_REGISTRY_CANDIDATES=(/,/^NODE_BIN_DIR=/p; /^npm_registry_candidates()/,/^}/p' "${INSTALLER}")
+  npm_registry_candidates
+)"
+EXPECTED_REGISTRIES="$(printf '%s\n' https://registry.npmmirror.com https://mirrors.huaweicloud.com/repository/npm https://registry.npmjs.org)"
+[ "${REGISTRIES}" = "${EXPECTED_REGISTRIES}" ] \
+  && ok "only public npm registries are candidates by default" || ko "unexpected default npm registries"
+
 VT_FILE="$(mktemp)"
 sed -n '/^msagent_version_token()/,/^}/p' "${INSTALLER}" > "${VT_FILE}"
 TOKEN="$(printf '\033[1;36mmsagent\033[0m 26.1.2 (unknown)\n' | bash -c ". '${VT_FILE}'; msagent_version_token")"
@@ -769,7 +781,7 @@ COUNT="$(grep -c -- "--registry https://registry.npmmirror.com " "${TEST_HOME}/n
   || ko "de-duplicates a fallback repeating a public source (tried ${COUNT}x)"
 cleanup_env
 
-printf '\n== Scenario: a public success never touches the fallback ==\n'
+printf '\n== Scenario: a public success skips installation from the fallback ==\n'
 OUT="$(mktemp)"
 new_test_env
 write_fake_curl '*registry.npmmirror.com*'
@@ -779,41 +791,8 @@ mkdir -p "${TEST_HOME}/.msagent"
 printf 'http://mirror.corp.example/npm\n' > "${TEST_HOME}/.msagent/npm-mirrors"
 run_installer "${OUT}" MSAGENT_NO_ASCEND_DOC_MCP= MSAGENT_INDEX=https://example.invalid/simple
 grep -q "mirror.corp.example" "${TEST_HOME}/npm-args.log" \
-  && ko "does not touch the fallback when the public chain works" \
-  || ok "does not touch the fallback when the public chain works"
-grep -q "cmc-cd-mirror" "${TEST_HOME}/npm-args.log" \
-  && ko "does not touch the built-in intranet mirror either" \
-  || ok "does not touch the built-in intranet mirror either"
-cleanup_env
-
-printf '\n== Scenario: the built-in intranet mirror is the last resort ==\n'
-OUT="$(mktemp)"
-new_test_env
-write_fake_tool curl 'set -u' 'exit 7'
-write_fake_tool npm \
-  'if [ "${1:-}" = "config" ] && [ "${2:-}" = "get" ]; then echo "https://registry.npmjs.org/"; exit 0; fi' \
-  'printf "%s\n" "$*" >> "${HOME}/npm-args.log"' \
-  'case "$*" in' \
-  '  *cmc-cd-mirror.rnd.huawei.com*) : ;;' \
-  '  *) echo "npm error code ETIMEDOUT" >&2; exit 1 ;;' \
-  'esac' \
-  'prefix=""' \
-  'while [ "$#" -gt 0 ]; do case "$1" in --prefix) prefix="$2"; shift 2 ;; *) shift ;; esac; done' \
-  '[ -n "${prefix}" ] || exit 1' \
-  'mkdir -p "${prefix}/node_modules/@opencxd/ascend-doc-mcp"' \
-  ': > "${prefix}/node_modules/@opencxd/ascend-doc-mcp/package.json"' \
-  'exit 0'
-write_fake_node
-run_installer "${OUT}" MSAGENT_NO_ASCEND_DOC_MCP= MSAGENT_INDEX=https://example.invalid/simple
-grep -q "正在预安装 .*（源：http://cmc-cd-mirror.rnd.huawei.com/npm）" "${OUT}" \
-  && ok "falls back to the built-in intranet mirror" || ko "falls back to the built-in intranet mirror"
-grep -q "文档查询服务已预安装到" "${OUT}" \
-  && ok "pre-install succeeds through the built-in mirror" || ko "pre-install succeeds through the built-in mirror"
-LAST="$(grep -o -- '--registry [^ ]*' "${TEST_HOME}/npm-args.log" | tail -1)"
-case "${LAST}" in
-  *cmc-cd-mirror.rnd.huawei.com*) ok "the intranet mirror is tried last" ;;
-  *) ko "the intranet mirror is tried last (last was '${LAST}')" ;;
-esac
+  && ko "does not install from the fallback when the public chain works" \
+  || ok "does not install from the fallback when the public chain works"
 cleanup_env
 
 # ---------------------------------------------------------------------------

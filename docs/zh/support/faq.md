@@ -130,23 +130,54 @@ irm https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.ps1 | iex
 | 虚拟环境 + pip（如 `~/.msagent-venv`） | `~/.msagent-venv/bin/pip install -U mindstudio-agent` | `~/.msagent-venv/bin/pip uninstall -y mindstudio-agent` |
 | 当前 Python 环境 pip（源码安装） | `pip install -U mindstudio-agent` | `pip uninstall mindstudio-agent` |
 
-不确定时用 `uv tool list`、`command -v msagent`、`pip show mindstudio-agent` 自检，详见[安装指南 §5.1~5.2](../install_guide/msagent_install_guide.md#52-按安装方式选择升级与卸载命令)。一键安装后执行 `pip uninstall mindstudio-agent` 只会提示 `Skipping mindstudio-agent as it is not installed`，卸载并未生效。
+不确定时用 `uv tool list`、`command -v msagent`、`pip show mindstudio-agent` 自检，详见[安装指南 §6.1~6.2](../install_guide/msagent_install_guide.md#62-按安装方式选择升级与卸载命令)。一键安装后执行 `pip uninstall mindstudio-agent` 只会提示 `Skipping mindstudio-agent as it is not installed`，卸载并未生效。
 
 ## 9. 内网环境安装时提示 `ascend-doc-mcp preparation did not complete` 怎么办？
 
 该告警只影响可选的**文档查询服务**（`ascend-doc-mcp`，即 `ascend-knowledge` 子代理的资料检索）；`msagent` 本体已装好可用，只是该子代理会回报"资料查询暂不可用"。此服务需要 Node.js ≥ 22 和可访问的 npm 源。
 
-**最省事的修法**——把 npm 指向内网源后重跑，之后再无告警：
+### 如何配置内网 npm 镜像源？
 
-```shell
-npm config set registry http://<内网 npm 源>/    # 写入 npm 配置，安装器与启动器都会自动采用
-bash scripts/install.sh
+如果无法访问公共 npm 源，可通过以下任一方式为安装器追加内网镜像源，无需修改本机 npm 的默认配置。请将示例地址替换为实际可用的内网 npm 源地址。
+
+**方式一：通过环境变量临时配置**
+
+Linux / macOS：
+
+```bash
+export MSAGENT_NPM_REGISTRY_FALLBACKS="https://npm.example.com/"
 ```
 
-**自动行为**（多数情况不用任何配置）：
+Windows PowerShell：
 
-- 安装器优先使用本机 npm 已配置的源，最后还会兜底一个内置内网镜像；公网机器不受影响。
-- 选源时先并行探测所有候选，只在可达的源上安装，不可达的源会被快速跳过。
+```powershell
+$env:MSAGENT_NPM_REGISTRY_FALLBACKS = "https://npm.example.com/"
+```
+
+配置完成后，在同一终端中重新执行一键安装命令。
+
+**方式二：通过配置文件持久化配置（推荐）**
+
+根据生效范围，在以下任一位置创建 `npm-mirrors` 文件，每行填写一个 npm 源地址。
+
+| 操作系统 | 用户级配置 | 系统级配置 |
+| --- | --- | --- |
+| Linux / macOS | `~/.msagent/npm-mirrors` | `/etc/msagent/npm-mirrors` |
+| Windows | `%USERPROFILE%\.msagent\npm-mirrors` | `%ProgramData%\msagent\npm-mirrors` |
+
+文件内容示例：
+
+```text
+https://npm.example.com/
+https://npm-backup.example.com/
+```
+
+保存文件后，重新执行一键安装命令。安装器会自动读取配置，将镜像源追加到公共 npm 源之后。
+
+**选源规则**
+
+- 安装器并行探测所有候选源，安装时按以下优先级依次尝试可用源：`MSAGENT_NPM_REGISTRY` 指定的源、本机 npm 配置的源、公共 npm 源、用户配置的镜像源。
+- 如果希望安装器和启动器都优先使用内网源，可用 `npm config set registry https://npm.example.com/` 修改本机 npm 默认源。
 - 预装成功后，运行期直接用本地副本，**不再需要 npm，可离线**。
 
 **常用开关**：
