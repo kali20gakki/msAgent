@@ -119,7 +119,7 @@ def test_detached_new_run_child_really_enters_the_coordinator(tmp_path: Path):
         [
             "tuner", "run", "--model", "Qwen-fixture",
             "--run-dir", str(run_dir.resolve()),
-            "--detached-child", "--max-ticks", "1", "--dry-run",
+            "--detached-child", "--dry-run",
         ],
         run_dir,
         timeout=90.0,

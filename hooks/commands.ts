@@ -120,7 +120,7 @@ export function parseWatchArgs(args: string): Parsed<WatchArgs> {
  * `/msagent-resume <run-dir> [any `tuner resume` flag]`
  *
  * The line is `tuner resume`'s own, like the line of `/msagent-tuner` is
- * `tuner run`'s: `--unblock`, `--accept-artifact`, `--max-ticks` and the rest
+ * `tuner run`'s: `--unblock`, `--accept-artifact` and the rest
  * reach the CLI as typed. One word is lifted -- the run directory -- because
  * the plugin needs it to know what the pane follows, and `tuner resume` takes
  * it as its one positional argument, so a bare first word and `--run-dir <dir>`

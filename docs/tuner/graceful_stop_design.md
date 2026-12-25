@@ -102,7 +102,7 @@ def _write_stop_account(self, reason, detail) -> None:
 ```
 
 ```python
-def run(self, *, max_ticks=1000, deadline=None) -> RunOutcome:
+def run(self, *, max_ticks=None, deadline=None) -> RunOutcome:
     from tuner import graceful_stop
     installed = graceful_stop.install()
     try:

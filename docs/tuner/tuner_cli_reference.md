@@ -81,7 +81,6 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 | `--budget-minutes <浮点>` | 可选 | **不设** | 墙钟预算（分钟），覆盖 YAML total_minutes。缺省无墙钟截断（与 skill 模式同口径）；显式传值才开预算窗，`resume` 按 runs 表登记值重臂 |
 | `--total-rounds <整数>` | 可选 | **不设** | 总业务轮数上限，覆盖 YAML total_rounds；默认权重 quant 0.50、kernel／hyperparam 各 0.25，serving 不参与 |
 | `--max-rounds <整数>` | 可选 | **不设** | 轮次上限。缺省不硬编码轮数，靠候选耗尽/连续无收益判停；显式传值才开上限窗 |
-| `--max-ticks <整数>` | 可选 | `1000` | tick 数上限（防御性） |
 | `--agent-max-turns <整数>` | 可选 | 旧调用随 brief 缺省（250） | 旧调用的 SDK turns 上限；新 budget_control 模式不作为业务轮数上限 |
 | `--dataset <路径>` | 可选 | 无 | 可选的问答数据集引用；GPQA 基线使用 YAML 的 `aisbench.gpqa_dataset_dir` |
 | `--npu-devices <逗串>` | 可选 | 随配置解析 | 覆盖可见卡号 |
@@ -175,7 +174,6 @@ python src/run.py tuner resume <run_dir> --unblock --json
 | `<run_dir>` | **必选**（位置参数） | — | run 目录；下面没有 run 记录＝退出 1 |
 | `--unblock` | 可选 | 关 | 解除阻塞态后继续，**仅在已排除阻塞原因后使用**。解除即失败账分界点：熔断计数自此重起（人工断言条件已变，旧失败不压新条件头上）；量具类失败重试中同量具两连败会先停派、把修法递给 agent 会话 |
 | `--accept-artifact <相对路径>` | 可选（**可重复**） | 无 | 人工复核后按当前内容重登记产物摘要（配合 `--unblock`）。用于门禁报「产物已被改动」而改动确属授权修正的场合——**必须先人工核实** |
-| `--max-ticks <整数>` | 可选 | `1000` | tick 数上限 |
 | `--agent-max-turns <整数>` | 可选 | 随登记值 | 外部 kernel agent 单次调起的轮次预算 |
 | `--foreground` | 可选 | 关 | 前台续跑（Ctrl-C 即停）。**缺省＝后台 detached**（起跑前探活，活进程在场即拒；会话拆线不连带杀驱动） |
 | `--json` | 可选 | 关 | 以 JSON 输出 |
