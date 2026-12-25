@@ -136,25 +136,56 @@ When you are not sure, use `uv tool list`, `command -v msagent`, and `pip show m
 
 This warning only affects the optional **documentation query service** (`ascend-doc-mcp`, that is, the material retrieval of the `ascend-knowledge` subagent). The `msagent` itself is already installed and available, and only this subagent reports that "material query is temporarily unavailable". This service requires Node.js ≥ 22 and an accessible npm registry.
 
-**The simplest fix** — point npm to the intranet registry and rerun the installation, after which no warning appears:
+### How do I configure intranet npm mirrors?
 
-```shell
-npm config set registry http://<intranet npm registry>/    # Writes to the npm configuration, and both the installer and the launcher adopt it automatically
-bash scripts/install.sh
+If you cannot access public npm registries, use either method below to add intranet npm mirror registries for the installer without changing your local npm defaults. Replace the example URLs with your intranet registry URLs.
+
+**Option 1: Set an environment variable for the current session**
+
+Linux / macOS:
+
+```bash
+export MSAGENT_NPM_REGISTRY_FALLBACKS="https://npm.example.com/"
 ```
 
-**Automatic Behavior** (no configuration is required in most cases):
+Windows PowerShell:
 
-- The installer preferentially uses the registry already configured in the local npm, and finally falls back to a built-in intranet mirror. Public network machines are not affected.
-- When selecting a registry, it probes all candidates in parallel first and installs only from reachable registries. Unreachable registries are skipped quickly.
-- After preinstallation succeeds, the runtime uses the local copy directly. Therefore, **npm is no longer required, and it can work offline**.
+```powershell
+$env:MSAGENT_NPM_REGISTRY_FALLBACKS = "https://npm.example.com/"
+```
+
+Rerun the one-click installation command in the same terminal.
+
+**Option 2: Save the settings in a configuration file (recommended)**
+
+Create an `npm-mirrors` file in one of the following locations, depending on who needs the settings. Enter one registry URL per line.
+
+| Operating system | Current user | System-wide |
+| --- | --- | --- |
+| Linux / macOS | `~/.msagent/npm-mirrors` | `/etc/msagent/npm-mirrors` |
+| Windows | `%USERPROFILE%\.msagent\npm-mirrors` | `%ProgramData%\msagent\npm-mirrors` |
+
+Example file:
+
+```text
+https://npm.example.com/
+https://npm-backup.example.com/
+```
+
+Save the file and rerun the one-click installation command. The installer automatically reads the file and appends the mirror registries after the public npm registries.
+
+**Registry selection**
+
+- The installer probes all candidates in parallel and tries available registries in this order: `MSAGENT_NPM_REGISTRY`, the local npm registry, public npm registries, then user-configured mirror registries.
+- To give an intranet registry priority in both the installer and the launcher, change your local npm default with `npm config set registry https://npm.example.com/`.
+- After preinstallation succeeds, the launcher uses the local copy and can run offline without npm.
 
 **Common Switches**:
 
 | Variable | Description |
 | --- | --- |
 | MSAGENT_NPM_REGISTRY | Temporarily specifies the npm registry (`MSAGENT_NPM_REGISTRY_ONLY=1` means to use only it). |
-| MSAGENT_NPM_REGISTRY_FALLBACKS | Appends fallback registries (comma-separated), for unified injection in an intranet. |
+| MSAGENT_NPM_REGISTRY_FALLBACKS | Appends additional npm mirror registries (comma-separated), for unified configuration in an intranet. |
 | MSAGENT_NODE_HOME | Reuses an existing Node installation directory and skips the automatic download. |
 | MSAGENT_NO_ASCEND_DOC_MCP=1 | Skips this feature directly when it is not needed, with zero warnings during installation. |
 

@@ -708,18 +708,6 @@ $script:NpmRegistryCandidates = @(
   'https://mirrors.huaweicloud.com/repository/npm',
   'https://registry.npmjs.org'
 )
-# ---------------------------------------------------------------------------
-# Huawei intranet npm mirror, used only as the LAST-RESORT candidate:
-#   * it comes after the public chain and any site-injected fallbacks, so it is
-#     contacted only when everything else failed (i.e. inside the intranet);
-#     public users never pay for it and it is not part of the probe used to pick
-#     the preferred source;
-#   * set it to '' to drop the built-in fallback (e.g. in a public build);
-#   * change this single line when the intranet address changes;
-#   * the generic, hostname-free alternative is MSAGENT_NPM_REGISTRY_FALLBACKS or
-#     %USERPROFILE%\.msagent\npm-mirrors (see Get-ExtraNpmRegistries).
-# ---------------------------------------------------------------------------
-$script:IntranetNpmRegistry = 'http://cmc-cd-mirror.rnd.huawei.com/npm'
 $script:HwCloudNodeMirror = 'https://mirrors.huaweicloud.com/nodejs'
 $script:HwCloudNpmRegistry = 'https://mirrors.huaweicloud.com/repository/npm'
 
@@ -776,8 +764,7 @@ function Get-ExtraNpmRegistries {
   #   2) a config file, one source per line, '#' starts a comment:
   #        $env:MSAGENT_NPM_MIRRORS_FILE > %USERPROFILE%\.msagent\npm-mirrors
   #        > %ProgramData%\msagent\npm-mirrors
-  # They are appended after the public chain, so a machine that can reach the
-  # public mirrors never touches them.
+  # Probe these alongside the public registries, but try them last for installation.
   $extra = New-Object System.Collections.Generic.List[string]
   if ($env:MSAGENT_NPM_REGISTRY_FALLBACKS) {
     foreach ($part in ($env:MSAGENT_NPM_REGISTRY_FALLBACKS -split '[,;\s]+')) {
@@ -817,7 +804,7 @@ function Get-NpmRegistryCandidates([string]$NpmCmd) {
   $configured = Get-ConfiguredNpmRegistry $NpmCmd
   $list = New-Object System.Collections.Generic.List[string]
   $seen = @{}
-  foreach ($candidate in (@($explicit, $configured) + @($script:NpmRegistryCandidates) + @(Get-ExtraNpmRegistries) + @($script:IntranetNpmRegistry))) {
+  foreach ($candidate in (@($explicit, $configured) + @($script:NpmRegistryCandidates) + @(Get-ExtraNpmRegistries))) {
     if (-not $candidate) { continue }
     if ($seen.ContainsKey($candidate)) { continue }
     $seen[$candidate] = $true
