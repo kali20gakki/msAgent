@@ -267,6 +267,15 @@ def test_run_parser_max_rounds_flag_defaults_to_none():
     assert args.max_rounds is None
 
 
+@pytest.mark.parametrize("command", [["run", "--model", "demo"], ["resume", "/tmp/r"]])
+def test_cli_rejects_max_ticks(command, capsys):
+    parser = create_legacy_parser()
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["tuner", *command, "--max-ticks", "1"])
+    assert excinfo.value.code == 2
+    assert "unrecognized arguments: --max-ticks 1" in capsys.readouterr().err
+
+
 def test_run_without_budget_minutes_passes_no_deadline(tmp_path, monkeypatch):
     """run 子命令不传 --budget-minutes：``coordinator.run`` 收到 ``deadline=None``。
 
@@ -275,13 +284,13 @@ def test_run_without_budget_minutes_passes_no_deadline(tmp_path, monkeypatch):
     """
     captured: dict[str, object] = {}
 
-    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+    def fake_run(self, *, deadline=None):  # noqa: ANN001
         captured["deadline"] = deadline
         return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
 
     monkeypatch.setattr(Coordinator, "run", fake_run)
-    dispatch(["tuner", "run", "--model", "m", "--run-dir", str(tmp_path / "r")])
-    assert captured.get("deadline") is None
+    dispatch(["tuner", "run", "--model", "m", "--run-dir", str(tmp_path / "r"), "--foreground"])
+    assert captured == {"deadline": None}
 
 
 def test_run_with_budget_minutes_arms_deadline_window(tmp_path, monkeypatch):
@@ -290,7 +299,7 @@ def test_run_with_budget_minutes_arms_deadline_window(tmp_path, monkeypatch):
 
     captured: dict[str, object] = {}
 
-    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+    def fake_run(self, *, deadline=None):  # noqa: ANN001
         captured["deadline"] = deadline
         return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
 
@@ -434,13 +443,13 @@ def test_resume_wires_the_registered_budget_into_the_run_deadline(
     run_dir = seed_run(tmp_path)
     captured: dict[str, object] = {}
 
-    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+    def fake_run(self, *, deadline=None):  # noqa: ANN001
         captured["deadline"] = deadline
         return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
 
     monkeypatch.setattr(Coordinator, "run", fake_run)
     t0 = time_mod.monotonic()
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1", "--foreground"])
+    dispatch(["tuner", "resume", str(run_dir), "--foreground"])
     t1 = time_mod.monotonic()
     deadline = captured.get("deadline")
     assert deadline is not None
@@ -462,13 +471,13 @@ def test_resume_without_a_registered_budget_keeps_deadline_none(tmp_path, monkey
     store.close()
     captured: dict[str, object] = {}
 
-    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+    def fake_run(self, *, deadline=None):  # noqa: ANN001
         captured["deadline"] = deadline
         return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
 
     monkeypatch.setattr(Coordinator, "run", fake_run)
-    dispatch(["tuner", "resume", str(run_dir)])
-    assert captured.get("deadline") is None
+    dispatch(["tuner", "resume", str(run_dir), "--foreground"])
+    assert captured == {"deadline": None}
 
 
 def test_resume_refuses_blocked_run_without_flag(tmp_path, capsys):
@@ -482,7 +491,7 @@ def test_resume_refuses_blocked_run_without_flag(tmp_path, capsys):
     assert "--unblock" in out
 
 
-def test_resume_unblocks_back_to_blocked_phase(tmp_path, capsys):
+def test_resume_unblocks_back_to_blocked_phase(tmp_path, capsys, monkeypatch):
     """``--unblock`` 解除后回到被阻塞的阶段，而非从头开始。"""
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir()
@@ -506,7 +515,12 @@ def test_resume_unblocks_back_to_blocked_phase(tmp_path, capsys):
     finally:
         coordinator.close()
 
-    dispatch(["tuner", "resume", str(run_dir), "--unblock", "--max-ticks", "1", "--foreground"])
+    def fake_run(self, *, deadline=None):  # noqa: ANN001
+        assert self.machine.phase == pm.PREFLIGHT
+        return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
+
+    monkeypatch.setattr(Coordinator, "run", fake_run)
+    dispatch(["tuner", "resume", str(run_dir), "--unblock", "--foreground"])
     out = capsys.readouterr().out
     assert "已解除阻塞" in out
     assert pm.PREFLIGHT in out
@@ -582,15 +596,15 @@ def test_resume_ignores_own_pid_and_stale_pid(tmp_path, monkeypatch):
     run_dir = seed_run(tmp_path)
     reached: list[bool] = []
 
-    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+    def fake_run(self, *, deadline=None):  # noqa: ANN001
         reached.append(True)
         return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
 
     monkeypatch.setattr(Coordinator, "run", fake_run)
     (run_dir / "run.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1", "--foreground"])
+    dispatch(["tuner", "resume", str(run_dir), "--foreground"])
     (run_dir / "run.pid").write_text("999999999\n", encoding="utf-8")
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1", "--foreground"])
+    dispatch(["tuner", "resume", str(run_dir), "--foreground"])
     assert len(reached) == 2, "两种陈账形态都必须到达驱动循环"
 
 
@@ -1176,7 +1190,7 @@ def test_run_detach_spawns_the_foreground_path(tmp_path, capsys, monkeypatch):
     assert rc == 0
     (argv, spawned_dir) = fake.calls[0]
     assert argv[0:4] == ["tuner", "run", "--model", "Qwen"]
-    assert "--detach" not in argv and "--runs-root" not in argv
+    assert not {"--detach", "--runs-root", "--max-ticks"}.intersection(argv)
     injected = Path(argv[argv.index("--run-dir") + 1])
     assert injected.is_absolute() and injected == run_dir.resolve()
     assert "--ttft-limit-ms" not in argv and "--tpot-limit-ms" not in argv
@@ -1217,7 +1231,7 @@ def test_run_child_argv_is_the_last_generation(tmp_path, capsys, monkeypatch):
     (run_dir / ".claude" / "skills" / "tuner").mkdir(parents=True)
     reached: list[str] = []
 
-    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+    def fake_run(self, *, deadline=None):  # noqa: ANN001
         reached.append("drove")
         return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
 
@@ -1245,7 +1259,7 @@ def test_resume_child_argv_is_the_last_generation(tmp_path, capsys, monkeypatch)
     assert rc == 0
     (argv, _) = fake.calls[0]
     assert "--detached-child" in argv, "子进程必须带续体标记，回前台路径拿驱动锁"
-    assert "--foreground" not in argv and "--detach" not in argv
+    assert not {"--foreground", "--detach", "--max-ticks"}.intersection(argv)
 
     # 子进程形态回放：带标记再进 resume＝前台驱动路径，零 spawn
     fake2 = _FakeSpawn()
@@ -1254,17 +1268,12 @@ def test_resume_child_argv_is_the_last_generation(tmp_path, capsys, monkeypatch)
     monkeypatch.setattr(
         Coordinator,
         "run",
-        lambda self, *, max_ticks=1000, deadline=None: (
+        lambda self, *, deadline=None: (
             reached.append("droved"),
             RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", ""),
         )[1],
     )
-    rc = dispatch(
-        [
-            "tuner", "resume", str(run_dir), "--max-ticks", "1",
-            "--detached-child",
-        ]
-    )
+    rc = dispatch(argv)
     assert rc == 0
     assert reached == ["droved"], "子进程必须真驱动循环——它是转投链的终点"
     assert fake2.calls == [], "带续体标记的 resume 一次都不许再 spawn"
@@ -1317,7 +1326,7 @@ def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
         def __init__(self, *args, **kwargs):
             pass
 
-        def run(self, *, max_ticks=None, deadline=None):
+        def run(self, *, deadline=None):
             return RunOutcome(
                 phase=pm.PROFILE,
                 round_no=1,
@@ -1334,7 +1343,7 @@ def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
     rc = dispatch(
         [
             "tuner", "run", "--model", "Qwen", "--run-dir", str(run_dir),
-            "--json", "--max-ticks", "3", "--foreground",
+            "--json", "--foreground",
         ]
     )
     assert rc == 1

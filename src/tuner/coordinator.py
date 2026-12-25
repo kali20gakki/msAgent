@@ -219,11 +219,11 @@ class Coordinator:
     # ------------------------------------------------------------ 循环
 
     def run(
-        self, *, max_ticks: int = 1000, deadline: float | None = None
+        self, *, max_ticks: int | None = None, deadline: float | None = None
     ) -> RunOutcome:
         """驱动循环直至结束。
 
-        入：``max_ticks`` tick 数上限（防御性上限，正常结束由阶段决定）、
+        入：``max_ticks`` 测试可显式设置 tick 数上限；默认由阶段条件结束。
         ``deadline`` 预算参考时刻（``time.monotonic`` 基准）；角色预算采用协作收尾，
         不在主循环按此时刻终止角色。
         出：:class:`RunOutcome`。
@@ -304,7 +304,7 @@ class Coordinator:
         )
 
     def _run_loop(
-        self, *, max_ticks: int = 1000, deadline: float | None = None
+        self, *, max_ticks: int | None = None, deadline: float | None = None
     ) -> RunOutcome:
         """:meth:`run` 的循环体（异常兜底在调用方）。"""
         ticks = 0
@@ -325,7 +325,7 @@ class Coordinator:
         paused = self._consume_pause_request(ticks)
         if paused is not None:
             return paused
-        while ticks < max_ticks:
+        while max_ticks is None or ticks < max_ticks:
             paused = self._consume_pause_request(ticks)
             if paused is not None:
                 return paused
@@ -1514,16 +1514,21 @@ class Coordinator:
                 )
                 self._record_stop("blocked", outcome.detail)
                 return "yield"
-            aisbench_baselines = {"baseline.aisbench_perf", "baseline.aisbench_gpqa"}
-            queued = next((row for row in self.store.tasks_by_round(context.round_no)
-                           if row["kind"] == task.kind and row["phase"] == context.phase
-                           and row["state"] == "queued" and row["idempotency_key"] == task.idempotency_key), None
-                          ) if pending and task.kind in aisbench_baselines else None
-            if pending > 0 and queued is None:
-                outcome.detail = f"{task.kind} 已在排队中，本 tick 不重复规划"
-                return "yield"
-
-            if queued is not None:
+            if pending:
+                running = self.store.tasks_by_state("running")
+                if any(row["kind"] == task.kind for row in running):
+                    outcome.detail = f"{task.kind} 正在执行"
+                    self._idle_ticks = 0
+                    return "yield"
+                # 提交后、执行前中断，或申请资源失败时，库里会留下 queued。
+                # 只有与本次计划一致的任务才复用原 ID；继续使用新计划中的资源声明。
+                queued = next((row for row in self.store.tasks_by_round(context.round_no)
+                               if row["kind"] == task.kind and row["phase"] == context.phase
+                               and row["state"] == "queued" and row["origin"] == task.origin
+                               and row["idempotency_key"] == task.idempotency_key), None)
+                if queued is None:
+                    self._wait_for_task(outcome, f"{task.kind} 已有与当前计划不匹配的排队任务")
+                    return "yield"
                 task.task_id = queued["task_id"]
             elif not self.dispatcher.submit(task):
                 # 机器规划走预留计数器取号，撞号＝控制面内部异常而非业务形态；
@@ -1546,13 +1551,14 @@ class Coordinator:
                 task.kind, result, repeat=task.params.get("repeat")
             )
             outcome.tasks.append(task.task_id)
-            outcome.progressed = True
             self._emit_kernel_attempt_event(task, result)
-            if (result.metrics or {}).get("post_run_book") and self._post_run_pending(outcome):
-                return "yield"
             if result.status == "blocked":
-                # 资源被占用：本 tick 跳过，下一 tick 重试
-                outcome.detail = result.error or "资源占用，推迟执行"
+                self.dispatcher.reset_deferred()
+                self._wait_for_task(outcome, result.error or "资源占用，推迟执行")
+                return "yield"
+            outcome.progressed = True
+            self._idle_ticks = 0
+            if (result.metrics or {}).get("post_run_book") and self._post_run_pending(outcome):
                 return "yield"
             if result.ok:
                 any_ok = True
@@ -1631,7 +1637,7 @@ class Coordinator:
                     return True
                 queued = next((r for r in matches if r["state"] == "queued"), None)
                 if any(r["state"] == "running" for r in matches):
-                    outcome.progressed = True
+                    self._idle_ticks = 0
                     return True
                 real = book.get("protocol") == PROTOCOL
                 timeout = TASK_LEDGER_LIMIT if real else 100
@@ -1643,6 +1649,7 @@ class Coordinator:
                         KIND, {"book": book, "item": item}, resources=resources,
                         side_effects=["post_run_verification"], timeout_sec=timeout)
                     if not self.dispatcher.submit(task):
+                        self._wait_for_task(outcome, f"{KIND} 任务未能入队")
                         return True
                 task.side_effects = ("post_run_verification",)
                 task.requires_resources = resources
@@ -1653,11 +1660,17 @@ class Coordinator:
                 result = self.dispatcher.execute(task, extra={"post_run_seconds": budget})
                 self._progress_note(KIND, result)
                 outcome.tasks.append(task.task_id)
+                if result.status == "blocked":
+                    self.dispatcher.reset_deferred()
+                    if result.metrics.get("human_required"):
+                        outcome.stop_reason = "blocked"
+                        outcome.detail = result.error
+                        self._record_stop("blocked", outcome.detail)
+                    else:
+                        self._wait_for_task(outcome, result.error or "复测资源占用，推迟执行")
+                    return True
                 outcome.progressed = True
-                if result.status == "blocked" and result.metrics.get("human_required"):
-                    outcome.stop_reason = "blocked"
-                    outcome.detail = result.error
-                    self._record_stop("blocked", outcome.detail)
+                self._idle_ticks = 0
                 return True
             if (outcome is not None and row["state"] == "failed"
                     and Task.from_row(row).params.get("spawn_attempt")
@@ -1713,6 +1726,13 @@ class Coordinator:
                 round_no=task.round_no,
             )
 
+    def _wait_for_task(self, outcome: TickOutcome, detail: str) -> None:
+        outcome.detail = detail
+        if self.dispatcher.running_count():
+            self._idle_ticks = 0
+        else:
+            self._handle_idle(outcome)
+
     def _handle_idle(self, outcome: TickOutcome) -> TickOutcome:
         """处理空转 tick。
 
@@ -1725,9 +1745,9 @@ class Coordinator:
         self._idle_ticks += 1
         if self._idle_ticks >= MAX_IDLE_TICKS:
             outcome.stop_reason = "stalled"
+            reason = outcome.detail or "无任务可派且出口条件未满足，疑有门禁输入缺失"
             outcome.detail = (
-                f"{outcome.phase} 阶段连续 {self._idle_ticks} 个 tick 无任务可派且"
-                "出口条件未满足，疑有门禁输入缺失"
+                f"{outcome.phase} 阶段连续 {self._idle_ticks} 个 tick 未推进：{reason}"
             )
             self._record_stop("stalled", outcome.detail)
         return outcome

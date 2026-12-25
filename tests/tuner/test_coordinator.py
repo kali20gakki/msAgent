@@ -849,6 +849,90 @@ def test_loop_does_not_force_stop_at_budget_deadline(tmp_path, monkeypatch):
         coordinator.close()
 
 
+def test_default_loop_runs_past_the_previous_tick_limit(tmp_path, monkeypatch):
+    from tuner.coordinator import TickOutcome
+
+    coordinator = make_coordinator(tmp_path)
+    observed = 0
+
+    def observe():
+        nonlocal observed
+        observed += 1
+        return TickOutcome(
+            phase=coordinator.machine.phase,
+            round_no=1,
+            stop_reason="handoff" if observed == 1001 else None,
+        )
+
+    try:
+        monkeypatch.setattr(coordinator, "tick", observe)
+        outcome = coordinator.run()
+        assert outcome.ticks == 1001
+        assert outcome.stop_reason == "handoff"
+    finally:
+        coordinator.close()
+
+
+def test_resume_executes_a_matching_queued_task(tmp_path):
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.tick()
+        context = coordinator._plan_context(pm.PREFLIGHT, 1, {})
+        task, = handlers.plan_tasks(context)
+        assert task.kind == "env.resolve"
+        assert coordinator.dispatcher.submit(task)
+    finally:
+        coordinator.close()
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+        outcome = coordinator.tick()
+        assert outcome.tasks == [task.task_id]
+        assert coordinator.store.get_task(task.task_id)["state"] == "succeeded"
+        assert coordinator.store.tasks_by_state("queued") == []
+    finally:
+        coordinator.close()
+
+
+def test_unmatched_queued_work_stalls_without_executing_it(tmp_path):
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.tick()
+        context = coordinator._plan_context(pm.PREFLIGHT, 1, {})
+        task = context.task("env.resolve", {"config": "old-config.yaml"})
+        assert coordinator.dispatcher.submit(task)
+
+        outcome = coordinator.run()
+        assert outcome.stop_reason == "stalled"
+        assert outcome.ticks == MAX_IDLE_TICKS
+        assert "排队任务" in outcome.detail
+        assert coordinator.store.get_task(task.task_id)["state"] == "queued"
+    finally:
+        coordinator.close()
+
+
+def test_resource_deferral_retries_the_same_task_before_stalling(tmp_path, monkeypatch):
+    from tuner.tasks.model import TaskResult
+
+    coordinator = make_coordinator(tmp_path)
+    attempts = []
+
+    def wait_for_resource(task, *, extra):
+        attempts.append(task.task_id)
+        return TaskResult(status="blocked", error="资源占用", error_class="resource_busy")
+
+    try:
+        coordinator.tick()
+        monkeypatch.setattr(coordinator.dispatcher, "execute", wait_for_resource)
+        outcome = coordinator.run()
+        assert outcome.stop_reason == "stalled"
+        assert outcome.ticks == len(attempts) == MAX_IDLE_TICKS
+        assert len(set(attempts)) == 1
+        assert "资源占用" in outcome.detail
+    finally:
+        coordinator.close()
+
+
 def test_retired_phase_in_live_wal_is_rejected_before_migration(tmp_path):
     """旧阶段只在未落主库的 WAL 中也不能被过时的主库快照放行。"""
     from tuner.state.store import StateStore

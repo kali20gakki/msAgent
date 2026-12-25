@@ -25,7 +25,7 @@ def _args(**extra) -> argparse.Namespace:
                 budget_minutes=None, config="e2e_config.yaml", dataset=None,
                 npu_devices=None, port=None, max_rounds=None, total_rounds=None,
                 token_budget=None, skip_domains=None, model="m",
-                max_ticks=1000, agent_max_turns=None, as_json=False, run_dir=None)
+                agent_max_turns=None, as_json=False, run_dir=None)
     base.update(extra)
     return argparse.Namespace(**base)
 

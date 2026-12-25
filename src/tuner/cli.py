@@ -113,9 +113,6 @@ def add_tuner_parser(subparsers: Any) -> None:
         ),
     )
     run_parser.add_argument(
-        "--max-ticks", type=int, default=1000, help="tick 数上限（防御性）"
-    )
-    run_parser.add_argument(
         "--dry-run", action="store_true", help="只规划不执行，打印将派发的首步"
     )
     # --detach 是缺省行为的显式形态（1209 死因刀后缺省即 detached），保留
@@ -175,9 +172,6 @@ def add_tuner_parser(subparsers: Any) -> None:
         "resume", help="Resume an interrupted or handed-off run"
     )
     resume_parser.add_argument("run_dir", help="run 目录")
-    resume_parser.add_argument(
-        "--max-ticks", type=int, default=1000, help="tick 数上限"
-    )
     resume_parser.add_argument(
         "--unblock",
         action="store_true",
@@ -473,7 +467,7 @@ def _run(args: argparse.Namespace) -> int:
                 if args.budget_minutes is not None
                 else None
             )
-            outcome = coordinator.run(max_ticks=args.max_ticks, deadline=deadline)
+            outcome = coordinator.run(deadline=deadline)
             if getattr(args, "as_json", False):
                 print(json.dumps(_outcome_payload(outcome, run_dir), ensure_ascii=False))
             else:
@@ -640,7 +634,6 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
         ("--dataset", args.dataset),
         ("--npu-devices", args.npu_devices),
         ("--port", args.port),
-        ("--max-ticks", args.max_ticks),
         ("--agent-max-turns", args.agent_max_turns),
     ):
         if value is not None:
@@ -657,10 +650,7 @@ def _resume_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
     据此进前台驱动路径，不再转投）；其余旗标原样转递（unblock／
     accept-artifact 等语义属子进程，父侧不解读）。
     """
-    argv = [
-        "tuner", "resume", str(run_dir.resolve()),
-        "--max-ticks", str(args.max_ticks), "--detached-child",
-    ]
+    argv = ["tuner", "resume", str(run_dir.resolve()), "--detached-child"]
     if args.unblock:
         argv.append("--unblock")
     for rel in args.accept_artifact or []:
@@ -1600,7 +1590,7 @@ def _resume_drive(
         deadline = (
             time.monotonic() + float(budget) * 60 if budget is not None else None
         )
-        outcome = coordinator.run(max_ticks=args.max_ticks, deadline=deadline)
+        outcome = coordinator.run(deadline=deadline)
         if getattr(args, "as_json", False):
             print(json.dumps(_outcome_payload(outcome, run_dir), ensure_ascii=False))
         else:
