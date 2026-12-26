@@ -183,11 +183,29 @@ def prepare(root, resolved, payloads, connector, task):
     """Build a bound deployment for the accepted candidate, without starting it."""
     site = aisbench_baseline._site(root, resolved)
     recipe = resolved['deployment']
+    if recipe['mechanism'] == 'distributed':
+        if payloads:
+            raise ValueError('Distributed verification does not support archived launch overrides')
+        from tuner.executors import aisbench_colocated
+
+        plan, bindings = aisbench_colocated.build_plan_bindings(resolved, site, task)
+        node_bindings = bindings['nodes']
+        control = next(key for key, bound in node_bindings.items()
+                       if (bound.get('container') or {}).get('self') is True)
+        control_targets = {key: {'host': bound['host'], 'allowed_root': bound['work_dir'],
+                                 'root': str(PurePosixPath(bound['work_dir']) / task),
+                                 'python': (site.get('cli_runtime_python') or site.get('python'))
+                                           if key == control
+                                           else (site.get('aisbench_python') or site.get('serving_python')),
+                                 **({} if key == control else {'container': bound['container']})}
+                           for key, bound in node_bindings.items()}
+        control_config = {'tasks': {task: {**control_targets.pop(control), 'self': True, 'nodes': control_targets}}}
+        return plan, bindings, control_config, []
     pd = recipe['mechanism'] == 'pd_disaggregated'
     targets = {node['id']: node for node in recipe['nodes']}
     models = [s for s in recipe['services'] if s['role'] != 'router']
     if not pd and (recipe['mechanism'] != 'single' or len(targets) != 1 or len(models) != 1):
-        raise ValueError('Verification deployment must be single or PD')
+        raise ValueError('Verification deployment must be single, PD or dual-host distributed')
     if pd and ({m['role'] for m in models} != {'prefill', 'decode'} or not connector):
         raise ValueError('Verification PD requires Prefill, Decode and a frozen KV connector')
     endpoint = recipe['endpoint']

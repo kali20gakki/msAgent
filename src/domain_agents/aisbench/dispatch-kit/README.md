@@ -46,7 +46,7 @@
 | `preempt_other_processes` | 派单方，可省 | 派单方未给时按 `false` 写回 |
 | `create_work_root` | 派单方，可省 | 派单方未给时按 `false` 写回；只约束节点运行根之外的根，任务自身运行根与交付根照常创建 |
 | 模型 id、`served_name`、`model_paths` | 派单方 | 每节点权重路径；`served_name` 可省略，省略即等于 `id`（`id` 受 `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` 约束，原始模型名含点号时必须显式给） |
-| `deployment.model_sync` | 派单方，可省 | 仅 existing 双机 PD 生效，默认 `{mode:"auto"}`；`mode:"off"` 跳过同步。源为 self 节点、目标为对端节点，路径取两侧 `model_paths`；目标不存在才复制，冲突即失败，不覆盖 |
+| `deployment.model_sync` | 派单方，可省 | 仅 existing 双机 PD / 双机混部生效，默认 `{mode:"auto"}`；`mode:"off"` 跳过同步。源为 self 节点、目标为对端节点，路径取两侧 `model_paths`；目标不存在才复制，冲突即失败，不覆盖 |
 | `devices` | 派单方 | 卡号；执行方用 `npu-smi` 核验可见性 |
 | `ports`（http / kv）、`endpoint` | 派生 | 从空闲端口段分配后写入 top_input |
 | `kv_transfer.connector` | 派单方 | PD 必填；必须与镜像 tag 一起给出（镜像内 connector 名以运行时为准）。执行方在两侧容器按派生/取证文档只读确认存在与参数键，确认不了记 `UNVERIFIED`，不得自行选值或改写参数 |

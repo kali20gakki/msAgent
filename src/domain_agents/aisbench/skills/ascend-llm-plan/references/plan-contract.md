@@ -10,7 +10,7 @@
 
 可选的 `envs.aisbench_env.environment` 是显式环境变量字符串映射，作用于 preflight、AISBench 与 postflight 子进程，不做 shell 展开；冻结真实绝对路径，不写 `$VARIABLE`。所需 CANN 环境用只读检查从所选已安装工具链中发现，并在部署前用这些值验证导入。不得为补齐缺失库而安装或升级用户环境。记录所选工具链、环境值与导入证据；绝不因可执行文件存在就推断导入可用。环境值不得包含密钥，因为冻结输入与证据会保留它们。
 
-生产预检检查解释器与控制台入口归属、tokenizer 资产、配置导入与数据集能力。existing 双机 PD 默认自动同步权重，plan 可带 `deployment.model_sync = {mode: "auto"|"off"}`（缺省即 auto）；bindings 不新增必需字段，同步源/目标由 self 标记与两侧 `model_paths` 派生。显式获授权的缓存重置需要冻结的逐实例目标，绝不从服务 URL 推断。执行结果与证据/性能有效性是彼此独立的结论。
+生产预检检查解释器与控制台入口归属、tokenizer 资产、配置导入与数据集能力。existing 双机 PD / 双机混部默认自动同步权重，plan 可带 `deployment.model_sync = {mode: "auto"|"off"}`（缺省即 auto）；bindings 不新增必需字段，同步源/目标由 self 标记与两侧 `model_paths` 派生。显式获授权的缓存重置需要冻结的逐实例目标，绝不从服务 URL 推断。执行结果与证据/性能有效性是彼此独立的结论。
 
 ## 两入口解释器（envs）
 

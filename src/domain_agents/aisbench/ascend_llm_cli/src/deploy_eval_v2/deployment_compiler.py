@@ -9,7 +9,7 @@ from .deployment_model import validate_deploy_plan
 from .json_io import load_json
 from .mount_profiles import resolve_mounts
 from .container_baseline import DEFAULT_CONTAINER, DEVICES
-from .topology import compile_deployment
+from .topology import compile_deployment, placement_entries
 from .protocol import ProtocolError
 
 TOKEN = re.compile(r'\{\{([A-Za-z_][A-Za-z0-9_.]*)\}\}')
@@ -72,57 +72,67 @@ def compile_bound_deployment(plan, bindings):
             raise ProtocolError('INVALID_INPUT: bound Linux path')
     try:
         for instance in deployment['instances']:
-            slot = instance['placement']['node']
-            binding = bindings['nodes'][slot]
-            node = binding['deployments'][deployment['id']]
-            # Serving unit is a required, explicit fact: a missing value must not
-            # fall back to PATH `python3`, which silently probes the wrong
-            # environment and then reports VERIFIED. Old plans must backfill it.
-            serving_python = str(binding.get('serving_python') or '').strip()
-            if not serving_python or not PurePosixPath(serving_python).is_absolute():
-                raise ProtocolError(
-                    'INVALID_INPUT: SERVING_PYTHON_REQUIRED: nodes.'+slot+'.serving_python '
-                    '缺失或不是容器内绝对路径；含部署的绑定必须显式声明 vllm/proxy 解释器，'
-                    '旧 plan 需回填该字段后重放')
-            selected[slot] = node
-            ports = node['ports'][instance['id']]
-            if set(ports) != set(instance['ports']):
-                raise ProtocolError('INVALID_INPUT: port binding names differ')
-            for value in [binding['work_dir'], serving_python,
-                          *binding['model_paths'].values(), *binding.get('paths', {}).values()]:
-                linux_path(value)
-            root = str(PurePosixPath(binding['work_dir'])/plan['task_id'])
-            if existing:
-                if not isinstance(binding.get('container'), dict) or not binding.get('container_work_root'):
-                    raise ProtocolError('INVALID_INPUT: existing container binding')
-                linux_path(binding['container_work_root'])
-                # Docker's copy grammar uses ':' as a separator.
-                if ':' in binding['container_work_root']:
-                    raise ProtocolError('INVALID_INPUT: container work root')
-                container_root = str(PurePosixPath(binding['container_work_root'])/plan['task_id'])
-                if 'device_id_map' in binding['container']:
-                    device_maps[slot] = binding['container']['device_id_map']
-            else:
-                if 'container' in binding or 'container_work_root' in binding:
-                    raise ProtocolError('INVALID_INPUT: borrowed container binding in owned mode')
-                container_root = root
-            context = dict(model={'path': binding['model_paths'][deployment['model']['id']],
-                                  'served_name': deployment['model']['served_name']},
-                           paths=binding.get('paths', {}), network=node['network'], ports=ports,
-                           task_dir=container_root, run_dir=container_root+'/logs/'+instance['id'],
-                           serving={'python': serving_python})
-            contexts[instance['id']] = context
             launch = instance['launch']
-            for field in ('args', 'env', 'kv_transfer_config'):
-                if field in launch:
-                    launch[field] = expand(launch[field], context)
+            entries = placement_entries(instance)
+            multi = len(entries) > 1
             if instance['role'] != 'proxy':
                 launch['preserve_reference'] = True
                 if instance['role'] in ('prefill', 'decode'):
                     # engine_id has exactly one derived value; fill it so PD
                     # compiles without demanding a field the CLI can derive.
                     launch.setdefault('engine_id', deployment['id']+'-'+instance['id'])
-                if 'hccl' in ports and 'HCCL_IF_BASE_PORT' in launch.get('env', {}) and str(launch['env']['HCCL_IF_BASE_PORT']) != str(ports['hccl']):
+            for entry in entries:
+                slot = entry['node']
+                binding = bindings['nodes'][slot]
+                node = binding['deployments'][deployment['id']]
+                # Serving unit is a required, explicit fact: a missing value must not
+                # fall back to PATH `python3`, which silently probes the wrong
+                # environment and then reports VERIFIED. Old plans must backfill it.
+                serving_python = str(binding.get('serving_python') or '').strip()
+                if not serving_python or not PurePosixPath(serving_python).is_absolute():
+                    raise ProtocolError(
+                        'INVALID_INPUT: SERVING_PYTHON_REQUIRED: nodes.'+slot+'.serving_python '
+                        '缺失或不是容器内绝对路径；含部署的绑定必须显式声明 vllm/proxy 解释器，'
+                        '旧 plan 需回填该字段后重放')
+                selected[slot] = node
+                ports = node['ports'][instance['id']]
+                if set(ports) != set(instance['ports']):
+                    raise ProtocolError('INVALID_INPUT: port binding names differ')
+                for value in [binding['work_dir'], serving_python,
+                              *binding['model_paths'].values(), *binding.get('paths', {}).values()]:
+                    linux_path(value)
+                root = str(PurePosixPath(binding['work_dir'])/plan['task_id'])
+                if existing:
+                    if not isinstance(binding.get('container'), dict) or not binding.get('container_work_root'):
+                        raise ProtocolError('INVALID_INPUT: existing container binding')
+                    linux_path(binding['container_work_root'])
+                    # Docker's copy grammar uses ':' as a separator.
+                    if ':' in binding['container_work_root']:
+                        raise ProtocolError('INVALID_INPUT: container work root')
+                    container_root = str(PurePosixPath(binding['container_work_root'])/plan['task_id'])
+                    if 'device_id_map' in binding['container']:
+                        device_maps[slot] = binding['container']['device_id_map']
+                else:
+                    if 'container' in binding or 'container_work_root' in binding:
+                        raise ProtocolError('INVALID_INPUT: borrowed container binding in owned mode')
+                    container_root = root
+                context = dict(model={'path': binding['model_paths'][deployment['model']['id']],
+                                      'served_name': deployment['model']['served_name']},
+                               paths=binding.get('paths', {}), network=node['network'], ports=ports,
+                               task_dir=container_root, run_dir=container_root+'/logs/'+instance['id'],
+                               serving={'python': serving_python})
+                contexts[(instance['id'], slot)] = context
+                # Multi-node launches resolve bindings per node later, inside the
+                # compiled command expansion; a single shared context would leak
+                # leader values onto peer nodes.
+                if not multi:
+                    for field in ('args', 'env', 'kv_transfer_config'):
+                        if field in launch:
+                            launch[field] = expand(launch[field], context)
+                if (instance['role'] != 'proxy' and 'hccl' in ports
+                        and 'HCCL_IF_BASE_PORT' in launch.get('env', {})
+                        and '{{' not in str(launch['env']['HCCL_IF_BASE_PORT'])
+                        and str(launch['env']['HCCL_IF_BASE_PORT']) != str(ports['hccl'])):
                     raise ProtocolError('INVALID_INPUT: HCCL port conflicts with binding')
         self_slots=[slot for slot,value in bindings['nodes'].items()
                     if isinstance(value.get('container'),dict) and value['container'].get('self') is True]
@@ -183,7 +193,7 @@ def compile_bound_deployment(plan, bindings):
             for mount in group['mounts']:
                 linux_path(mount['source']); linux_path(mount['target'])
             for command in group['commands']:
-                context = contexts[command['name']]
+                context = contexts[(command['name'], group['node'])]
                 command['argv'] = [json.dumps(expand(a['json'], context), ensure_ascii=False) if isinstance(a, dict)
                                    else str(expand(a, context)) for a in command['argv']]
                 command['env'] = expand(command['env'], context)

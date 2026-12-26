@@ -488,8 +488,8 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         model_paths_exist = all(n["model_path_exists"] for n in compute)
         deployment = resolved.get("deployment") or {}
         deployment_nodes = deployment.get("nodes") or []
-        # 多机 PD 的目标路径由目标侧在部署时准备；预检只记录事实，不阻断。
-        model_path_pending = (deployment.get("mechanism") == "pd_disaggregated"
+        # 多机 PD / 双机混部的目标路径由目标侧在部署时准备；预检只记录事实，不阻断。
+        model_path_pending = (deployment.get("mechanism") in {"pd_disaggregated", "distributed"}
                               and len(deployment_nodes) > 1
                               and not model_paths_exist)
         report = {"deployment": True, "nodes": nodes,
@@ -814,15 +814,18 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_ENVIRONMENT,
         )
     if resolved.get("deployment") is not None:
-        from tuner.executors.aisbench_pd import validate_recipe
+        from tuner.executors.aisbench_pd import validate_recipe as validate_pd
+        from tuner.executors.aisbench_colocated import validate_recipe as validate_colocated
 
+        mechanism = resolved["deployment"].get("mechanism")
+        validator = validate_pd if mechanism == "pd_disaggregated" else validate_colocated
         try:
-            validate_recipe(resolved)
+            validator(resolved)
 
             if not shutil.which("deploy-eval-v2"):
                 raise ValueError("deploy-eval-v2 不在 PATH；请在开跑前装好，run 内不安装")
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            return failed(f"无法用 AISBench 部署冻结的 PD 配方：{exc}", ERROR_CONTRACT)
+            return failed(f"无法用 AISBench 部署冻结的部署配方：{exc}", ERROR_CONTRACT)
     try:
         spec_path = bench_spec.freeze(resolved, deps.run_dir, tool_version)
     except ValueError as exc:

@@ -30,7 +30,7 @@
 26. `envs.aisbench_env.python` 必须是容器内 POSIX 绝对路径，且用它执行 `import vllm`、`import torch_npu`、`ais_bench` 成功（existing 在容器内、owned 在镜像容器内验证）；它同时服务 serving、PD proxy、tester 与 preflight，proxy 的 `launch.imports` 声明模块也必须能导入。**红线反转**：`aisbench_env` 必须同时具备 vllm/torch_npu/ais_bench，但**不得**装 `deploy-eval-v2`；`cli_runtime` 恰好相反。缺失在入口即报缺口（`SERVING_PYTHON`）；老 plan 重放时编译期同样拒绝（`SERVING_PYTHON_REQUIRED`），回填后才能重放，不得回退 PATH `python3`。
 27. `evaluation.tester.python`、`evaluation.tester.aisbench`、`evaluation.tester.environment` 已收编进 `envs.aisbench_env`，tester 内出现即 `TESTER_ENV_MOVED`；派生值 `python=envs.aisbench_env.python`、`aisbench=dirname(envs.aisbench_env.python)/ais_bench`、`environment=envs.aisbench_env.environment`。`envs.aisbench_env.environment` 必须是 `{合法环境变量名: 字符串}`，非法映射报 `ENVS_ENVIRONMENT`；`envs` 缺键、非恰好两个键或 `python` 为相对路径分别报 `ENVS` / `ENVS_PYTHON`，不要留到 freeze 的 schema 才报。
 28. `nodes.<id>.paths` 必须是 `{名称: POSIX 绝对路径}`（proxy 的 `proxy_program` 也在此列）；`owned` 模式下 `nodes.<id>.network` 同样必填（`{ip, interface}`），与 existing 一致，不得因为不建容器就省略。
-29. `deployment.model_sync` 只允许 `{mode}`，`mode` 只能是 `auto` 或 `off`（缺省 `auto`；YAML 中必须写成带引号的 `"off"`，否则会被解析为布尔值）。仅 existing 双机 PD 生效：拓扑为 `pd`、恰好两台节点且都是 `existing_container`、恰好一个 `container.self=true` 且为 `control_node`、恰好一个非 self 模型节点，并且源与目标都声明了 `model_paths[deployment.model.id]`。`mode: off` 只关闭同步，不校验上述模型节点/路径。单机、owned、非 PD 直接忽略该字段，不报错；不由执行方推导路径或拓扑。
+29. `deployment.model_sync` 只允许 `{mode}`，`mode` 只能是 `auto` 或 `off`（缺省 `auto`；YAML 中必须写成带引号的 `"off"`，否则会被解析为布尔值）。仅 existing 双机 PD 或双机混部（一个 mixed 实例跨两节点 `placement.nodes`）生效：恰好两台节点且都是 `existing_container`、恰好一个 `container.self=true` 且为 `control_node`、恰好一个非 self 模型节点，并且源与目标都声明了 `model_paths[deployment.model.id]`。`mode: off` 只关闭同步，不校验上述模型节点/路径。单机、owned、其余非适用形态直接忽略该字段，不报错；不由执行方推导路径或拓扑。
 
 ## 规则
 

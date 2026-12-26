@@ -17,7 +17,8 @@ IMAGE_DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 ACTIONS = {"deploy_and_eval", "deploy_only", "eval_only", "release_only"}
 DEPLOY_ACTIONS = {"deploy_and_eval", "deploy_only"}
 EVAL_ACTIONS = {"deploy_and_eval", "eval_only"}
-GENERATED_ARGS = {"host", "port", "served-model-name", "kv-transfer-config", "tensor-parallel-size"}
+GENERATED_ARGS = {"host", "port", "served-model-name", "kv-transfer-config", "tensor-parallel-size",
+                  "nnodes", "node-rank", "master-addr", "master-port", "headless"}
 TOP_KEYS = {"schema_version", "task", "envs", "nodes", "deployment", "evaluation",
             "deliverables", "constraints"}
 ISSUE_LIMIT = 32
@@ -92,6 +93,8 @@ def scenario_id(data):
     parts = [topology]
     if topology == "pd":
         parts.append("dual-host" if len(nodes) > 1 else "single-host")
+    elif topology == "colocated" and len(nodes) > 1:
+        parts.append("dual-host")
     parts.append("existing" if any(isinstance(item, dict) for item in containers) else "owned")
     parts.append("deploy-only" if action == "deploy_only" else "deploy-eval")
     if action == "deploy_and_eval" and task.get("eval_mode"):
@@ -311,15 +314,41 @@ def _validate_deployment(data, task, nodes, issues):
         _issue(issues, "INSTANCE_ID", "deployment.instances", "实例 id 必须唯一")
     devices_by_node, ports_by_node = {}, {}
     widths = set()
+    used = set()
     for index, item in enumerate(instances):
         base = "deployment.instances[%d]" % index
         if not isinstance(item, dict):
             _issue(issues, "INSTANCE_NOT_OBJECT", base, "必须是对象")
             continue
-        node_id = item.get("node")
-        if not isinstance(node_id, str) or not isinstance(nodes.get(node_id), dict):
-            _issue(issues, "INSTANCE_NODE", base + ".node", "必须是 nodes 的键")
+        raw_nodes = item.get("nodes")
+        multi = raw_nodes is not None
+        if multi:
+            if not isinstance(raw_nodes, list) or len(raw_nodes) < 2:
+                _issue(issues, "INSTANCE_NODE", base + ".nodes", "必须是至少两个节点的数组")
+                continue
+            candidates = raw_nodes
+        else:
+            candidates = [{"node": item.get("node"), "devices": item.get("devices")}]
+        entries = []
+        placement_ok = True
+        for entry_index, entry in enumerate(candidates):
+            entry_base = base if not multi else "%s.nodes[%d]" % (base, entry_index)
+            if not isinstance(entry, dict) or set(entry) != {"node", "devices"}:
+                _issue(issues, "INSTANCE_NODE", entry_base, "必须是对象")
+                placement_ok = False
+                continue
+            node_id = entry.get("node")
+            if not isinstance(node_id, str) or not isinstance(nodes.get(node_id), dict):
+                _issue(issues, "INSTANCE_NODE", entry_base + ".node", "必须是 nodes 的键")
+                placement_ok = False
+                continue
+            entries.append({"node": node_id, "devices": entry.get("devices")})
+        if not placement_ok:
             continue
+        if len({entry["node"] for entry in entries}) != len(entries):
+            _issue(issues, "INSTANCE_NODE", base + ".nodes", "同一实例的节点不得重复")
+            continue
+        used.update(entry["node"] for entry in entries)
         ports = item.get("ports")
         if not isinstance(ports, dict) or not ports:
             _issue(issues, "INSTANCE_PORTS", base + ".ports", "至少一个端口")
@@ -328,12 +357,15 @@ def _validate_deployment(data, task, nodes, issues):
             if type(value) is not int or not 1 <= value <= 65535:
                 _issue(issues, "INSTANCE_PORTS", base + ".ports", "端口必须是 1-65535 的整数")
             else:
-                ports_by_node.setdefault(node_id, []).append(value)
+                for entry in entries:
+                    ports_by_node.setdefault(entry["node"], []).append(value)
         if set(item.get("args") or {}) & GENERATED_ARGS:
             _issue(issues, "INSTANCE_ARGS", base + ".args", "不得覆盖由结构派生的参数")
         role = item.get("role")
         if role == "proxy":
-            if item.get("devices"):
+            if multi:
+                _issue(issues, "PROXY_NODES", base + ".nodes", "proxy 只能单节点")
+            if any(entry.get("devices") for entry in entries):
                 _issue(issues, "PROXY_DEVICES", base + ".devices", "proxy 不得有 devices")
             if set(ports) != {"http"}:
                 _issue(issues, "PROXY_PORTS", base + ".ports", "proxy 只能有 http")
@@ -341,22 +373,36 @@ def _validate_deployment(data, task, nodes, issues):
         if role not in {"mixed", "prefill", "decode"}:
             _issue(issues, "INSTANCE_ROLE", base + ".role", "必须是 mixed/prefill/decode/proxy")
             continue
-        devices = item.get("devices")
-        if not isinstance(devices, list) or not devices or any(
-                type(value) is not int or value < 0 for value in devices):
-            _issue(issues, "INSTANCE_DEVICES", base + ".devices", "必须是非负整数数组")
-        else:
+        if multi and role != "mixed":
+            _issue(issues, "INSTANCE_ROLE", base + ".nodes", "只有 mixed 支持多节点部署")
+            continue
+        total_devices = 0
+        per_node = set()
+        for entry_index, entry in enumerate(entries):
+            entry_base = base if not multi else "%s.nodes[%d]" % (base, entry_index)
+            devices = entry.get("devices")
+            if not isinstance(devices, list) or not devices or any(
+                    type(value) is not int or value < 0 for value in devices):
+                _issue(issues, "INSTANCE_DEVICES", entry_base + ".devices", "必须是非负整数数组")
+                continue
             if len(devices) != len(set(devices)):
-                _issue(issues, "INSTANCE_DEVICES", base + ".devices", "设备号不得重复")
-            devices_by_node.setdefault(node_id, []).extend(devices)
-            widths.add(len(devices))
-            if model.get("id") and model["id"] not in (nodes[node_id].get("model_paths") or {}):
-                _issue(issues, "MODEL_PATH_MISSING", base + ".node",
+                _issue(issues, "INSTANCE_DEVICES", entry_base + ".devices", "设备号不得重复")
+            devices_by_node.setdefault(entry["node"], []).extend(devices)
+            total_devices += len(devices)
+            per_node.add(len(devices))
+            if model.get("id") and model["id"] not in (nodes[entry["node"]].get("model_paths") or {}):
+                _issue(issues, "MODEL_PATH_MISSING", entry_base + ".node",
                        "该节点缺少 model_paths[%s]" % model["id"])
-        expected = {"http"} if role == "mixed" else {"http", "kv"}
+        if total_devices:
+            widths.add(total_devices)
+        if multi and len(per_node) > 1:
+            _issue(issues, "INSTANCE_DEVICES", base + ".nodes", "多节点部署每节点设备数必须相同")
+        if role == "mixed":
+            expected = {"http", "master"} if multi else {"http"}
+        else:
+            expected = {"http", "kv"}
         if set(ports) != expected:
             _issue(issues, "INSTANCE_PORTS", base + ".ports", "端口名集应为 " + "/".join(sorted(expected)))
-    used = {item.get("node") for item in instances if isinstance(item, dict)}
     for node_id in nodes:
         if node_id not in used and node_id != task.get("control_node"):
             _issue(issues, "NODE_UNUSED", "nodes." + str(node_id), "未被任何实例使用，也不是控制节点")
@@ -405,14 +451,27 @@ def _validate_deployment(data, task, nodes, issues):
 def _validate_model_sync(dep, task, nodes, instances, topology, has_container, model, issues):
     """Validate the optional self→peer weight sync declaration.
 
-    Sync is automatic for existing dual-host PD; the field only carries the
-    operational switch ``mode: auto|off``. Any other deployment shape ignores
+    Sync is automatic for existing dual-host PD and dual-host colocated (mixed
+    instance spanning two nodes); the field only carries the operational switch
+    ``mode: auto|off``. Any other deployment shape ignores
     ``deployment.model_sync`` completely, so the field never changes behaviour
     for single-host or owned plans.
     """
     if "model_sync" not in dep:
         return
-    if topology != "pd" or not has_container or len(nodes) != 2:
+    if not has_container or len(nodes) != 2:
+        return
+    if topology == "pd":
+        model_nodes = {item.get("node") for item in instances
+                       if isinstance(item, dict) and item.get("role") in {"prefill", "decode"}}
+    elif topology == "colocated":
+        mixed = [item for item in instances
+                 if isinstance(item, dict) and item.get("role") == "mixed"
+                 and isinstance(item.get("nodes"), list) and len(item.get("nodes")) == 2]
+        if len(mixed) != 1:
+            return
+        model_nodes = {entry.get("node") for entry in mixed[0]["nodes"] if isinstance(entry, dict)}
+    else:
         return
     self_nodes = [key for key, node in nodes.items()
                   if isinstance(node, dict)
@@ -441,10 +500,8 @@ def _validate_model_sync(dep, task, nodes, instances, topology, has_container, m
     source = self_nodes[0]
     if task.get("control_node") != source:
         _issue(issues, "MODEL_SYNC_SOURCE", base, "源节点必须是 control_node")
-    model_nodes = {item.get("node") for item in instances
-                   if isinstance(item, dict) and item.get("role") in {"prefill", "decode"}}
     if source not in model_nodes:
-        _issue(issues, "MODEL_SYNC_SOURCE", base, "源节点必须承载 prefill/decode 模型实例")
+        _issue(issues, "MODEL_SYNC_SOURCE", base, "源节点必须承载模型实例")
     targets = sorted(model_nodes - {source})
     if len(targets) != 1:
         _issue(issues, "MODEL_SYNC_TARGET", base, "必须恰好一个非 self 模型目标节点")

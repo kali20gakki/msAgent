@@ -202,9 +202,8 @@ def execute(context, deps, mode):
             deliverables = str(root / scope / "aisbench/delivery") if is_final else None
             deploy_site = baseline._site(root, resolved, deliverables_dir=deliverables)
             if resolved.get("deployment") is not None:
-                from tuner.executors import aisbench_pd
-
-                pd_order = aisbench_pd.prepare(resolved, deploy_site, pd_task_id(root, scope=scope))
+                pd_order = baseline._deployment_prepare(resolved, deploy_site,
+                                                        pd_task_id(root, scope=scope))
             session = {
                 "id": pd_order[0]["task"]["id"] if pd_order else baseline_task_id(root, scope=scope),
                 "deployment": None,

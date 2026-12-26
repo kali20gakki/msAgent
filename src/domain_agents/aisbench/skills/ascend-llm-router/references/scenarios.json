@@ -1,6 +1,6 @@
 {
   "schema_version": "top-input-scenarios/1",
-  "coverage": "只登记已有 example 的路由，不是支持范围的全部。owned 的其余组合、单机 PD、双机 PD 评测均无示例，按 references/top-input.md §2 与 contract.md 组装，不得因缺示例改判运行时模式。self 是 existing 的节点标记，不单独设场景。",
+  "coverage": "只登记已有 example 的路由，不是支持范围的全部。owned 的其余组合、单机 PD、双机 PD 评测、双机混部其余组合均无示例，按 references/top-input.md §2 与 contract.md 组装，不得因缺示例改判运行时模式。self 是 existing 的节点标记，不单独设场景。",
   "scenarios": [
     {
       "id": "colocated-existing-deploy-only",
@@ -128,6 +128,42 @@
         "check-ready",
         "publish-task",
         "start-task",
+        "deploy",
+        "eval",
+        "release (on_idle=release_owned)"
+      ]
+    },
+    {
+      "id": "colocated-dual-host-existing-deploy-eval-perf",
+      "action": "deploy_and_eval",
+      "eval_mode": "perf",
+      "topology": "colocated",
+      "runtime": "existing_container",
+      "example": "examples/colocated-dual-host-existing-deploy-eval-perf.json",
+      "playbook": "playbooks/colocated-dual-host-existing-deploy-eval-perf.md",
+      "required_facts": [
+        "task.action=deploy_and_eval",
+        "task.eval_mode=perf",
+        "nodes.<id>.container（每个节点）",
+        "nodes.<control-node>.container.self=true",
+        "nodes.<id>.container_work_root（每个节点）",
+        "nodes.<id>.network（每个节点）",
+        "nodes.<id>.model_paths（每个节点）",
+        "envs.aisbench_env.python",
+        "deployment.topology=colocated",
+        "deployment.instances[0].nodes（跨两节点 mixed）",
+        "deployment.instances[0].ports.http + ports.master",
+        "evaluation.tester",
+        "evaluation.tester.datasets.synthetic"
+      ],
+      "cli": [
+        "package-runtime",
+        "draft-review",
+        "freeze-inputs",
+        "check-ready",
+        "publish-task",
+        "start-task",
+        "model-sync",
         "deploy",
         "eval",
         "release (on_idle=release_owned)"

@@ -671,6 +671,23 @@ def _deployment_inputs(request, deploy_site, pd_order, *, health_timeout_sec=Non
     return plan, bindings
 
 
+def _deployment_prepare(resolved, site, task_id):
+    """Dispatch a deployment recipe to the matching AISBench adapter."""
+    deployment = resolved.get("deployment")
+    if deployment is None:
+        return None
+    mechanism = deployment.get("mechanism")
+    if mechanism == "pd_disaggregated":
+        from tuner.executors.aisbench_pd import prepare
+
+        return prepare(resolved, site, task_id)
+    if mechanism == "distributed":
+        from tuner.executors.aisbench_colocated import prepare
+
+        return prepare(resolved, site, task_id)
+    raise ValueError(f"Unsupported AISBench deployment mechanism: {mechanism}")
+
+
 def execute(context, deps, mode):
     root = deps.run_dir.resolve()
     resolved = context.task.params["resolved"]
@@ -691,9 +708,8 @@ def execute(context, deps, mode):
             deliverables = str(root / scope / "aisbench/delivery") if is_final else None
             deploy_site = _site(root, resolved, deliverables_dir=deliverables)
             if resolved.get("deployment") is not None:
-                from tuner.executors.aisbench_pd import prepare
-
-                pd_order = prepare(resolved, deploy_site, pd_task_id(root, scope=scope))
+                pd_order = _deployment_prepare(resolved, deploy_site,
+                                               pd_task_id(root, scope=scope))
             session = {
                 "id": pd_order[0]["task"]["id"] if pd_order else baseline_task_id(root, scope=scope),
                 "deployment": None,

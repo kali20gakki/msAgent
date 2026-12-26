@@ -55,13 +55,13 @@ existing 是**全容器内闭环**：所有节点（含 tester）的路径、解
 | 单机混部 + 评测 | `deploy_and_eval` | `colocated` | `perf` / `acc` | `on_idle`、`evaluation.tester` |
 | 单机 PD 只部署 | `deploy_only` | `pd` | — | `kv_transfer.connector`、proxy 节点 `paths.proxy_program`、`network`（existing 必填） |
 | 单机 PD + 评测 | `deploy_and_eval` | `pd` | `perf` / `acc` | 同上 |
-| 双机 PD 只部署 | `deploy_only` | `pd` | — | 两侧 `network`、各自 `model_paths`；`deployment.model_sync` 默认自动同步（`mode: off` 关闭） |
+| 双机 PD 只部署 | `deploy_only` | `pd` | — | 两侧 `network`、各自 `model_paths`；`deployment.model_sync` 默认自动同步（双机 PD / 双机混部，`mode: off` 关闭） |
 | 双机 PD + 评测 | `deploy_and_eval` | `pd` | `perf` / `acc` | 同上 |
+| 双机混部 + 评测 | `deploy_and_eval` | `colocated` | `perf` / `acc` | 实例 `nodes[]` 跨两节点、`ports` 含 `http`+`master`；两侧 `network`/`model_paths`；`model_sync` 默认自动 |
 | 外部服务只评测 | `eval_only` | 无部署 | `perf` / `acc` | `evaluation.service`（示例仅 acc） |
-
 ## 2. 定位示例（已有示例的索引，不是支持范围）
 
-先定运行时模式（§0）再定形态（§1），然后查下表。**表里没有的组合不等于不支持**：owned 的其余组合、单机 PD、双机 PD 评测均无示例，按 [contract.md](top-input/contract.md) 组装，不得因缺示例改判运行时模式。
+先定运行时模式（§0）再定形态（§1），然后查下表。**表里没有的组合不等于不支持**：owned 的其余组合、单机 PD、双机 PD 评测、双机混部其余组合均无示例，按 [contract.md](top-input/contract.md) 组装，不得因缺示例改判运行时模式。
 
 | 任务形态 | owned | existing |
 | --- | --- | --- |
@@ -70,6 +70,7 @@ existing 是**全容器内闭环**：所有节点（含 tester）的路径、解
 | 单机 PD 只部署 / + 评测 | 契约组装 | 契约组装 |
 | 双机 PD 只部署 | 契约组装 | [示例](examples/pd-dual-host-existing-deploy-only.json) + [playbook](playbooks/pd-dual-host-existing-deploy-only.md)（当前容器节点写 `self`） |
 | 双机 PD + 评测 | 契约组装 | 契约组装 |
+| 双机混部 + 评测 | 契约组装 | [perf](examples/colocated-dual-host-existing-deploy-eval-perf.json) + [playbook](playbooks/colocated-dual-host-existing-deploy-eval-perf.md)（实例 `nodes[]` 跨两节点，端口 `http`+`master`） |
 | 外部服务只评测 | — | [示例](examples/eval-only-external-acc.json) + [playbook](playbooks/eval-only-external-acc.md) |
 
 existing 的 `self` 是节点标记，不是独立示例：单机示例即唯一节点，双机 PD 示例只标一个节点。`scenarios.json` 与上表同源，场景 id 与示例文件名一一对应，`self` 不进入场景 id；每个示例都必须能通过 `validate-top-input`。`release_only` 是对原部署任务的续接释放，复用原 `task.id`、交付根、runtime 与 nonce，不新建交付根或运行根，不提供示例。
@@ -84,7 +85,6 @@ existing 的 `self` 是节点标记，不是独立示例：单机示例即唯一
 6. 用 `deploy-eval-v2 validate-top-input --request <top_input.json>` 复核：返回 `{valid, scenario, issues}`，退出码 2 表示仍有缺口。
 
 **只照抄结构，不照抄授权与现场值**：示例中的 `host`、`devices`、路径、端口都是示意值（`192.0.2.0/24` 为文档保留网段）。授权与现场值只能来自派单方输入或现场探测，从示例复制视为伪造授权。
-
 ## 4. 入口与产物
 
 - 机器派单：提交按示例填写的 `top-input/3`（旧 `top-input/2` 被拒绝）；授权与目标类缺失即拒绝，不进入 plan。

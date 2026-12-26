@@ -143,6 +143,18 @@ class SpecTests(unittest.TestCase):
         plan['deployment']['topology'] = 'colocated'
         self.assertIsNone(derive_spec(plan, _bindings('/a', '/b', '/g')))
 
+    def test_derive_spec_supports_dual_host_colocated(self):
+        plan = _plan()
+        plan['deployment']['topology'] = 'colocated'
+        plan['deployment']['instances'] = [{
+            'id': 'mixed', 'role': 'mixed',
+            'placement': {'nodes': [{'node': 'n1', 'devices': [0]},
+                                    {'node': 'n2', 'devices': [0]}]},
+        }]
+        spec = derive_spec(plan, _bindings('/a', '/b', '/g'))
+        self.assertEqual((spec['source']['node'], spec['target']['node']), ('n1', 'n2'))
+        self.assertEqual((spec['source']['path'], spec['target']['path']), ('/a', '/b'))
+
     def test_derive_spec_ignores_owned_runtime(self):
         plan = _plan()
         plan['deployment']['runtime'] = {'mode': 'owned_container'}

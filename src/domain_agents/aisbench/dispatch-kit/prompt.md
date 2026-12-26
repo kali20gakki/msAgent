@@ -22,7 +22,7 @@
 1. 先运行 `deploy-eval-v2 validate-top-input --request <TOP_INPUT_PATH>`。valid=false 时按缺口来源处理：现场事实自己取证、派生项按 references/top-input/derivation.md 补齐后重跑；只有授权与目标类缺口才一次性列出并停止，不进入 plan，不自行从示例补全。
 2. 按示例 playbook 或契约组装 plan/bindings；阶段交接时重新读取目标阶段 SKILL.md 并记录边界事件、游标与技能路径，不预加载 deployment/eval/release。
 3. 交付类产物只落在 `<deliverables.local_dir>/<task.id>`（交付根），运行证据只落在 `<allowed_root>/<task.id>`（节点运行根）；不写仓库根或临时路径。派单未给 `local_dir` 时按缺省 `<当前目录>/deploy-runs` 派生，该目录属于约定交付位置，不算“写仓库根”。
-4. 授权只收紧不扩大：不改 host/devices/allowed_root/model_paths。existing 下不创建、启动、停止或删除容器，self 节点不做 SSH 与 docker inspect/exec；owned 下容器由 CLI 命令创建与删除，不手工执行 docker。不读历史任务目录、归档或回收站。existing 双机 PD 默认在 `start-task` 后执行一次 `model-sync`（`mode=sync`），`deployment.model_sync.mode=off` 时跳过；目标已存在且不一致即停止，不覆盖。
+4. 授权只收紧不扩大：不改 host/devices/allowed_root/model_paths。existing 下不创建、启动、停止或删除容器，self 节点不做 SSH 与 docker inspect/exec；owned 下容器由 CLI 命令创建与删除，不手工执行 docker。不读历史任务目录、归档或回收站。existing 双机 PD / 双机混部默认在 `start-task` 后执行一次 `model-sync`（`mode=sync`），`deployment.model_sync.mode=off` 时跳过；目标已存在且不一致即停止，不覆盖。
 5. 从第一条现场/CLI 命令开始，记录命令、原始 stdout/stderr、实际退出码、时间戳，并使用唯一文件名；失败的输出不被覆盖。
 6. 每完成一个 CLI 阶段就向 `<deliverables.local_dir>/<task.id>/progress.log` 追加一行 `PHASE <阶段> <rc> <耗时秒> <UTC 时间>`；失败同样追加（rc 非 0）。阶段名只能是 `prepare-inputs`、`package-runtime`、`draft-review`、`freeze-inputs`、`check-ready`、`publish-task`、`start-task`、`deploy`、`eval`、`release`、`stop-runtime`，每阶段只在结束时写一行终态，不写 `init`/`*-submit`/`*-pending` 等中间态。`deploy`/`eval` 必须带 `--wait-terminal`；返回 `RUNNING` 或 `WAIT_TIMEOUT` 时不得写阶段终态。这是外层监控的唯一约定入口，不要依赖对话输出或模型 token 流。
 7. 结束时先运行 `deploy-eval-v2 --config <deliverables.local_dir>/<task.id>/control.json task-summary --task-ref <task.id>`，以它作为交付全景（只读派生，不改状态）；再报告四项状态：执行、证据完整性、性能或精度有效性、清理；给出 limitations 与 confidence。部分证据不得写成完整成功。
