@@ -342,7 +342,7 @@ def compile_deployment(dep, nodes, device_maps=None):
                 if multi:
                     # Native vLLM multi-node (mp backend): every node runs the same
                     # serve command; rank 0 is the leader, higher ranks are headless.
-                    managed_args = ('nnodes', 'node-rank', 'master-addr', 'master-port')
+                    managed_args = ('nnodes', 'node-rank', 'master-addr', 'master-port', 'headless')
                     duplicated = [key for key in managed_args if key in args]
                     backend = args.get('distributed-executor-backend')
                     if duplicated or backend not in (None, 'mp'):

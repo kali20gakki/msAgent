@@ -28,7 +28,7 @@ __all__ = ["build_plan_bindings", "prepare", "validate_recipe"]
 _NETWORK_BINDING = ("HCCL_IF_IP", "VLLM_HOST_IP", "GLOO_SOCKET_IFNAME",
                     "TP_SOCKET_IFNAME", "HCCL_SOCKET_IFNAME")
 _DERIVED_ARGS = ("nnodes", "node-rank", "master-addr", "master-port",
-                 "distributed-executor-backend", "kv-transfer-config")
+                 "distributed-executor-backend", "kv-transfer-config", "headless")
 
 
 def validate_recipe(resolved):

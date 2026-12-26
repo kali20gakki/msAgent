@@ -18,7 +18,7 @@ ACTIONS = {"deploy_and_eval", "deploy_only", "eval_only", "release_only"}
 DEPLOY_ACTIONS = {"deploy_and_eval", "deploy_only"}
 EVAL_ACTIONS = {"deploy_and_eval", "eval_only"}
 GENERATED_ARGS = {"host", "port", "served-model-name", "kv-transfer-config", "tensor-parallel-size",
-                  "nnodes", "node-rank", "master-addr", "master-port"}
+                  "nnodes", "node-rank", "master-addr", "master-port", "headless"}
 TOP_KEYS = {"schema_version", "task", "envs", "nodes", "deployment", "evaluation",
             "deliverables", "constraints"}
 ISSUE_LIMIT = 32

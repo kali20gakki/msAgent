@@ -50,7 +50,7 @@ __all__ = [
 # ``deploy_eval_v2.top_input.GENERATED_ARGS`` 同一词表——两处必须一致，由
 # 契约测试钉住）。
 GENERATED_ARGS = frozenset({"host", "port", "served-model-name", "kv-transfer-config", "tensor-parallel-size",
-                            "nnodes", "node-rank", "master-addr", "master-port"})
+                            "nnodes", "node-rank", "master-addr", "master-port", "headless"})
 
 # ``deployment.model.id`` 只允许 ``^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$``，而模型路径
 # 带斜杠和点号，所以固定用一个安全别名；真实路径进 ``nodes.<n>.model_paths``。

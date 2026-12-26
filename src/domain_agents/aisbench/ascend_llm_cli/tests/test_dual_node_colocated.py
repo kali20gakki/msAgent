@@ -163,7 +163,7 @@ class MultiNodeCompileTest(unittest.TestCase):
             self.assertEqual(group["device_map"]["basis"], "declared")
 
     def test_multi_node_rejects_explicit_selection_and_unequal_devices(self):
-        for mutation in ("selection", "width", "role", "dp"):
+        for mutation in ("selection", "width", "role", "dp", "headless"):
             plan = dual_plan()
             instance = plan["deployment"]["instances"][0]
             if mutation == "selection":
@@ -173,6 +173,8 @@ class MultiNodeCompileTest(unittest.TestCase):
                 instance["launch"]["args"]["tensor-parallel-size"] = 3
             elif mutation == "role":
                 instance["role"] = "prefill"
+            elif mutation == "headless":
+                instance["launch"]["args"]["headless"] = True
             else:
                 instance["launch"]["args"]["data-parallel-size"] = 2
                 instance["launch"]["args"]["tensor-parallel-size"] = 2
@@ -247,9 +249,10 @@ class TopInputDualHostColocatedTest(unittest.TestCase):
         self.assertIn("INSTANCE_DEVICES", self.codes(unequal))
 
     def test_generated_multi_node_args_are_rejected(self):
-        def mutate(value):
-            value["deployment"]["instances"][0]["args"] = {"nnodes": 2}
-        self.assertIn("INSTANCE_ARGS", self.codes(mutate))
+        for args in ({"nnodes": 2}, {"headless": True}):
+            def mutate(value, args=args):
+                value["deployment"]["instances"][0]["args"] = dict(args)
+            self.assertIn("INSTANCE_ARGS", self.codes(mutate))
 
     def test_non_mixed_multi_node_is_rejected(self):
         def mutate(value):

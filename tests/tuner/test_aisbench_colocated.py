@@ -169,6 +169,7 @@ def test_quantized_model_path_binds_both_nodes_and_sync_source(colocated_recipe)
     ('endpoint_service', 'endpoint.service'),
     ('endpoint_host', 'endpoint.host'),
     ('endpoint_port', 'endpoint.port'),
+    ('headless', '由双机混部结构派生'),
 ])
 def test_rejects_recipes_it_cannot_preserve(colocated_recipe, mutation, message):
     resolved, site = colocated_recipe
@@ -200,6 +201,9 @@ def test_rejects_recipes_it_cannot_preserve(colocated_recipe, mutation, message)
         deployment['endpoint']['service'] = 'model-n2'
     elif mutation == 'endpoint_host':
         deployment['endpoint']['host'] = 'compute-n2'
+    elif mutation == 'headless':
+        for service in deployment['services']:
+            service['argv'].append('--headless')
     else:
         deployment['endpoint']['port'] = 29601
     with pytest.raises(ValueError) as error:
