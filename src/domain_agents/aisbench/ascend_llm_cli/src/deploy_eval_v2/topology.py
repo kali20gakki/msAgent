@@ -355,6 +355,8 @@ def compile_deployment(dep, nodes, device_maps=None):
                     args['master-addr'] = addresses[item['id']]['host']
                     args['master-port'] = addresses[item['id']]['ports']['master']
                     args['distributed-executor-backend'] = 'mp'
+                    if rank > 0:
+                        args['headless'] = True
                 if item['role'] in ['prefill', 'decode']:
                     link = next(x for x in dep['connections']['kv_transfer'] if item['id'] in [x['producer'], x['consumer']])
                     p = instances[link['producer']]['launch']['args']

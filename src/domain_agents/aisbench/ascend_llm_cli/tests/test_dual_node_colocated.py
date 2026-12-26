@@ -133,6 +133,8 @@ class MultiNodeCompileTest(unittest.TestCase):
             self.assertEqual(argv[argv.index("--tensor-parallel-size") + 1], "4")
             self.assertEqual(argv[argv.index("--host") + 1], "0.0.0.0")
             self.assertEqual(argv[argv.index("--port") + 1], port)
+        self.assertNotIn("--headless", a1)
+        self.assertIn("--headless", a2)
         self.assertEqual(leader["commands"][0]["env"]["ASCEND_RT_VISIBLE_DEVICES"], "0,1")
         self.assertEqual(leader["commands"][0]["env"]["HCCL_IF_IP"], "192.0.2.1")
         self.assertEqual(peer["commands"][0]["env"]["HCCL_IF_IP"], "192.0.2.2")
