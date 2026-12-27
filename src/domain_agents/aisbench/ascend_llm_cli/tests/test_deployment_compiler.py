@@ -216,6 +216,28 @@ def borrowed_colocated(devices, mapping=None):
     return plan, bound
 
 
+def borrowed_pd():
+    """One prefill and one decode container, each with its own device map."""
+    plan, bound = deploy_plan(), bindings()
+    bound['nodes']['node_b'] = copy.deepcopy(bound['nodes']['node_a'])
+    node_a, node_b = bound['nodes']['node_a'], bound['nodes']['node_b']
+    node_a['container'] = dict(id='c'*64, image='sha256:'+'d'*64, self=True,
+                               device_id_map={'0': 0, '1': 1, '2': 2, '3': 3})
+    node_a['container_work_root'] = '/workspace/tasks'
+    node_b['container'] = dict(id='e'*64, image='sha256:'+'f'*64,
+                               device_id_map={'4': 0, '5': 1, '6': 2, '7': 3})
+    node_b['container_work_root'] = '/workspace/tasks-b'
+    node_b['host'] = 'user@benchmark-host-b.example'
+    node_b['work_dir'] = '/path/to/task-workspace-b'
+    node_b['deployments']['pd-a']['network'] = {'ip': '192.0.2.2', 'interface': 'eth0'}
+    node_b['deployments']['pd-a']['ports'] = {
+        'decode': node_a['deployments']['pd-a']['ports'].pop('decode')}
+    plan['deployment']['instances'][1]['placement']['node'] = 'node_b'
+    plan['deployment']['runtime'].clear()
+    plan['deployment']['runtime']['mode'] = 'existing_container'
+    return plan, bound
+
+
 class ContainerDeviceIdMapTests(unittest.TestCase):
     """A borrowed container may expose selected physical NPUs under other logical IDs."""
 
@@ -282,23 +304,7 @@ class ContainerDeviceIdMapTests(unittest.TestCase):
             compile_bound_deployment(plan, bound)
 
     def test_each_node_uses_its_own_map(self):
-        plan, bound = deploy_plan(), bindings()
-        bound['nodes']['node_b'] = copy.deepcopy(bound['nodes']['node_a'])
-        node_a, node_b = bound['nodes']['node_a'], bound['nodes']['node_b']
-        node_a['container'] = dict(id='c'*64, image='sha256:'+'d'*64, self=True,
-                                   device_id_map={'0': 0, '1': 1, '2': 2, '3': 3})
-        node_a['container_work_root'] = '/workspace/tasks'
-        node_b['container'] = dict(id='e'*64, image='sha256:'+'f'*64,
-                                   device_id_map={'4': 0, '5': 1, '6': 2, '7': 3})
-        node_b['container_work_root'] = '/workspace/tasks-b'
-        node_b['host'] = 'user@benchmark-host-b.example'
-        node_b['work_dir'] = '/path/to/task-workspace-b'
-        node_b['deployments']['pd-a']['network'] = {'ip': '192.0.2.2', 'interface': 'eth0'}
-        node_b['deployments']['pd-a']['ports'] = {
-            'decode': node_a['deployments']['pd-a']['ports'].pop('decode')}
-        plan['deployment']['instances'][1]['placement']['node'] = 'node_b'
-        plan['deployment']['runtime'].clear()
-        plan['deployment']['runtime']['mode'] = 'existing_container'
+        plan, bound = borrowed_pd()
         result = compile_bound_deployment(plan, bound)
         self.assertEqual(result['groups']['node_a/model']['npu_ids'], [0, 1, 2, 3])
         self.assertEqual(result['groups']['node_b/model']['npu_ids'], [4, 5, 6, 7])
