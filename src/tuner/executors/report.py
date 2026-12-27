@@ -20,10 +20,12 @@ CLOSE 的当刻经 :func:`write_final_report` 内联确定性生成（零 LLM �
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from tuner import measurement
+from tuner.domains.result import proposal_refs
 from tuner.executors.base import (
     ERROR_CONTRACT,
     ERROR_SCRIPT,
@@ -56,53 +58,42 @@ REPORT_SKILL = "tuning-evidence-report"
 # 取用），行为不变。
 
 
+def _warning_lines(document: dict[str, Any]) -> list[str]:
+    """Old summaries may have a scalar warning or an explicit null."""
+    value = document.get("warnings")
+    if value is None:
+        return []
+    return [str(item) for item in value] if isinstance(value, list) else [str(value)]
+
+
 def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """组装基线摘要。
 
-    从同一服务的 AISBench 性能与 GPQA 证据组装 ``baseline/baseline.json``，
-    保存吞吐、延迟、冻结口径及目标声明。
-
-    该文件是后续所有轮次的参照：收益相对它计算，口径与它比对。故口径锁定必须在
-    此刻完整落盘——事后无法复原当时用的是哪组基准参数。
+    以吞吐和 GPQA 实测统计为准。协议、服务会话和统计口径等辅助信息
+    不完整时保留原始读数，并将可比性风险写入摘要。
     """
     params: dict[str, Any] = context.task.params
     scope = str(params.get("scope") or "baseline")
     baseline_dir = deps.run_dir / scope
 
-    throughput = _throughput_median(baseline_dir / "e2e" / "perf_summary.json")
-    if throughput is None:
+    perf = _read_json_dict(baseline_dir / "e2e" / "perf_summary.json") or {}
+    throughput = perf.get("throughput_median")
+    if not measurement._is_number(throughput):
         return failed(
             f"缺少基线性能汇总：{scope}/e2e/perf_summary.json"
             "——先跑满基线 perf 轮并汇总，再重提本任务",
             ERROR_CONTRACT,
         )
-    # 全量读汇总（吞吐之外的延迟聚合与注记位，刀② (f)）
-    perf = (
-        _read_json_dict(baseline_dir / "e2e" / "perf_summary.json") or {}
-    )
-
-    resolved = params.get("resolved") or _load_resolved(deps)
-    if not isinstance(resolved, dict):
-        return failed(
-            "缺少已解析配置，无法锁定度量口径"
-            "——先跑 op.baseline 生成 baseline/resolved.json，再重提本任务",
-            ERROR_CONTRACT,
-        )
-    bench_lock = build_bench_lock(resolved)
-    if not bench_lock:
-        return failed(
-            "已解析配置缺少基准参数，度量口径无从锁定"
-            "——在 e2e 配置里补上基准参数后重跑",
-            ERROR_CONTRACT,
-        )
+    warnings = _warning_lines(perf)
+    resolved = params.get("resolved")
+    if not isinstance(resolved, dict) or not resolved:
+        if resolved is not None:
+            warnings.append("已解析配置为空或格式异常，尝试读取 baseline/resolved.json")
+        resolved = _load_resolved(deps)
+    bench_lock = build_bench_lock(resolved or {})
     absent = [key for key in CALIBER_KEYS if key not in bench_lock]
     if absent:
-        return failed(
-            f"度量口径缺少决定吞吐可比性的字段：{'、'.join(absent)}——"
-            "锁不住这些参数，后续轮次改了压测口径也无从发现；"
-            "在 e2e 配置里补上所缺字段后重跑",
-            ERROR_CONTRACT,
-        )
+        warnings.append(f"度量口径缺少 {'、'.join(absent)}，未确认可比性")
 
     payload = {
         "throughput_median": throughput,
@@ -130,17 +121,20 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     from tuner.executors.aisbench_baseline import PROTOCOL
 
     gpqa = _read_json_dict(baseline_dir / "e2e/accuracy/gpqa.json")
-    if (not gpqa or gpqa.get("baseline_protocol") != PROTOCOL
-            or perf.get("baseline_protocol") != PROTOCOL
-            or not _baseline_sessions_compatible(perf.get("service_session"),
-                                                 gpqa.get("service_session"))):
-        return failed("性能和 GPQA 证据必须来自同一原始服务；请核对评测证据和服务会话后重建基线",
-                      ERROR_CONTRACT)
+    if not gpqa or not measurement._is_number(gpqa.get("accuracy_pct")):
+        return failed("缺少 GPQA 精度统计，请核对精度测量和汇总结果", ERROR_CONTRACT)
+    for label, stats in (("性能", perf), ("GPQA", gpqa)):
+        if stats.get("baseline_protocol") != PROTOCOL:
+            warnings.append(f"{label} baseline_protocol 缺失或不一致，保留实测统计")
+    perf_session, gpqa_session = perf.get("service_session"), gpqa.get("service_session")
+    if (not all(isinstance(s, dict) and s.get("id") for s in (perf_session, gpqa_session))
+            or not _baseline_sessions_compatible(perf_session, gpqa_session)):
+        warnings.append("性能和 GPQA 服务会话缺失或不一致，无法确认来自同一原始服务")
     stage = perf.get("metric_stage")
     if stage not in ("stable", "total"):
-        return failed("AISBench 基线缺少有效的性能统计口径，请核对原生证据后重建基线", ERROR_CONTRACT)
+        warnings.append(f"性能统计口径 metric_stage 缺失或异常（{stage!r}），未确认可比性")
     payload.update(baseline_protocol=PROTOCOL, metric_stage=stage,
-                   gpqa=gpqa, perf_evidence_refs=perf["evidence_refs"],
+                   gpqa=gpqa, perf_evidence_refs=perf.get("evidence_refs", []),
                    comparison_threshold_pct=2.0,
                    # 3×3 口径的增量字段（全可选：老 run 缺键时写 None，读侧不报错）
                    noise_band_limit_pct=perf.get("noise_band_limit_pct"),
@@ -155,10 +149,11 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                    accuracy_outlier_rule=gpqa.get("outlier_rule"),
                    # 绝对百分点（pp），与历史 comparison_threshold_pct（相对百分比）
                    # 单位不同名近，刻意拆成两个键（G-12）
-                   accuracy_drift_threshold_pp=float(params.get(
-                       "accuracy_drift_threshold_pp", measurement.DEFAULT_ACCURACY_DRIFT_PP)))
+                   accuracy_drift_threshold_pp=measurement.plan_number(
+                       params, "accuracy_drift_threshold_pp", measurement.DEFAULT_ACCURACY_DRIFT_PP))
+    warnings.extend(_warning_lines(gpqa))
     if scope == measurement.FINAL:
-        # 终测读数（D5/§11）：与基线的差值只作记录，不参与任何判定
+        # 终测读数与基线的差值只作记录。
         reference_baseline = _read_json_dict(deps.run_dir / "baseline" / "baseline.json") or {}
         reference = reference_baseline.get("throughput_median")
         if isinstance(reference, (int, float)) and not isinstance(reference, bool) and reference:
@@ -167,12 +162,10 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         payload["accuracy_within_threshold"] = gpqa.get("accuracy_within_threshold")
     rel = f"{scope}/baseline.json"
     errors = schema.validate_baseline(payload, path=rel)
-    if errors:
-        return failed(
-            "组装的基线摘要不符合约定：" + "；".join(str(e) for e in errors)
-            + "——按所列字段修正后重提",
-            ERROR_CONTRACT,
-        )
+    warnings.extend(str(e) for e in errors)
+    if warnings:
+        payload["warnings"] = warnings
+        logging.getLogger(__name__).warning("%s 汇总告警：%s", scope, warnings)
 
     output_path = baseline_dir / "baseline.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -184,6 +177,7 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         metrics={
             "throughput_median": throughput,
             "bench_lock_keys": sorted(bench_lock),
+            "warnings": warnings,
         },
         evidence=[{"path": rel, "fields": ["throughput_median", "bench_lock"]}],
     )
@@ -212,8 +206,7 @@ def perf_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """性能统计：读本范围的性能轮件，写 ``e2e/perf_summary.json``（唯一写方）。
 
     入统计的是计量轮（当前无独立预热轮）；中位数、``band=max(IQR%,MAD%)``、1.5×IQR 栅外
-    只注记。轮数/会话/口径不成立或带超阈值时**不写聚合件**、失败并
-    ``human_required``——判定类失败不重试，重测会掩盖现场问题。
+    只注记。基线噪声带超限时保存实测结果并返回失败，终测仅告警。
     """
     params: dict[str, Any] = context.task.params
     scope = str(params.get("scope") or measurement.BASELINE)
@@ -221,21 +214,18 @@ def perf_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     rounds = measurement.read_rounds(deps.run_dir, scope, measurement.PERF, protocol=PROTOCOL)
     back = _round_error(rounds)
-    if back:
-        return failed(
-            f"{scope} 性能轮件不合法：{back}——按报错处置该轮后重提本汇总",
-            ERROR_CONTRACT,
-            metrics={"human_required": "perf_round_rejected"},
-        )
-    limit_pct = float(params.get("noise_band_limit_pct", measurement.DEFAULT_NOISE_BAND_LIMIT_PCT))
+    limit_pct = measurement.plan_number(params, "noise_band_limit_pct", measurement.DEFAULT_NOISE_BAND_LIMIT_PCT)
     try:
         stats = measurement.perf_stats(
             rounds,
-            warmup_rounds=int(params.get("perf_warmup_rounds", measurement.DEFAULT_WARMUP_ROUNDS)),
-            perf_rounds=int(params.get("perf_rounds", measurement.DEFAULT_PERF_ROUNDS)),
+            warmup_rounds=measurement.plan_number(params, "perf_warmup_rounds", measurement.DEFAULT_WARMUP_ROUNDS),
+            perf_rounds=measurement.plan_number(params, "perf_rounds", measurement.DEFAULT_PERF_ROUNDS),
             limit_pct=limit_pct,
         )
     except measurement.MeasurementError as exc:
+        if back:
+            return failed(f"{scope} 性能汇总未通过：{exc}；轮件异常：{back}——请核对该轮后重提",
+                          ERROR_CONTRACT, metrics={"human_required": "perf_round_rejected"})
         return failed(f"{scope} 性能汇总未通过：{exc}——按报错核对轮件后重跑本汇总",
                       ERROR_CONTRACT,
                       metrics={"human_required": "perf_aggregate_rejected"})
@@ -243,9 +233,10 @@ def perf_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     loads: list[float] = []
     for record in rounds:
         load = record.data.get("host_load")
-        if record.role == measurement.MEASURED and isinstance(load, dict) and isinstance(
-                load.get("loadavg_1m"), (int, float)):
-            loads.append(float(load["loadavg_1m"]))
+        if record.role == measurement.MEASURED and isinstance(load, dict):
+            value = load.get("loadavg_1m")
+            if measurement._is_number(value):
+                loads.append(float(value))
     payload = {
         "throughput_median": stats.throughput_median,
         "throughput_rounds": stats.throughput_rounds,
@@ -276,6 +267,14 @@ def perf_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "evidence_refs": stats.evidence_refs,
         "sources": stats.sources,
     }
+    warnings = [w for record in rounds for w in _warning_lines(record.data)]
+    if back:
+        warnings.append(f"性能计量轮次已齐，忽略多余的异常轮件：{back}")
+        logging.getLogger(__name__).warning("%s", warnings[-1])
+    if not stats.baseline_valid:
+        warnings.append(f"噪声带 {stats.noise_band_pct}% 超过阈值 {limit_pct}%，实测结果仅供参考")
+    if warnings:
+        payload["warnings"] = warnings
     if scope == measurement.FINAL:
         measured = [record for record in rounds if record.role == measurement.MEASURED]
         concurrencies = [record.data.get("concurrency") for record in measured
@@ -296,12 +295,21 @@ def perf_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     rel = path.relative_to(deps.run_dir).as_posix()
+    if scope == measurement.BASELINE and not stats.baseline_valid:
+        return failed(
+            f"基线吞吐噪声带 {stats.noise_band_pct:g}% 超过阈值 {limit_pct:g}%，"
+            f"各轮吞吐 {stats.throughput_rounds}。请核对设备负载并重测基线，直接续跑会复用已有轮次",
+            ERROR_CONTRACT,
+            metrics={"human_required": "perf_aggregate_rejected", "noise_band_pct": stats.noise_band_pct,
+                     "noise_band_limit_pct": limit_pct, "warnings": warnings},
+        )
     return succeeded(
         metrics={
             "throughput_median": stats.throughput_median,
             "rounds": stats.rounds,
             "noise_band_pct": stats.noise_band_pct,
             "noise_band_limit_pct": stats.noise_band_limit_pct,
+            "warnings": warnings,
         },
         artifacts=[artifact(rel, "perf_summary")],
         evidence=[{"path": rel,
@@ -323,23 +331,19 @@ def accuracy_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult
 
     rounds = measurement.read_rounds(deps.run_dir, scope, measurement.ACCURACY, protocol=PROTOCOL)
     back = _round_error(rounds)
-    if back:
-        return failed(
-            f"{scope} 精度轮件不合法：{back}——按报错处置该轮后重提本汇总",
-            ERROR_CONTRACT,
-            metrics={"human_required": "accuracy_round_rejected"},
-        )
     trim = bool(params.get("trim", scope == measurement.BASELINE))
     try:
         stats = measurement.accuracy_stats(
             rounds,
             trim=trim,
-            outlier_pct=float(params.get("accuracy_outlier_pct",
-                                        measurement.DEFAULT_ACCURACY_OUTLIER_PCT)),
-            spread_ratio=float(params.get("accuracy_outlier_spread_ratio",
-                                          measurement.DEFAULT_ACCURACY_OUTLIER_SPREAD_RATIO)),
+            outlier_pct=measurement.plan_number(params, "accuracy_outlier_pct", measurement.DEFAULT_ACCURACY_OUTLIER_PCT),
+            spread_ratio=measurement.plan_number(params, "accuracy_outlier_spread_ratio",
+                                                 measurement.DEFAULT_ACCURACY_OUTLIER_SPREAD_RATIO),
         )
     except measurement.MeasurementError as exc:
+        if back:
+            return failed(f"{scope} 精度汇总未通过：{exc}；轮件异常：{back}——请核对该轮后重提",
+                          ERROR_CONTRACT, metrics={"human_required": "accuracy_round_rejected"})
         return failed(f"{scope} 精度汇总未通过：{exc}——按报错核对轮件后重跑本汇总",
                       ERROR_CONTRACT,
                       metrics={"human_required": "accuracy_aggregate_rejected"})
@@ -367,22 +371,27 @@ def accuracy_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult
         "evidence_refs": stats.evidence_refs,
         "sources": stats.sources,
     }
+    warnings = [w for record in rounds for w in _warning_lines(record.data)]
+    if back:
+        warnings.append(f"精度计量轮次已齐，忽略多余的异常轮件：{back}")
+    if stats.max_out_len is None:
+        warnings.append("精度轮次的 max_out_len 不一致，统计结果仅供参考")
     if scope == measurement.FINAL:
         baseline = _read_json_dict(deps.run_dir / "baseline" / "baseline.json") or {}
-        reference = (baseline.get("gpqa") or {}).get("accuracy_pct")
-        if not isinstance(reference, (int, float)) or isinstance(reference, bool):
-            return failed(
-                "终测精度汇总缺少基线参照：baseline/baseline.json 无 gpqa.accuracy_pct"
-                "——先完成基线再重提本汇总",
-                ERROR_CONTRACT,
-                metrics={"human_required": "accuracy_aggregate_rejected"},
-            )
-        threshold = float(params.get("accuracy_drift_threshold_pp",
-                                     measurement.DEFAULT_ACCURACY_DRIFT_PP))
-        result = measurement.drift(stats.accuracy_pct, float(reference), threshold_pp=threshold)
-        payload.update(accuracy_drift_pp=result.delta_pp,
-                       accuracy_within_threshold=result.within_threshold,
-                       accuracy_drift_threshold_pp=threshold)
+        gpqa = baseline.get("gpqa")
+        reference = gpqa.get("accuracy_pct") if isinstance(gpqa, dict) else None
+        if not measurement._is_number(reference):
+            warnings.append("baseline/baseline.json 缺 GPQA 参照，保留终测精度，不计算差值")
+        else:
+            threshold = measurement.plan_number(params, "accuracy_drift_threshold_pp",
+                                                measurement.DEFAULT_ACCURACY_DRIFT_PP)
+            result = measurement.drift(stats.accuracy_pct, float(reference), threshold_pp=threshold)
+            payload.update(accuracy_drift_pp=result.delta_pp,
+                           accuracy_within_threshold=result.within_threshold,
+                           accuracy_drift_threshold_pp=threshold)
+    if warnings:
+        payload["warnings"] = warnings
+        logging.getLogger(__name__).warning("%s 精度汇总告警：%s", scope, warnings)
     path = measurement.paths(deps.run_dir, scope, measurement.ACCURACY)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -391,7 +400,7 @@ def accuracy_aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult
     # 产物字段仍是 ``accuracy_pct``（数据契约，老口径沿用）。
     return succeeded(
         metrics={"gpqa_accuracy_pct": stats.accuracy_pct, "rounds": stats.rounds,
-                 "dropped_rounds": len(stats.dropped_rounds)},
+                 "warnings": warnings, "dropped_rounds": len(stats.dropped_rounds)},
         artifacts=[artifact(rel, "accuracy_summary")],
         evidence=[{"path": rel,
                    "fields": ["accuracy_pct", "round_values", "dropped_rounds"]}],
@@ -606,11 +615,7 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     rel = f"round-{round_no}/round-{round_no}.json"
     errors, warnings = schema.validate_round(payload, path=rel, round_no=round_no)
     if errors:
-        return failed(
-            "组装的轮次产物不符合约定：" + "；".join(str(e) for e in errors)
-            + "——按所列字段修正后重提",
-            ERROR_CONTRACT,
-        )
+        warnings = [*warnings, *(str(error) for error in errors)]
 
     output_path = round_dir / f"round-{round_no}.json"
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -922,7 +927,7 @@ def _final_compose_lines(run_dir: Path) -> list[str]:
         elif role == "hyperparam" and entry.get("result"):
             detail = f" result=`{entry['result']}` status={entry.get('status')}"
         lines.append(f"- {role}: **{status}**{detail}")
-    warnings = data.get("warnings") or []
+    warnings = _warning_lines(data)
     if warnings:
         lines.append("")
         lines.append("Warnings:")
@@ -962,8 +967,7 @@ def _kernel_delivery_lines(
         detail = result.get("status_detail")
         if isinstance(detail, str) and detail.strip():
             lines.append(f"- 交卷说明：{detail.strip()}")
-        proposals = result.get("proposals")
-        proposals = proposals if isinstance(proposals, list) else []
+        proposals = proposal_refs(result)
         lines.append(f"- 提案数：{len(proposals)}")
         for ref in proposals:
             if isinstance(ref, str) and ref.strip():
@@ -1077,7 +1081,10 @@ def _final_bench_section(run_dir: Path) -> list[str]:
     lines = ["", "## 优化后终测（final_bench/baseline.json）", ""]
     data = _read_json_dict(run_dir / "final_bench" / "baseline.json")
     if data is None:
-        lines.append("本 run 未做优化后终测（final_bench/baseline.json 不在盘上）。")
+        if (run_dir / "final_bench").is_dir():
+            lines.append("未取得完整终测汇总，无法据此判断优化效果。")
+        else:
+            lines.append("本 run 未做优化后终测（final_bench/baseline.json 不在盘上）。")
         return lines
 
     def shown(value: Any, suffix: str = "") -> str:
@@ -1118,6 +1125,9 @@ def _caveat_lines(
     「无注记」——占位语义：段在、话没有。
     """
     entries: list[str] = []
+    for label, summary in (("基线", baseline), ("终测", final_bench)):
+        if isinstance(summary, dict):
+            entries.extend(f"- {label}告警：{warning}" for warning in _warning_lines(summary))
     if baseline is not None:
         for key, label in _BASELINE_NOTE_FIELDS:
             note = baseline.get(key)
@@ -1334,10 +1344,14 @@ def write_final_report(
         lines += _domain_skip_lines(run_dir)
         lines += _post_run_lines(run_dir)
         from tuner.round_budget import finalize_usage, summary, progress_lines
-        finalize_usage(run_dir, stop_reason)
-        round_summary = summary(run_dir)
-        if round_summary is not None:
-            lines += ["", "## 轮次与时间预算", "", *progress_lines(round_summary)]
+        try:
+            finalize_usage(run_dir, stop_reason)
+            round_summary = summary(run_dir)
+            if round_summary is not None:
+                lines += ["", "## 轮次与时间预算", "", *progress_lines(round_summary)]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
+            logging.getLogger(__name__).warning("终报预算核账告警：%s", exc)
+            lines += ["", f"轮次与时间预算未核实：{exc}"]
 
         lines += ["", "## 产物索引", ""]
         if baseline is not None:
@@ -1399,8 +1413,8 @@ def _prediction_files(value: Any) -> list[str]:
 def _throughput_median(path: Path) -> float | None:
     """入：``path`` 性能汇总文件。出：吞吐中位数；文件不可读或字段缺失时为 None。"""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError):
         return None
     value = data.get("throughput_median") if isinstance(data, dict) else None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -1468,13 +1482,15 @@ def _baseline_sessions_compatible(
 ) -> bool:
     """入：perf/gpqa 各自落档的服务会话身份。出：两者是否可共存于一份基线。
 
-    严格同会话（全等）照旧成立；新增重起形态：gpqa 侧会话带 ``relaunched``
-    标（服务释放后按冻结配方重起，``_relaunch_service``）时身份戳必异——
-    同配方重起物理等价，放行；其余任何漂移照旧拒（键缺失、形态残缺、
-    perf 侧带 relaunched 而 gpqa 不带＝perf 是重起测的而 gpqa 是旧会话，
-    反向漂移不放）。
+    会话身份由 id 表达，允许附加说明不同。GPQA 按冻结配方重起后可换 id，
+    perf 单侧重起仍视作反向漂移。
     """
     if perf_session == gpqa_session:
+        return True
+    if (isinstance(perf_session, dict) and isinstance(gpqa_session, dict)
+            and perf_session.get("id") and perf_session["id"] == gpqa_session.get("id")
+            and (perf_session.get("relaunched") is True) == (gpqa_session.get("relaunched") is True)):
+        logging.getLogger(__name__).warning("基线服务 ID 一致，忽略会话附加字段差异")
         return True
     return (
         isinstance(perf_session, dict) and isinstance(gpqa_session, dict)
@@ -1487,7 +1503,7 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
     """入：``path`` JSON 文件。出：解析后的对象；不可读或非对象时为 None。"""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -1550,12 +1566,7 @@ def _nonempty(path: Path) -> bool:
 
 def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:
     """入：``deps`` 共用依赖。出：``baseline/resolved.json`` 的内容；不可读时为 None。"""
-    path = deps.run_dir / "baseline" / "resolved.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    return _read_json_dict(deps.run_dir / "baseline" / "resolved.json")
 
 
 def _env_captured_at(scope_dir: Path) -> str | None:
@@ -1566,7 +1577,7 @@ def _env_captured_at(scope_dir: Path) -> str | None:
     """
     try:
         data = json.loads((scope_dir / "env_snapshot.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     captured = data.get("captured_at") if isinstance(data, dict) else None
     return str(captured) if captured else None

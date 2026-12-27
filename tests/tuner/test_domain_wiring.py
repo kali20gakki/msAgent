@@ -649,8 +649,7 @@ def test_collect_expired_retries_once_bumping_the_attempt(tmp_path):
 
 
 def test_round_failed_after_the_retry_budget_is_spent(tmp_path):
-    """重试尽＝域轮负（⑥e 域对应物）：CONTROL＋round_outcome=failed＋判定件
-    落盘；result.json 隔离时按 collect 指标兜底收账（best-effort 两源）。"""
+    """重试尽时保留域失败，不吸收未通过收账的临时结果。"""
     run_dir = seed_run(
         tmp_path,
         plugins=PLUGINS_PROBE,
@@ -673,7 +672,7 @@ def test_round_failed_after_the_retry_budget_is_spent(tmp_path):
             "payload"
         ]
         assert payload["reason"] == dm.DomainReason.ROUND_FAILED
-        assert payload["result_absorbed"] == ["collect_metrics_fallback"]
+        assert "result_absorbed" not in payload
     finally:
         coordinator.close()
 
@@ -910,10 +909,8 @@ def test_leased_spawn_carries_the_card_grant(tmp_path):
         coordinator.close()
 
 
-def test_spawn_assembly_failure_is_a_doomed_task_not_a_crash(tmp_path):
-    """装配 fail-closed：基线读数缺＝brief 带 assembly_error 照派——planner
-    异常会炸 tick（plan_tasks 裸调无兜底），装配错误随任务行落账、熔断
-    三轮带因停车，比进程崩溃诚实。"""
+def test_spawn_without_throughput_uses_only_available_axes(tmp_path):
+    """缺测不阻止派发正常 brief，也不能伪造吞吐。"""
     run_dir = seed_run(
         tmp_path, plugins=PLUGINS_PROBE, state=_state(), resolved=True
     )
@@ -923,8 +920,8 @@ def test_spawn_assembly_failure_is_a_doomed_task_not_a_crash(tmp_path):
         tasks = handlers.plan_tasks(_planning_context(coordinator))
         assert [task.kind for task in tasks] == ["domain.spawn"]
         brief = tasks[0].params["brief"]
-        assert brief.keys() == {"assembly_error"}
-        assert "throughput_median" in brief["assembly_error"]
+        assert "assembly_error" not in brief
+        assert "throughput_qps" not in brief["baseline_reference"]["metrics"]
     finally:
         coordinator.close()
 

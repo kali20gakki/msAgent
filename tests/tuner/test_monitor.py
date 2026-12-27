@@ -763,6 +763,10 @@ def test_turns_reset_when_a_new_invocation_takes_over(tmp_path: Path) -> None:
         + "\n",
         encoding="utf-8",
     )
+    # Windows can assign both files the same mtime in a fast test.
+    import os
+    stamp = (first_dir / "events.jsonl").stat().st_mtime_ns + 1_000_000_000
+    os.utime(second_dir / "events.jsonl", ns=(stamp, stamp))
     assert monitor.poll().kernel.turns_seen == 1
 
 

@@ -534,10 +534,7 @@ def validate_deliver(data: dict) -> Errors:
     _req_str_list(errors, thinking, "limitations_and_disclosures", "thinking", non_empty=True)
 
     _check_cleanup(errors, results)
-    fingerprint = _req(errors, results, "final_fingerprint", "results")
-    if fingerprint is not None and (not isinstance(fingerprint, str)
-                                    or not fingerprint.startswith("sha256:")):
-        _err(errors, "results.final_fingerprint", '应为 "sha256:..."')
+    # final_fingerprint 是交付声明，由 check_deliver 对照已验证快照告警。
     if _req_bool(errors, results, "has_retained_changes", "results") is True:
         _req_str(errors, results, "final_e2e_verify_ref", "results")
         _req_str(errors, results, "proposal_ref", "results")

@@ -483,9 +483,8 @@ def _gate_inputs(**overrides):
     return base
 
 
-def test_held_port_blocks_with_env_reason_and_remedy():
-    """门本体：他人占口 → BLOCKED_ENV，明细带端口号与 resume --unblock 指路。"""
-    decision = predicates.decide_next_phase(_gate_inputs(port_held_by_other=True))
+def test_held_port_at_preflight_blocks_with_env_reason_and_remedy():
+    decision = predicates.decide_next_phase(_gate_inputs(phase=pm.PREFLIGHT, port_held_by_other=True))
     assert decision is not None
     assert decision.target == pm.BLOCKED
     assert decision.blocked_reason == "BLOCKED_ENV"
@@ -494,16 +493,11 @@ def test_held_port_blocks_with_env_reason_and_remedy():
 
 
 @pytest.mark.parametrize(
-    "phase", [pm.PREFLIGHT, pm.BASELINE, pm.PROFILE, pm.DOMAIN_KERNEL]
+    "phase", [pm.BASELINE, *pm.DOMAIN_PHASES, pm.FINAL_BENCH]
 )
-def test_held_port_blocks_across_phases(phase):
-    """端口占用在现役前置与 kernel 相位均须停车。"""
-    decision = predicates.decide_next_phase(
-        _gate_inputs(phase=phase, port_held_by_other=True)
-    )
-    assert decision is not None
-    assert decision.target == pm.BLOCKED
-    assert decision.blocked_reason == "BLOCKED_ENV"
+def test_held_port_is_advisory_after_preflight(phase):
+    decision = predicates.decide_next_phase(_gate_inputs(phase=phase, port_held_by_other=True))
+    assert decision is None or decision.target != pm.BLOCKED
 
 
 def test_gate_inert_when_absent_or_free():

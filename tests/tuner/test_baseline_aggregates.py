@@ -17,9 +17,9 @@ from tuner.executors import aisbench_baseline, report
 PROTOCOL = aisbench_baseline.PROTOCOL
 
 
-def perf_round(deps, number, throughput, *, role="measured", session="svc-1",
+def perf_round(deps, number, throughput, *, role="measured", session="svc-1", scope="baseline",
                stage="stable", **extra):
-    path = measurement.paths(deps.run_dir, "baseline", "perf", number)
+    path = measurement.paths(deps.run_dir, scope, "perf", number)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"round": number, "role": role, "output_throughput": throughput,
                "median_ttft_ms": 10.0, "median_tpot_ms": 4.0, "median_itl_ms": 3.0,
@@ -50,8 +50,7 @@ def perf_state(deps, throughputs, *, warmup=0):
 
 def perf_context(**params):
     return make_context("report.perf_aggregate",
-                        {"scope": "baseline", "perf_rounds": 3, "perf_warmup_rounds": 0,
-                         "noise_band_limit_pct": 2.0, **params})
+                        {"scope": "baseline", "perf_rounds": 3, "perf_warmup_rounds": 0, **params})
 
 
 def accuracy_context(**params):
@@ -72,7 +71,7 @@ def test_perf_aggregate_writes_the_measured_band_and_sources(tmp_path):
     assert payload["rounds"] == 3
     assert payload["throughput_rounds"] == [1000, 1002, 998]
     assert payload["noise_band_pct"] == 0.3
-    assert payload["noise_band_limit_pct"] == 2.0
+    assert payload["noise_band_limit_pct"] == 5.0
     assert payload["noise_band_generation"] == "measured"
     assert payload["baseline_valid"] is True
     assert payload["warmup_dropped"] is None
@@ -83,14 +82,47 @@ def test_perf_aggregate_writes_the_measured_band_and_sources(tmp_path):
     assert payload["host_loadavg_rounds"] == [0.5, 0.5, 0.5]
 
 
-def test_perf_aggregate_refuses_to_write_when_band_exceeds_limit(tmp_path):
+def test_noisy_baseline_stops_but_keeps_measurements(tmp_path):
     deps = make_deps(tmp_path)
     perf_state(deps, [900, 1000, 1100])
     result = report.perf_aggregate(perf_context(), deps)
-    assert result.status == "failed"
-    assert result.metrics["human_required"] == "perf_aggregate_rejected"
-    assert "14.83" in result.error and "2.0" in result.error
-    assert not (deps.run_dir / "baseline/e2e/perf_summary.json").exists(), "失败不落聚合件"
+    assert not result.ok and "14.83%" in result.error and "5%" in result.error
+    payload = json.loads((deps.run_dir / "baseline/e2e/perf_summary.json").read_bytes())
+    assert payload["baseline_valid"] is False
+    assert payload["throughput_median"] == 1000
+
+
+def test_baseline_noise_limit_includes_boundary_and_respects_override(tmp_path):
+    deps = make_deps(tmp_path)
+    perf_state(deps, [1000, 1000, 1100])  # IQR=50, MAD=0
+    result = report.perf_aggregate(perf_context(), deps)
+    assert result.ok and result.metrics["noise_band_pct"] == 5.0
+    assert not report.perf_aggregate(perf_context(noise_band_limit_pct=4.99), deps).ok
+    perf_state(deps, [1000, 1000, 1101])
+    assert not report.perf_aggregate(perf_context(), deps).ok
+
+
+def test_noisy_final_bench_keeps_measured_result(tmp_path):
+    deps = make_deps(tmp_path)
+    for n, value in enumerate([900, 1000, 1100], start=1):
+        perf_round(deps, n, value, scope="final_bench")
+    result = report.perf_aggregate(perf_context(scope="final_bench"), deps)
+    assert result.ok and "14.83" in str(result.metrics["warnings"])
+
+
+def test_complete_measurements_survive_unrelated_broken_round_files(tmp_path, caplog):
+    deps = make_deps(tmp_path)
+    perf_state(deps, [999, 1000, 1001])
+    for n in (1, 2, 3):
+        accuracy_round(deps, n, 70.0)
+    for kind in ("perf", "accuracy"):
+        measurement.paths(deps.run_dir, "baseline", kind, 9).write_bytes(b"{broken")
+    assert report.perf_aggregate(perf_context(noise_band_limit_pct="unknown"), deps).ok
+    assert report.accuracy_aggregate(accuracy_context(), deps).ok
+    for kind in ("perf", "accuracy"):
+        payload = json.loads(measurement.paths(deps.run_dir, "baseline", kind).read_bytes())
+        assert len(payload["sources"]) == 3 and "r9.json" in str(payload["warnings"])
+    assert "noise_band_limit_pct" in caplog.text
 
 
 def test_perf_aggregate_reports_bad_round_artifacts_by_name(tmp_path):
@@ -144,12 +176,24 @@ def test_accuracy_aggregate_requires_three_baseline_rounds(tmp_path):
     assert not (deps.run_dir / "baseline/e2e/accuracy/gpqa.json").exists()
 
 
+@pytest.mark.parametrize("raw, expected", [(None, []), (17, ["17"]), ("notice", ["notice"])])
+def test_non_list_warnings_do_not_break_aggregation(tmp_path, raw, expected):
+    deps = make_deps(tmp_path)
+    for index in range(1, 4):
+        perf_round(deps, index, 1000, warnings=raw)
+        accuracy_round(deps, index, 75, warnings=raw)
+    perf = report.perf_aggregate(perf_context(), deps)
+    acc = report.accuracy_aggregate(make_context("report.accuracy_aggregate", {}), deps)
+    assert perf.ok and acc.ok
+    assert acc.metrics["warnings"] == perf.metrics["warnings"] == expected * 3
+
+
 def test_accuracy_aggregate_final_without_trim_and_with_drift(tmp_path):
     deps = make_deps(tmp_path)
     write_json(deps.run_dir / "baseline/baseline.json",
                {"throughput_median": 1000.0, "gpqa": {"accuracy_pct": 70.0},
                 "bench_lock": {}, "metric": "output_throughput"})
-    accuracy_round(deps, 1, 71.2, scope="final_bench")
+    accuracy_round(deps, 1, 71.2, scope="final_bench", warnings=["非关键字段缺失"])
     context = make_context("report.accuracy_aggregate",
                            {"scope": "final_bench", "trim": False,
                             "accuracy_drift_threshold_pp": 2.0})
@@ -183,15 +227,16 @@ def test_accuracy_aggregate_final_records_an_out_of_threshold_drift(tmp_path):
     assert payload["dropped_rounds"] == [], "终测不剔除"
 
 
-def test_accuracy_aggregate_final_requires_a_baseline_reference(tmp_path):
+def test_accuracy_aggregate_final_keeps_measurement_without_reference(tmp_path):
     deps = make_deps(tmp_path)
     accuracy_round(deps, 1, 71.2, scope="final_bench")
     context = make_context("report.accuracy_aggregate",
                            {"scope": "final_bench", "trim": False})
     result = report.accuracy_aggregate(context, deps)
-    assert result.status == "failed"
-    assert "baseline/baseline.json" in result.error
-    assert not (deps.run_dir / "final_bench/e2e/accuracy/gpqa.json").exists()
+    assert result.ok and "baseline/baseline.json" in str(result.metrics["warnings"])
+    payload = json.loads((deps.run_dir / "final_bench/e2e/accuracy/gpqa.json").read_bytes())
+    assert payload["accuracy_pct"] == 71.2
+    assert "accuracy_drift_pp" not in payload
 
 
 def test_accuracy_aggregate_keeps_the_relaunch_flag(tmp_path):
@@ -205,6 +250,16 @@ def test_accuracy_aggregate_keeps_the_relaunch_flag(tmp_path):
 
 
 # ------------------------------------------------------- 重算与旧口径（D7/D8）
+
+
+def test_baseline_session_annotations_do_not_change_identity(caplog):
+    from tuner.executors.report import _baseline_sessions_compatible as compatible
+
+    perf = {"id": "svc-1", "note": "warm"}
+    assert compatible(perf, {"id": "svc-1", "relaunched": False})
+    assert "服务 ID 一致" in caplog.text
+    assert not compatible(perf, {"id": "svc-2"})
+    assert not compatible({**perf, "relaunched": True}, {"id": "svc-1"})
 
 
 def test_sources_match_drives_the_recompute_decision(tmp_path):

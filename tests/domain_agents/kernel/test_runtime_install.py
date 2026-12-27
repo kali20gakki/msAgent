@@ -162,8 +162,25 @@ def setup_install(tmp_path, monkeypatch):
     return ctx, nodes, roots, result, rpc
 
 
-def test_promoted_patch_is_imported_without_overlay_and_is_idempotent(tmp_path, monkeypatch):
+def test_install_and_verify_use_same_declared_winner_after_stale_reference(tmp_path, monkeypatch):
+    ctx, _, _, result, _ = setup_install(tmp_path, monkeypatch)
+    path = ctx.workspace / result["proposals"][0]
+    proposal = json.loads(path.read_bytes())
+    proposal.update(id="best", kind="config_snapshot")
+    file = proposal["change"]["files"][0]
+    file["sha256"] = file["sha256"].upper()
+    atomic_json(path, proposal)
+    result.update(claimed_summary={"best_proposal_id": "best"})
+    result["proposals"].insert(0, "proposals/old.json")
+    receipt = install.install_best(ctx, result)
+    assert receipt["state"] == "installed"
+    assert install.verify_installed(ctx, result, proposal) == receipt
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_promoted_patch_is_imported_without_overlay_and_is_idempotent(tmp_path, monkeypatch, copies):
     ctx, nodes, roots, result, rpc = setup_install(tmp_path, monkeypatch)
+    result["proposals"] *= copies
     receipt = install.install_best(ctx, result)
     assert receipt['state'] == 'installed'
     assert install.install_best(ctx, result) == receipt
@@ -198,14 +215,109 @@ def test_concurrent_edit_is_preserved_and_no_other_node_is_modified(tmp_path, mo
     assert (roots['decode']/'op.py').read_text() == 'VALUE = 99\n'
 
 
-def test_missing_baseline_or_tampered_delivery_cannot_be_installed(tmp_path, monkeypatch):
+def test_missing_runtime_capture_uses_original_on_every_node(tmp_path, monkeypatch):
     ctx, nodes, roots, result, rpc = setup_install(tmp_path, monkeypatch)
-    p=ctx.workspace/'proposals/best.json'
-    d=json.loads(p.read_text());d['change']['files'][0]['content']='VALUE = 3\n'
-    atomic_json(p,d)
-    with pytest.raises(ContractError, match='hash differs'):
-        install.install_best(ctx,result)
-    assert all((r/'op.py').read_text() == 'VALUE = 1\n' for r in roots.values())
+    path = ctx.evidence / "workflow/runtime-baseline.json"
+    baseline = json.loads(path.read_bytes())
+    path.unlink()
+    atomic_json(ctx.workspace / "states/snapshots/original.manifest.json",
+                {"files": baseline["nodes"]["prefill"]["files"]})
+    result["proposals"] = result["proposals"][0]
+    receipt = install.install_best(ctx, result)
+    assert receipt["state"] == "installed"
+    for root in roots.values():
+        assert (root / "op.py").read_text().strip() == "VALUE = 2"
+    assert install.install_best(ctx, result) == receipt
+
+
+def test_missing_capture_never_uses_live_change_as_original(tmp_path, monkeypatch):
+    ctx, nodes, roots, result, rpc = setup_install(tmp_path, monkeypatch)
+    path = ctx.evidence / "workflow/runtime-baseline.json"
+    baseline = json.loads(path.read_bytes())
+    path.unlink()
+    atomic_json(ctx.workspace / "states/snapshots/original.manifest.json",
+                {"files": baseline["nodes"]["prefill"]["files"]})
+    (roots["decode"] / "op.py").write_text("VALUE = 3")
+    with pytest.raises(ContractError, match="installed source changed"):
+        install.install_best(ctx, result)
+    assert (roots["decode"] / "op.py").read_text() == "VALUE = 3"
+    assert (roots["prefill"] / "op.py").read_text().strip() == "VALUE = 1"
+
+
+@pytest.mark.parametrize("inline,declared", [(True, "0" * 64), (False, "bad"), (True, None), (False, "actual")])
+def test_install_uses_delivered_bytes_despite_claim_or_snapshot_drift(tmp_path, monkeypatch, caplog,
+                                                                    inline, declared):
+    ctx, _, roots, result, _ = setup_install(tmp_path, monkeypatch)
+    path = ctx.workspace / result["proposals"][0]
+    proposal = json.loads(path.read_bytes())
+    file = proposal["change"]["files"][0]
+    name = "vllm_ascend/op.py"
+    atomic_json(ctx.workspace / "states/snapshots/verified_best.manifest.json",
+                {"files": {name: file["sha256"]}})
+    content = b"VALUE = 3\n"
+    actual = hashlib.sha256(content).hexdigest()
+    if inline:
+        file["content"] = content.decode()
+    else:
+        file.pop("content")
+        carrier = ctx.workspace / file["path"]
+        carrier.parent.mkdir(parents=True)
+        carrier.write_bytes(content)
+    if declared is None:
+        file.pop("sha256")
+    else:
+        file["sha256"] = actual if declared == "actual" else declared
+    atomic_json(path, proposal)
+    receipt = install.install_best(ctx, result)
+    assert receipt["state"] == "installed" and "verified_best" in caplog.text
+    if declared != "actual":
+        assert "sha256" in caplog.text and actual in caplog.text
+    for key, root in roots.items():
+        assert (root / "op.py").read_bytes() == content
+        assert receipt["nodes"][key]["files"][name] == actual
+    assert json.loads(path.read_bytes()) == proposal
+    if not inline:
+        carrier.unlink()  # host collection must not depend on a temporary carrier
+    assert install.verify_installed(ctx, result, proposal) == receipt
+    assert install.install_best(ctx, result) == receipt
+
+
+def test_installed_receipt_notes_and_read_only_errors_are_warnings(tmp_path, monkeypatch, caplog):
+    ctx, _, roots, result, rpc = setup_install(tmp_path, monkeypatch)
+    ctx.result_path = ctx.workspace / "result.json"
+    atomic_json(ctx.result_path, result)
+    proposal = json.loads((ctx.workspace / result["proposals"][0]).read_bytes())
+    completion = {"attempt_id": "attempt", "result_sha256": "old", "sdk_status": "completed"}
+    saved = install.install_best(ctx, result, completion=completion)
+    saved.pop("brief_sha256")
+    saved.update(result_sha256="old", proposal_sha256="old")
+    saved["nodes"]["prefill"].pop("backup")
+    saved["nodes"]["prefill"]["files"]["vllm_ascend/op.py"] = "incomplete"
+    saved["nodes"]["decode"].pop("root")
+    path = ctx.evidence / "workflow/runtime-install.json"
+    atomic_json(path, saved)
+    assert install.verify_installed(ctx, result, proposal) == saved
+    assert install.install_best(ctx, result) == saved
+    assert install.recover_install(ctx, attempt_id="attempt") == completion
+    assert "proposal_sha256" in caplog.text and "备份路径" in caplog.text
+    assert "哈希信息不完整" in caplog.text
+
+    def unavailable(context, node, request):
+        assert request["action"] == "capture"
+        if node["id"] == "prefill":
+            raise TimeoutError("read-only timeout")
+        return rpc(context, node, request)
+
+    monkeypatch.setattr(install, "_rpc", unavailable)
+    assert install.verify_installed(ctx, result, proposal) == saved
+    assert "read-only timeout" in caplog.text
+    (roots["decode"] / "op.py").write_text("VALUE = 99\n")
+    with pytest.raises(ContractError, match="installed candidate fingerprint changed"):
+        install.verify_installed(ctx, result, proposal)
+    saved["state"] = "rolled_back"
+    atomic_json(path, saved)
+    with pytest.raises(ContractError, match="does not confirm installation"):
+        install.verify_installed(ctx, result, proposal)
 
 
 def test_installed_delivery_recovers_before_final_receipt_and_rejects_tampering(tmp_path, monkeypatch):

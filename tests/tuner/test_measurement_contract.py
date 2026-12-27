@@ -198,11 +198,11 @@ def test_perf_stats_notes_outliers_without_dropping_them(tmp_path):
     assert stats.rounds == 4
 
 
-def test_perf_stats_fails_when_band_exceeds_limit(tmp_path):
+def test_perf_stats_flags_excessive_noise_and_preserves_values(tmp_path, caplog):
     rounds = perf_records(tmp_path, [1000, 900, 1000, 1100])
-    with pytest.raises(measurement.MeasurementError) as excinfo:
-        measurement.perf_stats(rounds, warmup_rounds=1, perf_rounds=3, limit_pct=2.0)
-    message = str(excinfo.value)
+    stats = measurement.perf_stats(rounds, warmup_rounds=1, perf_rounds=3, limit_pct=2.0)
+    assert not stats.baseline_valid and stats.noise_band_pct == 14.83
+    message = caplog.text
     assert "14.83" in message and "2.0" in message
     assert all(str(value) in message for value in (900, 1000, 1100))
 
@@ -213,8 +213,7 @@ def test_perf_stats_accepts_band_exactly_at_limit(tmp_path):
     stats = measurement.perf_stats(rounds, warmup_rounds=1, perf_rounds=3, limit_pct=14.83)
     assert stats.noise_band_pct == 14.83
     assert stats.baseline_valid is True
-    with pytest.raises(measurement.MeasurementError):
-        measurement.perf_stats(rounds, warmup_rounds=1, perf_rounds=3, limit_pct=14.82)
+    assert not measurement.perf_stats(rounds, warmup_rounds=1, perf_rounds=3, limit_pct=14.82).baseline_valid
 
 
 def test_perf_stats_requires_the_planned_round_count(tmp_path):
@@ -311,10 +310,10 @@ def test_accuracy_stats_baseline_requires_three_rounds(tmp_path):
         measurement.accuracy_stats(rounds, trim=True, outlier_pct=5.0, spread_ratio=4.0)
 
 
-def test_accuracy_stats_rejects_a_zero_center(tmp_path):
+def test_accuracy_stats_keeps_zero_center_without_dividing(tmp_path):
     rounds = accuracy_records(tmp_path, [0.0, 0.0, 0.0])
-    with pytest.raises(measurement.MeasurementError, match="0"):
-        measurement.accuracy_stats(rounds, trim=True, outlier_pct=5.0, spread_ratio=4.0)
+    stats = measurement.accuracy_stats(rounds, trim=True, outlier_pct=5.0, spread_ratio=4.0)
+    assert stats.accuracy_pct == 0 and stats.dropped_rounds == []
 
 
 def test_accuracy_stats_final_accepts_one_round_without_trimming(tmp_path):
@@ -342,13 +341,14 @@ def test_accuracy_stats_rejects_mixed_dataset_contract(tmp_path):
         measurement.accuracy_stats(rounds, trim=True, outlier_pct=5.0, spread_ratio=4.0)
 
 
-def test_accuracy_stats_rejects_mixed_output_limits(tmp_path):
+def test_accuracy_stats_retains_measurements_with_mixed_output_limits(tmp_path):
     write_accuracy(tmp_path, "baseline", 1, 70.0)
     write_accuracy(tmp_path, "baseline", 2, 70.0, max_out_len=1024)
     write_accuracy(tmp_path, "baseline", 3, 70.0)
     rounds = measurement.read_rounds(tmp_path, "baseline", "accuracy", protocol=PROTOCOL)
-    with pytest.raises(measurement.MeasurementError, match="max_out_len"):
-        measurement.accuracy_stats(rounds, trim=True, outlier_pct=5.0, spread_ratio=4.0)
+    stats = measurement.accuracy_stats(rounds, trim=True, outlier_pct=5.0, spread_ratio=4.0)
+    assert stats.max_out_len is None
+    assert stats.accuracy_pct == 70.0
 
 
 def test_accuracy_stats_requires_one_session(tmp_path):
@@ -443,7 +443,7 @@ def test_round_plan_reads_the_resolved_section_with_defaults():
         "perf_rounds": 3,
         "perf_warmup_rounds": 0,
         "accuracy_rounds": 3,
-        "noise_band_limit_pct": 2.0,
+        "noise_band_limit_pct": 5.0,
         "accuracy_outlier_pct": 5.0,
         "accuracy_outlier_spread_ratio": 4.0,
         "accuracy_drift_threshold_pp": 2.0,
@@ -463,6 +463,14 @@ def test_round_plan_reads_the_resolved_section_with_defaults():
     assert rules["accuracy_outlier_spread_ratio"] == 4.0
     # 显式 null 由配置解析层拦下；这里按缺省回落，不抛
     assert measurement.round_plan({"aisbench_args": {"perf_rounds": None}})["perf_rounds"] == 3
+
+
+def test_bad_measurement_settings_fall_back_independently(caplog):
+    plan = measurement.round_plan({"aisbench_args": {
+        "perf_rounds": "invalid", "noise_band_limit_pct": 1.25, "accuracy_drift_threshold_pp": [],
+    }})
+    assert plan == {**measurement.round_plan({}), "noise_band_limit_pct": 1.25}
+    assert "perf_rounds" in caplog.text and "accuracy_drift_threshold_pp" in caplog.text
 
 
 def test_final_closed_reads_the_first_round_and_the_baseline(tmp_path):

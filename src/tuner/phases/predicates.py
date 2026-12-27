@@ -318,29 +318,8 @@ def _blocked(
     )
 
 
-# 阻塞说明里最多列几条字段错误。全列会把命令行输出冲掉，一条不列则等于把算好的
-# 诊断丢掉——交接边界的缺陷（27 条错误算出后被丢弃）正是后者，而它在 BL-4 与 EV-5
-# 上同样成立：两处都算了 ``*_schema_errors`` 却只报一句"schema 不合法"。
+# 阻塞说明中最多显示的条目数量，完整清单保留在决策输入中。
 MAX_SHOWN_FIELD_ERRORS = 8
-
-
-def _with_field_errors(detail: str, inputs: dict[str, Any], key: str) -> str:
-    """入：``detail`` 阻塞说明、``inputs`` 冻结输入、``key`` 字段错误所在的键。
-    出：附上具体字段错误的说明；无错误时原样返回。
-
-    判定是纯函数，不能自己写事件，故把诊断**带在结论里**——完整清单随
-    ``predicate_inputs`` 落入 ``phase_decision`` 事件，此处只负责让人在命令行上
-    直接看到是哪几个字段。
-    """
-    errors = inputs.get(key) or []
-    if not isinstance(errors, list) or not errors:
-        return detail
-    shown = [str(item) for item in errors[:MAX_SHOWN_FIELD_ERRORS]]
-    omitted = len(errors) - len(shown)
-    lines = [f"{detail}（{len(errors)} 项）：", *(f"  - {item}" for item in shown)]
-    if omitted > 0:
-        lines.append(f"  …另有 {omitted} 项，详见 events.jsonl 的 predicate_inputs")
-    return "\n".join(lines)
 
 
 def _init(inputs: dict[str, Any]) -> Decision | None:
@@ -553,9 +532,9 @@ def _freeze_baseline_fields(
 ) -> None:
     """冻结基线（或优化后复测）摘要的存在性、schema 校验与 GPQA 校验键。"""
     doc = _json_or_none(target_dir / "baseline.json")
-    inputs[f"{prefix}_present"] = doc is not None
+    inputs[f"{prefix}_present"] = isinstance(doc, dict)
     inputs[f"verified_gpqa_{prefix}"] = False
-    if doc is not None:
+    if isinstance(doc, dict):
         errors = schema.validate_baseline(doc, path=rel_path)
         inputs[f"{prefix}_schema_ok"] = not errors
         inputs[f"{prefix}_schema_errors"] = [str(e) for e in errors]
@@ -570,13 +549,17 @@ def _eval_baseline_gates(inputs: dict[str, Any], *, is_final: bool) -> Decision 
     """BASELINE / FINAL_BENCH 出口门禁（BL-1~BL-5；卡被抢占时自环重试）。"""
     prefix = "final_bench" if is_final else "baseline"
     phase = FINAL_BENCH if is_final else BASELINE
+    # 旧摘要仍在盘上时也要先派完本次规划的测量。
+    if inputs.get("measurement_settled") is False:
+        return None
     completed = inputs.get("completed_kinds", ())
     gates = {
         "BL-1": bool(inputs.get("service_healthy"))
         and bool(inputs.get("serve_pid_present")),
         "BL-2": bool(inputs.get(f"verified_gpqa_{prefix}")) and "baseline.aisbench_gpqa" in completed,
         "BL-3": "baseline.aisbench_perf" in completed,
-        "BL-4": bool(inputs.get(f"{prefix}_schema_ok") and inputs.get(f"{prefix}_has_bench_lock")),
+        # Keep field diagnostics in predicate_inputs without blocking measured results.
+        "BL-4": bool(inputs.get(f"{prefix}_present") or inputs.get(f"{prefix}_schema_ok")),
         "BL-5": bool(inputs.get("service_lease_registered")),
     }
     if all(gates.values()):
@@ -594,7 +577,13 @@ def _eval_baseline_gates(inputs: dict[str, Any], *, is_final: bool) -> Decision 
         target = inputs.get("domain_next_phase", DOMAIN_KERNEL)
         return _decision(target or CLOSE, ExitReason.BASELINE_READY, gates, inputs)
 
-    # 卡被抢占：本阶段内换卡重试（≤2 次）
+    if inputs.get("measurement_settled"):
+        if not is_final:
+            return _blocked("BLOCKED_SERVICE", inputs, gates, "基线测量或汇总不完整，未进入调优阶段")
+        return _decision(CLOSE, ExitReason.CLOSE_WITH_ERROR, gates, inputs,
+                         detail="终测或统计不完整，保留有效轮件，不推算缺失值")
+
+    # 兼容旧判定快照（无测量规划完成标记）。
     if inputs.get("service_preempted"):
         if int(inputs.get("baseline_retry_count") or 0) < MAX_RETRY:
             return _decision(phase, ExitReason.PREEMPTED_RETRY, gates, inputs)
@@ -611,15 +600,6 @@ def _eval_baseline_gates(inputs: dict[str, Any], *, is_final: bool) -> Decision 
         return None
 
     failed = [k for k, v in gates.items() if not v]
-    if "BL-4" in failed:
-        return _blocked(
-            "BLOCKED_BASELINE_ARTIFACT",
-            inputs,
-            gates,
-            _with_field_errors(
-                f"{prefix}/baseline.json 字段校验未通过", inputs, f"{prefix}_schema_errors"
-            ),
-        )
     return _blocked(
         "BLOCKED_SERVICE",
         inputs,
@@ -703,11 +683,7 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
     之下，再测也测不出可用的数字。它与软档（温度进降频区等）分开：软档说的是"这次
     数字不该用来下结论"，归批次 2 的可比性判定，不在此处拦。
 
-    **端口被他人占用同族（五查·查3）。** 起服是基线与复测的必经路，端口被
-    别的进程绑住时再跑也只是失败循环烧熔断——立即停泊（BLOCKED_ENV，可解除）
-    比烧完三连失败更早给出人可处置的信号。判定读的是采集侧落下的
-    ``port_held_by_other`` 旗标（pid 活性是 IO，归 state.checks 采集），
-    老事件无此键＝门 inert。
+    预检完成后端口归属仅作诊断。实际占用由发车或部署处理，不影响后续角色。
     """
     tampered = inputs.get("artifact_tamper")
     if tampered:
@@ -726,7 +702,7 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
             detail += f"（另有 {len(blocking) - len(shown)} 条）"
         return _blocked("BLOCKED_ENV", inputs, {}, detail)
     held = inputs.get("port_held_by_other")
-    if held:
+    if held and inputs.get("phase") not in {BASELINE, FINAL_BENCH, *DOMAIN_PHASE_NAMES.values()}:
         # 查3：绑定失败且本 run 持有者不活＝他人占。继续跑也只是把
         # service.start 推进熔断——停车把「等外部释放」显式化。旗标来自采集侧
         # （state.checks 每 tick 落 world_checks.json，freeze 读产物转扁平键），

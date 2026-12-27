@@ -72,7 +72,7 @@ def test_collect_waits_for_exit_and_passes_terminal_book(tmp_path, monkeypatch, 
     monkeypatch.setattr(domain, "_reap_candidate_pids", lambda: [])
     cleanups = []
     monkeypatch.setattr(domain, "reap_by_mark", lambda _: [])
-    monkeypatch.setattr(domain, "_cleanup_model_services", lambda *_: cleanups.append(True))
+    monkeypatch.setattr(domain, "_stop_domain_services", lambda *_: cleanups.append(True))
     result = {
         "completed": succeeded(metrics={"status": "completed", "proposals": 1}),
         "failed": failed("crashed"),
@@ -135,7 +135,7 @@ def test_legacy_lease_timeout_does_not_override_process_outcome(tmp_path, monkey
     monkeypatch.setattr(domain, "_reap_candidate_pids", lambda: [101])
     monkeypatch.setattr(domain, "_proc_environ", lambda _: {domain.ENV_REAP_MARK: "test-launch"})
     monkeypatch.setattr(domain, "reap_by_mark", lambda _: [])
-    monkeypatch.setattr(domain, "_cleanup_model_services", lambda *_: None)
+    monkeypatch.setattr(domain, "_stop_domain_services", lambda *_: None)
     task = Task("collect-test", "domain.collect", "DOMAIN_KERNEL", 1, {"slot": "kernel", "max_wait_s": -1})
     ctx, deps = RunnerContext(task, tmp_path), SimpleNamespace(run_dir=tmp_path)
     active = domain.collect(ctx, deps)
@@ -145,10 +145,9 @@ def test_legacy_lease_timeout_does_not_override_process_outcome(tmp_path, monkey
     record = domain.read_spawn_record(workspace)
     record["post_run_lease_expired"] = True
     atomic_write_json(workspace / domain.SPAWN_FILE_NAME, record)
-    first = domain.collect(ctx, deps)
-    assert first.metrics["cleaning_up"] and "post_run_book" not in first.metrics
-    processes.remove(101)
     result = domain.collect(ctx, deps)
+    assert result.metrics["service_cleanup"]["stopped"] is False
+    assert not result.metrics.get("still_running")
     assert result.metrics["post_run_book"]["terminal"] == "failed"
     assert not result.metrics.get("lease_expired")
 
@@ -184,7 +183,7 @@ def test_frozen_flags_control_dispatch(tmp_path, monkeypatch, slot, phase, enabl
     monkeypatch.setattr(domain, "domain_round_dir", lambda *_: workspace)
     monkeypatch.setattr(domain, "_pid_alive", lambda _: False)
     monkeypatch.setattr(domain, "_reap_candidate_pids", lambda: [])
-    monkeypatch.setattr(domain, "_cleanup_model_services", lambda *_: None)
+    monkeypatch.setattr(domain, "_stop_domain_services", lambda *_: None)
     monkeypatch.setattr(domain, "_collect_terminal", lambda *a, **k: failed("tuning failed"))
     task = Task("collect-1", "domain.collect", phase, coord.machine.round_no, {"slot": slot})
     coord.dispatcher.submit(task)

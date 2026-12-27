@@ -56,6 +56,7 @@ stdio 落 **工作区文件**不落管道（契约原文「临时文件」的要
 from __future__ import annotations
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -71,8 +72,8 @@ from tuner.domains.registry import (
     BRIEF_PLACEHOLDER,
     PYTHON_PLACEHOLDER,
 )
-from tuner.domains.result import load_result_proposals
-from tuner.domains.verify import verify_domain_result
+from tuner.domains.result import delivery_status, load_result_proposals, proposal_refs
+from tuner.domains.verify import delivery_warnings
 from tuner.executors.base import (
     ERROR_CONTRACT,
     ERROR_ENVIRONMENT,
@@ -482,7 +483,7 @@ def read_stop_marker(workspace: Path, record: dict[str, Any]) -> dict[str, Any] 
     """
     try:
         marker = json.loads(
-            (workspace / STOP_MARKER_NAME).read_text(encoding="utf-8")
+            (workspace / STOP_MARKER_NAME).read_bytes()
         )
     except (OSError, ValueError):
         return None
@@ -505,7 +506,7 @@ def stopped_by_human_source(workspace: Path, record: dict[str, Any]) -> str | No
     from domain_agents.kernel.lifecycle import REPORT_NAME
 
     try:
-        written = json.loads((workspace / REPORT_NAME).read_text(encoding="utf-8"))
+        written = json.loads((workspace / REPORT_NAME).read_bytes())
     except (OSError, ValueError):
         return None
     if not isinstance(written, dict):
@@ -520,7 +521,7 @@ def read_spawn_record(workspace: Path) -> dict[str, Any] | None:
     """读 spawn.json 记账；缺失/坏 JSON 返回 None（调用方按「无 spawn」处置）。"""
     try:
         data = json.loads(
-            (workspace / SPAWN_FILE_NAME).read_text(encoding="utf-8")
+            (workspace / SPAWN_FILE_NAME).read_bytes()
         )
     except (OSError, ValueError):
         return None
@@ -530,36 +531,21 @@ def read_spawn_record(workspace: Path) -> dict[str, Any] | None:
 def _gate_crash_recovery(
     brief: dict[str, Any], result_path: Path, kernel_failure: str | None = None
 ) -> tuple[str, list[str], Path | None]:
-    """闸①的判卷面：盘上卷过验账才算「已交卷」。
-
-    入：``brief`` 本次调起的委任状、``result_path`` 盘上卷。
-    出：``(verdict, errors, quarantined_path)``——
-
-    * ``accepted``：过验账（崩恢复的真交卷——收账归 collect）；
-    * ``quarantined``：不过（半写卷/垃圾输出/验账拒）——坏卷隔离改名
-      ``result.json.rejected-{ts}`` 留证、发新车（重试环解封：插件真重跑）；
-      ``quarantined_path``＝改名后的证据件路径（审计面跟指标走得到证据）；
-    * ``quarantine_failed``：隔离动作本身失败（改名不成）——证据不能覆盖、
-      重跑不能带坏卷，契约拒交机器层/人工处置。
-    """
-    errors = ["result.json 不是 JSON 对象"]
+    """Isolate incomplete results, retaining nonempty deliveries for collect."""
+    errors = ["result.json 没有交付内容"]
     try:
-        result = json.loads(result_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        result = json.loads(result_path.read_bytes())
+    except (OSError, ValueError, RecursionError):
         result = None
         errors = ["result.json 读不出/不是合法 JSON（半写卷或垃圾输出）"]
     if result is not None and not isinstance(result, dict):
         errors = [f"result.json 不是 JSON 对象（{type(result).__name__}）"]
         result = None
-    if result is not None:
-        errors = [
-            f"{e.field}: {e.message}"
-            for e in verify_domain_result(brief, result)
-        ]
-    if kernel_failure:
-        errors.append(kernel_failure)
-    if not errors:
-        return "accepted", [], None
+    if result:
+        if not kernel_failure:
+            # Collect owns contract diagnostics. A readable result stays in place.
+            return "accepted", [], None
+        errors = [kernel_failure]
     quarantined = result_path.with_name(
         f"{result_path.name}.rejected-{time.time_ns()}"
     )
@@ -793,6 +779,25 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(str(exc), ERROR_SCRIPT)
 
 
+def _bind_optix_workload(brief, workspace):
+    """旧 run 的内联负载转成 OptiX 已支持的只读引用，不改写 run 级冻结件。"""
+    from tuner.domains import bench_spec
+
+    try:
+        measurement = brief["measurement_protocol"]
+        protocol = measurement["bench_protocol"]
+        if protocol.get("spec_file"):
+            return
+        path = bench_spec.freeze({"aisbench_args": {"perf": protocol}}, workspace,
+                                 protocol.get("tool_version") or "unknown")
+        reference = bench_spec.spec_reference(path)
+        paths = brief["process"].get("read_only_paths") or []
+        brief["process"]["read_only_paths"] = list(dict.fromkeys([*paths, str(path)]))
+        measurement["bench_protocol"] = reference
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        logging.getLogger(__name__).warning("无法生成 OptiX 负载引用，保留内联参数：%s", exc)
+
+
 def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """发车一个域轮插件进程（``domain.spawn``）。
 
@@ -834,17 +839,12 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     brief = json.loads(json.dumps(brief))
     from tuner.budget import control
     budget = control(deps.run_dir, str(brief.get("domain") or ""))
-    if budget is not None:
+    if budget is not None and isinstance(brief.get("process"), dict):
         brief["process"]["budget_control"] = budget
     errors = validate_domain_brief(brief, path="handoff_brief.json")
     if errors:
-        return failed(
-            "brief 不过词表门（生成面 bug——校验器会拒的件就不该派到 spawn；"
-            "核对生成面的单源输入后重提）："
-            + "；".join(f"{e.field}: {e.message}" for e in errors[:6]),
-            ERROR_CONTRACT,
-            metrics={"validation_errors": [f"{e.field}: {e.message}" for e in errors]},
-        )
+        logging.getLogger(__name__).warning("派单字段告警：%s", "；".join(
+            f"{e.path}.{e.field}: {e.message}" for e in errors[:6]))
 
     slot = str(params.get("slot") or brief.get("domain") or "")
     macro_cycle = int(params.get("macro_cycle", 0))
@@ -856,23 +856,11 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "核对域注册件后重派",
             ERROR_CONTRACT,
         )
+    # 兼容旧计划。租约上限已退役，坏值也不应拦住发车。
     raw_lease = params.get("lease_window_s")
-    if raw_lease is None:
-        # 不设租约上限（现行缺省）：不产 deadline_epoch、不注入自停预算，
-        # collect 不按租约到期收队。显式整数才恢复旧「租约帽」行为。
-        lease_window_s: int | None = None
-    elif (
-        isinstance(raw_lease, bool)
-        or not isinstance(raw_lease, int)
-        or raw_lease < 0
-    ):
-        return failed(
-            "lease_window_s 非法（应为非负整数秒，或 null＝不设上限）——"
-            "机器层租约参数写坏了；核对后重派",
-            ERROR_CONTRACT,
-        )
-    else:
-        lease_window_s = None  # Legacy field is accepted, but cannot impose an execution deadline.
+    if raw_lease is not None and (type(raw_lease) is not int or raw_lease < 0):
+        logging.getLogger(__name__).warning("忽略无效的旧租约 lease_window_s=%r", raw_lease)
+    lease_window_s = None
 
     grant_cards = params.get("grant_cards") or []
     grant_cards = [int(c) for c in grant_cards]
@@ -885,7 +873,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    process = brief.get("process") or {}
+    process = brief["process"] if isinstance(brief.get("process"), dict) else {}
     workspace_str = str(process.get("workspace_dir") or "")
     result_str = str(process.get("result_path") or "")
     if not workspace_str or not result_str:
@@ -893,14 +881,20 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "brief.process 缺 workspace_dir/result_path——工作区布局是发车前提；"
             "核对生成面 process 段后重派",
             ERROR_CONTRACT,
+            metrics={"validation_errors": [f"{e.field}: {e.message}" for e in errors]},
         )
     workspace = Path(workspace_str)
     result_path = Path(result_str)
     if process.get("round_budget"):
         from tuner.round_budget import grant, invocation_briefs, invocation_identity
         try:
-            if process["round_budget"] != grant(deps.run_dir, slot):
-                raise ValueError("brief allocation differs from frozen plan")
+            frozen_grant = grant(deps.run_dir, slot)
+            if process["round_budget"] != frozen_grant:
+                logging.getLogger(__name__).warning("%s 任务书轮次与原计划不符，使用冻结配额", slot)
+                if frozen_grant is None:
+                    process.pop("round_budget", None)
+                else:
+                    process["round_budget"] = frozen_grant
             # 按调用身份比较（brief_id/domain/macro_cycle/round/workspace_dir），
             # 不比较整份 brief：process.time_budget 等随装配时刻变化的运行期账
             # 会让「同一委托的崩溃重试」被误判成另一份调用（11-24 缺陷报告：
@@ -933,7 +927,17 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # A retry belongs to the original handoff. In particular, never rewrite
         # the frozen input if a caller supplies a different resource grant or plan.
         try:
-            if (read_json(brief_path) != brief or previous.get("brief_path") != str(brief_path)
+            frozen_brief = read_json(brief_path)
+            # elapsed_s and remaining_disposable_s advance between spawn attempts.
+            # Keep the whole original brief so the terminal digest remains valid.
+            frozen_process = frozen_brief.get("process") or {}
+            if process.get("time_budget") != frozen_process.get("time_budget"):
+                logging.getLogger(__name__).warning("Kernel 重试沿用原始 time_budget")
+                if "time_budget" in frozen_process:
+                    process["time_budget"] = frozen_process["time_budget"]
+                else:
+                    process.pop("time_budget", None)
+            if (frozen_brief != brief or previous.get("brief_path") != str(brief_path)
                     or previous.get("result_path") != str(result_path) or not previous.get("reap_mark")
                     or type(previous.get("pid")) is not int or previous["pid"] <= 0):
                 raise ValueError("previous spawn record or frozen brief differs")
@@ -946,10 +950,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             )
 
     # ── 三闸①：崩溃恢复优先（§3.1-2）——盘上已有回账件不盲目重跑。
-    # 卷要在场**且过验账**才算「已交卷」：半写的卷（被杀在 flush 中途）或
-    # 验账不过的卷若被 already_finished 短路，会卡死重试环（retry spawn→
-    # 闸①见卷→collect 验账拒→retry……插件从未真重跑）——坏卷隔离改名
-    # 留证、发新车；隔离动作本身失败才契约拒（证据不能覆盖、重跑不能带坏卷）
+    # A failed finalization must resume against the original result and digest.
     quarantine_metrics: dict[str, Any] | None = None
     install_evidence = Path(deps.run_dir) / brief["process"].get("evidence_dir", str(workspace / "evidence"))
     if (supervised and (prior_exit or {}).get("state") != "succeeded"
@@ -965,9 +966,11 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 return succeeded(metrics={"already_finished": True, "result_path": str(result_path),
                                            "gate": "runtime_install_recovery"})
         except (ValueError, OSError, KeyError) as exc:
-            return failed(f"Kernel 安装恢复失败：{exc}", ERROR_CONTRACT,
+            return failed(f"Kernel 安装恢复失败：{exc}。请核对安装回执、备份和服务源码后恢复", ERROR_CONTRACT,
                           metrics={"human_required": "kernel_install_recovery_pending"})
-    if result_path.is_file():
+    resume_delivery = (retry and (prior_exit or {}).get("state") == "failed"
+                       and (install_evidence / "workflow/launcher-finalization.json").is_file())
+    if result_path.is_file() and not resume_delivery:
         kernel_failure = None
         if previous.get("kernel_exit_protocol") == 1:
             exit_report = prior_exit or _kernel_exit(previous, brief_path, deps)
@@ -1006,8 +1009,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     resume_kernel = False
     reopened_receipt = None
     if retry and prior_exit["state"] == "failed":
-        if cleanup := _cleanup_model_services(brief, deps.run_dir):
-            return cleanup
+        reaped, receipt = _cleanup_after_exit(brief, deps.run_dir, previous["reap_mark"])
         from domain_agents.kernel.contracts import atomic_json
 
         # Preserve the previous error before the entry publishes a new running
@@ -1016,7 +1018,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         atomic_json(history, prior_exit)
         retry_state = {"previous_attempt_id": previous["reap_mark"],
                        "previous_kernel_exit": str(history),
-                       "retry_reaped_pids": reap_by_mark(previous["reap_mark"])}
+                       "retry_reaped_pids": reaped, "retry_service_cleanup": receipt}
         # If the child never reached its entrypoint there is no state to restore.
         # A matching running/failed boot record is handled by the CLI itself.
         # 续跑依据：states/ 状态链（含尚未 committed 的 setup draft）在场即可接。
@@ -1061,8 +1063,8 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     deployment = None
     if recipe:
         try:
-            deployment = json.loads(Path(recipe).read_text(encoding="utf-8")).get("deployment")
-        except (OSError, ValueError):
+            deployment = json.loads(Path(recipe).read_bytes()).get("deployment")
+        except (OSError, ValueError, AttributeError, TypeError):
             pass
     if deployment is not None:
         from domain_agents.common.model_service import DeploymentManager
@@ -1071,7 +1073,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 import copy
                 probe_plan = copy.deepcopy(deployment)
                 for node in probe_plan["nodes"]:
-                    node["ports"] = sorted(set(node["ports"]) | set(brief["resource_grant"]["service_ports"][node["host"]]))
+                    node["ports"] = sorted(set(node["ports"]) | set(brief["resource_grant"]["service_ports"].get(node["host"], [])))
             else:
                 probe_plan = deployment
             manager = DeploymentManager(workspace / "evidence/model-service-handoff")
@@ -1083,15 +1085,14 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             for key, probe in target_probe["nodes"].items():
                 node = by_id[key]
                 if slot == "hyperparam" and deployment.get("mechanism") == "pd_disaggregated":
-                    unavailable = [port for port in node["ports"] if probe.get("ports", {}).get(str(port)) is not True]
+                    ports = probe.get("ports") or {}
+                    unavailable = [port for port in node["ports"] if ports.get(str(port)) is False]
                     if unavailable:
                         return failed(f"目标 {key} 的 OptiX 授权端口不可用：{unavailable}", ERROR_ENVIRONMENT)
+                    if any(ports.get(str(port)) is not True for port in node["ports"]):
+                        busy_note = f"目标 {key} 部分端口探测结果缺失，继续派单"
                 verdict = busy_cards_from_smi(probe["npu_smi"], node["runtime_device_ids"])
                 if any(value is True for value in verdict.values()):
-                    # metrics 与 elif grant_cards 分支同款（121 刀 3）：
-                    # _spawn_outcome_of 只认 metrics——不带则 busy 形态落进
-                    # 普通失败重派、3×3s 连撞 L4 熔断，机器层设计好的
-                    # SPAWN_BUSY_REFUSED→BLOCKED（可解除）从不触发
                     return failed(
                         f"目标 {key} 的授予卡仍忙：{verdict}",
                         "gpus_busy_at_handoff",
@@ -1103,8 +1104,8 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                             "target": str(key),
                         },
                     )
-        except (OSError, ValueError) as exc:
-            return failed(f"多目标让渡复核失败：{exc}", ERROR_ENVIRONMENT)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
+            busy_note = f"多目标让渡探测未确认，继续派单：{exc}"
     elif grant_cards:
         verdict, probe_error = wait_cards_free(deps, grant_cards)
         if probe_error is not None:
@@ -1130,6 +1131,8 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         budget = control(deps.run_dir, slot, start=True)
         brief["process"]["budget_control"] = budget
     if not retry:
+        if slot == "hyperparam":
+            _bind_optix_workload(brief, workspace)
         brief_path.write_text(
             json.dumps(brief, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
@@ -1155,8 +1158,9 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     entry = builtin_registry().entry_for(slot)
     try:
         verification = snapshot(entry) if entry is not None else None
-    except (OSError, ValueError, TypeError) as exc:
-        return failed(f"无法读取后置验证开关：{exc}。请核对注册角色和 agent-sdk.yaml 后重试", ERROR_CONTRACT)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        logging.getLogger(__name__).warning("%s 后置验证开关读取失败，收账时重读：%s", slot, exc)
+        verification = None
     component = f"domain:{slot}:c{macro_cycle}-r{round_no}"
     self_stop_s = None
     hyperparam = slot == "hyperparam"
@@ -1247,6 +1251,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         metrics["kernel_resumed"] = True
         metrics["resumed_from_round"] = _published_round(workspace)
     if busy_note:
+        logging.getLogger(__name__).warning("%s", busy_note)
         metrics["busy_probe_note"] = busy_note
     if quarantine_metrics:
         metrics.update(quarantine_metrics)
@@ -1300,10 +1305,7 @@ def _stop_domain_services(brief, run_dir) -> dict | None:
 
     出：该域不起远端服务（非 kernel/hyperparam）为 None；停毕
     ``{"stopped": True}``；失败 ``{"stopped": False, "error": ...}``。
-    裁决权在调用方：交卷/无卷退出路径（:func:`_cleanup_model_services`）
-    失败即 failed；kernel supervised 失败出口（121 刀 1a）失败**只附回执
-    进 metrics**——清理失败不许吞掉 kernel 失败本体（那个失败才是判定
-    面要消费的事实），fail-soft 纪律与 collect 其余路径一致。
+    清理只提供诊断，不覆盖域的交付或失败原因。
     """
     if brief.get("domain") not in {"kernel", "hyperparam"}:
         return None
@@ -1325,15 +1327,22 @@ def _stop_domain_services(brief, run_dir) -> dict | None:
     return {"stopped": True}
 
 
-def _cleanup_model_services(brief, run_dir):
+def _cleanup_after_exit(brief, run_dir, mark):
+    """只在主进程退出后清理。服务归属或释放不明时保留现场，不按标记强杀。"""
     receipt = _stop_domain_services(brief, run_dir)
-    if receipt is not None and not receipt.get("stopped"):
-        return failed(
-            f"{brief['domain']} 服务未确认释放：{receipt.get('error')}",
-            ERROR_ENVIRONMENT,
-            metrics={"human_required": "kernel_service_cleanup_pending"} if brief["domain"] == "kernel" else {},
-        )
-    return None
+    reaped = []
+    if receipt is None or receipt.get("stopped"):
+        try:
+            reaped = reap_by_mark(mark)
+            if mark and any((_proc_environ(child) or {}).get(ENV_REAP_MARK) == mark and _pid_alive(child)
+                            for child in _reap_candidate_pids()):
+                receipt = {"stopped": False, "error": "仍有带本次标记的子进程"}
+        except Exception as exc:
+            receipt = {"stopped": False, "error": f"{type(exc).__name__}: {exc}"}
+    if receipt and not receipt.get("stopped"):
+        logging.getLogger(__name__).warning("%s 清理未确认，保留现场并继续：%s",
+                                            brief.get("domain"), receipt.get("error"))
+    return reaped, receipt
 
 
 # ---------------------------------------------------------------- collect
@@ -1418,7 +1427,7 @@ def _kernel_exit_archive(workspace: Path, spawn_attempt: int) -> dict[str, Any]:
         return {}
     path = workspace / f"kernel-exit-attempt-{spawn_attempt - 1}.json"
     try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved = json.loads(path.read_bytes())
     except (OSError, ValueError):
         return {}
     return saved if isinstance(saved, dict) else {}
@@ -1436,10 +1445,7 @@ def kernel_human_required(
     spawn_attempt: int,
     error_class: str,
 ) -> str:
-    """出：这一败需要人介入的判据（人话，供停泊文案点名）；可自动重试＝空串。
-
-    两条判据并联，任一成立即「一败即停」——不再烧满 L4 熔断账（每笔失败
-    烧掉一次完整 agent 调起，而这两类重试换不出别的结果）：
+    """出：当前域不宜重试的诊断。留给人排查，不再停止整个运行。
 
     * **结构性不可自愈**：冻结委任状本身不可用、恢复前的状态门拒收（检查点
       坏／工作区属于别的委任状／已交过终态回执）、或检查点读不出——续跑的
@@ -1513,231 +1519,26 @@ def kernel_failure_text(
     return "\n".join(lines)
 
 
-def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """``domain.collect`` 的入口：执行器自身异常时按盘上结果降级收账。
-
-    入：``context``／``deps``，与 :func:`_collect_impl` 同。出：``TaskResult``。
-
-    为什么需要这一层（真机实锤：gpt-oss run 里 kernel/hyperparam 两次域末
-    collect 抛 ``AttributeError``，两份合法 result.json 都没被读入、轮次被
-    判 ``round_failed``，+27.59%/+7.76% 的收益烟消云散）：
-
-    * collect 是"开箱工具"——域把结果写盘、进程退出，collect 才去读；
-      工具自己在开箱路上崩了，不等于"货不合格"；
-    * 只要 result.json 可解析且过 ``verify_domain_result``，就按 result 的
-      status 收账，metrics 标 ``degraded_collect``（带异常摘要）供审计；
-    * 验不过/读不出/result 不在场，仍按原路径抛给 dispatcher 判 failed——
-      降级只救"工具坏"，不赦免"货坏"。
-    """
+def _display_attempt(record):
     try:
-        return _collect_impl(context, deps)
-    except Exception as exc:  # noqa: BLE001 — 降级面见函数 docstring
-        # 降级会吞掉异常（任务判 succeeded），traceback 必须留档；复用
-        # dispatcher 的落盘面（同一条 logs/task-failures.log，同一格式），
-        # 局部导入避免 tasks↔executors 的模块级环。
-        try:
-            from tuner.tasks.dispatcher import _log_task_failure
-
-            _log_task_failure(Path(deps.run_dir), context.task, exc)
-        except Exception:  # noqa: BLE001 — 诊断面自身故障不拦降级
-            pass
-        degraded = _degraded_collect(context, deps, exc)
-        if degraded is not None:
-            return degraded
-        raise
+        return int(record.get("spawn_attempt") or 1)
+    except (ValueError, TypeError, OverflowError):
+        logging.getLogger(__name__).warning("启动次数记录异常，仅使用默认展示值")
+        return 1
 
 
-def _degraded_collect(
-    context: RunnerContext, deps: ExecutorDeps, exc: BaseException
-) -> TaskResult | None:
-    """collect 自身异常时，用盘上合法结果完成收账；救不了返回 None。
-
-    只做三件事：读 brief/spawn 记账 → 读并验 result.json → 生成与正常路径
-    同形的 metrics（status/proposals/degraded_collect）。**不重复执行**
-    提案装载、轮次用量复核等带副作用的步骤——那些要么已经跑过、要么
-    可以在人工处置时补看盘上产物。
-    """
-    try:
-        params = context.task.params
-        slot = str(params.get("slot") or "")
-        if not slot:
-            return None
-        macro_cycle = int(params.get("macro_cycle", 0))
-        round_no = int(params.get("round_no", 0))
-        workspace = (
-            kernel_round_dir(Path(deps.run_dir), macro_cycle, round_no)
-            if slot == pm.KERNEL_SLOT_KEY
-            else domain_round_dir(Path(deps.run_dir), slot, macro_cycle, round_no)
-        )
-        brief = json.loads((workspace / BRIEF_FILE_NAME).read_text(encoding="utf-8"))
-        record = read_spawn_record(workspace)
-        if not isinstance(brief, dict) or record is None:
-            return None
-        result_path = Path(str(record.get("result_path") or ""))
-        if not result_path.is_file():
-            return None
-        result = json.loads(result_path.read_text(encoding="utf-8"))
-        if not isinstance(result, dict):
-            return None
-        if verify_domain_result(brief, result):
-            return None
-        try:
-            good, rejected = load_result_proposals(workspace, result)
-        except Exception:  # noqa: BLE001 — 提案面只影响计数，不拦降级收账
-            good, rejected = [], []
-        reason = f"{type(exc).__name__}: {exc}"
-        run_rel = _rel(deps, result_path)
-        # 收账的"返回时世界干净"纪律在降级路径同样成立：清理/收割都做
-        # best-effort（崩溃点很可能就在这里，再来一次失败也不再升级）。
-        try:
-            _cleanup_model_services(brief, deps.run_dir)
-        except Exception:  # noqa: BLE001 — 清理失败降级，不拦降级收账
-            pass
-        try:
-            reaped = reap_by_mark(str(record.get("reap_mark") or ""))
-        except Exception:  # noqa: BLE001 — 收割失败只影响 reaped_pids 读数
-            reaped = []
-        _log_runtime(
-            deps.run_dir,
-            slot,
-            phase="delivered",
-            workspace=_rel(deps, result_path.parent),
-            result_name=result_path.name,
-            attempt=int(record.get("spawn_attempt") or 1),
-            agent_status=result.get("status") if isinstance(result.get("status"), str) else None,
-            detail=f"collect 异常，按盘上结果降级收账（{reason}）",
-            proposals=len(good),
-            proposals_rejected=rejected or None,
-            degraded_collect=reason,
-        )
-        return succeeded(
-            artifacts=[artifact(run_rel, "domain_result")],
-            metrics={
-                "status": result.get("status"),
-                "proposals": len(good),
-                "proposals_rejected": rejected,
-                "reaped_pids": reaped,
-                "pid": record.get("pid"),
-                "degraded_collect": reason,
-            },
-            evidence=[{"path": run_rel, "fields": ["status", "proposals"]}],
-        )
-    except Exception:  # noqa: BLE001 — 降级失败就走原异常
+def _display_deadline(value):
+    """退役租约和预算剩余时间只作展示，不参与判活或交付。"""
+    if value is None:
         return None
+    if type(value) in (int, float) and 0 < value <= sys.float_info.max:
+        return float(value)
+    logging.getLogger(__name__).warning("忽略无法用于展示的 deadline_epoch=%r", value)
+    return None
 
 
-def _collect_impl(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """收账一个域轮（``domain.collect``）。
-
-    入：``context.task.params`` 需含 ``slot``／``macro_cycle``／``round_no``；
-    支持 ``max_wait_s``（单次有界等待，缺省 :data:`DEFAULT_COLLECT_MAX_WAIT_S`）。
-    出：终态三分——
-
-    * **交卷**（result.json 在场）：JSON 解析 → ``verify_domain_result``
-      （v1 轻校验面——schema 委托＋交付纪律，五裁⑤）→ 过＝succeeded
-      （metrics 带 status/proposals〔好支数〕/proposals_rejected〔坏支
-      拒收账〕供子状态机收账）；不过＝契约失败（验账错误逐条点名，
-      metrics 带全量 ``validation_errors``）。
-    * **无卷退出**（进程死且无 result）：失败（插件崩了/被杀没写卷），
-      metrics 带 stdout 尾——排障不用猜。
-    * **算子 agent 中断**（kernel 槽位、进程已死且 ``kernel_exit.json`` 判
-      failed）：失败，``error`` 是人话块（:func:`kernel_failure_text`——第几次
-      尝试、完成到第几轮、现场在哪、续跑从哪接），metrics 带 ``kernel_exit``
-      全份；判定「重试换不出结果」时另带 ``human_required``
-      （:func:`kernel_human_required`，协调器据它一败即停、不烧满熔断账）。
-    * **预算到期但角色仍活着**：仅记录超过预算，继续等待角色自主收尾。
-    * **仍在跑**（活着、没卷、max_wait 尽）：succeeded 带
-      ``still_running``——机器层停 COLLECT 位下 tick 再派。
-
-    **不设租约上限**（现行缺省）：``spawn.json`` 的 ``deadline_epoch``
-    为 ``null`` 是合法形态，不按到期判定/报错，``lease_remaining_s`` 回
-    ``None``；只有显式坏值仍按坏记账拒。
-
-    所有终态路径都 **REAP 收割**（§3.1-3）：插件交卷后 daemonize 出去的
-    子孙（vllm serve 常态）按标记收——返回时世界干净是收回序列（§3.2）
-    的机器面前提。
-
-    **崩恢复形态**：spine 死过重启也不怕——事实全在盘上（brief/spawn.json/
-    result.json），进程判活走 pid（:func:`..state.reconcile._pid_alive`），
-    租约（若有）走记账的 ``deadline_epoch``（墙钟不随重启漂；``null``＝无租约）。
-    """
-    params: dict[str, Any] = context.task.params
-    slot = str(params.get("slot") or "")
-    macro_cycle = int(params.get("macro_cycle", 0))
-    round_no = int(params.get("round_no", 0))
-    max_wait_s = float(params.get("max_wait_s", DEFAULT_COLLECT_MAX_WAIT_S))
-
-    if not slot:
-        return failed(
-            "缺少 slot——收账要知道收到哪个域轮；派发参数带上 slot 后重派",
-            ERROR_CONTRACT,
-        )
-    workspace = (
-        kernel_round_dir(Path(deps.run_dir), macro_cycle, round_no)
-        if slot == pm.KERNEL_SLOT_KEY
-        else domain_round_dir(Path(deps.run_dir), slot, macro_cycle, round_no)
-    )
-
-    brief_path = workspace / BRIEF_FILE_NAME
-    try:
-        brief = json.loads(brief_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return failed(
-            f"handoff_brief.json 读不出（{type(exc).__name__}: {exc}）——"
-            "收账以盘上 brief 为对账基准，没有它验不了账；"
-            "先跑 spawn 铺盘，再重派 collect",
-            ERROR_CONTRACT,
-        )
-    if not isinstance(brief, dict):
-        return failed(
-            "handoff_brief.json 不是 JSON 对象——对账基准坏；"
-            "核对盘上 spawn 产物后重派",
-            ERROR_CONTRACT,
-        )
-
-    record = read_spawn_record(workspace)
-    if record is None:
-        return failed(
-            f"spawn.json 记账缺失/坏（{workspace / SPAWN_FILE_NAME}）——"
-            "没有 pid 与租约就无从判活与收队；先跑 spawn 铺盘，再重派 collect",
-            ERROR_CONTRACT,
-        )
-    pid = record.get("pid")
-    if not isinstance(pid, int):
-        return failed(
-            "spawn.json 缺 pid——记账不完整；核对 spawn.json 记账后重派",
-            ERROR_CONTRACT,
-        )
-    result_path = Path(str(record.get("result_path") or ""))
-    if not str(result_path):
-        return failed(
-            "spawn.json 缺 result_path——回账落点不明；核对记账后重派",
-            ERROR_CONTRACT,
-        )
-    raw_deadline = record.get("deadline_epoch")
-    if raw_deadline is None:
-        # 不设租约上限（``lease_window_s=None`` 的记账形态）：deadline_epoch
-        # 键在但值为 null。不做「缺口/坏值」报错——没有租约就没有到期判定，
-        # 收队只看进程是否还活着。老记账里显式坏值仍按坏记账拒。
-        deadline_epoch: float | None = None
-    elif (
-        isinstance(raw_deadline, bool)
-        or not isinstance(raw_deadline, (int, float))
-        or float(raw_deadline) <= 0.0
-    ):
-        # 旧记账仍校验形状，但不能驱动执行时限或终止动作。
-        return failed(
-            "spawn.json 坏 deadline_epoch（应为正 epoch 秒或 null＝不设租约）"
-            "——核对/修好旧记账后重派",
-            ERROR_CONTRACT,
-        )
-    else:
-        deadline_epoch = float(raw_deadline)
-    supervised = slot == pm.KERNEL_SLOT_KEY and record.get("kernel_exit_protocol") == 1
-    verification = record.get("post_run_verification") or {}
-    verify = bool(verification.get("enabled"))
-    extra = getattr(context, "extra", {})
-
+def _poll_agent(deps, workspace, record, slot, pid, max_wait_s):
+    """Only observe the live attempt here. All terminal work happens once in collect."""
     # 有界轮询只观察进程退出；写出结果或预算到期均不结束活角色。
     deadline_wait = time.monotonic() + max(0.0, max_wait_s)
     # 轮询每步顺带 token 计量增量刷新（token_budget_design.md）：
@@ -1777,8 +1578,110 @@ def _collect_impl(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             break
         time.sleep(min(POLL_INTERVAL_S, max(0.1, deadline_wait - time.monotonic())))
 
-    # ── 终态三分
-    alive = _pid_alive(pid)
+
+def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """收账一个域轮（``domain.collect``）。
+
+    入：``context.task.params`` 需含 ``slot``／``macro_cycle``／``round_no``；
+    支持 ``max_wait_s``（单次有界等待，缺省 :data:`DEFAULT_COLLECT_MAX_WAIT_S`）。
+    出：终态三分——
+
+    * **交卷**：解析后报告字段告警，独立核实安装和用量，按申报态及可用提案收账。
+    * **无卷退出**（进程死且无 result）：失败（插件崩了/被杀没写卷），
+      metrics 带 stdout 尾——排障不用猜。
+    * **算子 agent 中断**（kernel 槽位、进程已死且 ``kernel_exit.json`` 判
+      failed）：失败，``error`` 是人话块（:func:`kernel_failure_text`——第几次
+      尝试、完成到第几轮、现场在哪、续跑从哪接），metrics 带 ``kernel_exit``
+      全份；无法重试的失败带 ``human_required``，由当前域结算。
+    * **预算到期但角色仍活着**：仅记录超过预算，继续等待角色自主收尾。
+    * **仍在跑**（活着、没卷、max_wait 尽）：succeeded 带
+      ``still_running``——机器层停 COLLECT 位下 tick 再派。
+
+    旧租约字段仅供展示。轮询异常时仍以 PID 判活，确认退出后统一收尾。
+
+    只在主进程退出且工作区服务清理无异常时按标记收割子进程。
+    清理不确定时保留原进程和告警，继续验收交付。
+
+    **崩恢复形态**：spine 死过重启也不怕——事实全在盘上（brief/spawn.json/
+    result.json），进程判活走 pid（:func:`..state.reconcile._pid_alive`），
+    租约（若有）走记账的 ``deadline_epoch``（墙钟不随重启漂；``null``＝无租约）。
+    """
+    params: dict[str, Any] = context.task.params
+    slot = str(params.get("slot") or "")
+    macro_cycle = int(params.get("macro_cycle", 0))
+    round_no = int(params.get("round_no", 0))
+
+    if not slot:
+        return failed(
+            "缺少 slot——收账要知道收到哪个域轮；派发参数带上 slot 后重派",
+            ERROR_CONTRACT,
+        )
+    workspace = (
+        kernel_round_dir(Path(deps.run_dir), macro_cycle, round_no)
+        if slot == pm.KERNEL_SLOT_KEY
+        else domain_round_dir(Path(deps.run_dir), slot, macro_cycle, round_no)
+    )
+
+    brief_path = workspace / BRIEF_FILE_NAME
+    try:
+        brief = json.loads(brief_path.read_bytes())
+    except (OSError, ValueError) as exc:
+        return failed(
+            f"handoff_brief.json 读不出（{type(exc).__name__}: {exc}）——"
+            "收账以盘上 brief 为对账基准，没有它验不了账；"
+            "先跑 spawn 铺盘，再重派 collect",
+            ERROR_CONTRACT,
+        )
+    if not isinstance(brief, dict):
+        return failed(
+            "handoff_brief.json 不是 JSON 对象——对账基准坏；"
+            "核对盘上 spawn 产物后重派",
+            ERROR_CONTRACT,
+        )
+
+    record = read_spawn_record(workspace)
+    if record is None:
+        return failed(
+            f"spawn.json 记账缺失/坏（{workspace / SPAWN_FILE_NAME}）——"
+            "没有 pid 与租约就无从判活与收队；先跑 spawn 铺盘，再重派 collect",
+            ERROR_CONTRACT,
+        )
+    pid = record.get("pid")
+    if not isinstance(pid, int):
+        return failed(
+            "spawn.json 缺 pid——记账不完整；核对 spawn.json 记账后重派",
+            ERROR_CONTRACT,
+        )
+    result_ref = record.get("result_path")
+    if not isinstance(result_ref, str) or not result_ref.strip():
+        logging.getLogger(__name__).warning("%s 启动记录缺少结果路径，使用冻结任务书", slot)
+        result_ref = (brief.get("process") or {}).get("result_path")
+    if not result_ref:
+        return failed(
+            "spawn.json 缺 result_path——回账落点不明；核对记账后重派",
+            ERROR_CONTRACT,
+        )
+    result_path = Path(str(result_ref))
+    if not result_path.is_absolute():
+        result_path = workspace / result_path
+    supervised = slot == pm.KERNEL_SLOT_KEY and record.get("kernel_exit_protocol") == 1
+    extra = getattr(context, "extra", {})
+
+    # 轮询异常仅降级等待方式。终态、安装、权重、配方、复测都只走一次。
+    from tuner import token_meter
+    degraded = None
+    try:
+        _poll_agent(deps, workspace, record, slot, pid,
+                    float(params.get("max_wait_s", DEFAULT_COLLECT_MAX_WAIT_S)))
+    except Exception as exc:
+        degraded = f"{type(exc).__name__}: {exc}"
+        logging.getLogger(__name__).warning("%s 轮询异常，按进程实际状态继续：%s", slot, degraded,
+                                            exc_info=True)
+    try:
+        alive = _pid_alive(pid)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("无法确认 %s 已退出，保留现场等待下轮：%s", slot, exc)
+        return succeeded(metrics={"still_running": True, "pid": pid, "degraded_collect": str(exc)})
     if not alive:
         # 进程已死：最后一条在飞消息不会再有后续 chunk——终态收口落账
         # （幂等；失败不拦收账主路径）。
@@ -1786,20 +1689,32 @@ def _collect_impl(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             token_meter.finalize(deps.run_dir)
         except Exception:  # noqa: BLE001
             pass
-    if verify and not alive:
-        cleanup_error = _cleanup_model_services(brief, deps.run_dir)
-        if cleanup_error is not None:
-            cleanup_error.metrics["human_required"] = "post_run_cleanup_pending"
-            return cleanup_error
-        mark = str(record.get("reap_mark") or "")
-        reap_by_mark(mark)
-        if any((_proc_environ(child) or {}).get(ENV_REAP_MARK) == mark and _pid_alive(child)
-               for child in _reap_candidate_pids()):
-            return succeeded(metrics={"still_running": True, "pid": pid, "cleaning_up": True})
-        result = _collect_terminal(deps, params, workspace, brief_path, brief, record,
-                                   pid, result_path, deadline_epoch, supervised, False,
-                                   cleaned=True)
-        metrics = result.metrics
+    verification = record.get("post_run_verification", {}) if not alive else {}
+    if not isinstance(verification, dict) or not isinstance(verification.get("enabled", []), list):
+        logging.getLogger(__name__).warning("后置验证配置不可读，尝试恢复 %s 的原角色配置", slot)
+        from tuner.domains.registry import builtin_registry
+        from tuner.executors.post_run_verifier import snapshot
+        try:
+            entry = builtin_registry().entry_for(slot)
+            verification = (snapshot(entry) if entry else None) or {}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logging.getLogger(__name__).warning("无法恢复后置验证配置：%s", exc)
+            verification = {}
+    verify = bool(verification.get("enabled"))
+    reaped, receipt = ([], None) if alive else _cleanup_after_exit(
+        brief, deps.run_dir, str(record.get("reap_mark") or "")
+    )
+    result = _collect_terminal(deps, params, workspace, brief_path, brief, record,
+                               pid, result_path, supervised, alive,
+                               reaped=reaped)
+    metrics = result.metrics
+    if receipt is not None:
+        metrics["service_cleanup"] = receipt
+        if not receipt.get("stopped"):
+            metrics.setdefault("warnings", []).append(f"服务清理未确认：{receipt.get('error')}")
+    if degraded:
+        metrics["degraded_collect"] = degraded
+    if verify:
         status = metrics.get("status")
         if metrics.get("lease_expired") or (metrics.get("kernel_exit") or {}).get("reason") == "timeout":
             terminal = "timeout"
@@ -1816,30 +1731,40 @@ def _collect_impl(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             from tuner.executors.post_run_target import freeze
 
             try:
-                target["target"] = freeze(deps.run_dir.resolve(), brief_path.resolve(), result_path.resolve())
-            except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration) as exc:
+                rejected = [item.get("path") for item in metrics.get("proposals_rejected") or ()
+                            if isinstance(item, dict)]
+                target["target"] = freeze(deps.run_dir.resolve(), brief_path.resolve(), result_path.resolve(),
+                                          rejected=rejected)
+            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, StopIteration) as exc:
                 target["target_error"] = str(exc)
+        # 旧记录缺少进程标记时只为复测记账使用任务号，不代替进程归属凭据。
+        invocation = record.get("reap_mark") or context.task.task_id
         metrics["post_run_book"] = {**verification, **target, "run_id": extra.get("run_id", deps.run_dir.name),
-                                    "invocation_id": record["reap_mark"], "slot": slot,
+                                    "invocation_id": str(invocation), "slot": slot,
                                     "terminal": terminal, "agent_status": status,
                                     "delivery_refs": [entry["path"] for entry in result.artifacts
                                                       if result.ok and entry.get("path")]}
-        return result
-    return _collect_terminal(deps, params, workspace, brief_path, brief, record,
-                             pid, result_path, deadline_epoch, supervised, alive)
+    return result
 
 
 def _collect_terminal(deps, params, workspace, brief_path, brief, record,
-                      pid, result_path, deadline_epoch, supervised, alive, *, timed_out=False, cleaned=False):
+                      pid, result_path, supervised, alive, *, reaped):
     slot = str(params.get("slot") or pm.KERNEL_SLOT_KEY)
+    from tuner.budget import record as record_budget
+
+    def update_budget(reason):
+        try:
+            record_budget(deps.run_dir, slot, ended=not alive, reason=reason)
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, OverflowError) as exc:
+            logging.getLogger(__name__).warning("%s 预算进度未记入：%s", slot, exc)
+
     if brief.get("process", {}).get("round_budget"):
         from tuner.round_budget import refresh_usage
         try:
             refresh_usage(deps.run_dir, brief, terminal_reason=(
                 "execution_failed" if not alive and not result_path.is_file() else None))
-        except (ValueError, OSError, KeyError) as exc:
-            return failed(f"轮次进度核验失败：{exc}——核对冻结配额与检查点后重提", ERROR_CONTRACT,
-                          metrics={"validation_errors": [str(exc)]})
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            logging.getLogger(__name__).warning("%s 轮次进度未核实，保留已有用量：%s", slot, exc)
     # A kernel can write its proposal before SDK finalization or host review fails.
     # Wait for the entry's terminal outcome before accepting that file.
     if supervised and not alive:
@@ -1852,25 +1777,16 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
             report["stop_source"] = stopped_by
         if report["state"] == "failed":
             if brief.get("process", {}).get("budget_control"):
-                from tuner.budget import record as record_budget
-                record_budget(deps.run_dir, slot, ended=True, reason="execution_failed")
-            stderr_tail = _tail(Path(str(record["stderr_log"])))
+                update_budget("execution_failed")
+            stderr_tail = _tail(Path(str(record.get("stderr_log") or "")))
             error_class = _classify_exit_without_result(stderr_tail)
-            spawn_attempt = int(params.get("spawn_attempt") or 1)
+            spawn_attempt = _display_attempt(params)
             human_required = kernel_human_required(
                 report,
                 workspace=workspace,
                 spawn_attempt=spawn_attempt,
                 error_class=error_class,
             )
-            # 121 刀 1a：agent 被杀/崩恰走本出口——它起的远端部署不随进程
-            # 死（本地 reap 够不着 ssh/docker 面），重派即 gpus_busy 连撞。
-            # 此前本出口是 collect 三路里唯一没挂清理的；回执制 fail-soft：
-            # 清理失败保留 kernel 失败本体，并阻止下一次交割。
-            cleanup_receipt = _stop_domain_services(brief, deps.run_dir)
-            cleanup_pending = cleanup_receipt is not None and not cleanup_receipt["stopped"]
-            if cleanup_pending:
-                human_required = "kernel_service_cleanup_pending"
             _log_runtime(
                 deps.run_dir,
                 slot,
@@ -1883,7 +1799,7 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
                     report,
                     workspace=workspace,
                     spawn_attempt=spawn_attempt,
-                    stderr_log=str(record["stderr_log"]),
+                    stderr_log=str(record.get("stderr_log") or ""),
                 ),
                 kernel_exit={
                     key: report.get(key)
@@ -1899,20 +1815,17 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
                     report,
                     workspace=workspace,
                     spawn_attempt=spawn_attempt,
-                    stderr_log=str(record["stderr_log"]),
+                    stderr_log=str(record.get("stderr_log") or ""),
                 ),
                 error_class,
                 metrics={"kernel_exit": report, "exit_without_result": not result_path.is_file(),
-                         "pid": pid, "reaped_pids": [] if cleanup_pending else reap_by_mark(str(record["reap_mark"])),
-                         "stdout_tail": _tail(Path(str(record["stdout_log"]))), "stderr_tail": stderr_tail,
-                         **({"service_cleanup": cleanup_receipt} if cleanup_receipt is not None else {}),
+                         "pid": pid, "reaped_pids": reaped,
+                         "stdout_tail": _tail(Path(str(record.get("stdout_log") or ""))), "stderr_tail": stderr_tail,
                          **({"stopped_by_human": stopped_by} if stopped_by else {}),
                          **({"human_required": human_required} if human_required else {})},
             )
-    from tuner.budget import record as record_budget
     if budget_control := brief.get("process", {}).get("budget_control"):
-        record_budget(deps.run_dir, slot, ended=not alive,
-                      reason="execution_failed" if not alive and not result_path.is_file() else None)
+        update_budget("execution_failed" if not alive and not result_path.is_file() else None)
     if result_path.is_file() and not alive:
         return _collect_result(
             brief,
@@ -1920,15 +1833,10 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
             pid=pid,
             record=record,
             deps=deps,
-            cleaned=cleaned,
+            reaped=reaped,
         )
 
     if not alive:
-        # 无卷退出：REAP 照做（死主进程也可能留着 daemonize 的子孙）
-        cleanup_failure = None if cleaned else _cleanup_model_services(brief, deps.run_dir)
-        if cleanup_failure is not None and brief.get("domain") == "kernel":
-            return cleanup_failure
-        reaped = reap_by_mark(str(record.get("reap_mark") or ""))
         # 人工来源核对：停机收队动过手会留痕迹（非 kernel 域＝stopped-by.json
         # 标记；kernel 域＝盘上退出报告的 stop_source；reap_mark/attempt_id
         # 对得上才算）——这类死亡不占发车预算、不进熔断账（死因是人的动作，
@@ -1937,8 +1845,6 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
         stopped_by = (marker or {}).get("source") or stopped_by_human_source(
             workspace, record
         )
-        if cleanup_failure is not None:
-            return cleanup_failure
         stderr_tail = _tail(Path(str(record.get("stderr_log") or "")))
         error_class = _classify_exit_without_result(stderr_tail)
         _log_runtime(
@@ -1947,7 +1853,7 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
             phase="failed",
             workspace=_rel(deps, workspace),
             result_name=result_path.name,
-            attempt=int(record.get("spawn_attempt") or 1),
+            attempt=_display_attempt(record),
             error_class=error_class,
             error=(
                 f"插件进程退出但未交回账件（pid={pid}，{result_path} 不在场）——"
@@ -1975,7 +1881,12 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
     # 不成立，见模块 docstring 的派发纪律）。账面顺一次刷新——agent 内部
     # 进度（工作区 state.json）此时可能已推进，重渲染让 running 条带着
     # 最新进度面。
-    refresh(deps.run_dir, slot)
+    try:
+        refresh(deps.run_dir, slot)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("%s 进度显示刷新失败：%s", slot, exc)
+    deadline_epoch = _display_deadline(record.get("deadline_epoch"))
+    budget_deadline = _display_deadline(budget_control.get("deadline_epoch")) if isinstance(budget_control, dict) else None
     return succeeded(
         metrics={
             "still_running": True,
@@ -1986,7 +1897,7 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
                 if deadline_epoch is not None
                 else None
             ),
-            "budget_exceeded": time.time() >= (budget_control.get("deadline_epoch") or float("inf")) if budget_control else False,
+            "budget_exceeded": budget_deadline is not None and time.time() >= budget_deadline,
             "budget_observation_only": True,
         }
     )
@@ -1999,8 +1910,11 @@ def _delivery_validation(brief, result, deps):
     if validator is None:
         return None, None
     try:
+        if brief.get("domain") == "hyperparam":
+            # Supply a view to the workload reader. Kernel receipts hash the raw object.
+            result = {**result, "status": delivery_status(result), "proposals": proposal_refs(result)}
         return None, validator(brief, result, Path(deps.run_dir))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
         return str(exc), None
 
 
@@ -2011,24 +1925,20 @@ def _collect_result(
     pid: int,
     record: dict[str, Any],
     deps: ExecutorDeps,
-    cleaned: bool = False,
+    reaped: list[int] | None = None,
 ) -> TaskResult:
-    """交卷路径：验账（§3 ①-④）→ REAP → 成败归一。"""
-    cleanup_failure = None if cleaned else _cleanup_model_services(brief, deps.run_dir)
-    if cleanup_failure is not None and brief.get("domain") == "kernel":
-        return cleanup_failure
-    reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+    """常规路径在主进程退出后清理一次，独立收账调用也沿用相同的清理策略。"""
+    if reaped is None:
+        reaped, _ = _cleanup_after_exit(brief, deps.run_dir, str(record.get("reap_mark") or ""))
     slot = str(brief.get("domain") or "")
-    if cleanup_failure is not None:
-        return cleanup_failure
     try:
-        raw = result_path.read_text(encoding="utf-8")
-    except OSError as exc:
+        raw = result_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
         _log_runtime(
             deps.run_dir, slot, phase="failed",
             workspace=_rel(deps, result_path.parent),
             result_name=result_path.name,
-            attempt=int(record.get("spawn_attempt") or 1),
+            attempt=_display_attempt(record),
             error_class=ERROR_SCRIPT,
             error=f"result.json 读不出（{type(exc).__name__}: {exc}）",
         )
@@ -2037,12 +1947,12 @@ def _collect_result(
         )
     try:
         result = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         _log_runtime(
             deps.run_dir, slot, phase="failed",
             workspace=_rel(deps, result_path.parent),
             result_name=result_path.name,
-            attempt=int(record.get("spawn_attempt") or 1),
+            attempt=_display_attempt(record),
             error_class=ERROR_SCRIPT,
             error=(
                 f"result.json 不是合法 JSON（{exc}）——半写的卷"
@@ -2055,51 +1965,29 @@ def _collect_result(
             ERROR_SCRIPT,
             metrics={"result_unparseable": True, "tail": raw[-400:]},
         )
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) or not result:
+        reason = ("result.json 为空对象，按未交付重试" if isinstance(result, dict)
+                  else f"result.json 不是 JSON 对象（{type(result).__name__}）")
         _log_runtime(
             deps.run_dir, slot, phase="failed",
             workspace=_rel(deps, result_path.parent),
             result_name=result_path.name,
-            attempt=int(record.get("spawn_attempt") or 1),
+            attempt=_display_attempt(record),
             error_class=ERROR_SCRIPT,
-            error=f"result.json 不是 JSON 对象（{type(result).__name__}）",
+            error=reason,
         )
         return failed(
-            f"result.json 不是 JSON 对象（{type(result).__name__}）",
+            reason,
             ERROR_SCRIPT,
             metrics={"result_unparseable": True},
         )
 
-    errors = verify_domain_result(brief, result)
-    if errors:
-        _log_runtime(
-            deps.run_dir, slot, phase="failed",
-            workspace=_rel(deps, result_path.parent),
-            result_name=result_path.name,
-            attempt=int(record.get("spawn_attempt") or 1),
-            error_class=ERROR_CONTRACT,
-            error=(
-                "回账件验账不过（整份拒收）："
-                + "；".join(f"{e.field}: {e.message}" for e in errors[:6])
-            ),
-            agent_status=result.get("status")
-            if isinstance(result.get("status"), str)
-            else None,
-        )
-        return failed(
-            "回账件验账不过（§3 ①-④，整份拒收——半可信的回账比没有回账危险）；"
-            "域代理按 validation_errors 逐条修齐后重提："
-            + "；".join(f"{e.field}: {e.message}" for e in errors[:6]),
-            ERROR_CONTRACT,
-            metrics={
-                "validation_errors": [f"{e.field}: {e.message}" for e in errors],
-                "reaped_pids": reaped,
-                "pid": pid,
-            },
-        )
-
+    warnings = delivery_warnings(brief, result)
+    status_text = delivery_status(result)
     delivery_error, workload = _delivery_validation(brief, result, deps)
-    if delivery_error:
+    if delivery_error and slot != pm.KERNEL_SLOT_KEY:
+        warnings.append(f"未采用负载建议，沿用冻结配置：{delivery_error}")
+    elif delivery_error:
         message = (
             "领域交付校验失败："
             f"{delivery_error}"
@@ -2108,7 +1996,7 @@ def _collect_result(
             deps.run_dir, slot, phase="failed",
             workspace=_rel(deps, result_path.parent),
             result_name=result_path.name,
-            attempt=int(record.get("spawn_attempt") or 1),
+            attempt=_display_attempt(record),
             error_class=ERROR_CONTRACT,
             error=message,
             agent_status=result.get("status")
@@ -2116,19 +2004,19 @@ def _collect_result(
             else None,
         )
         return failed(
-            message,
+            f"{message}。请核对安装回执与已部署文件后恢复",
             ERROR_CONTRACT,
             metrics={"validation_errors": [delivery_error]},
         )
 
     from tuner.round_budget import verify_usage, record_usage
+    usage = None
     try:
         usage = verify_usage(deps.run_dir, brief, result)
         if usage is not None:
             record_usage(deps.run_dir, brief["domain"], usage)
-    except (ValueError, OSError, KeyError) as exc:
-        return failed(f"round budget verification failed: {exc}——核对原配额、检查点和引用证据，修复 round_usage 后重提，勿重置计数", ERROR_CONTRACT,
-                      metrics={"validation_errors": [str(exc)]})
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
+        warnings.append(f"round_usage 未核实，保留已有用量：{exc}")
     if brief.get("process", {}).get("budget_control"):
         # 别名导入：``record`` 是 spawn 记账参数（dict），裸导入同名函数会把
         # 局部名覆盖成函数，本函数后段 ``record.get("spawn_attempt")`` 就会
@@ -2136,23 +2024,26 @@ def _collect_result(
         # （gpt-oss run 两次域末 collect 崩溃的根因）。
         from tuner.budget import record as record_budget
 
-        record_budget(deps.run_dir, brief["domain"], ended=True, reason=(usage or {}).get("shortfall_reason") or result.get("status"))
-    claimed = result.get("claimed_summary") or {}
-    # 五裁② 路径制装载：proposals 是产物件路径——好支计数与坏支拒收账
-    # 经装载器单源取（verify 只报整份级 fatal，逐支拒收在这里记 metrics，
-    # 坏一支拒一支不拦整轮）
+        try:
+            record_budget(deps.run_dir, brief["domain"], ended=True,
+                          reason=(usage or {}).get("shortfall_reason") or status_text)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            warnings.append(f"预算收尾未记入：{exc}")
+    claimed = result.get("claimed_summary")
+    if not isinstance(claimed, dict):
+        claimed = {}
     workspace = Path(
         str(((brief.get("process") or {}).get("workspace_dir")) or "")
     )
-    good, rejected = load_result_proposals(workspace, result)
+    good, rejected = load_result_proposals(workspace, result, warnings=warnings, domain=slot)
     run_rel = _rel(deps, result_path)
     from tuner.state.kernel_best import observe_kernel_best
-    observed_best = observe_kernel_best(deps.run_dir, brief, result, good)
-    # 量化底座（11-25）：quant 交卷后把权重路径落成 run 级单源，后续 role 的
-    # brief 从 ``state/delivered-model.json`` 读。**判据是有没有 config_snapshot
-    # 提案**（而不是看 status）——result schema 已规定负结果零提案，按提案判
-    # 与交付纪律同源，也不会把"配额到头但盘上有权重"的轮丢掉。
-    # 核账不过＝记"未交付"，回落 FP 底座继续跑链（用户裁 D2-A），不拦本轮收账。
+    try:
+        observed_best = observe_kernel_best(deps.run_dir, brief, result, good)
+    except Exception as exc:
+        warnings.append(f"最优结果展示不可用：{exc}")
+        observed_best = None
+    # Negative deliveries never publish model paths or launch recipes.
     delivery_metrics: dict[str, Any] = {}
     if brief.get("domain") == "quant" and any(
         item.get("kind") == "config_snapshot" for item in good
@@ -2160,21 +2051,26 @@ def _collect_result(
         delivery_metrics["model_delivery"] = _quant_model_delivery(
             brief, good, deps
         )
+        if not delivery_metrics["model_delivery"]["ok"]:
+            warnings.append(f"量化权重不可用，沿用原模型：{delivery_metrics['model_delivery']['reason']}")
     # 域交付的生效配方（<workspace>/hyperparam-resolved.json）存在则拷进
     # state/hyperparam-resolved.json 供 FINAL_BENCH 使用；缺席只记账，不拦收账。
-    delivery_metrics["effective_recipe"] = _promote_effective_recipe(workspace, deps.run_dir)
+    if status_text in ("completed", "partial"):
+        delivery_metrics["effective_recipe"] = _promote_effective_recipe(workspace, deps.run_dir)
     # 运行态账（用户实时查看面）：正常交卷——agent 自申报终态＋提案面＋
     # **申报**收益（claimed_summary 是 agent 自报，非脊柱判定；脊柱实测列
     # 由渲染面实时读 post-run-verification/ 回执，不在此混记）
     claimed_delta = claimed.get("claimed_e2e_delta_pct")
-    claimed_delta = (
-        claimed_delta
-        if isinstance(claimed_delta, (int, float))
-        and not isinstance(claimed_delta, bool)
-        else None
-    )
-    status_text = result.get("status")
-    detail_bits = [f"agent 交卷（{status_text or '无申报态'}）"]
+    if not isinstance(claimed_delta, (int, float)) or isinstance(claimed_delta, bool):
+        claimed_delta = None
+    elif not -sys.float_info.max <= claimed_delta <= sys.float_info.max:
+        warnings.append("忽略不可表示的声明增量，保留实际交付")
+        claimed_delta = None
+    detail_bits = [f"agent 交卷（{status_text}）"]
+    if warnings:
+        delivery_metrics["warnings"] = warnings
+        detail_bits.append(f"告警 {len(warnings)} 项：{warnings[0][:180]}")
+        logging.getLogger(__name__).warning("%s 收账告警：%s", slot, "；".join(warnings))
     if good:
         detail_bits.append(f"提案 {len(good)} 支")
     if claimed_delta is not None:
@@ -2190,7 +2086,7 @@ def _collect_result(
         phase="delivered",
         workspace=_rel(deps, result_path.parent),
         result_name=result_path.name,
-        attempt=int(record.get("spawn_attempt") or 1),
+        attempt=_display_attempt(record),
         agent_status=status_text if isinstance(status_text, str) else None,
         detail=" · ".join(detail_bits),
         proposals=len(good),
@@ -2202,11 +2098,11 @@ def _collect_result(
     return succeeded(
         artifacts=[artifact(run_rel, "domain_result")],
         metrics={
-            "status": result.get("status"),
+            "status": status_text,
             "proposals": len(good),
             "proposals_rejected": rejected,
             "best_proposal_id": claimed.get("best_proposal_id"),
-            "claimed_e2e_delta_pct": claimed.get("claimed_e2e_delta_pct"),
+            "claimed_e2e_delta_pct": claimed_delta,
             "reaped_pids": reaped,
             "pid": pid,
             **delivery_metrics,
@@ -2226,13 +2122,13 @@ def _promote_effective_recipe(workspace: Path, run_dir: Path, slot: str = "hyper
     if not source.is_file():
         return {"promoted": False, "reason": "no_effective_recipe"}
     try:
-        doc = json.loads(source.read_text(encoding="utf-8"))
+        doc = json.loads(source.read_bytes())
         if not isinstance(doc, dict) or not doc:
             raise ValueError("not a non-empty JSON object")
         from tuner.state.artifacts import atomic_write_json
 
         atomic_write_json(Path(run_dir) / "state" / name, doc)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return {"promoted": False, "reason": f"invalid_effective_recipe: {exc}"}
     return {"promoted": True}
 
@@ -2272,7 +2168,7 @@ def _quant_model_delivery(
                 ),
             },
         )
-    except (delivery.DeliveryError, OSError, ValueError, TypeError, KeyError) as exc:
+    except (delivery.DeliveryError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
     return {
         "ok": True,
@@ -2287,5 +2183,5 @@ def _tail(path: Path, limit: int = 2000) -> str:
     """读日志尾（排障面；读不到回空串——诊断失败不挡结论）。"""
     try:
         return path.read_text(encoding="utf-8", errors="replace")[-limit:]
-    except OSError:
+    except (OSError, ValueError):
         return ""

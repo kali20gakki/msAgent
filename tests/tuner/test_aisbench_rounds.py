@@ -65,7 +65,7 @@ def test_round_document_shapes():
     assert acc["dataset"] == "gpqa_diamond"
 
 
-def test_anchored_session_perf_requires_same_session_as_r1(tmp_path, monkeypatch):
+def test_anchored_session_perf_records_actual_session_after_change(tmp_path, monkeypatch, caplog):
     root = tmp_path
     atomic_write_json(measurement.paths(root, "baseline", measurement.PERF, 1), {
         "round": 1, "role": "measured", "output_throughput": 20, "metric_stage": "stable",
@@ -73,9 +73,9 @@ def test_anchored_session_perf_requires_same_session_as_r1(tmp_path, monkeypatch
         "evidence_refs": [],
     })
     monkeypatch.setattr(baseline, "_service_session", lambda *_, **__: {"id": "svc-b"})
-    with pytest.raises(ValueError, match="性能轮 r2 的服务会话与 r1 不一致"):
-        rounds._anchored_session(SimpleNamespace(), {"aisbench_args": {"port": 8000}},
-                                 root, "baseline", "perf", 2)
+    session = rounds._anchored_session(SimpleNamespace(), {"aisbench_args": {"port": 8000}},
+                                       root, "baseline", "perf", 2)
+    assert session == {"id": "svc-b"} and "服务会话变化" in caplog.text
 
 
 def test_anchored_session_accuracy_allows_single_relaunch_before_batch(tmp_path, monkeypatch):
@@ -88,7 +88,7 @@ def test_anchored_session_accuracy_allows_single_relaunch_before_batch(tmp_path,
                                        root, "baseline", "acc", 1)
     assert session == {"id": "svc-new", "relaunched": True}
 
-    # 已重起过的批次内不允许再次换服
+    # 批次内换服，记录实际会话，汇总不能混用读数。
     atomic_write_json(measurement.paths(root, "baseline", measurement.ACCURACY, 1), {
         "round": 1, "role": "measured", "dataset": "gpqa_diamond", "accuracy_pct": 70.0,
         "num_samples": 198, "max_out_len": 512, "service_session": {"id": "svc-new"},
@@ -96,9 +96,9 @@ def test_anchored_session_accuracy_allows_single_relaunch_before_batch(tmp_path,
     })
     monkeypatch.setattr(baseline, "_service_session",
                         lambda *_, **__: {"id": "svc-other"})
-    with pytest.raises(ValueError, match="精度轮 r2 的服务会话与 r1 不一致"):
-        rounds._anchored_session(SimpleNamespace(), {"aisbench_args": {"port": 8000}},
-                                 root, "baseline", "acc", 2)
+    session = rounds._anchored_session(SimpleNamespace(), {"aisbench_args": {"port": 8000}},
+                                       root, "baseline", "acc", 2)
+    assert session == {"id": "svc-other"}
 
 
 def _fake_request(root, scope, mode, task_id, delivery):

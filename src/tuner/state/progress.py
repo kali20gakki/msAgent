@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from tuner.domains.result import proposal_refs
 from tuner.state.artifacts import atomic_write_json
 from tuner.state.progress_catalog import StepSpec, parse_catalog_file
 
@@ -497,8 +498,7 @@ def _summarize_kernel(
     status = str(result.get("status") or "")
     if status:
         metrics["status"] = status
-    proposals = result.get("proposals")
-    proposals = proposals if isinstance(proposals, list) else []
+    proposals = proposal_refs(result)
     metrics["proposals"] = len(proposals)
     claimed = result.get("claimed_summary")
     claimed = claimed if isinstance(claimed, dict) else {}
@@ -640,8 +640,7 @@ def _summarize_hyperparam(
     status = str(result.get("status") or "")
     if status:
         metrics["status"] = status
-    proposals = result.get("proposals")
-    proposals = proposals if isinstance(proposals, list) else []
+    proposals = proposal_refs(result)
     metrics["proposals"] = len(proposals)
     claimed = result.get("claimed_summary")
     claimed = claimed if isinstance(claimed, dict) else {}
@@ -694,8 +693,7 @@ def _summarize_quant(
     status = str(result.get("status") or "")
     if status:
         metrics["status"] = status
-    proposals = result.get("proposals")
-    proposals = proposals if isinstance(proposals, list) else []
+    proposals = proposal_refs(result)
     metrics["proposals"] = len(proposals)
 
     state = _read_json(workspace / "state.json") or {}

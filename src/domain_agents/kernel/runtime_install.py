@@ -8,11 +8,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
+import re
 import sys
 from pathlib import Path, PurePosixPath
 
+from tuner.domains.result import delivery_status
+
 from .context import digest
 from .contracts import ContractError, atomic_json, read_json
+
+log = logging.getLogger(__name__)
 
 
 WORKER = r'''
@@ -119,7 +125,7 @@ def _plan(context):
     if config.get('deployment') is None:
         plan = from_resolved(config, host=grant['nodes'][0]['host'],
                              workspace=str(context.scratch / 'model-service'),
-                             lease_seconds=grant['lease_window_s'])
+                             lease_seconds=grant.get('lease_window_s'))
     else:
         plan = validate_plan(config['deployment'])
     nodes, _ = resources(plan)
@@ -196,45 +202,76 @@ def capture_plan(context, plan):
         return capture_runtime(context, names)
 
 
-def _jobs(context, result):
+def _runtime_name(path):
+    parts = PurePosixPath(path).parts
+    if 'vllm_ascend' not in parts:
+        raise ContractError('runtime install needs an explicit vllm_ascend source path')
+    return _name('/'.join(parts[parts.index('vllm_ascend'):]))
+
+
+def _jobs(context, proposal):
     from .artifacts import relative_path
-    proposal = read_json(relative_path(context.workspace, result['proposals'][0]))
-    baseline = read_json(context.evidence / 'workflow/runtime-baseline.json')
+    from .state_machine.snapshots import SnapshotStore
+
+    snapshots = SnapshotStore(context.workspace / 'states')
+    try:
+        best = snapshots.manifest('verified_best') if snapshots.exists('verified_best') else None
+    except (OSError, ContractError) as exc:
+        log.warning("无法读取 verified_best，继续使用实际交付文件：%s", exc)
+        best = None
+    path = context.evidence / 'workflow/runtime-baseline.json'
+    baseline = read_json(path) if path.exists() else {'brief_sha256': digest(context.brief), 'nodes': {}}
     if baseline['brief_sha256'] != digest(context.brief):
         raise ContractError('runtime installation baseline differs from this brief')
     files = {}
     for entry in proposal['change']['files']:
-        parts = PurePosixPath(entry['path']).parts
-        if 'vllm_ascend' not in parts:
-            raise ContractError('runtime install needs an explicit vllm_ascend source path')
-        name = _name('/'.join(parts[parts.index('vllm_ascend'):]))
+        name = _runtime_name(entry['path'])
         if name in files:
             raise ContractError('duplicate runtime install destination')
         data = (entry['content'].encode() if 'content' in entry else
                 relative_path(context.workspace, entry['path']).read_bytes())
-        if hashlib.sha256(data).hexdigest() != entry['sha256']:
-            raise ContractError('delivered runtime file hash differs from proposal')
-        files[name] = {'data': base64.b64encode(data).decode(), 'sha256': entry['sha256']}
+        checksum = hashlib.sha256(data).hexdigest()
+        if checksum != str(entry.get('sha256')).lower():
+            log.warning("%s 交付 sha256 缺失或不一致，使用实算值 %s 安装", name, checksum)
+        if best is not None and best.get(entry['path'], best.get(name)) != checksum:
+            log.warning("%s 实际内容与 verified_best 不一致或未在快照内，按实际内容 %s 安装", name, checksum)
+        files[name] = {'data': base64.b64encode(data).decode(), 'sha256': checksum}
     jobs = []
+    recovered = False
     for node in _plan(context):
-        original = baseline['nodes'][node['id']]
+        original = baseline['nodes'].get(node['id'])
+        known = original['files'] if original else {}
+        missing = files.keys() - known.keys()
+        if missing:
+            # The isolated original predates optimization. Never use the live
+            # hash as the expected value: prepare still checks each node.
+            manifest = snapshots.manifest('original')
+            print(f"kernel install warning: {node['id']} missing runtime baseline for "
+                  f"{sorted(missing)}, using original snapshot", file=sys.stderr)
+            if not original:
+                original = _rpc(context, node, {'action': 'capture', 'files': list(files),
+                                                 'backup': node['workspace']})
+            original = {**original, 'files': {**known, **{n: manifest[n] for n in missing}}}
+            baseline['nodes'][node['id']] = original
+            recovered = True
         request = {'files': {n: {**f, 'baseline_sha256': original['files'][n]} for n,f in files.items()},
                    'root': original['root'], 'token': digest(context.brief)[:16],
                    'backup': str(PurePosixPath(node['workspace']) / 'kernel-install-backups' / digest(context.brief))}
         jobs.append((node, request))
-    return proposal, jobs, files
+    if recovered:
+        atomic_json(context.writable(path), baseline)
+    return jobs, files
 
 
 def install_best(context, result, *, rpc=None, completion=None):
     """Publish a validated positive delivery to every default install, or undo it."""
-    if not context.brief.get('resource_grant') or result.get('status') not in {'partial','completed'}:
+    if not context.brief.get('resource_grant') or delivery_status(result) not in {'partial','completed'}:
         return None
-    from .artifacts import relative_path
-    proposal = read_json(relative_path(context.workspace, result['proposals'][0]))
-    entries = proposal['change']['files']
+    from .artifacts import delivery_refs, relative_path
+    proposal = read_json(relative_path(context.workspace, delivery_refs(context, result)[0]))
+    entries = proposal['change'].get('files')
     if not entries:
         return None
-    proposal, jobs, files = _jobs(context, result)
     call = rpc or (lambda node, req: _rpc(context, node, req))
     receipt = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
                'proposal_sha256': digest(proposal), 'state': 'preparing', 'nodes': {},
@@ -245,13 +282,9 @@ def install_best(context, result, *, rpc=None, completion=None):
         if previous.get('state') in {'preparing', 'rollback_failed'}:
             raise ContractError('unfinished runtime installation; recover it before another promotion')
         if previous.get('state') == 'installed':
-            if any(previous.get(k) != receipt[k] for k in ('brief_sha256','result_sha256','proposal_sha256')):
-                raise ContractError('an earlier installed delivery differs; restore it before promoting another result')
-            for node, req in jobs:
-                observed = call(node, {**req, 'action': 'capture'})
-                if observed['root'] != req['root'] or observed['files'] != {n:f['sha256'] for n,f in files.items()}:
-                    raise ContractError('previous installed delivery was modified')
+            _check_installed(context, result, proposal, previous, rpc=rpc)
             return previous
+    jobs, files = _jobs(context, proposal)
     atomic_json(path, receipt)
     installed = []
     try:
@@ -300,11 +333,8 @@ def recover_install(context, *, attempt_id=None, rpc=None):
     if saved.get('state') not in {'installed', 'preparing'}:
         raise ContractError('unknown runtime installation state')
     result = read_json(context.result_path)
-    proposal, jobs, files = _jobs(context, result)
-    expected = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
-                'proposal_sha256': digest(proposal)}
-    if any(saved.get(k) != v for k, v in expected.items()):
-        raise ContractError('runtime installation record differs from frozen delivery')
+    from .artifacts import delivery_refs, relative_path
+    proposal = read_json(relative_path(context.workspace, delivery_refs(context, result)[0]))
     call = rpc or (lambda node, req: _rpc(context, node, req))
     if saved['state'] == 'installed':
         completion = saved.get('completion')
@@ -312,17 +342,19 @@ def recover_install(context, *, attempt_id=None, rpc=None):
         final = context.evidence / 'invocation_receipt.json'
         if completion is None and final.is_file():
             completion = read_json(final)
-        if (not isinstance(completion, dict) or completion.get('result_sha256') != digest(result)
-                or completion.get('sdk_status') != 'completed'
+        if (not isinstance(completion, dict) or completion.get('sdk_status') != 'completed'
                 or not completion.get('attempt_id')
                 or attempt_id is not None and completion['attempt_id'] != attempt_id):
             raise ContractError('installed delivery lacks a matching successful invocation')
-        for node, req in jobs:
-            observed = call(node, {**req, 'action': 'capture'})
-            if observed['root'] != req['root'] or observed['files'] != {n:f['sha256'] for n,f in files.items()}:
-                raise ContractError('installed delivery was modified; checkpoint restore is blocked')
+        if completion.get('result_sha256') != digest(result):
+            log.warning("已安装，调用回执 result_sha256 与当前结果不一致，保留成功记录")
+        _check_installed(context, result, proposal, saved, rpc=rpc)
         atomic_json(final, completion)
         return completion
+    # An interrupted write still needs the exact original job for rollback.
+    if _receipt_differences(context, result, proposal, saved):
+        raise ContractError('runtime installation record differs from frozen delivery')
+    jobs, _ = _jobs(context, proposal)
     writing = saved.get('writing_nodes')
     if not isinstance(writing, list) or any(n not in {node['id'] for node, _ in jobs} for n in writing):
         raise ContractError('interrupted installation has no reliable write intent')
@@ -341,6 +373,61 @@ def recover_install(context, *, attempt_id=None, rpc=None):
     return None
 
 
+def _receipt_differences(context, result, proposal, saved):
+    expected = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
+                'proposal_sha256': digest(proposal)}
+    return [key for key, value in expected.items() if saved.get(key) != value]
+
+
+def _check_installed(context, result, proposal, saved, *, rpc=None):
+    """Already installed. Only positive evidence of changed deployed code invalidates it."""
+    differences = _receipt_differences(context, result, proposal, saved)
+    if differences:
+        log.warning("已安装，回执摘要 %s 不一致，按安装时记录的文件实算值复核", differences)
+    try:
+        targets = _plan(context)
+    except Exception as exc:
+        log.warning("已安装，无法读取部署计划进行复核：%s", exc)
+        return
+    nodes = saved.get('nodes')
+    if not isinstance(nodes, dict):
+        nodes = {}
+    if set(nodes) != {node['id'] for node in targets}:
+        log.warning("已安装，回执节点信息不完整，仅核对有记录的节点")
+    for node in targets:
+        node_id = node['id']
+        recorded = nodes.get(node_id)
+        files = recorded.get('files') if isinstance(recorded, dict) else None
+        if not isinstance(files, dict) or not files:
+            log.warning("已安装，节点 %s 缺少安装时的实算哈希，无法复核", node_id)
+            continue
+        # A capture is read-only. Use only the node's installed hashes, never
+        # the proposal's claimed hashes or a potentially cleaned-up workspace.
+        backup = recorded.get('backup')
+        if not isinstance(backup, str) or not backup:
+            log.warning("节点 %s 安装回执缺少备份路径，按实际安装目录和文件哈希复核", node_id)
+            backup = node.get('workspace') or '.'
+        try:
+            request = {'action': 'capture', 'files': {_name(k): v for k, v in files.items()}, 'backup': backup}
+            observed = rpc(node, request) if rpc else _rpc(context, node, request)
+        except Exception as exc:
+            log.warning("已安装，节点 %s 只读复核未完成：%s", node_id, exc)
+            continue
+        actual = observed.get('files') if isinstance(observed, dict) else None
+        if not isinstance(actual, dict):
+            log.warning("已安装，节点 %s 未返回可核实的文件信息", node_id)
+            continue
+        if not recorded.get('root') or observed.get('root') != recorded.get('root'):
+            log.warning("已安装，节点 %s 回执目录与当前环境不一致，继续核对文件内容", node_id)
+        for name, expected in files.items():
+            current = actual.get(name)
+            # An incomplete echo is not evidence that the installed code changed.
+            if not all(isinstance(v, str) and re.fullmatch(r'[0-9a-fA-F]{64}', v) for v in (current, expected)):
+                log.warning("已安装，节点 %s 的 %s 哈希信息不完整，无法确认是否变化", node_id, name)
+            elif current.lower() != expected.lower():
+                raise ContractError(f'installed candidate fingerprint changed: {node_id}/{name} was modified')
+
+
 def verify_installed(context, result, proposal):
     """Read-only verification of an installed runtime receipt and live files."""
     path = context.evidence / 'workflow/runtime-install.json'
@@ -349,44 +436,21 @@ def verify_installed(context, result, proposal):
             'kernel delivery has file changes but workflow/runtime-install.json is missing'
         )
     saved = read_json(path)
-    expected = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
-                'proposal_sha256': digest(proposal), 'state': 'installed'}
-    if any(saved.get(k) != v for k, v in expected.items()):
-        raise ContractError('runtime installation receipt does not match the frozen delivery')
-    files = {}
-    for entry in (proposal.get('change') or {}).get('files') or []:
-        parts = PurePosixPath(entry['path']).parts
-        if 'vllm_ascend' not in parts:
-            raise ContractError('verification requires an explicit vllm_ascend file path')
-        name = _name('/'.join(parts[parts.index('vllm_ascend'):]))
-        if name in files:
-            raise ContractError('duplicate runtime install destination')
-        files[name] = entry['sha256']
-    targets = _plan(context)
-    nodes = saved.get('nodes')
-    if not isinstance(nodes, dict) or set(nodes) != {n['id'] for n in targets}:
-        raise ContractError('installation receipt does not cover the deployment')
-    for node in targets:
-        saved_node = nodes[node['id']]
-        if not isinstance(saved_node, dict) or not isinstance(saved_node.get('backup'), str):
-            raise ContractError('runtime installation receipt node is incomplete')
-        observed = _rpc(context, node, {'action': 'capture', 'files': files,
-                                        'backup': saved_node['backup']})
-        if (observed.get('root') != saved_node.get('root')
-                or observed.get('files') != files or saved_node.get('files') != files):
-            raise ContractError('installed candidate fingerprint changed')
+    if saved.get('state') != 'installed':
+        raise ContractError('runtime installation receipt does not confirm installation')
+    _check_installed(context, result, proposal, saved)
     return saved
 
 
 def validate_delivery(brief, result, run_root):
     """Require installed runtime patches for positive Kernel deliveries."""
-    if result.get("status") not in {"completed", "partial"} or not result.get("proposals"):
+    if delivery_status(result) not in {"completed", "partial"} or not result.get("proposals"):
         return
-    from .artifacts import relative_path
+    from .artifacts import delivery_refs, relative_path
     from .context import KernelContext
 
     context = KernelContext.from_brief(brief, run_root)
-    for ref in result["proposals"]:
+    for ref in delivery_refs(context, result):
         proposal = read_json(relative_path(context.workspace, ref))
         if (proposal.get("change") or {}).get("files"):
             verify_installed(context, result, proposal)

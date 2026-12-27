@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import tempfile
@@ -77,8 +78,12 @@ def require(data: dict, key: str, kind: type, prefix: str = "") -> Any:
 def check_brief(data: dict) -> list[str]:
     from .domain_contract import validate_brief
 
-    validate_brief(data)
+    warnings: list[str] = []
+    validate_brief(data, warnings=warnings)
+    for warning in warnings:
+        logging.getLogger(__name__).warning("Kernel brief: %s", warning)
     return [
+        *warnings,
         "Contract source: domain_agent_io_contract.md (v1.3, domain/slot merge).",
         "kernel is the routing key in domain=; slot is gone; entry=first|reloop is optional.",
         "Process paths are run-root relative or absolute; result references are workspace relative.",

@@ -288,14 +288,11 @@ def test_explicit_goal_only_appears_in_objective():
     assert "judge" not in declared["measurement_protocol"]
 
 
-def test_generation_fails_closed_on_broken_single_sources():
-    """装配期 fail-closed：版本四键缺一、卡号坐标解析不出、模型身份不齐、
-    serve_command 不成形（v1.2① launch.argv 单源）——ValueError，不生成
-    半份 brief（校验器会拒的件，生成器就不该吐出来）。"""
-    with pytest.raises(ValueError, match="env_versions"):
-        build_domain_brief(
-            _sources(env_versions={"vllm": "0.10.1"})  # 只剩一键
-        )
+def test_generation_tolerates_missing_versions_but_requires_execution_inputs():
+    brief = build_domain_brief(_sources(env_versions={"vllm": "0.10.1"}))
+    versions = brief["identity"]["framework"]["versions"]
+    assert versions["vllm"] == "0.10.1"
+    assert versions["vllm_ascend"] == "unknown"
 
     with pytest.raises(ValueError, match="npu_devices"):
         build_domain_brief(

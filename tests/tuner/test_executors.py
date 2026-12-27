@@ -1428,9 +1428,7 @@ def write_aisbench_baseline(deps, perf):
 
 
 def test_baseline_summary_tolerates_relaunched_gpqa_session(tmp_path):
-    """重起调和面：gpqa 侧会话带 relaunched 标（服务释放后按冻结配方重起）
-    时身份戳必异——同配方重起物理等价，基线摘要放行；反向漂移（perf 是重起
-    测的而 gpqa 是旧会话）与普通漂移照旧拒。"""
+    """GPQA 按配方重起正常放行，其他会话差异记告警并保留统计。"""
     from tuner.executors import aisbench_baseline as ais, report
 
     resolved = {"aisbench_args": {"perf": {"input_len": 128, "output_len": 32, "num_prompts": 48, "batch_size": 4}}}
@@ -1452,14 +1450,50 @@ def test_baseline_summary_tolerates_relaunched_gpqa_session(tmp_path):
     deps = _write({"id": "original"}, {"id": "relaunched-s1", "relaunched": True})
     result = report.baseline_summary(make_context("report.baseline_summary", {"resolved": resolved}), deps)
     assert result.ok, result.error
-    # 反向：perf 重起测的，gpqa 旧会话 → 拒
+    # 反向：perf 重起测的，gpqa 旧会话 → 告警
     deps = _write({"id": "relaunched-s1", "relaunched": True}, {"id": "original"})
     result = report.baseline_summary(make_context("report.baseline_summary", {"resolved": resolved}), deps)
-    assert not result.ok and "同一原始服务" in result.error
-    # 普通漂移（无 relaunched 标）→ 拒
+    assert result.ok and any("同一原始服务" in w for w in result.metrics["warnings"])
+    # 普通漂移（无 relaunched 标）→ 告警
     deps = _write({"id": "original"}, {"id": "drifted"})
     result = report.baseline_summary(make_context("report.baseline_summary", {"resolved": resolved}), deps)
-    assert not result.ok and "同一原始服务" in result.error
+    assert result.ok and any("同一原始服务" in w for w in result.metrics["warnings"])
+
+
+def test_baseline_summary_keeps_measured_values_without_auxiliary_fields(tmp_path):
+    from tuner.executors import aisbench_baseline as ais, report
+    from tuner.phases import predicates
+
+    deps = make_deps(tmp_path)
+    write_json(deps.run_dir / ais.PERF_PATH, {"throughput_median": 123.5, "metric_stage": "unknown"})
+    write_json(deps.run_dir / ais.ACCURACY_PATH, {"baseline_protocol": "old", "accuracy_pct": 0})
+    (deps.run_dir / "baseline/resolved.json").write_bytes(b"\xff")
+    result = report.baseline_summary(make_context("report.baseline_summary", {"resolved": "?"}), deps)
+    assert result.ok, result.error
+    summary = json.loads((deps.run_dir / "baseline/baseline.json").read_bytes())
+    assert summary["throughput_median"] == 123.5 and summary["gpqa"]["accuracy_pct"] == 0
+    assert summary["metric_stage"] == "unknown" and summary["bench_lock"] == {}
+    assert summary["warnings"] == result.metrics["warnings"]
+    for field in ("metric_stage", "baseline_protocol", "服务会话", "度量口径"):
+        assert any(field in warning for warning in summary["warnings"])
+    inputs = {"completed_kinds": ["baseline.aisbench_gpqa", "baseline.aisbench_perf"],
+              "domain_next_phase": "DOMAIN_QUANT"}
+    predicates._freeze_baseline_fields(deps.run_dir / "baseline", "baseline/baseline.json", "baseline", inputs)
+    assert predicates._eval_baseline_gates(inputs, is_final=False).target == "DOMAIN_QUANT"
+
+
+@pytest.mark.parametrize("missing", ["throughput_median", "accuracy_pct"])
+def test_baseline_summary_still_needs_both_measurements(tmp_path, missing):
+    from tuner.executors import aisbench_baseline as ais, report
+
+    deps = make_deps(tmp_path)
+    write_aisbench_baseline(deps, {"throughput_median": 123})
+    path = deps.run_dir / (ais.PERF_PATH if missing == "throughput_median" else ais.ACCURACY_PATH)
+    data = json.loads(path.read_bytes())
+    del data[missing]
+    write_json(path, data)
+    result = report.baseline_summary(make_context("report.baseline_summary", {}), deps)
+    assert not result.ok and not (deps.run_dir / "baseline/baseline.json").exists()
 
 
 def test_baseline_summary_records_measured_at(tmp_path):
@@ -1785,6 +1819,17 @@ def _final_report_fixture(
     )
     assert ok, error
     return (run_dir / "final_report.md").read_text(encoding="utf-8")
+
+
+def test_final_report_keeps_warnings_when_usage_is_unavailable(tmp_path, monkeypatch):
+    def unavailable(*args):
+        raise ValueError("stale allocation")
+
+    monkeypatch.setattr("tuner.round_budget.finalize_usage", unavailable)
+    text = _final_report_fixture(tmp_path, baseline={"throughput_median": 42},
+                                 final_bench={"throughput_median": 51, "warnings": ["workload drift"]})
+    assert "stale allocation" in text and "workload drift" in text
+    assert "final_bench/baseline.json" in text
 
 
 def test_final_report_renders_non_operator_findings(tmp_path):

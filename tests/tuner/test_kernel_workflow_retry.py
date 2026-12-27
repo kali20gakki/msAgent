@@ -338,7 +338,8 @@ def test_collect_points_at_stderr_when_the_process_left_no_record(tmp_path):
     assert "ContractError" in result.metrics["stderr_tail"]
 
 
-def test_retry_spawn_reports_the_resume_point(tmp_path, monkeypatch):
+@pytest.mark.parametrize("finalizing", [False, True])
+def test_retry_spawn_reports_the_resume_point(tmp_path, monkeypatch, finalizing):
     """③的发车半边：续跑事实进回执（协调器据它落 kernel_attempt_resumed）。
 
     盯守面此前只看到「又派了一轮 spawn」，分不出重发与续跑。``spawn_attempt``
@@ -359,6 +360,10 @@ def test_retry_spawn_reports_the_resume_point(tmp_path, monkeypatch):
     atomic_json(workspace / "states" / "r03_verify.json",
                 {"meta": {"state": "verify", "round": 3, "status": "committed"}})
     atomic_json(workspace / REPORT_NAME, {"state": "failed", "reason": "exception"})
+    result_path = Path(brief["process"]["result_path"])
+    if finalizing:
+        atomic_json(result_path, {"status": "partial", "proposals": ["best.json"]})
+        atomic_json(workspace / "evidence/workflow/launcher-finalization.json", {"sdk_status": "completed"})
     atomic_json(workspace / domain.SPAWN_FILE_NAME, {
         "pid": 4242, "reap_mark": "mark-prev", "kernel_exit_protocol": 1,
         "spawn_attempt": 1, "deadline_epoch": 1e12,
@@ -370,8 +375,13 @@ def test_retry_spawn_reports_the_resume_point(tmp_path, monkeypatch):
     launch = _FakeLaunch()
     monkeypatch.setattr(domain, "_launch", launch)
     monkeypatch.setattr(domain, "_pid_alive", lambda pid: False)
-    monkeypatch.setattr(domain, "reap_by_mark", lambda mark: [])
+    monkeypatch.setattr(domain, "reap_by_mark", lambda mark: pytest.fail("unconfirmed cleanup"))
+    monkeypatch.setattr(domain, "_stop_domain_services", lambda *_: {
+        "stopped": False, "error": "AISBench cleanup: INVALID_INPUT: unmanifested runtime content",
+    })
 
+    if finalizing:
+        brief["process"]["time_budget"] = {"elapsed_s": 900}
     params = _spawn_params(brief, slot="kernel", spawn_attempt=2, invocation=[
         "{python}", "-m", "domain_agents.kernel.kernel_agent_entry",
         "--brief", "{brief}", "--run-root", "{run_root}"])
@@ -383,6 +393,11 @@ def test_retry_spawn_reports_the_resume_point(tmp_path, monkeypatch):
     assert result.metrics["spawn_attempt"] == 2
     assert launch.calls[-1]["argv"][-1] == "--resume"
     assert domain.read_spawn_record(workspace)["spawn_attempt"] == 2
+    assert domain.read_spawn_record(workspace)["retry_service_cleanup"]["stopped"] is False
+    if finalizing:
+        assert read_json(result_path)["proposals"] == ["best.json"]
+        assert not list(workspace.glob("kernel_result.json.rejected-*"))
+        assert (workspace / "kernel-exit-attempt-1.json").exists()
 
 
 def test_first_spawn_reports_no_resume(tmp_path, monkeypatch):

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
+import math
 import time
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +18,7 @@ from tuner.state.artifacts import atomic_write_json
 
 PLAN = "state/budget-plan.json"
 USAGE = "state/budget-usage.json"
+_LOG = logging.getLogger(__name__)
 
 
 class BudgetInsufficient(ValueError):
@@ -120,6 +123,25 @@ def ensure_plan(root, rounds, clock, registry, *, started_epoch=None, now=None):
     return plan
 
 
+def _deadline(plan, allocation, started):
+    deadlines = []
+    if allocation["max_s"] is not None:
+        deadlines.append(started + allocation["max_s"])
+    if plan["time"]["deadline_epoch"] is not None:
+        deadlines.append(plan["time"]["deadline_epoch"] - MEASUREMENT_RESERVE_S - CLOSING_RESERVE_S)
+    return min(deadlines) if deadlines else None
+
+
+def _save_usage(path, data):
+    known = [v.get("completed_rounds") for v in data["domains"].values()]
+    data["completed_rounds"] = sum(n for n in known if n is not None)
+    data["all_rounds_verified"] = all(n is not None for n in known)
+    try:
+        atomic_write_json(path, data)
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        _LOG.warning("预算用量未能写入，继续沿用原计划和任务书：%s", exc)
+
+
 def control(root, role, *, start=False, now=None):
     """The first role start fixes its clock; retries never grant another window."""
     from tuner.round_budget import read_plan
@@ -128,32 +150,21 @@ def control(root, role, *, start=False, now=None):
         return None
     allocation = plan["allocations"][role]
     path = Path(root) / USAGE
-    if not path.exists():
-        rebuild(root)
-    data = _read(path)
-    if data.get("plan_id") != plan["plan_id"]:
-        raise ValueError("budget usage plan mismatch")
+    data = _usage(root, plan, starting=role)
+    value = data["domains"][role]
     if start:
         data.pop("ended_epoch", None)
         data.pop("workflow_stop_reason", None)
-    value = data["domains"][role]
-    if start:
-        # A retry is the same logical invocation again: the previous attempt's
-        # terminal reason must not keep describing a role that is running now.
+        # A retry clears the previous stop reason, never its original clock.
         value.pop("stop_reason", None)
-    if start and value.get("started_epoch") is None:
-        now = time.time() if now is None else now
-        deadlines = []
-        if allocation["max_s"] is not None:
-            deadlines.append(now + allocation["max_s"])
-        if plan["time"]["deadline_epoch"] is not None:
-            deadlines.append(plan["time"]["deadline_epoch"] - MEASUREMENT_RESERVE_S - CLOSING_RESERVE_S)
-        value.update(started_epoch=now, deadline_epoch=min(deadlines) if deadlines else None, status="running")
-        atomic_write_json(path, data)
-    elif start:
+        if value.get("started_epoch") is None:
+            started = time.time() if now is None else now
+            value["started_epoch"] = started
+            if value.get("deadline_epoch") is None:
+                value["deadline_epoch"] = _deadline(plan, allocation, started)
         value.update(status="running")
         value.pop("ended_epoch", None)
-        atomic_write_json(path, data)
+        _save_usage(path, data)
     return {"version": 2, "plan_id": plan["plan_id"], "allocation_id": allocation["allocation_id"],
             "max_rounds": allocation["assigned_rounds"], "max_s": allocation["max_s"],
             "started_epoch": value.get("started_epoch"), "deadline_epoch": value.get("deadline_epoch")}
@@ -163,72 +174,142 @@ def record(root, role, usage=None, *, ended=False, reason=None):
     from tuner.round_budget import read_plan
     plan = read_plan(root)
     path = Path(root) / USAGE
-    data = _read(path) if path.exists() else {"version": 2, "plan_id": plan["plan_id"], "domains": {}}
-    if data["plan_id"] != plan["plan_id"]:
-        raise ValueError("budget usage plan mismatch")
-    if role not in plan["allocations"]:
-        raise ValueError("budget usage for unallocated role")
-    previous = data["domains"].get(role, {})
-    value = {**previous, **(usage or {})}
+    if not plan or role not in plan["allocations"]:
+        _LOG.warning("%s 没有对应的冻结预算，保留原有用量", role)
+        return
+    data = _usage(root, plan)
+    previous = data["domains"][role]
+    update = dict(usage) if isinstance(usage, dict) else {}
+    if type(update.get("completed_rounds")) is not int:
+        update.pop("completed_rounds", None)
+    value = {**previous, **update}
     if ended:
         value.update(ended_epoch=previous.get("ended_epoch") or time.time(), status="finished", stop_reason=reason)
     data["domains"][role] = value
-    known = [v.get("completed_rounds") for v in data["domains"].values()]
-    data["completed_rounds"] = sum(n for n in known if n is not None)
-    data["all_rounds_verified"] = all(n is not None for n in known)
     data["updated_epoch"] = time.time()
-    atomic_write_json(path, data)
+    _save_usage(path, data)
 
 
 def finish(root, reason):
     """Freeze task elapsed time only after its roles have actually returned."""
-    path = Path(root) / USAGE
-    if not path.exists():
-        rebuild(root)
-    data = _read(path)
+    from tuner.round_budget import read_plan
+    plan = read_plan(root)
+    if not plan or plan["version"] != 2:
+        return
+    data = _usage(root, plan)
     if any(v.get("status") == "running" for v in data["domains"].values()):
         return
     data.update(ended_epoch=data.get("ended_epoch") or time.time(), workflow_stop_reason=reason)
-    atomic_write_json(path, data)
+    _save_usage(Path(root) / USAGE, data)
+
+
+def _epoch(value):
+    if type(value) in (int, float) and 0 <= value < math.inf:
+        try:
+            return float(value)
+        except OverflowError:
+            pass
+    return None
+
+
+def _recover_role(root, role, allocation):
+    """Recover one allocation from its own handoff, independently of other roles."""
+    folders = [root / "domains" / role]
+    if role == "kernel":
+        folders.append(root / "kernel")
+    recovered = {}
+    for folder in folders:
+        for path in folder.glob("*/handoff_brief.json"):
+            try:
+                brief = _read(path)
+                process = brief["process"]
+                budget = process.get("budget_control") or {}
+                if budget.get("allocation_id") != allocation["allocation_id"]:
+                    continue
+                started = _epoch(budget.get("started_epoch"))
+                previous = recovered.get("started_epoch")
+                if previous is not None:
+                    _LOG.warning("%s 有多份预算记录，沿用最早的调用时间", role)
+                    if started is None or started >= previous:
+                        continue
+                recovered = {"started_epoch": started, "deadline_epoch": _epoch(budget.get("deadline_epoch")),
+                             "status": "running"}
+                from tuner.executors.domain import _pid_alive, read_spawn_record
+                spawn = read_spawn_record(path.parent) or {}
+                if started is None:
+                    recovered["started_epoch"] = _epoch(spawn.get("started_epoch"))
+                result = root / process["result_path"]
+                done = result.is_file() and not (spawn.get("pid") and _pid_alive(spawn["pid"]))
+                if done:
+                    recovered.update(ended_epoch=result.stat().st_mtime, status="finished")
+                if allocation["validator"]:
+                    module, name = allocation["validator"].split(":")
+                    claimed = _read(result).get("round_usage") if done else None
+                    usage = getattr(importlib.import_module(module), name)(brief, root, claimed)
+                    recovered.update(usage, verified=True)
+            except Exception as exc:
+                # A progress adapter or broken evidence must never discard a recovered clock.
+                _LOG.warning("%s 预算用量无法完全恢复，保留已有记录：%s", role, exc)
+                recovered["verification_error"] = str(exc)
+    return recovered
+
+
+def _usage(root, plan, *, starting=None):
+    """Usage is a cache. Repair missing rows without replacing the signed allocation."""
+    root = Path(root)
+    path = root / USAGE
+    try:
+        data = _read(path)
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        _LOG.warning("预算用量文件不可读，从任务书恢复：%s", exc)
+        data = {}
+    if not isinstance(data, dict) or data.get("plan_id") != plan["plan_id"]:
+        if path.exists():
+            _LOG.warning("预算用量无法关联当前计划，从本次任务书恢复")
+        data = {"version": 2, "plan_id": plan["plan_id"]}
+    rows = data.get("domains")
+    domains = {}
+    for role, allocation in plan["allocations"].items():
+        row = rows.get(role) if isinstance(rows, dict) else None
+        value = dict(row) if isinstance(row, dict) else {}
+        for key in ("started_epoch", "deadline_epoch", "ended_epoch"):
+            if key in value and _epoch(value[key]) is None:
+                value.pop(key)
+        started = value.get("started_epoch")
+        missing_clock = started is None and value.get("status") not in ("pending", "skipped")
+        if started is not None and "deadline_epoch" not in value:
+            missing_clock = _deadline(plan, allocation, started) is not None
+        # A pending cache row may be stale if the previous start could not be saved.
+        if missing_clock or (role == starting and started is None):
+            if missing_clock and path.exists():
+                _LOG.warning("%s 预算记录不完整，尝试恢复原有用量和截止时间", role)
+            recovered = _recover_role(root, role, allocation)
+            if recovered and value.get("status") == "pending":
+                value.pop("status")
+            if type(value.get("completed_rounds")) is not int:
+                value.pop("completed_rounds", None)
+                value.pop("verified", None)
+            value = {**recovered, **value}
+        if value.get("started_epoch") is not None and value.get("deadline_epoch") is None:
+            value["deadline_epoch"] = _deadline(plan, allocation, value["started_epoch"])
+        value.setdefault("status", "skipped" if allocation["skipped"] else "pending")
+        if type(value.get("completed_rounds")) is not int:
+            value.update(completed_rounds=None, verified=False)
+        value.setdefault("verified", False)
+        domains[role] = value
+    if "ended_epoch" in data and _epoch(data["ended_epoch"]) is None:
+        data.pop("ended_epoch")
+    data["domains"] = domains
+    return data
 
 
 def rebuild(root):
     from tuner.round_budget import read_plan
     plan = read_plan(root)
-    path = Path(root) / USAGE
-    if path.exists():
-        return
-    domains = {}
-    for role, allocation in plan["allocations"].items():
-        domains[role] = {"completed_rounds": None, "verified": False, "status": "skipped" if allocation["skipped"] else "pending"}
-        folders = [Path(root) / "domains" / role, Path(root) / "kernel"] if role == "kernel" else [Path(root) / "domains" / role]
-        seen = False
-        for folder in folders:
-            for brief_path in folder.glob("*/handoff_brief.json"):
-                brief = _read(brief_path)
-                budget = brief.get("process", {}).get("budget_control")
-                if not budget or budget["allocation_id"] != allocation["allocation_id"]:
-                    continue
-                if seen:
-                    raise ValueError(f"{role}: one allocation cannot belong to multiple invocations")
-                seen = True
-                domains[role].update(started_epoch=budget["started_epoch"], deadline_epoch=budget["deadline_epoch"], status="running")
-                result = Path(root) / brief["process"]["result_path"]
-                spawn = _read(brief_path.parent / "spawn.json") if (brief_path.parent / "spawn.json").exists() else {}
-                from tuner.executors.domain import _pid_alive
-                alive = bool(spawn.get("pid") and _pid_alive(spawn["pid"]))
-                if result.exists() and not alive:
-                    domains[role].update(ended_epoch=result.stat().st_mtime, status="finished")
-                if allocation["validator"]:
-                    module, name = allocation["validator"].split(":")
-                    try:
-                        claimed = _read(result).get("round_usage") if result.exists() and not alive else None
-                        usage = getattr(importlib.import_module(module), name)(brief, Path(root), claimed)
-                    except (ValueError, OSError, KeyError) as exc:
-                        domains[role]["verification_error"] = str(exc)
-                    else:
-                        domains[role].update(usage, verified=True)
-    atomic_write_json(path, {"version": 2, "plan_id": plan["plan_id"], "domains": domains})
+    if plan and plan["version"] == 2:
+        _save_usage(Path(root) / USAGE, _usage(root, plan))
 
 
 def summary(root):
@@ -236,9 +317,7 @@ def summary(root):
     plan = read_plan(root)
     if not plan or plan["version"] != 2:
         return None
-    data = _read(Path(root) / USAGE) if (Path(root) / USAGE).exists() else {"domains": {}}
-    if data.get("plan_id", plan["plan_id"]) != plan["plan_id"]:
-        raise ValueError("budget usage plan mismatch")
+    data = _usage(root, plan)
     now = time.time()
     task_end = data.get("ended_epoch") or now
     domains = {}

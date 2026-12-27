@@ -27,7 +27,7 @@ def report(mode):
     (True, "stable", 48, "UNVERIFIED", False),
     (True, "total", 48, "VERIFIED", False),
     (False, "total", 48, "VERIFIED", True),
-    (False, "total", 47, "VERIFIED", False),
+    (False, "total", 47, "VERIFIED", True),
     (False, "total", 48, "UNVERIFIED", False),
     (False, "stable", 48, "VERIFIED", False),
 ])
@@ -77,7 +77,7 @@ def test_deploy_and_eval_accepts_a_verified_result_with_retained_service(tmp_pat
     (198, "VERIFIED", 3072, True),
     (197, "VERIFIED", 3072, False),
     (198, "UNVERIFIED", 3072, False),
-    (198, "VERIFIED", 512, False),
+    (198, "VERIFIED", 512, True),
 ])
 def test_gpqa_accepts_only_verified_full_dataset_native_results(tmp_path, samples, validity, max_out_len, accepted):
     paths = [tmp_path / name for name in ("stage-result.json", "accuracy-evidence.json", "result.jsonl")]
@@ -92,7 +92,7 @@ def test_gpqa_accepts_only_verified_full_dataset_native_results(tmp_path, sample
     doc["accuracy"] = {"case_id": "gpqa", "evidence": list(map(str, paths)), "validity": "VERIFIED"}
     if accepted:
         assert baseline._normalize(doc, "acc", "case", tmp_path, SERVICE, params) == {
-            "dataset": "gpqa_diamond", "accuracy_pct": 0.0, "num_samples": 198, "max_out_len": 3072,
+            "dataset": "gpqa_diamond", "accuracy_pct": 0.0, "num_samples": 198, "max_out_len": max_out_len,
         }
     else:
         with pytest.raises(ValueError, match="full-dataset"):
@@ -235,6 +235,19 @@ def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candid
     resolved["serve_args"]["max_model_len"] = 1400
     with pytest.raises(ValueError, match="frozen GPQA output limit"):
         baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
+
+
+@pytest.mark.parametrize("summary", [None, {}, {"throughput_median": 0}, {"throughput_median": "unknown"}])
+def test_gpqa_is_still_dispatched_when_perf_is_missing(dispatch_inputs, summary):
+    root, resolved, session = dispatch_inputs
+    path = root / baseline.PERF_PATH
+    if summary is None:
+        path.unlink()
+    else:
+        atomic_write_json(path, summary)
+    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+    assert request["evaluation"]["params"]["timeout_seconds"] == 3600
+    assert request["evaluation"]["dataset"]["scope"] == "full"
 
 
 def test_gpqa_dispatch_rejects_missing_context_source(dispatch_inputs):

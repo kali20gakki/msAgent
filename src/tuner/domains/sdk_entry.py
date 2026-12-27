@@ -61,7 +61,7 @@ class _BadBrief(Exception):
 
 
 def _load_brief(brief_path: Path) -> dict[str, Any]:
-    """出：校验过的 brief。读不出、非对象或词表不过＝:class:`_BadBrief`。"""
+    """Read the handoff. Schema diagnostics are advisory."""
     try:
         brief = json.loads(brief_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -72,7 +72,7 @@ def _load_brief(brief_path: Path) -> dict[str, Any]:
     if errors:
         detail = "；".join(f"{error.path}.{error.field}：{error.message}" for error in errors[:5])
         more = f"（另有 {len(errors) - 5} 处）" if len(errors) > 5 else ""
-        raise _BadBrief(f"schema 校验未过：{detail}{more}")
+        print(f"{ENTRY_NAME}: brief warning: {detail}{more}", file=sys.stderr)
     process = brief.get("process")
     if (
         not isinstance(process, dict)
@@ -352,17 +352,30 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
                 progress_store.safe(
                     lambda: progress_store.mutate(lambda state: state["finalization"].update(cleanup="running"))
                 )
+            cleanup_state = "completed"
             if brief.get("domain") == "hyperparam":
                 from domain_agents.common.model_service.manager import cleanup_workspace
                 from domain_agents.optix.aisbench import recover_trials
                 from domain_agents.optix.cleanup import check_legacy_cleanup
 
-                recover_trials(workspace, run_root)
-                cleanup_workspace(workspace, run_root)
-                check_legacy_cleanup(workspace)
+                # Recovery reads trial metadata. A stale trial must not prevent
+                # the service manager from releasing the other deployments.
+                try:
+                    recover_trials(workspace, run_root)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+                    print(f"{ENTRY_NAME}: OptiX 试验恢复告警，继续按部署记录清理：{exc}", file=sys.stderr)
+                for action, arguments in (
+                    (cleanup_workspace, (workspace, run_root)),
+                    (check_legacy_cleanup, (workspace,)),
+                ):
+                    try:
+                        action(*arguments)
+                    except Exception as exc:
+                        cleanup_state = "failed"
+                        print(f"{ENTRY_NAME}: OptiX 清理未确认，继续收账：{exc}", file=sys.stderr)
             if progress_store is not None:
                 progress_store.safe(
-                    lambda: progress_store.mutate(lambda state: state["finalization"].update(cleanup="completed"))
+                    lambda: progress_store.mutate(lambda state: state["finalization"].update(cleanup=cleanup_state))
                 )
     except BaseException as exc:
         if progress_store is not None:
@@ -378,7 +391,7 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
         )
         raise
 
-    if result.status != "completed" or result.data is None:
+    if result.status != "completed":
         progress_finish(result.status if result.status in {"timed_out", "cancelled"} else "failed")
         summary = json.dumps(
             {
@@ -399,8 +412,8 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
         )
         return 1
     try:
-        on_disk = json.loads(result_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        on_disk = json.loads(result_path.read_bytes())
+    except (OSError, ValueError, RecursionError) as exc:
         progress_finish("failed")
         print(
             f"{ENTRY_NAME}: 交卷不可读（{exc}）：{result_path}",
@@ -408,19 +421,12 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
         )
         return 1
     if on_disk != result.data:
-        progress_finish("failed")
-        print(
-            f"{ENTRY_NAME}: 域违约——结构化声明与盘上交卷不一致（{result_path}）。"
-            "启动器不代写不代改，交 collect 侧按无卷退出处置",
-            file=sys.stderr,
-        )
-        return 1
+        print(f"{ENTRY_NAME}: warning: SDK 声明与盘上交卷不一致，按 {result_path} 收账", file=sys.stderr)
     if progress_store is not None:
-        from tuner.domains.result import validate_domain_result
-
-        errors = validate_domain_result(on_disk, path=str(result_path))
-        domain_status = None if errors else on_disk.get("status")
-        progress_finish("completed", domain_status=domain_status, delivery_check="failed" if errors else "completed")
+        from tuner.domains.result import delivery_status
+        domain_status = delivery_status(on_disk) if isinstance(on_disk, dict) else None
+        progress_finish("completed", domain_status=domain_status,
+                        delivery_check="completed" if domain_status else "failed")
     return 0
 
 

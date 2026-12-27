@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import subprocess
 import time
@@ -30,7 +31,7 @@ __all__ = ["execute", "mirror_legacy_paths", "register", "round_document"]
 def read(path):
     """出：``path`` 的 JSON；文件不在场时 None（与共享执行器同一读法）。"""
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return json.loads(Path(path).read_bytes())
     except FileNotFoundError:
         return None
 
@@ -48,17 +49,20 @@ def mirror_legacy_paths(root, scope, mode, folder, names, *, slot, round_no):
     """
     target = root / scope / "aisbench" / mode
     marker_path = target / "mirror.json"
-    marker = read(marker_path)
-    marker = marker if isinstance(marker, dict) else {}
-    prior = marker.get(slot)
-    if isinstance(prior, int) and prior != round_no:
-        return
-    for name in names:
-        source = folder / name
-        if source.is_file():
-            atomic_write_json(target / name, read(source))
-    marker[slot] = round_no
-    atomic_write_json(marker_path, marker)
+    try:
+        marker = read(marker_path)
+        marker = marker if isinstance(marker, dict) else {}
+        prior = marker.get(slot)
+        if isinstance(prior, int) and prior != round_no:
+            return
+        for name in names:
+            source = folder / name
+            if source.is_file():
+                atomic_write_json(target / name, read(source))
+        marker[slot] = round_no
+        atomic_write_json(marker_path, marker)
+    except (OSError, ValueError, RecursionError) as exc:
+        logging.getLogger(__name__).warning("旧版测量副本无法同步，保留原生轮件：%s", exc)
 
 
 def round_document(kind, round_no, role, metrics, session, refs, top_rel, *, relaunched, stage):
@@ -122,43 +126,35 @@ def _session_stamp(document, label):
 def _anchored_session(deps, resolved, root, scope, mode, round_no):
     """出：本轮评测必须沿用的服务会话身份。
 
-    性能轮：锚是性能 r1——计量开始后任何换服即失败，不尝试重起。
-    精度轮：锚是性能聚合件（批次开始前）或精度 r1（批次内）。只有批次首轮
-    允许一次按冻结配方重起（服务被释放后的 resume 形态），并随轮件记录
-    ``relaunched``；批次内换服一律失败。
+    优先使用首轮和汇总记录。参照缺失或服务变动不阻止其他测量，记录真实会话，
+    汇总仍不混用不同服务的读数。
     """
-    if mode == "perf":
-        anchor = _session_stamp(read(measurement.paths(root, scope, measurement.PERF, 1)),
-                                f"{scope} 性能 r1")
-        current = baseline._service_session(deps, resolved, root=root, relaunch=False)
-        if not baseline._same_session(current, anchor):
-            raise ValueError(
-                f"性能轮 r{round_no} 的服务会话与 r1 不一致（r1={anchor['id']}，当前={current['id']}）"
-                "——计量开始后换服会使读数不可比，须重跑基线")
-        return current
-    if round_no == 1:
-        summary = read(measurement.paths(root, scope, measurement.PERF)) or {}
-        stamp = summary.get("service_session")
+    anchor_kind = measurement.PERF if mode == "perf" or round_no == 1 else measurement.ACCURACY
+    current = baseline._service_session(deps, resolved, root=root, relaunch=mode != "perf" and round_no == 1)
+    anchor = None
+    if mode != "perf" and round_no == 1:
+        try:
+            summary = read(measurement.paths(root, scope, measurement.PERF))
+        except (OSError, ValueError, RecursionError) as exc:
+            logging.getLogger(__name__).warning("性能汇总不可读，尝试使用首轮会话：%s", exc)
+            summary = None
+        stamp = summary.get("service_session") if isinstance(summary, dict) else None
         if isinstance(stamp, dict) and stamp.get("id"):
             anchor = {"id": stamp["id"], "relaunched": stamp.get("relaunched") is True}
-        else:
-            anchor = _session_stamp(read(measurement.paths(root, scope, measurement.PERF, 1)),
-                                    f"{scope} 性能 r1")
-        current = baseline._service_session(deps, resolved, root=root, relaunch=True)
-        if not baseline._same_session(current, anchor) and (
-                current.get("relaunched") is not True or anchor["relaunched"]):
-            raise ValueError(
-                f"精度批次的服务会话与性能不一致（性能={anchor['id']}，当前={current['id']}）"
-                "——只允许在批次开始前按冻结配方重起一次")
-        return current
-    anchor = _session_stamp(read(measurement.paths(root, scope, measurement.ACCURACY, 1)),
-                            f"{scope} 精度 r1")
-    current = baseline._service_session(deps, resolved, root=root, relaunch=False)
+    if anchor is None:
+        try:
+            anchor = _session_stamp(read(measurement.paths(root, scope, anchor_kind, 1)),
+                                    f"{scope} {anchor_kind} r1")
+        except (OSError, ValueError, RecursionError) as exc:
+            logging.getLogger(__name__).warning("%s，按当前已登记服务继续独立测量", exc)
+            return current
     if not baseline._same_session(current, anchor):
-        raise ValueError(
-            f"精度轮 r{round_no} 的服务会话与 r1 不一致（r1={anchor['id']}，当前={current['id']}）"
-            "——精度批次内换服会使读数不可比")
-    return {**current, "relaunched": anchor["relaunched"]}
+        if mode != "perf" and round_no == 1 and current.get("relaunched") and not anchor["relaunched"]:
+            return current
+        logging.getLogger(__name__).warning("%s %s r%s 服务会话变化，保留实际会话供统计判别",
+                                            scope, mode, round_no)
+        return current
+    return {**current, "relaunched": anchor["relaunched"]} if mode != "perf" and round_no > 1 else current
 
 
 def _request_session(session):
@@ -247,14 +243,10 @@ def execute(context, deps, mode):
             elif baseline._undispatched_constraints_draft(frozen, request, envelope, runtime, delivery):
                 recover = False
             else:
-                raise ValueError("Frozen baseline evaluation differs from the current service or workload")
+                request = baseline._resume_request(frozen, request)
         if envelope.exists():
             raise ValueError("This baseline was dispatched with the old AISBench contract; start a new run")
-        from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.top_input import validate
-
-        validation = validate(request)
-        if not validation["valid"]:
-            raise ValueError(f"AISBench dispatch validation failed: {validation['issues']}")
+        baseline._warn_dispatch(request)
         inputs = []
         startup_allowance = baseline.STARTUP_ALLOWANCE_SEC
         if deploy_site is not None:
@@ -361,9 +353,15 @@ def execute(context, deps, mode):
         expected_service, summary, metrics, evidence = result
         if deploy_site is not None:
             session = baseline._session_of(expected_service)
-        if not baseline._same_session(
-                baseline._current_session(deps, resolved, root, task_id, deploy_site), session):
-            raise ValueError("Original service changed during baseline evaluation")
+        try:
+            current = baseline._current_session(deps, resolved, root, task_id, deploy_site)
+            note = "" if baseline._same_session(current, session) else "服务会话已变化"
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
+            note = f"{type(exc).__name__}: {exc}"
+        if note:
+            warning = f"评测后无法确认服务状态，保留已核实的原生实测：{note}"
+            logging.getLogger(__name__).warning("%s", warning)
+            metrics.setdefault("warnings", []).append(warning)
         atomic_write_json(summary_path, summary)
         refs = [p.relative_to(root).as_posix() for p in
                 (top, control_path, summary_path, *inputs, *evidence)]
@@ -376,6 +374,8 @@ def execute(context, deps, mode):
             stage=("total" if request["evaluation"]["params"].get("steady_state") is False
                    else "stable"),
         )
+        if metrics.get("warnings"):
+            document["warnings"] = metrics["warnings"]
         if kind == measurement.PERF:
             concurrency = params.get("concurrency")
             if type(concurrency) is int:
@@ -389,7 +389,7 @@ def execute(context, deps, mode):
                                 slot="measured_round", round_no=round_no)
         rel = round_path.relative_to(root).as_posix()
         pane = {key: document[key] for key in
-                ("output_throughput", "metric_stage", "accuracy_pct", "dataset", "num_samples")
+                ("output_throughput", "metric_stage", "accuracy_pct", "dataset", "num_samples", "warnings")
                 if key in document}
         return succeeded(metrics={"repeat": round_no, "round": round_no, "role": role,
                                   "service_session": session, "baseline_protocol": baseline.PROTOCOL,

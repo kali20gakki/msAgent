@@ -58,6 +58,84 @@ def test_retry_and_cache_loss_keep_original_deadline(tmp_path):
     assert control(tmp_path, "kernel", start=True, now=3000) == first
 
 
+@pytest.mark.parametrize("damage", ["missing", "null", "missing_domains", "not_object", "truncated", "stale"])
+def test_damaged_usage_recovers_deadline_and_allows_next_role(tmp_path, damage, caplog):
+    plan = ensure_plan(tmp_path, {"total_rounds": 12}, {"total_minutes": 240}, registry(),
+                       started_epoch=1000, now=1600)
+    first = control(tmp_path, "kernel", start=True, now=1700)
+    folder = tmp_path / "kernel/c0-r1"
+    folder.mkdir(parents=True)
+    brief = {"process": {"budget_control": first, "result_path": str(folder / "kernel_result.json")}}
+    (folder / "handoff_brief.json").write_text(json.dumps(brief))
+    path = tmp_path / "state/budget-usage.json"
+    data = json.loads(path.read_bytes())
+    if damage == "missing":
+        data["domains"].pop("hyperparam")
+        data["domains"].pop("kernel")
+    elif damage == "null":
+        data["domains"]["kernel"] = None
+        data["domains"]["hyperparam"] = "bad"
+    elif damage == "missing_domains":
+        data.pop("domains")
+    elif damage == "not_object":
+        data = []
+    elif damage == "stale":
+        data["plan_id"] = "different"
+    path.write_text("{" if damage == "truncated" else json.dumps(data))
+
+    snapshot = summary(tmp_path)
+    assert snapshot["domains"]["hyperparam"]["completed_rounds"] is None
+    assert snapshot["domains"]["kernel"]["deadline_epoch"] == first["deadline_epoch"]
+    assert control(tmp_path, "kernel", start=True, now=2100) == first
+    next_role = control(tmp_path, "hyperparam", start=True, now=2300)
+    assert next_role["started_epoch"] == 2300 and next_role["max_rounds"] == 3
+    assert read_plan(tmp_path) == plan
+    assert caplog.records
+
+
+def test_budget_repairs_only_missing_fields_and_keeps_known_usage(tmp_path):
+    ensure_plan(tmp_path, {"total_rounds": 12}, {"total_minutes": 240}, registry(),
+                started_epoch=1000, now=1600)
+    first = control(tmp_path, "kernel", start=True, now=1700)
+    record(tmp_path, "kernel", {"completed_rounds": 2, "verified": True})
+    path = tmp_path / "state/budget-usage.json"
+    data = json.loads(path.read_bytes())
+    data["domains"]["kernel"]["deadline_epoch"] = "bad"
+    data["domains"].pop("hyperparam")
+    path.write_text(json.dumps(data))
+    from test_bench_spec import _sources
+    from tuner.domains.brief import build_domain_brief
+    brief = build_domain_brief(_sources(tmp_path))
+    assert brief["process"]["budget_control"]["max_rounds"] == 3
+    assert control(tmp_path, "kernel", start=True, now=2600) == first
+    record(tmp_path, "kernel", {"completed_rounds": None, "verified": False})
+    data = json.loads(path.read_bytes())
+    assert data["domains"]["kernel"]["completed_rounds"] == 2
+    assert data["domains"]["hyperparam"]["completed_rounds"] is None
+
+
+def test_stale_pending_budget_uses_original_brief_on_retry(tmp_path, monkeypatch):
+    ensure_plan(tmp_path, {}, {"exact_minutes": {"kernel": 30}}, registry(), started_epoch=1000, now=1300)
+    with monkeypatch.context() as patch:
+        def disk_error(*args):
+            raise OSError("cannot write usage")
+        patch.setattr("tuner.budget.atomic_write_json", disk_error)
+        first = control(tmp_path, "kernel", start=True, now=1500)
+    folder = tmp_path / "kernel/c0-r1"
+    folder.mkdir(parents=True)
+    brief = {"process": {"budget_control": first, "result_path": "kernel_result.json"}}
+    (folder / "handoff_brief.json").write_text(json.dumps(brief))
+    assert control(tmp_path, "kernel", start=True, now=1800) == first
+
+
+def test_old_usage_cannot_override_current_clock_or_block_next_role(tmp_path):
+    ensure_plan(tmp_path, {}, {"total_minutes": 240}, registry(), started_epoch=1000, now=1600)
+    first = control(tmp_path, "kernel", start=True, now=1700)
+    (tmp_path / "state/round-usage.json").write_text("{broken")
+    assert control(tmp_path, "kernel", start=True, now=2200) == first
+    assert control(tmp_path, "hyperparam", start=True, now=2400)["started_epoch"] == 2400
+
+
 def test_global_cutoff_tightens_late_role_but_does_not_finish_it(tmp_path):
     ensure_plan(tmp_path, {}, {"total_minutes": 190}, registry(), started_epoch=1000, now=1000)
     grant = control(tmp_path, "kernel", start=True, now=6300)

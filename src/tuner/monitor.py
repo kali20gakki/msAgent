@@ -298,7 +298,7 @@ class RunMonitor:
         from tuner.round_budget import summary
         try:
             rounds = summary(self.run_dir)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
             rounds = None
         from tuner.token_meter import read_usage
         tokens = read_usage(self.run_dir)

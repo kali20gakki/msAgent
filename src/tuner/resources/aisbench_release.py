@@ -14,7 +14,7 @@ from tuner.state.artifacts import atomic_write_json
 
 
 def _read(path):
-    return json.loads(path.read_text(encoding='utf-8'))
+    return json.loads(path.read_bytes())
 
 
 def _cli(config, deadline, *args):
@@ -34,15 +34,25 @@ def _cli(config, deadline, *args):
     return reply
 
 
+def _released_receipt(path, service):
+    try:
+        receipt = _read(path)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, RecursionError) as exc:
+        logging.getLogger(__name__).warning("释放回执不可读，改用原生任务状态：%s", exc)
+        return False
+    return (isinstance(receipt, dict) and receipt.get('service_id') == service['service_id']
+            and receipt.get('task_state') == 'RELEASED')
+
+
 def stop(runtime: Path, service: dict, timeout_sec: float, *, config: Path | None = None) -> bool:
     """Use the public CLI and keep receipts; never fall back to a local kill for PD."""
     task = runtime.name
     state = runtime / 'tuner-release.json'
     completed = runtime / 'tuner-release-confirmed.json'
-    if completed.is_file():
-        receipt = _read(completed)
-        if receipt.get('service_id') == service['service_id'] and receipt.get('task_state') == 'RELEASED':
-            return False
+    if _released_receipt(completed, service):
+        return False
     deadline = time.monotonic() + timeout_sec
     if config is None:
         # Compatibility for callers which have no persisted control binding.
@@ -186,32 +196,40 @@ def recover_owned_task(runtime, config, timeout_sec=180.0):
         raise ValueError("AISBench recovery did not confirm runtime stop")
 
 
-def stop_owned(runtime, service, *, config=None):
-    """Use normal release if reachable, or the frozen AISBench executor after a crash."""
-    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.process_io import probe_identity
-
-    identity = _identity(runtime)
+def release_confirmed(runtime, service, *, identity=None):
+    """Check existing release evidence without probing or stopping a service."""
+    if identity is None:
+        identity = _identity(runtime)
     if any(service.get(key) != identity[key] for key in ('task_id', 'bundle_sha256', 'runtime_sha256')):
         raise ValueError(f'AISBench service and launch identity differ: {runtime}')
-    receipt = runtime / 'tuner-release-confirmed.json'
-    if receipt.is_file() and _read(receipt) == {'service_id': service['service_id'], 'task_state': 'RELEASED'}:
-        return
+    if _released_receipt(runtime / 'tuner-release-confirmed.json', service):
+        return True
     state = _read(runtime / 'state.json')
     if state.get('task_id') != identity['task_id'] or state.get('service_id') != service['service_id']:
         raise ValueError(f'AISBench state does not match the registered service: {runtime}')
     if state.get('state') == 'RELEASED':
-        return
+        return True
     if state.get('state') == 'CANCELLED':
         from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.task_snapshot import runtime_stopped
         events = _events(runtime)
         if (events and events[-1]['type'] == 'operation.cancelled'
                 and events[-1]['data'].get('cleanup_status') == 'VERIFIED'
                 and not state.get('operation_id') and runtime_stopped(runtime)):
-            return
+            return True
+    return False
+
+
+def stop_owned(runtime, service, *, config=None):
+    """Use normal release if reachable, or the frozen AISBench executor after a crash."""
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.process_io import probe_identity
+
+    identity = _identity(runtime)
+    if release_confirmed(runtime, service, identity=identity):
+        return
     try:
         live = probe_identity(runtime, identity['task_id'], timeout=2)
     except (FileNotFoundError, ConnectionRefusedError):
-        _release_offline(runtime, identity, service, receipt)
+        _release_offline(runtime, identity, service, runtime / 'tuner-release-confirmed.json')
         return
     if live.get('identity') != identity:
         raise ValueError(f'AISBench socket belongs to another task: {runtime}')
@@ -250,7 +268,7 @@ def _release_offline(runtime, identity, service, receipt):
     # Use the same lock as AISBench's server. A live runtime may be unreachable
     # temporarily, and only one release path may operate on its frozen inventory.
     with exclusive(runtime / '.runtime/task.lock'):
-        if receipt.is_file() and _read(receipt) == {'service_id': service['service_id'], 'task_state': 'RELEASED'}:
+        if _released_receipt(receipt, service):
             return
         events = _events(runtime)
         state = _read(runtime / 'state.json')

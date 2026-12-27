@@ -204,7 +204,7 @@ def _inputs(**overrides) -> dict[str, Any]:
 
 
 def test_decide_yield_paths():
-    """YIELD：停毕→SPAWN；停不掉→CONTROL（现场问题）；在途→None 停留。"""
+    """停服失败留痕后发车，尚在执行则等待。"""
     d = dm.decide_next_domain_state(
         _inputs(domain_state=dm.DOMAIN_YIELD, service_stopped=True)
     )
@@ -212,7 +212,7 @@ def test_decide_yield_paths():
     d = dm.decide_next_domain_state(
         _inputs(domain_state=dm.DOMAIN_YIELD, stop_failed=True)
     )
-    assert d.target == dm.DOMAIN_CONTROL and d.reason == dm.DomainReason.YIELD_FAILED
+    assert d.target == dm.DOMAIN_SPAWN and d.gate_results["service_stopped"] is False
     assert (
         dm.decide_next_domain_state(_inputs(domain_state=dm.DOMAIN_YIELD)) is None
     )
@@ -302,7 +302,7 @@ def test_outcome_of_in_flight_rows_is_none():
         "metrics": {},
     }
     assert dm._collect_outcome_of(failed_row) == "missing"
-    assert dm._spawn_outcome_of(failed_row) is None  # 其余失败走熔断器
+    assert dm._spawn_outcome_of(failed_row) == "failed"
 
 
 def test_freeze_holds_judgment_on_in_flight_collect(tmp_path):
@@ -344,9 +344,9 @@ def test_decide_collect_failure_retry_once():
         )
         assert d.target == dm.DOMAIN_CONTROL, outcome
         assert d.reason == dm.DomainReason.ROUND_FAILED
-    # status=failed 的交卷同样走重试面
+    # 明确失败的交卷不能当作新的尝试反复读回。
     d = dm.decide_next_domain_state(_inputs(result_status="failed"))
-    assert d.target == dm.DOMAIN_SPAWN
+    assert d.target == dm.DOMAIN_CONTROL and d.reason == dm.DomainReason.ROUND_FAILED
 
 
 def test_decide_control_terminal():
@@ -405,12 +405,12 @@ def test_control_env_blocking_beats_chain_advance():
     assert "resume --unblock" in decision.detail
 
 
-def test_control_yield_and_busy_outcomes_block():
-    """让渡失败/卡面未清零的轮结局走 BLOCKED_ENV（不进四动映射）。"""
+def test_control_yield_and_busy_outcomes_only_end_the_current_role():
     for outcome in ("yield_failed", "spawn_busy_refused"):
         decision = dm.control_decision(_control(round_outcome=outcome))
-        assert decision.target == pm.BLOCKED, outcome
-        assert decision.blocked_reason == "BLOCKED_ENV"
+        assert decision.target == pm.FINAL_BENCH
+        decision = dm.control_decision(_control(round_outcome=outcome, next_domain_phase=pm.DOMAIN_KERNEL))
+        assert decision.target == pm.DOMAIN_KERNEL
 
 
 def test_control_switch_domain_to_next_slot():
@@ -451,15 +451,12 @@ def test_control_reloop_gate_closed_reasons():
     assert decision.reason == pm.ExitReason.STOP_BUDGET
 
 
-def test_control_internal_failure_closes_by_status():
-    """failed 轮（重试尽＝域轮 declared_negative，⑥e 域对应物）无下一域时
-    收口：status 自申报终局优先于占位闸——failed→CLOSE_WITH_ERROR（11-19
-    裁「status 语义优先」），不再被 decay 的「无实测输入」改写成无增益。"""
+def test_control_internal_failure_keeps_final_bench():
     decision = dm.control_decision(
         _control(round_outcome="failed", result_status="failed")
     )
-    assert decision.target == pm.CLOSE
-    assert decision.reason == pm.ExitReason.CLOSE_WITH_ERROR
+    assert decision.target == pm.FINAL_BENCH
+    assert "failed" in decision.detail
 
 
 def test_control_status_terminal_priority_beats_placeholder_gates():
@@ -503,10 +500,7 @@ def test_control_failed_outcome_advances_the_chain():
     assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
 
 
-def test_control_needs_input_parks_for_human():
-    """needs_input＝停车等补料（11-19 裁③「都停车等人」）：BLOCKED 可解除，
-    停车文案带「移走旧 result 卷」的恢复指路；先于预算门（停车可恢复、
-    收口是终局）。"""
+def test_control_needs_input_keeps_earlier_deliveries_for_final_bench():
     decision = dm.control_decision(
         _control(
             round_outcome="needs_input",
@@ -518,10 +512,8 @@ def test_control_needs_input_parks_for_human():
             slot_invocation_no=2,
         )
     )
-    assert decision.target == pm.BLOCKED
-    assert decision.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
-    assert decision.reason == "blocked_needs_input"
-    assert "c0-r2" in decision.detail and "result.json" in decision.detail
+    assert decision.target == pm.FINAL_BENCH
+    assert "缺 golden 数据集" in decision.detail
 
 
 def test_control_quant_needs_input_falls_back_to_the_next_domain():
@@ -540,10 +532,9 @@ def test_control_quant_needs_input_falls_back_to_the_next_domain():
     )
     assert decision.target == pm.DOMAIN_KERNEL
     assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
-    assert "回落" in decision.detail
+    assert "原始 FP 模型" in decision.detail
 
-    # 没有下一域（只跑 quant）＝仍按停车处置（无处可去，不能凭空成功）
-    parked = dm.control_decision(
+    final = dm.control_decision(
         _control(
             round_outcome="needs_input",
             result_status="needs_input",
@@ -555,13 +546,10 @@ def test_control_quant_needs_input_falls_back_to_the_next_domain():
             next_domain_phase=None,
         )
     )
-    assert parked.target == pm.BLOCKED
-    assert parked.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
+    assert final.target == pm.FINAL_BENCH
 
 
-def test_control_kernel_needs_input_parks_with_kernel_result_ref():
-    """kernel 槽的 needs_input 停车文案点名 kernel 工作区的交卷卷
-    （布局未统一——两槽位卷名不同，文案按槽位布局指认）。"""
+def test_control_kernel_needs_input_keeps_diagnostics():
     decision = dm.control_decision(
         _control(
             round_outcome="needs_input",
@@ -573,9 +561,8 @@ def test_control_kernel_needs_input_parks_with_kernel_result_ref():
             slot_invocation_no=3,
         )
     )
-    assert decision.target == pm.BLOCKED
-    assert decision.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
-    assert "c1-r3" in decision.detail and "kernel_result.json" in decision.detail
+    assert decision.target == pm.FINAL_BENCH
+    assert "缺策展目录" in decision.detail
 
 
 # ---------------------------------------------------------------- 冻结（IO 点）

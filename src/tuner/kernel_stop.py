@@ -342,9 +342,8 @@ def stop_domain_attempts(run_dir: Path, *, source: str, grace: float = 5.0) -> l
     复用误杀——``_owned`` 与 kernel 同款：POSIX 按环境标记＋pgid＋cwd，
     Windows 按 ``started_epoch``＋进程创建时间窗）→ 收队梯
     ``_terminate_spawned``（TERM 进程组／Windows 树杀）→ ``grace`` 宽限 →
-    ``_final_kill_spawned``（KILL 组）→ ``reap_by_mark`` 收 daemonize 孙
-    进程 → :func:`stop_workspace_services` 停工作区注册表里的远端服务
-    （121 补全面：agent 常规路径交卷时 collect 会停；被杀/崩的 agent
+    ``_final_kill_spawned``（KILL 组）→ 停工作区登记的远端服务 → 按标记收遗留进程。
+    自动收口时服务归属或释放不明则保留现场（agent 常规路径交卷时 collect 会停；被杀/崩的 agent
     服务成遗孤，收队梯是最后的收口面）。对死 pid 幂等：主 pid 已死只做
     标记清扫，不炸不误杀。kernel 工作区不在本函数——它有 exit protocol
     的账面（observe_exit），走 :func:`stop_kernel_attempts`。
@@ -409,12 +408,13 @@ def stop_domain_attempts(run_dir: Path, *, source: str, grace: float = 5.0) -> l
             entry["state"] = "refused"
         else:
             entry["state"] = "already_dead"
-        reaped = reap_by_mark(mark) if isinstance(mark, str) and mark else []
-        if reaped:
-            entry["reaped_pids"] = reaped
         services = stop_workspace_services(workspace, run_dir)
         if services is not None:
             entry["services"] = services
+        if source != "run_closed" or services is None or services.get("stopped"):
+            reaped = reap_by_mark(mark) if isinstance(mark, str) and mark else []
+            if reaped:
+                entry["reaped_pids"] = reaped
         reports.append(entry)
     return reports
 

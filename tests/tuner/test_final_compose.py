@@ -197,6 +197,31 @@ def test_hyperparam_applies_delta_but_keeps_other_flags(tmp_path: Path) -> None:
     assert composition["roles"]["hyperparam"]["status"] == "applied"
 
 
+def test_empty_change_summary_keeps_usable_flags(tmp_path):
+    proposal = _proposal()
+    proposal["change"].update(changed_keys=[], env=None)
+    baseline = _baseline(tmp_path)
+    _hyper(tmp_path, baseline, proposal)
+    resolved, composition = compose_final_resolved(tmp_path, baseline)
+    assert resolved["serve_args"]["max_num_batched_tokens"] == 4096
+    assert composition["roles"]["hyperparam"]["status"] == "applied"
+    assert composition["warnings"]
+
+
+def test_final_keeps_launch_delta_despite_irregular_metadata(tmp_path):
+    baseline = _baseline(tmp_path)
+    proposal = _proposal()
+    proposal["change"]["changed_keys"] = ["async-scheduling"]
+    _hyper(tmp_path, baseline, proposal)
+    result = "domains/hyperparam/c0-r1/result.json"
+    _write(tmp_path / result, {"status": " PARTIAL ", "proposals": "proposals/optix-best.json"})
+    accepted = {"hyperparam": {"path": result, "workload": "invalid"}}
+    resolved, composition = compose_final_resolved(tmp_path, baseline, accepted=accepted)
+    assert resolved["serve_args"]["max_num_batched_tokens"] == 4096
+    assert composition["roles"]["hyperparam"]["status"] == "partial"
+    assert composition["warnings"]
+
+
 def test_quant_and_hyperparam_merge_keeps_quant_flags(tmp_path: Path) -> None:
     run = tmp_path / "run"
     baseline = _baseline(tmp_path)

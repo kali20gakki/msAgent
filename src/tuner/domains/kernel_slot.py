@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from tuner.domains import brief as dbrief
+from tuner.domains.result import delivery_status, proposal_refs
 from tuner.phases import model as pm
 
 __all__ = [
@@ -40,8 +41,8 @@ def _number(value: Any) -> float | None:
 def _optix_throughput(result_path: Path) -> float | None:
     """只读本次交付。被拒绝的候选也有 judge.value，不能当成胜选读数。"""
     result = _json_or_none(result_path) or {}
-    proposals = result.get("proposals")
-    if result.get("status") not in ("completed", "partial") or not isinstance(proposals, list) or not proposals:
+    proposals = proposal_refs(result)
+    if delivery_status(result) not in ("completed", "partial") or not proposals:
         return None
     workspace = result_path.parent
     decision = _json_or_none(workspace / "evidence/workflow/decision.json") or {}
@@ -196,7 +197,10 @@ def materialize_kernel_brief(
         window_s = int(time_budget["remaining_disposable_s"] - reserve)
         kernel_entry = registry.entry_for("kernel")
         if kernel_entry is not None and window_s < kernel_entry.min_run_window_s:
-            raise ValueError("time budget cannot provide Kernel minimum window after reserving later roles")
+            logging.getLogger(__name__).warning(
+                "旧版计划预计 Kernel 可用 %ss，低于建议值 %ss，仍按原预算执行",
+                window_s, kernel_entry.min_run_window_s,
+            )
 
     # 租借凭证（分型退役后恒为租借型）：授卡/授服务端口——卡号/端口解析
     # 复用域槽位同一套单源解析器（生成器内部解析器直用，再写一份必然漂移）。
