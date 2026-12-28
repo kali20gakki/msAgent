@@ -89,7 +89,7 @@ def _kernel_result(brief, *, completed, assigned):
                             "state_ref": "states/"}}
 
 
-def _drive_full(capsys, ws, brief_path, brief, *, assigned=5):
+def _drive_full(capsys, ws, brief_path, brief, *, assigned=5, result_mutator=None, proposal_mutator=None):
     """模拟 Agent：setup(launcher 已 init draft) → 两轮迭代 → 末轮强制 E2E → deliver。"""
     fill(ws, "setup.json", **_setup_sections(ws))
     code, out = cli(capsys, ws, "next", "--to", "plan", brief=brief_path)
@@ -121,9 +121,13 @@ def _drive_full(capsys, ws, brief_path, brief, *, assigned=5):
                 "internal_validation": {"self_tested": True, "protocol": "AISBench 3 轮",
                                         "observed": "+6.18%"},
                 "reversible": True, "artifacts": ["final_report.md"]}  # artifacts 相对 evidence/
+    if proposal_mutator:
+        proposal_mutator(proposal)
     ev(ws, "proposals/final_snapshot.json", json.dumps(proposal))
-    ev(ws, "kernel_result.json", json.dumps(
-        _kernel_result(brief, completed=completed, assigned=assigned)))
+    result = _kernel_result(brief, completed=completed, assigned=assigned)
+    if result_mutator is not None:
+        result_mutator(result)
+    ev(ws, "kernel_result.json", json.dumps(result))
     fill(ws, "deliver.json",
          thinking={"executive_summary": "2 轮累积 +6.18%，已整网验收",
                    "remaining_opportunities_for_other_domains": "量化空间未探索",
@@ -174,7 +178,8 @@ async def _noop_cleanup(context):
     return None
 
 
-def test_t9_full_loop_outer_contracts(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("cleanup_error", [None, "AISBench deployment has no service record or verified cleanup"])
+def test_t9_full_loop_outer_contracts(tmp_path, capsys, monkeypatch, cleanup_error):
     ws, brief_path, brief = make_launcher_ws(tmp_path)
     events = []
 
@@ -185,6 +190,9 @@ def test_t9_full_loop_outer_contracts(tmp_path, capsys, monkeypatch):
 
     async def cleanup(context):
         events.append("cleanup")
+        if cleanup_error:
+            from domain_agents.common.model_service.aisbench_cleanup import AISBenchCleanupError
+            raise AISBenchCleanupError(cleanup_error)
 
     async def approve(context, result, check):
         events.append("review")
@@ -215,6 +223,7 @@ def test_t9_full_loop_outer_contracts(tmp_path, capsys, monkeypatch):
     # ③ state.json 监控投影：delivery 收口 + 生命周期 completed
     projection = read_json(ws / "state.json")
     assert projection["current_stage"] == "delivery"
+    assert projection["finalization"]["cleanup"] == ("failed" if cleanup_error else "completed")
     assert projection["execution_status"] == "completed"
     assert projection["domain_status"] == "completed"
     assert projection["stages"][-1]["status"] == "completed"
@@ -228,6 +237,225 @@ def test_t9_full_loop_outer_contracts(tmp_path, capsys, monkeypatch):
     assert launcher_receipt["framework_accepted"] is True
     assert launcher_receipt["sdk_status"] == "completed"
     assert launcher_receipt["domain_status"] == "completed"
+
+
+def test_t9_identity_mismatch_warns_but_still_installs(tmp_path, capsys, monkeypatch):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    events = []
+
+    def install_stub(context, result, *, completion=None):
+        events.append("install")
+        return {"state": "installed"}
+
+    async def cleanup(context):
+        events.append("cleanup")
+
+    async def approve(context, result, check):
+        assert any("identity_echo differs" in w for w in check["warnings"])
+        events.append("review")
+        return {"verdict": "approve", "findings": []}
+
+    monkeypatch.setattr("domain_agents.kernel.runtime_install.install_best", install_stub)
+
+    def mutate(result):
+        result["identity_echo"]["framework_version"] = "wrong-version"
+
+    sdk = FakeSDK(capsys, ws, brief_path, brief,
+                  drive=lambda *a: _drive_full(*a, result_mutator=mutate))
+    result = asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path,
+                                       config_path=None, run_dir=tmp_path, cleanup=cleanup,
+                                       sdk=sdk, review=approve))
+    assert result.status == "completed"
+    assert events == ["cleanup", "review", "install"]
+    receipt = read_json(ws / "evidence/workflow/launcher-delivery.json")
+    assert receipt["framework_accepted"] is True
+    assert any("identity_echo differs" in w for w in receipt["contract_warnings"])
+
+
+def test_deliver_hash_drift_reaches_install_and_host_collection(tmp_path, capsys, monkeypatch, caplog):
+    import hashlib
+    import shutil
+    import subprocess
+    import sys
+
+    from domain_agents.kernel import runtime_install
+    from domain_agents.kernel.contracts import atomic_json
+    from domain_agents.kernel.kernel_agent_entry import spine_review
+    from tuner.executors import domain
+    from tuner.executors.base import ExecutorDeps
+
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    # Run the real worker against a private, disposable vllm_ascend package.
+    node = tmp_path / "node"
+    shutil.copytree(ws / ISOLATED, node)
+    (node / "vllm_ascend/__init__.py").write_text("")
+    actions = []
+
+    def rpc(context, target, request):
+        actions.append(request["action"])
+        response = subprocess.run([sys.executable, "-B", "-S", "-c", runtime_install.WORKER],
+                                  input=json.dumps(request), text=True, cwd=node,
+                                  capture_output=True, check=True)
+        return json.loads(response.stdout)
+
+    monkeypatch.setattr(runtime_install, "_plan", lambda _: [{"id": "model", "workspace": str(node)}])
+    monkeypatch.setattr(runtime_install, "_rpc", rpc)
+
+    def mutate(proposal):
+        (ws / ISOLATED / SRC_A).write_text("VALUE = 3\n")
+        a, b = proposal["change"]["files"]
+        a.update(content="VALUE = 3\n", sha256="bad")
+        b.pop("sha256")
+        b["content"] = B_V2
+
+    async def cleanup(context):
+        pass
+
+    async def approve(context, result, check):
+        assert check["contract_validated"] and any("sha256 mismatch" in w for w in check["warnings"])
+        return await spine_review(context.brief, result)
+
+    sdk = FakeSDK(capsys, ws, brief_path, brief,
+                  drive=lambda *a: _drive_full(*a, proposal_mutator=mutate))
+    asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path, config_path=None, run_dir=tmp_path,
+                              cleanup=cleanup, sdk=sdk, review=approve))
+    assert (node / SRC_A).read_bytes() == b"VALUE = 3\n" and (node / SRC_B).read_text() == B_V2
+    assert "verified_best" in caplog.text
+    path = ws / "evidence/workflow/runtime-install.json"
+    receipt = read_json(path)
+    assert receipt["nodes"]["model"]["files"][SRC_A] == hashlib.sha256(b"VALUE = 3\n").hexdigest()
+    receipt.pop("proposal_sha256")
+    atomic_json(path, receipt)
+    collected = domain._collect_result(brief, ws / "result.json", pid=42, record={}, reaped=[],
+                                       deps=ExecutorDeps(run_dir=tmp_path, scripts=None))
+    assert collected.ok and collected.metrics["status"] == "completed"
+    assert collected.metrics["proposals"] == 1 and not collected.metrics["proposals_rejected"]
+    assert any("sha256" in warning for warning in collected.metrics["warnings"])
+    assert actions == ["capture", "prepare", "install", "capture"]
+
+
+def test_kernel_brief_version_drift_does_not_block_context(tmp_path):
+    from domain_agents.kernel.context import KernelContext
+    from domain_agents.kernel.artifacts import identity_echo
+
+    ws, path, brief = make_launcher_ws(tmp_path)
+    brief["identity"]["framework"]["versions"].pop("vllm_ascend")
+    path.write_text(json.dumps(brief), encoding="utf-8")
+    context = KernelContext.load(path, tmp_path)
+    assert identity_echo(context)["framework_version"] == "unknown"
+    assert any("versions" in warning for warning in context.warnings)
+
+    # A version warning must not hide a real routing error later in the brief.
+    brief["identity"]["hardware"]["nodes"] = []
+    path.write_text(json.dumps(brief), encoding="utf-8")
+    with pytest.raises(ValueError, match="hardware.nodes"):
+        KernelContext.load(path, tmp_path)
+
+
+@pytest.mark.parametrize("refs", ["proposals/final_snapshot.json",
+                                   ["proposals/final_snapshot.json", "./proposals/final_snapshot.json"]])
+def test_real_review_preserves_raw_delivery_and_reaches_install(tmp_path, monkeypatch, refs):
+    from domain_agents.kernel.context import KernelContext, digest
+    from domain_agents.kernel.kernel_agent_entry import spine_review
+    from domain_agents.kernel.launcher import _finish_delivery
+
+    ws, path, brief = make_launcher_ws(tmp_path)
+    context = KernelContext.load(path, tmp_path)
+    proposal = {"kind": "config_snapshot", "change": {"files": [], "env": {},
+                "serving_flags": {"max-num-seqs": "64"}}, "artifacts": ["missing.log"]}
+    ev(ws, "proposals/final_snapshot.json", json.dumps(proposal))
+    result = _kernel_result(brief, completed=5, assigned=5)
+    result.update(proposals=refs, round_usage={"unexpected": 1},
+                  elapsed_s=1.5, claimed_summary=["unstructured"])
+    result["identity_echo"]["framework_version"] = "unknown"
+    expected_digest = digest(result)
+    calls = []
+
+    async def review(context, result, check):
+        return await spine_review(context.brief, result)
+
+    def install(context, raw, *, completion):
+        assert digest(raw) == expected_digest == completion["result_sha256"]
+        calls.append("install")
+        return {"state": "installed"}
+
+    monkeypatch.setattr("domain_agents.kernel.runtime_install.install_best", install)
+    asyncio.run(_finish_delivery(context, result, 5, "completed", review))
+    assert calls == ["install"]
+    receipt = read_json(context.evidence / "workflow/launcher-delivery.json")
+    assert receipt["runtime_install"] == "installed"
+    assert receipt["contract_warnings"] and digest(read_json(context.result_path)) == expected_digest
+    async def unexpected_review(*args):
+        pytest.fail("a failed delivery must never enter install review")
+
+    for status in ("failed", "FAILED: timeout", "unsuccessful", "stopped", "timed out", "执行失败：编译错误"):
+        result["status"] = status
+        asyncio.run(_finish_delivery(context, result, 5, "completed", unexpected_review))
+        assert calls == ["install"]
+        assert read_json(context.result_path)["status"] == status
+        receipt = read_json(context.evidence / "workflow/launcher-delivery.json")
+        assert receipt["domain_status"] == "failed"
+        assert receipt["runtime_install"] == "not_required"
+
+
+def test_t9_field_validation_warnings_do_not_block_install(tmp_path):
+    from domain_agents.kernel.artifacts import inspect_output
+    from domain_agents.kernel.context import KernelContext
+
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    context = KernelContext.load(brief_path, tmp_path)
+    proposal = {
+        "id": "p1", "priority": 1, "title": "最终源码快照", "kind": "config_snapshot",
+        "change": {"serving_flags": {"max-num-seqs": "64"}, "env": {}, "files": []},
+        "rationale": "整网验收通过的累积改动", "evidence_refs": [],
+        "expected_effect": {"metric": "throughput_qps", "delta_pct": 1.0,
+                            "confidence": "high", "conditions": ""},
+        "internal_validation": {"self_tested": False, "protocol": None, "observed": None},
+        "reversible": True, "artifacts": [],
+    }
+    ev(ws, "proposals/final_snapshot.json", json.dumps(proposal))
+    result = _kernel_result(brief, completed=5, assigned=5)
+    del result["provenance"]
+    result["brief_id"] = "wrong-brief"
+    result["identity_echo"]["framework_name"] = "other-framework"
+    result["claimed_summary"]["best_proposal_id"] = "missing-proposal"
+    check = inspect_output(context, result)
+    assert check["contract_validated"] is True
+    assert any("result field validation failed" in w for w in check["warnings"])
+    assert any("brief_id differs" in w for w in check["warnings"])
+    assert any("identity_echo differs" in w for w in check["warnings"])
+    assert any("best_proposal_id" in w for w in check["warnings"])
+
+
+def test_stale_extra_ref_cannot_hide_unique_declared_kernel_winner(tmp_path):
+    from domain_agents.kernel.artifacts import inspect_output
+    from domain_agents.kernel.context import KernelContext
+
+    ws, path, brief = make_launcher_ws(tmp_path)
+    context = KernelContext.load(path, tmp_path)
+    result = _kernel_result(brief, completed=5, assigned=5)
+    result["proposals"].insert(0, "proposals/stale.json")
+    proposal = {"id": "p1", "kind": "config_snapshot",
+                "change": {"files": None, "serving_flags": {"max-num-seqs": 64}}}
+    ev(ws, "proposals/final_snapshot.json", json.dumps(proposal))
+    assert inspect_output(context, result)["contract_validated"]
+    result["claimed_summary"]["best_proposal_id"] = "unidentified"
+    assert not inspect_output(context, result)["contract_validated"]
+    ev(ws, "proposals/stale.json", json.dumps(proposal))
+    result["claimed_summary"]["best_proposal_id"] = "p1"
+    assert not inspect_output(context, result)["contract_validated"]
+
+
+def test_t9_unusable_proposal_still_blocks_delivery(tmp_path):
+    from domain_agents.kernel.artifacts import inspect_output
+    from domain_agents.kernel.context import KernelContext
+
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    context = KernelContext.load(brief_path, tmp_path)
+    result = _kernel_result(brief, completed=5, assigned=5)
+    check = inspect_output(context, result)
+    assert check["contract_validated"] is False
+    assert any("readable proposal" in e for e in check["errors"])
 
 
 def test_delivery_committed_requires_launcher_receipt(tmp_path):
@@ -258,6 +486,12 @@ def test_delivery_committed_requires_launcher_receipt(tmp_path):
     assert lifecycle._delivery_committed(context, "other") is False
     atomic_json(result_path, {"status": "changed"})
     assert lifecycle._delivery_committed(context, "attempt") is False
+    receipt = read_json(evidence / lifecycle.DELIVERY_RECEIPT)
+    atomic_json(result_path, result)
+    atomic_json(evidence / lifecycle.DELIVERY_RECEIPT, {**receipt, "runtime_install": "installed",
+                                                       "brief_sha256": "stale", "result_sha256": "stale"})
+    assert lifecycle._delivery_committed(context, "attempt") is True
+    assert lifecycle._delivery_committed(context, "other") is False
 
 
 def test_resolve_artifact_rejects_evidence_prefix(tmp_path):
@@ -324,6 +558,19 @@ def test_t9_effective_kernel_config_reaches_prompt_and_evidence(tmp_path, capsys
     assert config["options"]["no_gain_pct"] == 0.5
     assert "goal_throughput_pct" not in config["options"]
     assert '"max_rounds": 3' in sdk.prompts[0]
+
+
+@pytest.mark.parametrize("turns", [None, "7", 11])
+def test_sdk_usage_drift_does_not_suppress_install(tmp_path, capsys, monkeypatch, turns):
+    ws, brief_path, brief = make_launcher_ws(tmp_path)
+    calls = []
+    monkeypatch.setattr("domain_agents.kernel.runtime_install.install_best",
+                        lambda *args, **kwargs: calls.append("install"))
+    sdk = FakeSDK(capsys, ws, brief_path, brief, drive=lambda *a: _drive_full(*a), turns=turns)
+    asyncio.run(invoke_kernel(brief_path=brief_path, run_root=tmp_path, config_path=None,
+                              run_dir=tmp_path, cleanup=_noop_cleanup, sdk=sdk, review=_approve))
+    assert calls == ["install"]
+    assert "warning" in capsys.readouterr().err
 
 
 def test_t9_turn_budget_is_cumulative_across_resume(tmp_path, capsys, monkeypatch):
@@ -406,6 +653,8 @@ def test_resume_terminal_delivery_finishes_missing_launcher_steps(tmp_path, caps
 
     async def cleanup(context):
         events.append("cleanup")
+        if not interrupted:
+            raise RuntimeError("INVALID_INPUT: unmanifested runtime content")
 
     def persist_turns(workspace, total):
         if interruption == "ledger" and interrupted:

@@ -569,7 +569,8 @@ def test_spawn_crash_recovery_gate_does_not_rerun(tmp_path):
     assert launch.calls == []
 
 
-def test_spawn_quarantines_unparseable_result(tmp_path):
+@pytest.mark.parametrize("raw", ['{"status": "parti', '{}', ''])
+def test_spawn_quarantines_unparseable_result(tmp_path, raw):
     """闸①隔离（半写卷）：盘上 result.json 不是合法 JSON（被杀在 flush 中途）
     不短路 already_finished——隔离改名留证、发新车（重试环解封：此前
     retry spawn→闸①见卷→collect 验账拒→retry……插件从未真重跑）。"""
@@ -582,7 +583,7 @@ def test_spawn_quarantines_unparseable_result(tmp_path):
         workspace = _spawned_workspace(run_dir)
         workspace.mkdir(parents=True)
         (workspace / "result.json").write_text(
-            '{"status": "parti', encoding="utf-8"  # 半写卷
+            raw, encoding="utf-8"
         )
 
         result = domain_exec.spawn(
@@ -608,10 +609,8 @@ def test_spawn_quarantines_unparseable_result(tmp_path):
     assert result.metrics["quarantine_reasons"]
 
 
-def test_spawn_quarantines_verify_rejected_result(tmp_path):
-    """闸①隔离（验账拒）：合法 JSON 但 schema 面不过（exhausted 带提案＝
-    交付纪律矛盾）同样隔离重发——重试必须真重跑插件，坏卷不能挡在门口。
-    brief_id 错配已不在此拒（五裁⑤ 挂 v2）——本钉换用 v1 仍守的交付纪律。"""
+def test_spawn_keeps_readable_result_for_collect(tmp_path):
+    """Schema drift does not move a delivery or trigger another SDK call."""
     launch = _FakeLaunch()
     monkey = pytest.MonkeyPatch()
     monkey.setattr(domain_exec, "_launch", launch)
@@ -630,14 +629,10 @@ def test_spawn_quarantines_verify_rejected_result(tmp_path):
     finally:
         monkey.undo()
 
-    assert result.ok
-    assert "already_finished" not in result.metrics
-    assert len(launch.calls) == 1
-    assert any(
-        p.name.startswith("result.json.rejected-") for p in workspace.iterdir()
-    )
-    reasons = "；".join(result.metrics["quarantine_reasons"])
-    assert "proposals" in reasons
+    assert result.ok and result.metrics["already_finished"]
+    assert not launch.calls
+    assert json.loads((workspace / "result.json").read_text(encoding="utf-8")) == stale
+    assert not list(workspace.glob("result.json.rejected-*"))
 
 
 def test_spawn_refuses_busy_grant_cards(tmp_path):
@@ -713,9 +708,9 @@ def test_spawn_unverified_cards_warn_but_continue(tmp_path):
     assert launch.calls[0]["env"]["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
 
 
-def test_legacy_short_lease_does_not_gate_execution(tmp_path):
-    """三闸③预算门：租约小于最小可跑窗＝不发车保收尾窗（终报生成＋最终
-    pair 的预算先行扣除）。"""
+@pytest.mark.parametrize("lease", [599, "unknown"])
+def test_legacy_short_lease_does_not_gate_execution(tmp_path, lease):
+    """旧版短租约或坏值均不限制执行。"""
     launch = _FakeLaunch()
     monkey = pytest.MonkeyPatch()
     monkey.setattr(domain_exec, "_launch", launch)
@@ -727,7 +722,7 @@ def test_legacy_short_lease_does_not_gate_execution(tmp_path):
                 "t1",
                 "domain.spawn",
                 _spawn_params(
-                    brief, lease_window_s=599, min_run_window_s=600
+                    brief, lease_window_s=lease, min_run_window_s=600
                 ),
                 run_dir,
             ),
@@ -877,6 +872,30 @@ def _spawn_for_collect(
     return deps, run_dir, launch
 
 
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_optix_spawn_binds_inline_load_without_rewriting_run_spec(tmp_path, corrupt):
+    from domain_agents.optix.trial import authorized
+    from tuner.domains.bench_spec import sha256_of
+
+    original = tmp_path / "tuner-demo" / "bench_spec.json"
+    if corrupt:
+        original.parent.mkdir()
+        original.write_bytes(b"{broken")
+    _, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_bytes())
+    ref = brief["measurement_protocol"]["bench_protocol"]["spec_file"]
+    path = authorized(brief, ref["path"])
+    assert path == workspace.resolve() / "bench_spec.json"
+    assert sha256_of(path) == ref["sha256"]
+    perf = json.loads(path.read_bytes())["perf"]
+    assert (perf["concurrency"], perf["input_tokens"], perf["formal_requests"]) == (32, 8192, 512)
+    if corrupt:
+        assert original.read_bytes() == b"{broken"
+    else:
+        assert not original.exists()
+
+
 def _collect(
     deps: ExecutorDeps,
     run_dir: Path,
@@ -901,6 +920,126 @@ def _collect(
     return domain_exec.collect(
         _ctx("t2", "domain.collect", params, run_dir), deps
     )
+
+
+def test_collect_recovers_optional_spawn_and_proposal_metadata(tmp_path, monkeypatch):
+    calls = []
+
+    def snapshot(entry):
+        calls.append(entry)
+        if len(calls) == 1:
+            raise ValueError("temporary post-run configuration error")
+        return {"enabled": ["performance"]}
+
+    monkeypatch.setattr("tuner.executors.post_run_verifier.snapshot", snapshot)
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    ws = _spawned_workspace(run_dir)
+    record = domain_exec.read_spawn_record(ws)
+    record.pop("result_path")
+    record["spawn_attempt"] = "unknown"
+    (ws / "spawn.json").write_text(json.dumps(record), encoding="utf-8")
+    brief = json.loads((ws / "handoff_brief.json").read_bytes())
+    result = _result_from_brief(brief, status="completed")
+    ref = result["proposals"][0]
+    proposal = json.loads((ws / ref).read_bytes())
+    proposal["change"].update(env="not supplied", files=None)
+    (ws / ref).write_text(json.dumps(proposal), encoding="utf-8")
+    result["proposals"] = [{"path": " " + ref + " "}, ref]
+    (ws / "result.json").write_text(json.dumps(result), encoding="utf-8-sig")
+    collected = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert collected.ok and collected.metrics["proposals"] == 1
+    assert len(calls) == 2 and collected.metrics["post_run_book"]["enabled"] == ["performance"]
+    assert collected.metrics["warnings"]
+
+
+def test_collect_budget_and_workload_errors_do_not_discard_service_delta(tmp_path, monkeypatch):
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    result = _result_from_brief(brief)
+    (workspace / "result.json").write_text(json.dumps(result), encoding="utf-8")
+    (workspace / "hyperparam-resolved.json").write_text('{"serve_command":["vllm"]}', encoding="utf-8")
+
+    def invalid(*args, **kwargs):
+        raise ValueError("quota mismatch")
+
+    monkeypatch.setattr("tuner.round_budget.verify_usage", invalid)
+    monkeypatch.setattr(domain_exec, "_delivery_validation", lambda *_: ("invalid recommendation", None))
+    collected = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert collected.ok and collected.metrics["proposals"] == 1
+    assert collected.metrics["effective_recipe"]["promoted"]
+    assert (run_dir / "state/hyperparam-resolved.json").exists()
+    assert "quota mismatch" in str(collected.metrics["warnings"])
+    assert "invalid recommendation" in str(collected.metrics["warnings"])
+
+
+def test_optix_completed_delivery_survives_shared_aisbench_cleanup(tmp_path, monkeypatch):
+    """GLM-4.7-PD: 18 released tasks and 2 verified cancellations, one before service creation."""
+    from types import SimpleNamespace
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import task_snapshot
+    from domain_agents.common.model_service.aisbench_cleanup import DELIVERY, DISPATCH, kernel_task_id
+    from tuner.final_compose import compose_final_resolved
+    from tuner.phases.handlers import _accepted_deliveries
+    from tuner.resources import aisbench_release
+    from tuner.state.artifacts import atomic_write_json
+
+    deps, run, _ = _spawn_for_collect(tmp_path)
+    ws = _spawned_workspace(run)
+    brief = json.loads((ws / "handoff_brief.json").read_bytes())
+    atomic_write_json(ws / "result.json", _result_from_brief(brief, status="completed"))
+    checked = set()
+
+    def identity(runtime):
+        checked.add(runtime.name)
+        return {"task_id": runtime.name, "bundle_sha256": "b", "runtime_sha256": "r"}
+
+    monkeypatch.setattr(aisbench_release, "_identity", identity)
+    monkeypatch.setattr(aisbench_release, "_events", lambda _: [
+        {"type": "command.accepted", "data": {"kind": "deploy"}},
+        {"type": "operation.cancelled", "data": {"cleanup_status": "VERIFIED"}},
+    ])
+    monkeypatch.setattr(task_snapshot, "runtime_stopped", lambda _: True)
+    monkeypatch.setattr(aisbench_release, "stop", lambda *a, **kw: pytest.fail("already released"))
+    for i in range(20):
+        sequence = f"s{i:02d}"
+        task_id = kernel_task_id(ws, sequence, shared=True)
+        runtime = run.parent / "a" / task_id
+        delivery = ws / DELIVERY / task_id
+        atomic_write_json(ws / DISPATCH / sequence / "top_input.json", {
+            "task": {"id": task_id, "action": "deploy_and_eval", "control_node": "c"},
+            "nodes": {"c": {"host": "local", "allowed_root": str(runtime.parent),
+                            "container": {"id": "c", "self": True}}},
+            "deliverables": {"local_dir": str(delivery.parent)},
+        })
+        atomic_write_json(delivery / "control.json", {"tasks": {task_id: {
+            "self": True, "host": "local", "root": str(runtime),
+            "allowed_root": str(runtime.parent), "task_root": str(delivery),
+        }}})
+        atomic_write_json(runtime / "state.json", {
+            "state": "CANCELLED" if i in (4, 5) else "RELEASED",
+            "task_id": task_id, "service_id": "svc",
+        })
+        if i != 4:
+            atomic_write_json(runtime / "service.json", {
+                "task_id": task_id, "bundle_sha256": "b", "runtime_sha256": "r",
+                "service_id": "svc", "ownership": "owned", "containers": {"c": {"container_id": "c"}},
+            })
+
+    out = _collect(deps, run, monkeypatch=monkeypatch, pid_alive=False)
+    assert out.ok and out.metrics["status"] == "completed" and len(checked) == 20
+    # Lose the optional artifact index, and leave an unrelated newer result on disk.
+    atomic_write_json(ws.parent / "c0-r4/result.json", {"status": "failed"})
+    store = SimpleNamespace(
+        run_dir=run, all_artifacts=lambda: [], task_metrics=lambda _: out.metrics,
+        tasks_by_state=lambda _: [dict(task_id="t2", kind="domain.collect", params_json={
+            "slot": "hyperparam", "macro_cycle": 0, "round_no": 3,
+        })],
+    )
+    accepted = _accepted_deliveries(store)
+    assert accepted["hyperparam"]["path"] == out.artifacts[0]["path"]
+    resolved, summary = compose_final_resolved(run, RESOLVED, accepted=accepted)
+    assert summary["roles"]["hyperparam"]["status"] == "applied"
+    assert "16384" in " ".join(resolved["serve_command"])
 
 
 def test_collect_verified_result_enters(tmp_path, monkeypatch):
@@ -941,10 +1080,7 @@ def test_collect_waits_for_live_role_even_if_result_already_written(tmp_path, mo
     assert "status" not in result.metrics
 
 
-def test_collect_validation_failure_names_every_error(tmp_path, monkeypatch):
-    """验账不过＝契约失败整份拒收：错误逐条点名进 metrics（代理可修后重交
-    ——半可信的回账比没有回账危险）。样例＝交付纪律矛盾（exhausted 带提案）；
-    brief_id 对账挂 v2（五裁⑤）不在 v1 拒收面。"""
+def test_collect_honors_negative_status_and_warns_about_proposals(tmp_path, monkeypatch):
     deps, run_dir, _ = _spawn_for_collect(tmp_path)
     workspace = _spawned_workspace(run_dir)
     brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
@@ -955,11 +1091,68 @@ def test_collect_validation_failure_names_every_error(tmp_path, monkeypatch):
     )
 
     result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
-    assert result.status == "failed"
-    assert result.error_class == "contract_violation"
-    assert any(
-        "proposals" in line for line in result.metrics["validation_errors"]
-    )
+    assert result.ok
+    assert result.metrics["status"] == "exhausted"
+    assert not result.metrics["proposals"]
+    assert any("proposals" in line for line in result.metrics["warnings"])
+
+
+@pytest.mark.parametrize("status, expected", [
+    ("FAILED: timeout", "failed"), ("stopped", "failed"), ("unsuccessful", "failed"),
+    ("execution_failed", "failed"), ("error: bad request", "failed"), ("cancelled", "failed"),
+    ("取消", "failed"), ("已超时", "failed"),
+    ("partial: last trial failed", "partial"), ("needs_input: path", "needs_input"),
+    ("exhausted", "exhausted"), ("completed", "completed"), ("unknown", "partial"), (None, "partial"),
+])
+def test_delivery_status_keeps_failure_separate_from_proposal_presence(status, expected):
+    from tuner.domains.result import delivery_status
+
+    assert delivery_status({"status": status, "proposals": ["leftover.json"]}) == expected
+    if expected == "failed":
+        assert delivery_status({"status": status}) == "failed"
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", " PARTIAL "])
+def test_collect_tolerates_drift_and_keeps_business_status(tmp_path, monkeypatch, status):
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    result = _result_from_brief(brief)
+    ref = result["proposals"][0]
+    path = workspace / ref
+    proposal = json.loads(path.read_text(encoding="utf-8"))
+    proposal.pop("rationale", None)
+    proposal["priority"] = "1"
+    path.write_text(json.dumps(proposal), encoding="utf-8")
+    result.update(status=status, proposals=ref, identity_echo={"framework_version": "unknown"},
+                  claimed_summary="n/a", round_usage={"info": True}, elapsed_s=1.5)
+    raw = json.dumps(result)
+    (workspace / "result.json").write_text(raw, encoding="utf-8")
+    collected = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert collected.ok and collected.metrics["warnings"]
+    assert collected.metrics["status"] == status.strip().lower()
+    assert collected.metrics["proposals"] == (0 if status == "failed" else 1)
+    assert (workspace / "result.json").read_text(encoding="utf-8") == raw
+
+
+@pytest.mark.parametrize("payload,recipe,delivered", [
+    ({"note": "no output"}, False, False),
+    ({"status": "completed", "proposals": []}, False, False),
+    ({"status": "exhausted"}, False, True),
+    ({"status": "exhausted", "provenance": {"agent": {"runtime": "launcher:max_turns_exhausted"}}}, False, False),
+    ({"status": "partial"}, True, True),
+    ({"status": "failed"}, True, False),
+])
+def test_collect_distinguishes_no_delivery_from_negative_search_or_recipe(
+        tmp_path, monkeypatch, payload, recipe, delivered):
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    (workspace / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+    if recipe:
+        (workspace / "hyperparam-resolved.json").write_text('{"model": "candidate"}', encoding="utf-8")
+    collected = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert collected.metrics["has_delivery"] is delivered
+    assert bool(collected.artifacts) is delivered
 
 
 def test_collect_unparseable_result_fails_with_tail(tmp_path, monkeypatch):
@@ -1047,7 +1240,7 @@ def test_collect_expired_budget_waits_without_signalling_live_role(tmp_path, mon
 def test_collect_missing_facts_is_contract_failure(tmp_path, monkeypatch):
     """收账前提缺失＝契约失败点名（先 spawn 后 collect）：无 spawn.json／无
     brief。记账 ``deadline_epoch=null``（不设租约上限）是合法形态——不报错、
-    不判到期；只有显式坏值仍按坏记账拒（杀活进程的动作没有租约依据就不做）。"""
+    不判到期；旧记账的坏值也不得拦收账。"""
     deps, run_dir, _ = _spawn_for_collect(tmp_path)
 
     # 无 spawn.json（工作区整个不在场）
@@ -1089,14 +1282,20 @@ def test_collect_missing_facts_is_contract_failure(tmp_path, monkeypatch):
     assert no_lease.metrics["lease_remaining_s"] is None
     assert terminated == []
 
-    # 显式坏值（非正/非数值）仍按坏记账拒——不拿脏数据当租约
-    record["deadline_epoch"] = -5.0
-    record_path.write_text(json.dumps(record), encoding="utf-8")
-    bad_deadline = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True)
-    assert bad_deadline.status == "failed"
-    assert bad_deadline.error_class == "contract_violation"
-    assert "deadline_epoch" in bad_deadline.error
-    assert terminated == []  # 没杀——坏记账不是租约
+    # 退役字段不决定是否收账，活进程等待，退出后使用现有交付。
+    for deadline in (-5.0, "3600", False, 10**400):
+        record["deadline_epoch"] = deadline
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+        waiting = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True)
+        assert waiting.ok and waiting.metrics["still_running"]
+        assert waiting.metrics["lease_remaining_s"] is None
+    assert terminated == []
+    (workspace / "result.json").write_text("{}", encoding="utf-8")
+    empty = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert not empty.ok and empty.metrics["result_unparseable"]
+    (workspace / "result.json").write_text('{"status":"completed"}', encoding="utf-8")
+    done = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert done.ok and done.metrics["status"] == "completed"
 
 
 def test_collect_survives_a_spine_restart_from_disk_facts(tmp_path, monkeypatch):
@@ -1486,6 +1685,36 @@ def _collect_kernel_exit_case(deps, run_dir, *, monkeypatch):
     return domain_exec.collect(_ctx("k1", "domain.collect", params, run_dir), deps)
 
 
+def test_kernel_cleanup_without_service_record_preserves_delivery_and_verification(tmp_path, monkeypatch):
+    from domain_agents.common.model_service.aisbench_cleanup import AISBenchCleanupError
+    from tuner.state.artifacts import atomic_write_json
+
+    deps, run_dir = _deps(tmp_path)
+    ws = _kernel_collect_facts(run_dir)
+    record = json.loads((ws / "spawn.json").read_bytes())
+    record["post_run_verification"] = {"enabled": ["performance"]}
+    atomic_write_json(ws / "spawn.json", record)
+    atomic_write_json(ws / "result.json", {"status": "completed", "proposals": ["best.json"]})
+    atomic_write_json(ws / "best.json", {"id": "best", "kind": "config_snapshot", "change": {}})
+    calls = []
+
+    def cleanup(*_):
+        calls.append("cleanup")
+        raise AISBenchCleanupError("AISBench deployment has no service record or verified cleanup: k2a09e82923dd")
+
+    monkeypatch.setattr("domain_agents.common.model_service.manager.cleanup_workspace", cleanup)
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda _: False)
+    monkeypatch.setattr(domain_exec, "_kernel_exit", lambda *_: {"state": "succeeded"})
+    monkeypatch.setattr(domain_exec, "reap_by_mark", lambda *_: pytest.fail("unknown service owner"))
+    monkeypatch.setattr(domain_exec, "_delivery_validation", lambda *_: (None, None))
+    params = {"slot": "kernel", "macro_cycle": 0, "round_no": 1, "max_wait_s": 0}
+    result = domain_exec.collect(_ctx("k1", "domain.collect", params, run_dir), deps)
+    assert result.ok and result.metrics["status"] == "completed"
+    assert result.metrics["service_cleanup"]["stopped"] is False and calls == ["cleanup"]
+    assert "k2a09e82923dd" in str(result.metrics["warnings"])
+    assert result.metrics["post_run_book"]["enabled"] == ["performance"]
+
+
 def test_collect_kernel_supervised_failure_cleans_model_services(tmp_path, monkeypatch):
     """121 刀 1a：kernel supervised 失败出口（agent 被杀/崩走的那条）补服务
     清理——回执 service_cleanup 进 metrics；这是此前 collect 三路里唯一
@@ -1512,6 +1741,29 @@ def test_collect_kernel_supervised_failure_survives_cleanup_error(tmp_path, monk
     assert result.metrics["kernel_exit"]["reason"] == "signal"
     assert result.metrics["service_cleanup"]["stopped"] is False
     assert result.metrics["service_cleanup"]["error"]
+
+
+def test_kernel_poll_error_reuses_one_normal_install_review(tmp_path, monkeypatch):
+    deps, run_dir = _deps(tmp_path)
+    workspace = _kernel_collect_facts(run_dir)
+    (workspace / "result.json").write_text('{"status":"completed"}', encoding="utf-8")
+    reviews = []
+
+    def review(brief, result, deps):
+        reviews.append(result)
+        return None, None
+
+    def poll_error(*args):
+        raise RuntimeError("poll interrupted")
+
+    monkeypatch.setattr(domain_exec, "_poll_agent", poll_error)
+    monkeypatch.setattr(domain_exec, "_kernel_exit", lambda *_: {"state": "succeeded"})
+    monkeypatch.setattr(domain_exec, "_delivery_validation", review)
+    pending = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True, slot="kernel", round_no=1)
+    assert pending.metrics["still_running"] and not reviews
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False, slot="kernel", round_no=1)
+    assert result.ok and result.metrics["degraded_collect"]
+    assert reviews == [{"status": "completed"}]
 
 
 def test_kernel_runtime_install_gate_rejects_uninstalled_delivery(tmp_path, monkeypatch):

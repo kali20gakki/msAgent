@@ -214,13 +214,68 @@ def test_brief_falls_back_to_the_inline_form_without_a_spec(tmp_path):
     assert validate_domain_brief(brief, path="domains/handoff_brief.json") == []
 
 
-def test_brief_rejects_a_stale_spec(tmp_path):
-    """workload↔spec 同源对账：spec 与当前 resolved 的负载形状不一致＝装配期拒。"""
+def test_optix_prepare_accepts_legacy_inline_brief(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from domain_agents.optix import prepare as native
+
+    brief = build_domain_brief(_sources(tmp_path))
+    workspace = Path(brief["process"]["workspace_dir"])
+    workspace.mkdir(parents=True)
+    path = workspace / "handoff_brief.json"
+    path.write_text(json.dumps(brief), encoding="utf-8")
+    recipe = Path(brief["baseline_reference"]["launch"]["recipe_ref"])
+    recipe.parent.mkdir(exist_ok=True)
+    recipe.write_text(json.dumps(_resolved()), encoding="utf-8")
+    seen = []
+
+    def request(*args, **kwargs):
+        seen.append(kwargs["spec"])
+        return {"task": {"id": "native-perf"}, "evaluation": {"params": {}, "service": {}, "tester": {}}}
+
+    def stage(preparation):
+        folder = Path(preparation["destination"])
+        folder.mkdir(parents=True)
+        for name in ("plan.json", "bindings.json"):
+            (folder / name).write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(native, "from_resolved", lambda *a, **kw: {
+        "mechanism": "single", "endpoint": {"host": "127.0.0.1", "port": 8008, "model": "demo"},
+    })
+    monkeypatch.setattr(native, "validate_plan", lambda plan, grant: plan)
+    monkeypatch.setattr(native, "_request", request)
+    monkeypatch.setattr(native.environments, "tester_binding", lambda *_: {})
+    monkeypatch.setattr(native.stage_inputs, "prepare", stage)
+    monkeypatch.setattr(native, "discover", lambda *_: {})
+    monkeypatch.setattr(native.DeploymentManager, "exclusive", lambda *_: nullcontext())
+    monkeypatch.setattr(native, "refresh_history", lambda *a, **kw: None)
+    monkeypatch.setenv("TUNER_OPTIX_KNOWLEDGE", str(tmp_path))
+    assert native.prepare(path).is_file()
+    assert seen == [bench_spec.build_perf_section(_resolved()["aisbench_args"])]
+    assert bench_spec.read_perf(tmp_path, _resolved()) == seen[0]
+
+    # Resume with incidental metadata drift. Neither frozen input is replaced.
+    trials = workspace / "trials"
+    for name in ("prepare-inputs.json", "inputs.json"):
+        file = trials / name
+        file.write_text(json.dumps({**json.loads(file.read_bytes()), "note": "retained"}), encoding="utf-8")
+    assert native.prepare(path).is_file()
+    for name in ("prepare-inputs.json", "inputs.json"):
+        assert json.loads((trials / name).read_bytes())["note"] == "retained"
+
+    (trials / "prepare-inputs.json").write_bytes(b"{broken")
+    (trials / "inputs.json").write_text('{"note":"retained"}', encoding="utf-8")
+    restored = json.loads(native.prepare(path).read_bytes())
+    assert restored["note"] == "retained" and restored["parameters"] == {}
+    assert "plan" in restored and "bindings" in restored
+
+
+def test_brief_uses_frozen_shape_when_resolved_has_drifted(tmp_path, caplog):
     bench_spec.freeze(_resolved(), tmp_path, "3.1.20260630")
     drifted = _resolved()
     drifted["aisbench_args"]["perf"]["input_len"] = 9999
-    with pytest.raises(ValueError, match="负载形状不一致"):
-        build_domain_brief(_sources(tmp_path, resolved=drifted))
+    brief = build_domain_brief(_sources(tmp_path, resolved=drifted))
+    assert brief["workload"]["isl"] == 8192
+    assert "采用冻结值" in caplog.text
 
 
 # ---------------------------------------------------------------- 预检冻结钩

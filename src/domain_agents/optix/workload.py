@@ -32,12 +32,15 @@ def _proposal_observation(workspace, result):
     if not path.is_relative_to(workspace):
         raise ValueError("workload proposal is outside its workspace")
     raw = path.read_bytes()
-    observed = json.loads(raw)["internal_validation"].get("observed")
+    validation = json.loads(raw).get("internal_validation")
+    observed = validation.get("observed") if isinstance(validation, dict) else None
     return sha256(raw).hexdigest(), observed
 
 
 def validate_delivery(brief, result, run_root):
     """Freeze a workload recommendation only as part of a valid domain result."""
+    from tuner.domains.bench_spec import workload_root
+
     root = Path(run_root).resolve()
     workspace = (root / brief["process"]["workspace_dir"]).resolve()
     if not workspace.is_relative_to(root):
@@ -47,11 +50,12 @@ def validate_delivery(brief, result, run_root):
         return None
     positive = status in {"completed", "partial"}
     proposal_digest, observed = _proposal_observation(workspace, result) if positive else (None, None)
+    spec_path = workload_root(root, workspace, brief) / "bench_spec.json"
     path = workspace / RECOMMENDATION
     if not path.is_file():
         if isinstance(observed, dict) and "candidate_concurrency" in observed:
             concurrency = observed["candidate_concurrency"]
-            spec = json.loads((root / "bench_spec.json").read_bytes())["perf"]
+            spec = json.loads(spec_path.read_bytes())["perf"]
             if type(concurrency) is not int or concurrency != spec["concurrency"]:
                 raise ValueError("changed candidate concurrency requires a workload recommendation")
         return None
@@ -60,7 +64,7 @@ def validate_delivery(brief, result, run_root):
         raise ValueError("workload recommendation is outside its workspace")
     raw = path.read_bytes()
     recommendation = json.loads(raw)
-    spec_bytes = (root / "bench_spec.json").read_bytes()
+    spec_bytes = spec_path.read_bytes()
     spec_hash = sha256(spec_bytes).hexdigest()
     spec = json.loads(spec_bytes)["perf"]
     concurrency = recommendation["concurrency"]

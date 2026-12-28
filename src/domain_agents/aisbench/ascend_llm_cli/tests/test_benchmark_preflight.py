@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 import tempfile
+import subprocess
 import unittest
 import json
 import threading
@@ -12,6 +13,15 @@ from deploy_eval_v2.process_guard import run_logged
 
 
 class BenchmarkPreflightTests(unittest.TestCase):
+    def test_runtime_import_does_not_need_domain_agents(self):
+        root=Path(__file__).resolve().parents[1]/'src'
+        code=('import sys; sys.path.insert(0, sys.argv[1]); '
+              'import deploy_eval_v2.benchmark_preflight; '
+              'import deploy_eval_v2.aisbench_cli; print("ok")')
+        result=subprocess.run([sys.executable,'-I','-S','-c',code,str(root)],
+                              capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stderr)
+
     def test_real_preflight_child_fails_without_benchmark_entry_point(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
@@ -44,7 +54,7 @@ class BenchmarkPreflightTests(unittest.TestCase):
                 result=inspect_environment(tester,{'formal_requests':17})
                 self.assertEqual(result['status'],'VERIFIED')
                 self.assertEqual(result['distributions'][0]['version'],'test-version')
-                check.assert_called_once_with({'formal_requests':17})
+                check.assert_called_once_with({'formal_requests':17}, trust_remote_code=False)
 
     def test_missing_distribution_fails_before_dataset_work(self):
         with tempfile.TemporaryDirectory() as folder:

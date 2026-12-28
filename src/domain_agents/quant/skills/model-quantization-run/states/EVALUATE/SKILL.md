@@ -22,7 +22,8 @@
 | 本轮轮次 `N` | `{workdir}/round_<N>/strategy.json` 的 `round`（= 目录名里的 N） | 定位本轮产物、写结果 |
 | `quantized/` | `{workdir}/round_<N>/quantized/` | 要评的量化权重 |
 | `accuracy_requirement.per_dataset` 的 key | `context.states.GOAL` | 要评哪些数据集 |
-| `accuracy_datasets` | `{workdir}/goal.json` | 每个 key 的 `id` 与 `task`，原样写入精度工单 |
+| `accuracy_datasets` | `{workdir}/goal.json` | 每个 key 的 `id`、`task` 与可选 `api_mode`，原样写入精度工单；没有 `api_mode` 时由 AISBench 按 tokenizer 能力软选择（无 chat_template 的 base 模型走 completion） |
+| `trust_remote_code` | `{workdir}/goal.json` | 写入 `evaluation.tester.trust_remote_code`；自定义 tokenizer（如原始 ChatGLM）为 true 时 AISBench 才能加载 |
 | `eval_modes` | `{workdir}/goal.json` | 只有 `acc`；按精度派单 |
 | `device_type` | `context.states.GOAL` | 推理服务用什么设备 |
 | `device_indices` | `context.states.GOAL` | 推理服务用哪几张卡 |
@@ -82,7 +83,7 @@ python ../../model-quantization-run/scripts/record_round.py \
 
 1. 按「输入」取齐事实；
 2. 按 `agent.md` 第 5 节派单，拓扑是单机混部、单机 PD 或双机 PD，模型路径用本轮 `quantized/`，`on_idle=release_owned`，`eval_mode=acc`。
-   每个数据集各派一次，`evaluation.dataset.id` 与 `tester.datasets.<id>.task` 取 `accuracy_datasets`，原样写入。
+   每个数据集各派一次，`evaluation.dataset.id`、`tester.datasets.<id>.task`、可选的 `tester.datasets.<id>.api_mode` 与 `tester.trust_remote_code` 取 `accuracy_datasets` / `trust_remote_code`，原样写入。
    派单前 `deploy-eval-v2 validate-top-input`；缺 CLI 交 `needs_input`，运行中不安装；
 3. 验收只读该任务的 `task-summary`。部署没到 `deployment.ready` 就记 `runtime_load_failed`，
    不把冒烟当精度。精度看 `accuracy_validity`，写入 `eval_result.json`（只含分数、配置摘要与证据）；

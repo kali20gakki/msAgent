@@ -177,6 +177,56 @@ class AccuracyContractTests(unittest.TestCase):
             mini_text = (root/'mini'/'aisbench-config.py').read_text(encoding='utf-8')
             self.assertNotIn('test_range', mini_text)
 
+    def test_completion_accuracy_config_uses_completions_model(self):
+        plan, bindings = accuracy_plan(), accuracy_bindings()
+        bindings['testers']['tester']['datasets']['gpqa']['api_mode'] = 'completion'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prepare_case(plan, bindings, 'acc', root/'case', check_files=False)
+            path = root/'case'/'aisbench-config.py'
+            text = path.read_text(encoding='utf-8')
+            py_compile.compile(str(path), doraise=True)
+            self.assertIn('from ais_bench.benchmark.models import VLLMCustomAPI', text)
+            self.assertNotIn('VLLMCustomAPIChat', text)
+            self.assertNotIn('messages', text)
+            self.assertIn('Choices:', text)
+            self.assertIn('first_option_postprocess', text)
+
+    def test_auto_accuracy_mode_without_chat_template_selects_completion(self):
+        plan, bindings = accuracy_plan(), accuracy_bindings()
+        bindings['testers']['tester']['datasets']['gpqa']['api_mode'] = 'auto'
+        with tempfile.TemporaryDirectory() as folder, \
+             patch('deploy_eval_v2.aisbench_cli.probe_chat_template', return_value=False):
+            root = Path(folder)
+            prepare_case(plan, bindings, 'acc', root/'case', check_files=False)
+            text = (root/'case'/'aisbench-config.py').read_text(encoding='utf-8')
+            self.assertIn('from ais_bench.benchmark.models import VLLMCustomAPI', text)
+            self.assertNotIn('VLLMCustomAPIChat', text)
+
+    def test_accuracy_dataset_keeps_optional_api_mode(self):
+        dataset = aisbench_cli.accuracy_dataset_for(dict(
+            type='aisbench_task', task='gpqa_gen_0_shot_str', path='/data/gpqa',
+            api_mode='completion'))
+        self.assertEqual(dataset['api_mode'], 'completion')
+
+    def test_trust_remote_code_reaches_accuracy_and_perf_configs(self):
+        plan, bindings = accuracy_plan(), accuracy_bindings()
+        bindings['testers']['tester']['trust_remote_code'] = True
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prepare_case(plan, bindings, 'acc', root/'acc', check_files=False)
+            self.assertIn('trust_remote_code=True', (root/'acc'/'aisbench-config.py').read_text(encoding='utf-8'))
+        perf_plan = external_plan()
+        perf_plan, _ = normalize_external_plan(perf_plan)
+        perf_bindings = eval_bindings()
+        perf_bindings['testers']['tester']['trust_remote_code'] = 'true'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prepare_case(perf_plan, perf_bindings, 'c', root/'perf', check_files=False)
+            text = (root/'perf'/'aisbench-config.py').read_text(encoding='utf-8')
+            self.assertIn('trust_remote_code=True', text)
+            self.assertIn("'TrustRemoteCode': True", text)
+
     def test_official_gpqa_cot_chat_config(self):
         plan = accuracy_plan()
         plan['cases'][0].update(

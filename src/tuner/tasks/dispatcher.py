@@ -246,9 +246,10 @@ class Dispatcher:
         # 副作用仍然存在。真机实测：resume 后 service.start 的参数不变，幂等键命中
         # 上一个 run 的成功记录，于是"复用"了一个并不存在的运行中服务，而服务始终
         # 未起，规划器每 tick 重排一次，累计近千条排队任务。
+        # 轮件或汇总丢失后，规划器要求重算时不能再复用同一条空的成功记录。
         cached = (
             None
-            if task.side_effects
+            if task.side_effects or task.kind in {"report.perf_aggregate", "report.accuracy_aggregate"}
             else self.store.find_task_by_idempotency(task.idempotency_key)
         )
         if cached is not None and self.code_boundary:
@@ -374,8 +375,11 @@ class Dispatcher:
 
         elapsed = time.monotonic() - started
         if task.kind == "domain.post_run_verifier" and result.status == "blocked":
-            self.store.update_task(task.task_id, state="queued", started_at=None, lease_id=None)
-            return result
+            if result.metrics.get("human_required"):
+                result.status = "failed"
+            else:
+                self.store.update_task(task.task_id, state="queued", started_at=None, lease_id=None)
+                return result
         if result.ok and elapsed > timeout:
             # 执行器未自行超时但已超预算，记为超时以便上层处理
             result = TaskResult(
@@ -461,6 +465,12 @@ class Dispatcher:
     def running_count(self) -> int:
         """出：当前处于 running 状态的任务数（迁移栅栏据此决定是否推迟迁移）。"""
         return len(self.store.tasks_by_state("running"))
+
+    def fail_deferred(self, task: Task, result: TaskResult) -> None:
+        """为未获得租约的本次任务记录失败，沿用普通任务的终态与事件。"""
+        self.reset_deferred()
+        result.status = "failed"
+        self._commit(task, result)
 
     def reset_deferred(self) -> list[str]:
         """清空并返回本 tick 被跳过的任务 ID 列表（供 Coordinator 记录）。"""

@@ -49,6 +49,51 @@ def test_config_snapshot_applies_candidate_without_mutating_recipe(tmp_path):
         target.load(tmp_path, tmp_path / "verify" / "work", frozen, 6000)
 
 
+@pytest.mark.parametrize("echo", [{}, {"serving_flags": {"max-model-len": "unknown"}}])
+def test_installed_kernel_uses_frozen_launch_for_sparse_proposal(tmp_path, monkeypatch, echo):
+    from domain_agents.kernel.context import KernelContext
+    from domain_agents.common.model_service.plan import fingerprint
+
+    _, path = _candidate(tmp_path)
+    ws = path.parent
+    brief = target.document(ws, "handoff_brief.json")
+    brief.update(domain="kernel", process={"evidence_dir": str(ws / "evidence")})
+    atomic_write_json(ws / "handoff_brief.json", brief)
+    atomic_write_json(ws / "evidence/workflow/runtime-install.json", {"state": "installed"})
+    proposal = {"kind": "config_snapshot", "change": {"files": [{"path": "op.py"}], **echo}}
+    atomic_write_json(path, proposal)
+    result = {"status": "completed", "proposals": ["gone.json", path.name, path.name]}
+    atomic_write_json(ws / "result.json", result)
+    monkeypatch.setattr(KernelContext, "from_brief", lambda *_: None)
+    seen = []
+    monkeypatch.setattr(target, "_verify_installed_delivery", lambda _, r, p: seen.append((r, p)))
+    frozen = target.freeze(tmp_path, ws / "handoff_brief.json", ws / "result.json", rejected=["gone.json"])
+    atomic_write_json(ws / "evidence/workflow/runtime-install.json", {"state": "installed", "note": "updated"})
+    resolved, _, name, digest, _ = target.load(tmp_path, tmp_path / "verify", frozen, 6000)
+    assert name == path.stem and digest == fingerprint(proposal)
+    assert resolved["serve_args"]["max_model_len"] == 4096
+    assert seen == [(result, proposal)]
+
+
+def test_post_run_uses_remaining_flags_when_echo_is_invalid(tmp_path):
+    _, path = _candidate(tmp_path)
+    proposal = target.document(path.parent, path.name)
+    proposal["change"].update(env=None, serving_flags={
+        "port": 9, "max-model-len": "?", "1.bad-flag": "ignored", "max-num-seqs": 16,
+    })
+    (tmp_path / "bench_spec.json").unlink()
+    atomic_write_json(path, proposal)
+    frozen = target.freeze(tmp_path, path.parent / "handoff_brief.json", path.parent / "result.json")
+    resolved, *_ = target.load(tmp_path, tmp_path / "verify", frozen, 120)
+    assert resolved["deployment"]["services"][0]["argv"][-3:] == ["--port", "8000", "--max-num-seqs=16"]
+    assert resolved["serve_args"]["max_model_len"] == 4096
+
+
+def test_bad_optional_timeouts_do_not_disable_verification():
+    settings = ais.limits({"post_run_accuracy_timeout_seconds": "60", "post_run_performance_timeout_seconds": -1})
+    assert settings == {**ais.DEFAULT_LIMITS, "accuracy": 60}
+
+
 def test_snapshot_keeps_device_and_network_bindings_while_tuning(caplog):
     node = {"id": "local", "env": {"HCCL_IF_IP": "192.0.2.1"}}
     service = {"node": "local", "argv": ["vllm", "serve", "/model"], "env": {"NPU_VISIBLE_DEVICES": "0"}}
@@ -62,7 +107,8 @@ def test_snapshot_keeps_device_and_network_bindings_while_tuning(caplog):
     assert "HCCL_IF_IP" in caplog.text and "NPU_VISIBLE_DEVICES" in caplog.text
 
 
-def test_post_run_checks_installed_kernel_fingerprints(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backup", ["/receipt", None])
+def test_post_run_checks_installed_kernel_fingerprints(tmp_path, monkeypatch, backup):
     from domain_agents.kernel import runtime_install
     from domain_agents.kernel.context import digest
     from domain_agents.kernel.contracts import ContractError
@@ -72,7 +118,9 @@ def test_post_run_checks_installed_kernel_fingerprints(tmp_path, monkeypatch):
     files = {"vllm_ascend/op.py": "a" * 64}
     proposal = {"change": {"files": [{"path": f"carrier/{name}", "sha256": sha}
                                      for name, sha in files.items()]}}
-    installed = {"root": "/runtime/vllm_ascend", "files": files, "backup": "/receipt"}
+    installed = {"root": "/runtime/vllm_ascend", "files": files}
+    if backup:
+        installed["backup"] = backup
     atomic_write_json(tmp_path / "workflow/runtime-install.json", {
         "brief_sha256": digest(context.brief), "result_sha256": digest(result),
         "proposal_sha256": digest(proposal), "state": "installed", "nodes": {"model": installed},
@@ -81,10 +129,10 @@ def test_post_run_checks_installed_kernel_fingerprints(tmp_path, monkeypatch):
 
     def capture(_, node, request):
         assert node["id"] == "model"
-        assert request == {"action": "capture", "files": files, "backup": "/receipt"}
+        assert request == {"action": "capture", "files": files, "backup": backup or "/work"}
         return observation
 
-    monkeypatch.setattr(runtime_install, "_plan", lambda _: [{"id": "model"}])
+    monkeypatch.setattr(runtime_install, "_plan", lambda _: [{"id": "model", "workspace": "/work"}])
     monkeypatch.setattr(runtime_install, "_rpc", capture)
     target._verify_installed_delivery(context, result, proposal)
     observation["files"] = {"vllm_ascend/op.py": "b" * 64}
@@ -185,11 +233,32 @@ def test_cleanup_recovery_does_not_resubmit_completed_item(deployed, monkeypatch
     lifecycle, _, calls, _, execute = deployed
     original = ais.cleanup
     monkeypatch.setattr(ais, "cleanup", lambda *_: (_ for _ in ()).throw(ValueError("still running")))
-    assert execute("accuracy").status == "blocked"
+    result = execute("accuracy")
+    assert result.ok and result.metrics["cleanup_confirmed"] is False
+    assert "still running" in str(result.metrics["warnings"])
     monkeypatch.setattr(ais, "cleanup", original)
     assert execute("accuracy").ok
     assert execute("performance").ok
     assert lifecycle.starts == lifecycle.stops == 1 and len(calls) == 2
+
+
+def test_last_verifier_cleanup_warning_keeps_measurement_and_stops_owned_deployment(deployed, monkeypatch):
+    lifecycle, _, calls, _, execute = deployed
+    assert execute("accuracy").ok
+    monkeypatch.setattr(ais, "cleanup", lambda *_: (_ for _ in ()).throw(ValueError("unconfirmed")))
+    result = execute("performance")
+    assert result.ok and result.metrics["cleanup_confirmed"] is False
+    assert result.metrics["deployment_cleanup"] == "verified"
+    assert lifecycle.stops == 1 and calls == ["accuracy", "performance"]
+
+
+def test_recovery_ignores_display_changes_and_bad_evidence_list(deployed, monkeypatch):
+    lifecycle, book, calls, _, execute = deployed
+    monkeypatch.setattr(ais, "collect", lambda *_: {"status": "succeeded", "evidence_refs": [{"bad": True}]})
+    assert execute("accuracy").ok
+    book["delivery_refs"] = ["additional-summary"]
+    assert execute("performance").ok
+    assert lifecycle.stops == 1 and calls == ["accuracy", "performance"]
 
 
 def test_no_candidate_does_not_start_service_or_sdk(deployed):
@@ -241,9 +310,12 @@ def test_collect_checks_native_completion_hash_and_comparable_baseline(tmp_path,
         "request_id": "eval-1", "request_hash": "a" * 64, "operation_id": "op", "after_seq": 0})
     journal.append("evaluation.completed", "op", 2, "EVALUATED", {"service_id": "sid", "case_id": "perf",
         "result_ref": ref, "result_sha256": checksum, "execution_status": "SUCCEEDED", "performance_validity": "VERIFIED"})
-    monkeypatch.setattr(ais.aisbench_baseline_result, "_cli",
-                        lambda *_: summarize(binding, "vp1", status={"task_state": "EVALUATED"}))
+    summary = summarize(binding, "vp1", status={"task_state": "EVALUATED"})
+    if stage == "total":
+        summary["summary"].pop("operations", None)
+    monkeypatch.setattr(ais.aisbench_baseline_result, "_cli", lambda *_: summary)
     metrics = ais.collect(tmp_path, request, config)
+    assert metrics["aisbench_operation_id"] == "op"
     assert metrics["throughput_median"] == 100
     if stage == baseline_stage:
         assert metrics["throughput_delta_pct"] == pytest.approx(25)
@@ -306,7 +378,7 @@ def test_optix_pd_replay_preserves_archived_launch_and_grant(tmp_path):
         target._pd_plan(tmp_path, records, pd_plan(), proposal)
 
 
-def test_dispatch_holds_routing_on_unconfirmed_cleanup(tmp_path):
+def test_dispatch_advances_on_unconfirmed_cleanup(tmp_path):
     from test_coordinator import make_coordinator
     from tuner.coordinator import TickOutcome
     from tuner.executors.base import blocked, succeeded
@@ -323,11 +395,10 @@ def test_dispatch_holds_routing_on_unconfirmed_cleanup(tmp_path):
     coordinator.dispatcher.registry.register(verifier.KIND, lambda _: result)
     outcome = TickOutcome("DOMAIN_KERNEL", round_no)
     assert coordinator._post_run_pending(outcome)
-    assert outcome.stop_reason == "blocked"
-    queued = coordinator.store.tasks_by_state("queued")
-    assert [row["kind"] for row in queued] == [verifier.KIND]
+    assert not outcome.stop_reason
+    assert not coordinator.store.tasks_by_state("queued")
+    assert [row["kind"] for row in coordinator.store.tasks_by_state("failed")] == [verifier.KIND]
     coordinator.dispatcher.registry.register(verifier.KIND, lambda _: succeeded())
-    assert coordinator._post_run_pending(TickOutcome("DOMAIN_KERNEL", round_no))
     assert coordinator._post_run_pending(TickOutcome("DOMAIN_KERNEL", round_no))
     assert not coordinator._post_run_pending()
     coordinator.store.close()
@@ -418,7 +489,8 @@ def test_cleanup_uses_only_native_task_result(tmp_path, monkeypatch, behavior):
             ais.cleanup(tmp_path, request)
         assert commands == (["get-status", "cancel"] if behavior in {"cancel_pending", "unverified"} else ["get-status"])
 
-def test_registered_delivery_adapter_isolated_and_replays_joint_candidate(tmp_path):
+@pytest.mark.parametrize("inline", [False, True])
+def test_registered_delivery_adapter_isolated_and_replays_joint_candidate(tmp_path, inline):
     import copy
 
     from domain_agents.common.model_service.plan import from_resolved
@@ -436,12 +508,15 @@ def test_registered_delivery_adapter_isolated_and_replays_joint_candidate(tmp_pa
     recipe_path = tmp_path / "baseline/resolved.json"
     recipe = target.document(tmp_path, "baseline/resolved.json")
     brief = target.document(workspace, "handoff_brief.json")
-    spec_path = tmp_path / "bench_spec.json"
+    spec_path = (workspace if inline else tmp_path) / "bench_spec.json"
+    if inline:
+        (tmp_path / "bench_spec.json").write_bytes(b"{broken")
     case = {"concurrency": 4, "formal_requests": 32}
     atomic_write_json(spec_path, {"perf": case})
     brief.update(domain="hyperparam", brief_id="joint", objective={"constraints": {}},
                  process={"read_only_paths": [str(recipe_path)], "workspace_dir": str(workspace)},
-                 measurement_protocol={"bench_protocol": {"spec_file": {"sha256": target.sha(spec_path)}}})
+                 measurement_protocol={"bench_protocol": {"spec_file": {
+                     "path": str(spec_path), "sha256": target.sha(spec_path)}}})
     atomic_write_json(brief_path, brief)
     result = target.document(workspace, "result.json")
     result["brief_id"] = brief["brief_id"]
@@ -486,6 +561,22 @@ def test_registered_delivery_adapter_isolated_and_replays_joint_candidate(tmp_pa
     accepted["hyperparam"]["rejected"] = [proposal_path.name]
     _, rejected = compose_final_resolved(tmp_path, copy.deepcopy(recipe), accepted=accepted)
     assert "workload" not in rejected["roles"]["hyperparam"]
+    assert composition["roles"]["hyperparam"]["status"] == "applied"
+    assert "--max-num-seqs=16" in final["deployment"]["services"][0]["argv"]
+
+    # Description drift cannot discard a replayable launch change.
+    from domain_agents.optix import LEGACY_REPLAY_REF
+    proposal["artifacts"] = [{"path": " ./" + REPLAY_REF + " "}, LEGACY_REPLAY_REF, "optional-summary-missing.json"]
+    change.pop("baseline_flags")
+    change.pop("changed_keys")
+    proposal.pop("internal_validation")
+    atomic_write_json(proposal_path, proposal)
+    frozen = target.freeze(tmp_path, brief_path, result_path)
+    verified, *_ = target.load(tmp_path, tmp_path / "verify/work", frozen, 6000)
+    assert "--max-num-seqs=16" in verified["deployment"]["services"][0]["argv"]
+    assert "verification_concurrency" not in verified
+    accepted["hyperparam"] = {"path": result_path.relative_to(tmp_path).as_posix()}
+    final, composition = compose_final_resolved(tmp_path, copy.deepcopy(recipe), accepted=accepted)
     assert composition["roles"]["hyperparam"]["status"] == "applied"
     assert "--max-num-seqs=16" in final["deployment"]["services"][0]["argv"]
 

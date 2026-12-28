@@ -238,7 +238,7 @@ def test_baseline_retries_on_preemption_then_blocks():
     assert exhausted.blocked_reason == "BLOCKED_SERVICE_PREEMPTED"
 
 
-def test_kernel_agent_needs_input_blocks_with_recovery_instruction():
+def test_kernel_agent_needs_input_blocks_before_final_bench():
     decision = decide_next_phase(_inputs(
         pm.DOMAIN_KERNEL,
         domain_state="DOMAIN_CONTROL",
@@ -251,8 +251,7 @@ def test_kernel_agent_needs_input_blocks_with_recovery_instruction():
         slot_invocation_no=1,
     ))
     assert decision is not None and decision.target == pm.BLOCKED
-    assert decision.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
-    assert "resume --unblock" in decision.detail
+    assert "缺输入" in decision.detail
 
 
 def test_kernel_agent_partial_without_measurement_closes_as_no_gain():
@@ -293,6 +292,17 @@ def test_final_bench_gates_transition_to_close():
     assert decision is not None
     assert decision.target == pm.CLOSE
     assert decision.reason == pm.ExitReason.FINAL_BENCH_READY
+
+
+def test_schema_warnings_do_not_stall_baseline_or_final_bench():
+    for phase, prefix, target in ((pm.BASELINE, "baseline", pm.DOMAIN_KERNEL),
+                                 (pm.FINAL_BENCH, "final_bench", pm.CLOSE)):
+        decision = decide_next_phase(_inputs(
+            phase, completed_kinds=("baseline.aisbench_gpqa", "baseline.aisbench_perf"),
+            **{f"{prefix}_present": True, f"verified_gpqa_{prefix}": True,
+               f"{prefix}_schema_ok": False, f"{prefix}_has_bench_lock": False},
+        ))
+        assert decision.target == target
 
 
 # ---------------------------------------------------------------- 冻结输入
@@ -619,6 +629,9 @@ def test_preflight_check_agent_runtime_all_green(tmp_path, monkeypatch):
         return None
 
     monkeypatch.setattr(env_exec.shutil, "which", fake_which)
+    find_spec = env_exec.importlib.util.find_spec
+    monkeypatch.setattr(env_exec.importlib.util, "find_spec",
+                        lambda name: object() if name == "claude_agent_sdk" else find_spec(name))
     # claude --version 冒烟成功
     class _Completed:
         returncode = 0

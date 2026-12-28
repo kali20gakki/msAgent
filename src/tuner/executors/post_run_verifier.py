@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import time
 from dataclasses import replace
 from importlib.resources import files
 from pathlib import Path
 
-from tuner.executors.base import artifact, blocked, failed, run_coroutine, succeeded
+from tuner.executors.base import artifact, failed, run_coroutine, succeeded
 from tuner.state.artifacts import atomic_write_json
 
 KIND = "domain.post_run_verifier"
@@ -37,7 +38,7 @@ def snapshot(entry):
 
 def read(path):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_bytes())
     except FileNotFoundError:
         return None
 
@@ -94,9 +95,7 @@ def _execute_legacy(context, deps):
         reap_by_mark(mark)
         if any((_proc_environ(pid) or {}).get(ENV_REAP_MARK) == mark and _pid_alive(pid)
                for pid in _reap_candidate_pids()):
-            from tuner.executors.base import blocked
-
-            return blocked("Waiting for the previous verifier process to exit")
+            return _cleanup_pending(workspace, RuntimeError("Previous verifier process is still active"))
     if marker.exists():
         metrics = read(marker)
     else:
@@ -156,7 +155,7 @@ async def _run_aisbench(workspace, root, book, invocation, timeout, top, config_
 
 
 def _execution_result(root, marker, metrics):
-    refs = [marker.relative_to(root).as_posix(), *metrics.get("evidence_refs", [])]
+    refs = [marker.relative_to(root).as_posix(), *_evidence_refs(metrics)]
     artifacts = [artifact(ref, "post_run_evidence") for ref in refs]
     if metrics["status"] in {"succeeded", "skipped_no_candidate"}:
         return succeeded(metrics=metrics, artifacts=artifacts)
@@ -165,11 +164,20 @@ def _execution_result(root, marker, metrics):
     return result
 
 
-def _cleanup_pending(workspace, exc):
-    atomic_write_json(workspace / "cleanup-pending.json", {"detail": str(exc)})
-    result = blocked(f"Verification cleanup is unconfirmed: {exc}")
-    result.metrics["human_required"] = "post_run_verifier_cleanup_pending"
-    return result
+def _cleanup_pending(workspace, exc, metrics=None):
+    detail = f"复测清理未确认，保留现场并继续：{exc}"
+    logging.getLogger(__name__).warning("%s", detail)
+    try:
+        atomic_write_json(workspace / "cleanup-pending.json", {"detail": str(exc)})
+    except OSError as error:
+        logging.getLogger(__name__).warning("复测清理记录写入失败：%s", error)
+    if metrics is None:
+        return failed(detail, "verification_cleanup", metrics={"cleanup_confirmed": False})
+    metrics["cleanup_confirmed"] = False
+    warnings = metrics.get("warnings")
+    if not isinstance(warnings, list):
+        warnings = [warnings] if isinstance(warnings, str) else []
+    metrics["warnings"] = [*warnings, detail]
 
 
 def _item_deadline(workspace, item, book, settings, run_deadline, now):
@@ -235,7 +243,17 @@ def _reap_verifier(workspace, book):
             raise ValueError("A previous verifier process is still alive")
 
 
-def _finish_item(workspace, root, book, item, deployment, metrics):
+def _evidence_refs(metrics):
+    refs = metrics.get("evidence_refs", [])
+    if isinstance(refs, str):
+        refs = [refs]
+    if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
+        logging.getLogger(__name__).warning("复测附件列表格式异常，保留实测结果和可读引用")
+        return [ref for ref in refs if isinstance(ref, str)] if isinstance(refs, list) else []
+    return refs
+
+
+def _finish_item(workspace, root, book, item, metrics):
     from tuner.executors import post_run_aisbench as ais
 
     mode = "acc" if item == "accuracy" else "perf"
@@ -247,15 +265,11 @@ def _finish_item(workspace, root, book, item, deployment, metrics):
         runtime = ais.runtime_path(root, request)
         delivery = workspace / request["task"]["id"]
         evidence.extend([runtime / "task.jsonl", delivery / "control.json", delivery / "measurement-task-summary.json"])
-        existing = metrics.get("evidence_refs", [])
+        existing = _evidence_refs(metrics)
         metrics["evidence_refs"] = list(dict.fromkeys([
             *existing, *(p.relative_to(root).as_posix() for p in evidence if p.is_file()),
         ]))
     _reap_verifier(workspace, book)
-    if item == book["enabled"][-1]:
-        deployment.stop()
-        metrics["deployment_cleanup"] = "verified"
-    (workspace / "cleanup-pending.json").unlink(missing_ok=True)
 
 
 def _execute_real(context, deps):
@@ -268,8 +282,17 @@ def _execute_real(context, deps):
     workspace = root / "post-run-verification" / hashlib.sha256(book["invocation_id"].encode()).hexdigest()[:24]
     workspace.mkdir(parents=True, exist_ok=True)
     brief = workspace / "brief.json"
-    if brief.exists() and read(brief) != book:
-        return _cleanup_pending(workspace, ValueError("Verification task book differs from its original invocation"))
+    if brief.exists():
+        previous = read(brief)
+        # Recovery binds to the frozen executable target. Display-only copies
+        # can change after a collect retry without changing the deployment.
+        if previous != book:
+            diagnostic = {"delivery_refs"}
+            if (not isinstance(previous, dict)
+                    or {k: v for k, v in previous.items() if k not in diagnostic}
+                    != {k: v for k, v in book.items() if k not in diagnostic}):
+                return _cleanup_pending(workspace, ValueError("Verification task book differs from its original invocation"))
+            logging.getLogger(__name__).warning("复测摘要变化，沿用原任务和测量结果")
     if not brief.exists():
         atomic_write_json(brief, book)
     marker = workspace / f"{item}.json"
@@ -295,7 +318,7 @@ def _execute_real(context, deps):
                 now = time.time()
                 remaining = context.extra.get("post_run_seconds", float("inf"))
                 recipe = document(root, book["target"]["recipe"])
-                settings = ais.limits(recipe["aisbench_args"])
+                settings = ais.limits(recipe.get("aisbench_args"))
                 horizon = (sum(settings[i] for i in book["enabled"]) + ais.SETUP_ALLOWANCE
                            + len(book["enabled"]) * (ais.CLEANUP_RESERVE + ais.REPORT_ALLOWANCE))
                 schedule = workspace / "deadline.json"
@@ -323,11 +346,23 @@ def _execute_real(context, deps):
                 metrics.update(status="timeout" if isinstance(exc, TimeoutError) else "failed", detail=str(exc))
         metrics["elapsed_sec"] = round(time.monotonic() - started, 2)
         atomic_write_json(marker, metrics)  # Persist the outcome before any cleanup side effect.
-    try:
-        _finish_item(workspace, root, book, item, deployment, metrics)
-    except Exception as exc:
-        return _cleanup_pending(workspace, exc)
     metrics["cleanup_confirmed"] = True
+    try:
+        _finish_item(workspace, root, book, item, metrics)
+    except Exception as exc:
+        _cleanup_pending(workspace, exc, metrics)
+    if item == book["enabled"][-1]:
+        # 客户端清理和自建部署停服互相独立，任何一项失败都保留实测。
+        try:
+            deployment.stop()
+            metrics["deployment_cleanup"] = "verified"
+        except Exception as exc:
+            _cleanup_pending(workspace, exc, metrics)
+    if metrics["cleanup_confirmed"]:
+        try:
+            (workspace / "cleanup-pending.json").unlink(missing_ok=True)
+        except OSError as exc:
+            logging.getLogger(__name__).warning("清理提示文件未能移除：%s", exc)
     atomic_write_json(marker, metrics)
     return _execution_result(root, marker, metrics)
 
@@ -337,11 +372,7 @@ def execute(context, deps):
         try:
             return _execute_real(context, deps)
         except Exception as exc:
-            # An unreadable receipt or failure to persist a terminal result
-            # must never be interpreted by the dispatcher as a clean handoff.
-            result = blocked(f"Verification state cannot be reconciled: {exc}")
-            result.metrics["human_required"] = "post_run_verifier_cleanup_pending"
-            return result
+            return failed(f"复测状态无法恢复：{exc}", "verification_failed")
     return _execute_legacy(context, deps)
 
 

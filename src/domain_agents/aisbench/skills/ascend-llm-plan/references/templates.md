@@ -18,7 +18,8 @@
 | `eval-acc-gpqa-mini.case.json` | 精度 mini case（GPQA 前 30 条） | `task.json.cases[]`（stage=eval） |
 | `eval-acc-gsm8k-mini.case.json` | 精度 mini case（GSM8K 前 30 条） | `task.json.cases[]`（stage=eval） |
 | `eval-perf-synthetic.case.json` | 性能 case | `task.json.cases[]`（stage=eval） |
-| `dataset-aisbench-task.json` | 原生数据集绑定（GPQA） | `task.json.tester.datasets.gpqa` |
+| `dataset-aisbench-task.json` | 原生数据集绑定（GPQA chat） | `task.json.tester.datasets.gpqa` |
+| `dataset-aisbench-task-str.json` | 原生数据集绑定（GPQA 字符串 prompt，可配 completion） | `task.json.tester.datasets.gpqa` |
 | `dataset-aisbench-gsm8k.json` | 原生数据集绑定（GSM8K） | `task.json.tester.datasets.gsm8k` |
 | `dataset-synthetic.json` | 合成数据集绑定 | `task.json.tester.datasets.synthetic` |
 | `deploy-runtime-qwen3-8b.json` | owned 容器运行时 | `deployment.runtime` |
@@ -27,7 +28,7 @@
 
 ## 模板不覆盖的内容
 
-模板只覆盖上表“嵌入位置”列的 9 个路径。完整输入还需：
+模板只覆盖上表“嵌入位置”列的 10 个路径。完整输入还需：
 
 | 缺口 | 去哪取 |
 | --- | --- |
@@ -42,7 +43,7 @@
 
 ## 精度 case
 
-当前支持两个原生任务：GPQA-Diamond（`gpqa_gen_0_shot_cot_chat_prompt`）与 GSM8K（`gsm8k_gen_0_shot_cot_str`）。case 模板：GPQA 全量 `eval-acc-gpqa.case.json`、GPQA mini `eval-acc-gpqa-mini.case.json`、GSM8K mini `eval-acc-gsm8k-mini.case.json`。
+当前支持三个原生任务：GPQA-Diamond chat（`gpqa_gen_0_shot_cot_chat_prompt`）、GPQA-Diamond 字符串 prompt（`gpqa_gen_0_shot_str`）与 GSM8K（`gsm8k_gen_0_shot_cot_str`）。case 模板：GPQA 全量 `eval-acc-gpqa.case.json`、GPQA mini `eval-acc-gpqa-mini.case.json`、GSM8K mini `eval-acc-gsm8k-mini.case.json`。
 
 | 字段 | 默认 | 可改 | 依据 |
 | --- | --- | --- | --- |
@@ -56,7 +57,7 @@
 
 GPQA-Diamond 使用官方 `gpqa_gen_0_shot_cot_chat_prompt`：`GPQAEvaluator` + `GPQA_Simple_Eval_postprocess`，模型级 `extract_non_reasoning_content`；默认 `temperature=1.0 / top_p=0.95 / retry=2`，可在 case 的 `generation_kwargs` 中覆盖。GSM8K 使用 `gsm8k_gen_0_shot_cot_str`：`gsm8k_postprocess` + `gsm8k_dataset_postprocess`，`temperature=0`、`retry=1`。两者都非流式、`request_rate=0`。除 `generation_kwargs` 外，不要新增其他字段。
 
-> 兼容说明：GPQA 默认任务已切换为官方 `gpqa_gen_0_shot_cot_chat_prompt`；旧的 `gpqa_gen_0_shot_str` 仍可用，但两者 prompt/采样/postprocess 不同，accuracy 不可直接比较。需要旧口径时显式指定旧 task。
+> 兼容说明：GPQA 默认任务已切换为官方 `gpqa_gen_0_shot_cot_chat_prompt`；字符串 prompt 的 `gpqa_gen_0_shot_str` 仍可用，但两者 prompt/采样/postprocess 不同，accuracy 不可直接比较。没有 `chat_template`、非对话微调的模型应使用 `tester.datasets.<id>.api_mode: completion` 搭配 `gpqa_gen_0_shot_str`；一般 chat/instruct 模型保持 `chat` 或省略 `api_mode`（默认 auto）。`api_mode` 可选值为 `auto` / `chat` / `completion`，task 与 api_mode 都写在 `tester.datasets.<id>` 绑定上，不写进 `evaluation.dataset`。
 >
 > 口径说明：GPQA 全量/mini 默认 `max_out_len=16384`；GSM8K mini 默认 `2048`（smoke 用，按模型可上调）。
 

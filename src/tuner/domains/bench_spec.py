@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ __all__ = [
     "SPEC_REL",
     "build_bench_spec",
     "freeze",
+    "read_perf",
     "sha256_of",
     "spec_reference",
 ]
@@ -100,6 +102,27 @@ def build_perf_section(aisbench: dict[str, Any]) -> dict[str, Any]:
     if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
         section["timeout_seconds"] = timeout
     return section
+
+
+def workload_root(root: Path, workspace: Path, brief: dict[str, Any]) -> Path:
+    """只认本轮内联转出的固定文件名，其余情况沿用 run 级口径。"""
+    measurement = brief.get("measurement_protocol")
+    protocol = measurement.get("bench_protocol") if isinstance(measurement, dict) else None
+    ref = protocol.get("spec_file") if isinstance(protocol, dict) else None
+    if isinstance(ref, dict) and ref.get("path") == str(workspace / SPEC_REL):
+        return workspace
+    return root
+
+
+def read_perf(root: Path, resolved: dict[str, Any]) -> dict[str, Any]:
+    """存量 run 可没有冻结件，复测与终测沿用装配 brief 时的配方口径。"""
+    try:
+        perf = json.loads((root / SPEC_REL).read_bytes())["perf"]
+        if isinstance(perf, dict) and perf:
+            return perf
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logging.getLogger(__name__).warning("bench_spec 不可用，沿用配方负载：%s", exc)
+    return build_perf_section(resolved["aisbench_args"])
 
 
 def build_golden_section(aisbench: dict[str, Any], seed: int) -> dict[str, Any]:

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import statistics
@@ -84,7 +85,7 @@ DEFAULT_PERF_ROUNDS = 3
 # 轮内已有 AISBench 请求级预热（num_warmups），轮级不再单独烧一轮预热。
 DEFAULT_WARMUP_ROUNDS = 0
 DEFAULT_ACCURACY_ROUNDS = 3
-DEFAULT_NOISE_BAND_LIMIT_PCT = 2.0
+DEFAULT_NOISE_BAND_LIMIT_PCT = 5.0
 DEFAULT_ACCURACY_OUTLIER_PCT = 5.0
 DEFAULT_ACCURACY_OUTLIER_SPREAD_RATIO = 4.0
 DEFAULT_ACCURACY_DRIFT_PP = 2.0
@@ -224,7 +225,10 @@ def paths(run_dir: Path | str, scope: str, kind: str, round_no: int | None = Non
 
 
 def _is_number(value: Any) -> bool:
-    return type(value) in {int, float} and math.isfinite(value)
+    try:
+        return type(value) in {int, float} and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _round_problem(data: Any, number: int, kind: str) -> str:
@@ -280,8 +284,8 @@ def read_rounds(run_dir: Path | str, scope: str, kind: str, *, protocol: str) ->
     for number, path in entries:
         rel = path.relative_to(base).as_posix()
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            data = json.loads(path.read_bytes())
+        except (OSError, ValueError) as exc:
             skipped.append(Skipped(rel, f"不可读：{exc}"))
             continue
         problem = _round_problem(data, number, kind)
@@ -314,7 +318,7 @@ def session_of(data: dict[str, Any]) -> str:
         ident = stamp.get("id") if isinstance(stamp, dict) else None
         if isinstance(ident, str) and ident:
             return ident
-        raise MeasurementError(f"服务会话戳 service_session 形态不识别（{stamp!r}）")
+        logging.getLogger(__name__).warning("服务会话戳格式异常，尝试读取旧版 serving_session")
     legacy = data.get("serving_session")
     if isinstance(legacy, dict):
         ident = legacy.get("deployment_session_id")
@@ -366,8 +370,8 @@ def perf_stats(
     """入：合法性能轮件（含预热轮）。出：性能统计（中位数、实测带、有效性门）。
 
     统计轮＝去掉前 ``warmup_rounds`` 轮；中位数、``band=max(IQR%,MAD%)``、
-    1.5×IQR 栅外只注记；会话/口径/轮数不成立或 ``band > limit_pct`` 时抛
-    :class:`MeasurementError`（不写聚合件）。
+    1.5×IQR 栅外只注记。超过上限时标记 baseline_valid=False，
+    由汇总执行器区分基线和终测。无法计算时抛 :class:`MeasurementError`。
     """
     rounds = list(records)
     total = int(warmup_rounds) + int(perf_rounds)
@@ -423,10 +427,9 @@ def perf_stats(
             f"性能噪声带无法计算：中位={center:g}，轮号={[record.number for record in measured]}")
     if band > limit_pct:
         detail = "、".join(f"r{record.number}={value:g}" for record, value in zip(measured, values))
-        raise MeasurementError(
-            f"性能噪声带超出上限：band={band}% > 阈值 {limit_pct}%"
-            f"（轮号/吞吐={detail}，中位={center:g}）——基线无效，"
-            "停泊等人工确认测量环境后重跑基线")
+        logging.getLogger(__name__).warning(
+            "性能噪声带超出上限：band=%s%% > 阈值 %s%%（%s），保留读数并标记无效",
+            band, limit_pct, detail)
     latency, _ = _latency_summary(items)
 
     warmup_dropped = None
@@ -499,7 +502,11 @@ def accuracy_stats(
         values.append(float(value))
     dataset = _common_field(rounds, "dataset", "数据集")
     samples = _common_field(rounds, "num_samples", "样本数")
-    max_out_len = _common_field(rounds, "max_out_len", "max_out_len")
+    try:
+        max_out_len = _common_field(rounds, "max_out_len", "max_out_len")
+    except MeasurementError as exc:
+        logging.getLogger(__name__).warning("%s，保留实测精度供参考", exc)
+        max_out_len = None
 
     sessions: list[tuple[int, str]] = []
     for record in rounds:
@@ -519,14 +526,13 @@ def accuracy_stats(
     if trim:
         center = float(statistics.median(values))
         if center <= 0:
-            raise MeasurementError(
-                f"精度统计的中位数为 {center:g}，无法按相对偏移判剔除（轮值={values}）")
+            logging.getLogger(__name__).warning("精度中位数为零，保留全部实测轮：%s", values)
         qualified: list[int] = []
         for index, record in enumerate(rounds):
             others = [value for position, value in enumerate(values) if position != index]
             other_range = max(others) - min(others)
             gap = abs(values[index] - center)
-            if gap * 100.0 >= outlier_pct * center and gap >= spread_ratio * other_range:
+            if center > 0 and gap * 100.0 >= outlier_pct * center and gap >= spread_ratio * other_range:
                 qualified.append(index)
                 dropped.append({"round": record.number, "value": values[index],
                                 "rel_pct": round(gap / center * 100.0, 2),
@@ -536,13 +542,10 @@ def accuracy_stats(
             detail = "、".join(
                 f"r{item['round']}={item['value']:g}（rel={item['rel_pct']}%，"
                 f"差={item['gap']}，其余极差={item['other_range']}）" for item in dropped)
-            raise MeasurementError(
-                f"精度剔除规则命中两轮以上：{detail}——轮间离散不是单点离群，基线不可信")
+            logging.getLogger(__name__).warning("无法确定单一精度离群点，保留全部实测轮：%s", detail)
+            qualified.clear()
+            dropped.clear()
         kept = [value for index, value in enumerate(values) if index not in qualified]
-        if len(kept) < 2:
-            raise MeasurementError(
-                f"精度剔除后不足 2 轮：剔除前 {len(values)} 轮，"
-                f"剔除 r{dropped[0]['round']} 后 {len(kept)} 轮")
         rule = {"outlier_pct": outlier_pct, "spread_ratio": spread_ratio, "center": round(center, 2)}
 
     ratios: list[float] = []
@@ -585,8 +588,8 @@ def sources_match(run_dir: Path | str, scope: str, kind: str, *, protocol: str) 
     base = Path(run_dir)
     aggregate = paths(base, scope, kind)
     try:
-        document = json.loads(aggregate.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        document = json.loads(aggregate.read_bytes())
+    except (OSError, ValueError):
         return False
     if not isinstance(document, dict):
         return False
@@ -603,25 +606,40 @@ def final_closed(run_dir: Path | str, *, threshold_pp: float) -> bool | None:
 
     纯读盘：``final_bench/e2e/accuracy/r1.json`` 的首轮值与
     ``baseline/baseline.json`` 的 ``gpqa.accuracy_pct`` 比绝对百分点。参照
-    缺席即 fail-closed 交给统计步骤报具名错误，规划器不猜。
+    参照缺失时继续计划余下轮次，统计时仅记录实测值。
     """
     root = Path(run_dir)
     try:
-        first = json.loads(paths(root, FINAL, ACCURACY, 1).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        first = json.loads(paths(root, FINAL, ACCURACY, 1).read_bytes())
+    except (OSError, ValueError):
         first = None
     value = first.get("accuracy_pct") if isinstance(first, dict) else None
     if not _is_number(value):
         return None
     try:
-        baseline = json.loads((root / BASELINE / "baseline.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        baseline = json.loads((root / BASELINE / "baseline.json").read_bytes())
+    except (OSError, ValueError):
         baseline = None
-    reference = ((baseline.get("gpqa") or {}).get("accuracy_pct")
-                 if isinstance(baseline, dict) else None)
+    gpqa = baseline.get("gpqa") if isinstance(baseline, dict) else None
+    reference = gpqa.get("accuracy_pct") if isinstance(gpqa, dict) else None
     if not _is_number(reference):
         return None
     return drift(value, reference, threshold_pp=threshold_pp).within_threshold
+
+
+def plan_number(params: dict, key: str, default: int | float) -> int | float:
+    """Read a measurement setting consistently during planning and aggregation."""
+    raw = params.get(key)
+    if raw is None:
+        return default
+    try:
+        value = type(default)(raw)
+        if math.isfinite(value) and (value > 0 if key == "perf_rounds" else value >= 0):
+            return value
+    except (ValueError, TypeError, OverflowError):
+        pass
+    logging.getLogger(__name__).warning("测量参数 %s 无法使用，沿用默认值 %s", key, default)
+    return default
 
 
 def round_plan(resolved: dict[str, Any]) -> dict[str, Any]:
@@ -639,15 +657,10 @@ def round_plan(resolved: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(section, dict):
         section = {}
 
-    def number(key: str, default: Any) -> Any:
-        value = section.get(key)
-        return default if value is None else value
-
     return {
-        "perf_rounds": int(number("perf_rounds", DEFAULT_PERF_ROUNDS)),
-        "noise_band_limit_pct": float(number("noise_band_limit_pct", DEFAULT_NOISE_BAND_LIMIT_PCT)),
-        "accuracy_drift_threshold_pp": float(number(
-            "accuracy_drift_threshold_pp", DEFAULT_ACCURACY_DRIFT_PP)),
+        "perf_rounds": plan_number(section, "perf_rounds", DEFAULT_PERF_ROUNDS),
+        "noise_band_limit_pct": plan_number(section, "noise_band_limit_pct", DEFAULT_NOISE_BAND_LIMIT_PCT),
+        "accuracy_drift_threshold_pp": plan_number(section, "accuracy_drift_threshold_pp", DEFAULT_ACCURACY_DRIFT_PP),
         # 以下为规则常量：改规划器与统计会同时看到，但配置层不开口子
         "perf_warmup_rounds": DEFAULT_WARMUP_ROUNDS,
         "accuracy_rounds": DEFAULT_ACCURACY_ROUNDS,

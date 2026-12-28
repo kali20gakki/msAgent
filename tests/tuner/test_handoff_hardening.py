@@ -2,9 +2,7 @@
 
 本文件只钉"换场景也成立"的通用契约，不钉某个模型/某台机器：
 
-1. **collect 崩溃降级**：执行器自身异常 ≠ 轮次失败——只要盘上 result.json
-   合法，就按 result 收账并在 metrics 标 ``degraded_collect``；没有合法结果
-   才照旧抛给 dispatcher。
+1. **轮询异常降级**：活进程继续等待，退出后仍走正常收账与复测交接。
 2. **收账外设清理异常降级**：``_stop_domain_services`` 捕获非
    ``(OSError, ValueError)`` 的清理异常，返回 ``stopped: False`` 回执，
    不击穿收账主路径。
@@ -32,6 +30,7 @@ from test_domain_spawn_collect import (
     SMI_TEXT,
     SMI_TEXT_FREE,
     _collect,
+    _ctx,
     _result_from_brief,
     _spawn_for_collect,
     _spawned_workspace,
@@ -54,11 +53,11 @@ def _restore_builtin_hyperparam():
 
 
 
-def _patch_collect_impl_crash(monkeypatch) -> None:
-    def _boom(context, deps):
+def _patch_poll_crash(monkeypatch) -> None:
+    def _boom(*args):
         raise AttributeError("'function' object has no attribute 'get'")
 
-    monkeypatch.setattr(domain_exec, "_collect_impl", _boom)
+    monkeypatch.setattr(domain_exec, "_poll_agent", _boom)
 
 
 # --------------------------------------------------------------- collect 降级
@@ -73,7 +72,11 @@ def test_collect_crash_degrades_to_valid_on_disk_result(tmp_path, monkeypatch):
     (workspace / "result.json").write_text(
         json.dumps(result_doc, ensure_ascii=False), encoding="utf-8"
     )
-    _patch_collect_impl_crash(monkeypatch)
+    spawn = json.loads((workspace / "spawn.json").read_text("utf-8"))
+    spawn["post_run_verification"] = {"enabled": ["accuracy"]}
+    (workspace / "spawn.json").write_text(json.dumps(spawn), encoding="utf-8")
+    (workspace / "hyperparam-resolved.json").write_text('{"model":"present"}', encoding="utf-8")
+    _patch_poll_crash(monkeypatch)
 
     result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
 
@@ -81,15 +84,29 @@ def test_collect_crash_degrades_to_valid_on_disk_result(tmp_path, monkeypatch):
     assert result.metrics["degraded_collect"].startswith("AttributeError")
     assert result.metrics["status"] == result_doc.get("status")
     assert result.artifacts and result.artifacts[0]["path"].endswith("result.json")
+    assert result.metrics["effective_recipe"]["promoted"]
+    assert result.metrics["post_run_book"]["enabled"] == ["accuracy"]
 
 
-def test_collect_crash_without_result_still_raises(tmp_path, monkeypatch):
-    """没有合法 result：降级救不了，原异常照旧交给 dispatcher 判 failed。"""
+def test_poll_crash_without_result_uses_normal_retry(tmp_path, monkeypatch):
     deps, run_dir, _ = _spawn_for_collect(tmp_path)
-    _patch_collect_impl_crash(monkeypatch)
+    _patch_poll_crash(monkeypatch)
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert not result.ok and result.metrics["exit_without_result"]
 
-    with pytest.raises(AttributeError, match="function"):
-        _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+
+def test_poll_crash_does_not_clean_live_agent(tmp_path, monkeypatch):
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    (workspace / "result.json").write_text("{}", encoding="utf-8")
+    _patch_poll_crash(monkeypatch)
+    monkeypatch.setattr(domain_exec, "_stop_domain_services", lambda *_: pytest.fail("live cleanup"))
+    monkeypatch.setattr(domain_exec, "reap_by_mark", lambda *_: pytest.fail("live reap"))
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda _: True)
+    ctx = _ctx("pending", "domain.collect", {"slot": "hyperparam", "round_no": 3}, run_dir)
+    result = domain_exec.collect(ctx, deps)
+    assert result.ok and result.metrics["still_running"]
+    assert not result.metrics.get("reaped_pids") and "status" not in result.metrics
 
 
 def test_collect_result_does_not_shadow_spawn_record(tmp_path, monkeypatch):
@@ -109,7 +126,7 @@ def test_collect_result_does_not_shadow_spawn_record(tmp_path, monkeypatch):
     result_path.write_text(json.dumps(result_doc, ensure_ascii=False), encoding="utf-8")
     spawn_record = json.loads((workspace / "spawn.json").read_text(encoding="utf-8"))
 
-    monkeypatch.setattr(domain_exec, "_cleanup_model_services", lambda *a, **k: None)
+    monkeypatch.setattr(domain_exec, "_stop_domain_services", lambda *a, **k: None)
     monkeypatch.setattr(domain_exec, "reap_by_mark", lambda mark: [])
     # 测试 run 没有 run 级预算计划：把记账函数替成 no-op（仍走同一条
     # `from tuner.budget import record as record_budget` 导入路径）。
@@ -126,17 +143,19 @@ def test_collect_result_does_not_shadow_spawn_record(tmp_path, monkeypatch):
     assert result.metrics["status"] == result_doc.get("status")
 
 
-def test_collect_crash_with_invalid_result_still_raises(tmp_path, monkeypatch):
-    """result 在场但验账不过：不降级（不赦免"货坏"）。"""
+def test_collect_crash_keeps_readable_result_and_contract_warnings(tmp_path, monkeypatch):
     deps, run_dir, _ = _spawn_for_collect(tmp_path)
     workspace = _spawned_workspace(run_dir)
     (workspace / "result.json").write_text(
         json.dumps({"status": "completed"}, ensure_ascii=False), encoding="utf-8"
     )
-    _patch_collect_impl_crash(monkeypatch)
+    _patch_poll_crash(monkeypatch)
 
-    with pytest.raises(AttributeError):
-        _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert result.ok and result.metrics["degraded_collect"]
+    assert result.metrics["status"] == "completed"
+    assert result.metrics["warnings"]
+    assert result.metrics["proposals"] == 0
 
 
 # ------------------------------------------------------- 清理异常降级为回执

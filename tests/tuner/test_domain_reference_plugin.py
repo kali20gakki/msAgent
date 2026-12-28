@@ -47,6 +47,7 @@ from tuner.tasks.model import RunnerContext, Task
 
 from test_domain_wiring import (
     RESOLVED,
+    _clean_builtin_table,  # noqa: F401 - restore the registered OptiX role after seed_run
     _planning_context,
     _read_state,
     _seed_task,

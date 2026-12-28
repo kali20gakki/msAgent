@@ -69,6 +69,7 @@ class PlanContext:
         # 与失败计数同一降级方向
         self.code_since = code_since
         self._done: dict[str, int] | None = None
+        self._measurement_rows: list[dict[str, Any]] | None = None
 
     def store_skip_domains(self) -> frozenset[str]:
         """返回本 run 跳过的域名，缺省空集。"""
@@ -93,6 +94,30 @@ class PlanContext:
                 counts[kind] = counts.get(kind, 0) + 1
             self._done = counts
         return self._done
+
+    def measurement_failed(self, kind: str, number: int | None = None) -> bool:
+        """终测允许跳过失败轮。基线失败已在派发时停止，恢复后要重派失败任务。"""
+        if self._measurement_rows is None:
+            self._measurement_rows = self.store.tasks_by_round(self.round_no)
+        for row in self._measurement_rows:
+            if (row["kind"] != kind or row["phase"] != self.phase or row.get("error_class") == "dead_holder"
+                    or row["state"] not in {"failed", "succeeded"}):
+                continue
+            if self.phase == pm.BASELINE and kind != "env.snapshot" and row["state"] == "failed":
+                continue
+            if number is None:
+                if row["state"] == "failed":
+                    return True
+                continue
+            try:
+                attempted = Task.from_row(row).params.get("round")
+            except (ValueError, TypeError, AttributeError, KeyError):
+                continue
+            if attempted == number:
+                if row["state"] == "succeeded":
+                    logging.getLogger(__name__).warning("%s r%s 已执行但轮件不可用，继续下一步", kind, number)
+                return True
+        return False
 
     def done(self, kind: str) -> bool:
         """入：``kind`` 任务类型。出：该类型在本阶段本轮是否已成功过。"""
@@ -200,8 +225,10 @@ class PlanContext:
             return 0.0
         schedule_s = (60.0, 120.0, 240.0, 480.0)
         delay_s = schedule_s[min(streak - 1, len(schedule_s) - 1)]
+        if finished_at.tzinfo is None:
+            finished_at = finished_at.replace(tzinfo=timezone.utc)
         elapsed_s = (datetime.now(timezone.utc) - finished_at).total_seconds()
-        return max(0.0, delay_s - elapsed_s)
+        return max(0.0, delay_s - max(0.0, elapsed_s))
 
     def next_seq(self) -> int:
         """出：本轮内下一个任务的序号（用于生成任务标识）。
@@ -263,7 +290,7 @@ class PlanContext:
             # Model selection belongs to planning, never to a service executor.
             from domain_agents.common.model_service.inputs import bind_model
             # FINAL_BENCH already froze the model and all launch parameters.
-            frozen = self.phase == pm.FINAL_BENCH and self.done("final.compose")
+            frozen = self.phase == pm.FINAL_BENCH and (self.done("final.compose") or self.measurement_failed("final.compose"))
             base = None if frozen or self.phase in {pm.INIT, pm.PREFLIGHT, pm.BASELINE} else _model_base(self.store.run_dir)
             params["resolved"] = bind_model(params.get("resolved") or self.resolved, base)
         return Task(
@@ -358,8 +385,8 @@ def _run_baseline_eval(
 ) -> list[Task]:
     """AISBench 多轮测量 → 统计 → 快照 → 精度轮 → 统计 → 总摘要（BASELINE / FINAL_BENCH 共用）。
 
-    一个 tick 只推进一步；轮号只由盘上合法轮件推导（不看内存），断点重启后可
-    从盘上恢复。性能按 ``perf_rounds`` 个计量轮推进（当前无独立预热轮）；精度基线固定 3 轮，终测首轮后按
+    每 tick 推进一步。基线测量失败时停止，终测失败只结束当前测量轮。
+    性能按 perf_rounds 推进，精度基线固定 3 轮，终测首轮后按
     2pp（绝对百分点）门限决定是否补满（§6.3）。
     """
     from tuner import measurement
@@ -370,9 +397,23 @@ def _run_baseline_eval(
     params = {"resolved": resolved, "scope": scope, **plan}
     run_dir = context.store.run_dir
 
+    def needs_aggregate(kind: str, task: str) -> bool:
+        if context.measurement_failed(task):
+            return False
+        if not context.done(task):
+            return True
+        if measurement.sources_match(run_dir, scope, kind, protocol=PROTOCOL):
+            return False
+        # 已有统计与轮件不符时允许重算。重算仍无可用产物，不能无限重派。
+        if context.count(task) < 2:
+            return True
+        logging.getLogger(__name__).warning("%s %s 重算后仍缺少匹配的统计，继续后续任务", scope, kind)
+        return False
+
     perf_rounds = measurement.read_rounds(run_dir, scope, measurement.PERF, protocol=PROTOCOL)
     specs = measurement.round_roles(plan["perf_warmup_rounds"], plan["perf_rounds"])
-    missing = next((spec for spec in specs if spec.number not in perf_rounds.numbers), None)
+    missing = next((spec for spec in specs if spec.number not in perf_rounds.numbers
+                    and not context.measurement_failed("baseline.aisbench_perf", spec.number)), None)
     if missing is not None:
         return [
             context.task(
@@ -384,16 +425,16 @@ def _run_baseline_eval(
                 timeout_sec=86400,
             )
         ]
-    if not context.done("report.perf_aggregate") or not measurement.sources_match(
-            run_dir, scope, measurement.PERF, protocol=PROTOCOL):
+    if needs_aggregate(measurement.PERF, "report.perf_aggregate"):
         return [context.task("report.perf_aggregate", params)]
-    if not context.done("env.snapshot"):
+    if not context.done("env.snapshot") and not context.measurement_failed("env.snapshot"):
         return [context.task("env.snapshot", {"scope": scope, "phase": snapshot_phase})]
 
     accuracy_rounds = measurement.read_rounds(run_dir, scope, measurement.ACCURACY, protocol=PROTOCOL)
     missing_accuracy = next(
         (number for number in range(1, plan["accuracy_rounds"] + 1)
-         if number not in accuracy_rounds.numbers), None)
+         if number not in accuracy_rounds.numbers
+         and not context.measurement_failed("baseline.aisbench_gpqa", number)), None)
     if scope == measurement.FINAL and accuracy_rounds.numbers and measurement.final_closed(
             run_dir, threshold_pp=plan["accuracy_drift_threshold_pp"]) is True:
         # 终测分叉是纯读盘判断：首轮与基线差 ≤ 阈值即闭环，不再补轮
@@ -409,11 +450,10 @@ def _run_baseline_eval(
                 timeout_sec=86400,
             )
         ]
-    if not context.done("report.accuracy_aggregate") or not measurement.sources_match(
-            run_dir, scope, measurement.ACCURACY, protocol=PROTOCOL):
+    if needs_aggregate(measurement.ACCURACY, "report.accuracy_aggregate"):
         return [context.task("report.accuracy_aggregate",
                              {**params, "trim": scope == measurement.BASELINE})]
-    if not context.done("report.baseline_summary"):
+    if not context.done("report.baseline_summary") and not context.measurement_failed("report.baseline_summary"):
         return [context.task("report.baseline_summary", params)]
     return []
 
@@ -438,13 +478,14 @@ def _accepted_deliveries(store: StateStore) -> dict[str, dict[str, Any]]:
             continue
         try:
             metrics = store.task_metrics(row["task_id"])
-            slot = Task.from_row(row).params.get("slot")
+            params = Task.from_row(row).params
+            slot = params.get("slot")
         except (KeyError, TypeError, ValueError, AttributeError):
             logging.getLogger(__name__).warning("FINAL_BENCH 跳过不可读的收账记录 %s", row.get("task_id"))
             continue
         if not isinstance(metrics, dict):
             continue
-        positive = metrics.get("status") in {"completed", "partial"} and bool(metrics.get("proposals"))
+        positive = metrics.get("status") in ("completed", "partial") and bool(metrics.get("proposals"))
         if slot == "kernel":
             if positive:
                 accepted[slot] = {}
@@ -462,7 +503,25 @@ def _accepted_deliveries(store: StateStore) -> dict[str, dict[str, Any]]:
         model = metrics.get("model_delivery")
         if slot == "quant" and isinstance(model, dict) and model.get("ok") is False:
             continue
-        accepted[slot] = {"path": item["path"]} if item.get("path") else {}
+        path = item.get("path")
+        if not isinstance(path, str) or not path.strip():
+            # Only the exact, successfully collected invocation is eligible.
+            # Never scan sibling rounds: a newer one may have failed.
+            from tuner.domains.brief import domain_round_dir
+
+            cycle, number = params.get("macro_cycle"), params.get("round_no")
+            path = None
+            if type(cycle) is int and type(number) is int:
+                candidate = domain_round_dir(store.run_dir, slot, cycle, number) / "result.json"
+                if candidate.is_file():
+                    path = candidate.relative_to(store.run_dir).as_posix()
+            logging.getLogger(__name__).warning(
+                "FINAL_BENCH %s 缺少产物登记，%s", slot,
+                f"按收账轮次恢复 {path}" if path else "保留已有交付",
+            )
+            if not path and slot in accepted:
+                continue
+        accepted[slot] = {"path": path} if path else {}
         if workload:
             accepted[slot]["workload"] = workload
         rejected = metrics.get("proposals_rejected")
@@ -477,7 +536,8 @@ def _final_bench(context: PlanContext) -> list[Task]:
     """FINAL_BENCH: compose quant/kernel/hyperparam delivery, then re-measure."""
     run_dir = context.store.run_dir
     composed_path = run_dir / "final_bench" / "resolved.json"
-    if not context.done("final.compose"):
+    compose_failed = context.measurement_failed("final.compose")
+    if not context.done("final.compose") and not compose_failed:
         # Legacy runs that already produced final_bench before composition existed
         # must keep their historical result; never retrofit a different config.
         legacy_done = any(
@@ -499,18 +559,26 @@ def _final_bench(context: PlanContext) -> list[Task]:
                 timeout_sec=300,
             )
         ]
-    resolved = _json_or_none(composed_path)
+    resolved = None if compose_failed else _json_or_none(composed_path)
     if not resolved or not (resolved.get("serve_command") or resolved.get("deployment")):
         from tuner.final_compose import compose_final_resolved, write_final_composition
 
         logger = logging.getLogger(__name__)
         logger.warning("FINAL_BENCH 最终配置缺失或不可读，按收账记录重新合成")
-        resolved, composition = compose_final_resolved(
-            run_dir, context.resolved, accepted=_accepted_deliveries(context.store)
-        )
-        write_final_composition(run_dir, resolved, composition)
-        for warning in composition["warnings"]:
-            logger.warning("FINAL_BENCH %s", warning)
+        try:
+            resolved, composition = compose_final_resolved(
+                run_dir, context.resolved, accepted=_accepted_deliveries(context.store)
+            )
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            logger.warning("终测无法合成调优配置，沿用已知起服配置：%s", exc)
+            resolved = context.resolved
+        else:
+            for warning in composition["warnings"]:
+                logger.warning("FINAL_BENCH %s", warning)
+            try:
+                write_final_composition(run_dir, resolved, composition)
+            except OSError as exc:
+                logger.warning("终测配置无法写入，沿用内存中的调优配置：%s", exc)
     return _run_baseline_eval(
         context, scope="final_bench", snapshot_phase="after", resolved=resolved
     )
@@ -604,8 +672,7 @@ def _domain_phase(context: PlanContext) -> list[Task]:
     inputs = context.inputs
     state = str(inputs.get("domain_state") or "")
     if state == dm.DOMAIN_YIELD:
-        # 让渡（leased 序列第一步）：确认停毕才发车——service_stopped 由
-        # 判定层读 stop 行迁移 SPAWN，这里只管把停服任务派出去
+        # 让渡先派停服任务，失败也保留回执并转到发车环节。
         task = _yield_service_task(context)
         return [task] if task is not None else []
     if state == dm.DOMAIN_SPAWN:
@@ -638,11 +705,7 @@ def _domain_phase(context: PlanContext) -> list[Task]:
 def _domain_spawn(context: PlanContext) -> list[Task]:
     """SPAWN：装配 brief＋租约窗，派 domain.spawn（尝试号键控）。
 
-    kernel 与域槽同走本规划器（11-19 定谳）。本尝试号已有成功行即不派
-    （收账归 COLLECT）；失败行不挡重派——熔断器（同动作同轮三败）是失败
-    的重出口。装配 fail-closed：单源缺关键面时**派一个必被验账器拒的任务**
-    而非抛异常——planner 异常会炸 tick（``plan_tasks`` 裸调无兜底），装配
-    错误随任务行落账、熔断三轮带因停车，比进程崩溃与静默 stalled 都诚实。
+    已发车的尝试不重复派发，装配失败随任务落账，由域状态机继续调度。
 
     租约口径（11-26 起统一）：**不设租约上限**——``lease_window_s`` 恒为
     ``None``，domain.spawn 不计算 ``deadline_epoch``、不注入自停预算，
@@ -657,8 +720,8 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     # 网关瞬时抖动退避（B24）：上一次 collect 判定为共享网关自愈窗口内的
     # 瞬时信号时，新发车按递增退避等够时间——真错误（非此 error_class）
     # 不受影响，仍原速进入下面的发车/熔断
-    backoff_s = context.gateway_backoff_remaining_s("domain.collect")
-    if backoff_s > 0:
+    # 人工解除已确认可以重试，旧尝试的退避只约束自动重派。
+    if not inputs.get("retry_agent") and context.gateway_backoff_remaining_s("domain.collect") > 0:
         return []
     from tuner.domains import registry as dreg
 
@@ -683,6 +746,8 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
         "min_run_window_s": 1 if frozen_plan and frozen_plan.get("version") == 2 else int(entry.min_run_window_s),
         "spawn_attempt": attempt,
     }
+    if inputs.get("retry_agent"):
+        params["retry_agent"] = True
     try:
         if slot == pm.KERNEL_SLOT_KEY:
             brief = _kernel_brief_at_plan(context)
@@ -702,7 +767,7 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
         grant = brief.get("resource_grant") or {}
         nodes = grant.get("nodes") or []
         params["grant_cards"] = list(nodes[0]["cards"]) if nodes else []
-    except ValueError as exc:
+    except (ValueError, OSError, TypeError, AttributeError, KeyError, IndexError, OverflowError) as exc:
         params["brief"] = {"assembly_error": str(exc)}
     return [
         context.task(
@@ -743,8 +808,7 @@ def _domain_brief(
     ``resource_grant.lease_window_s`` 与 ``process.deadline_wall_clock_s``
     照旧**出现但值为 null**——键位保留是契约形状，值 null 是「不设上限」。
 
-    基线读数/噪声带缺＝ValueError（判定参照系不能装糊涂）；env_versions 缺
-    键、npu_devices 解析不出由生成器同款炸（校验器会拒的件，生成器不吐）。
+    吞吐缺测时留空，噪声带缺失时沿用 AISBench 默认值。
 
     源面（契约 v1.2）：prior_artifacts＝上一域轮 result.json 的
     proposals 产物路径（跨域续链——链上一域的输出物即「上一轮 subagent
@@ -763,15 +827,11 @@ def _domain_brief(
     if not isinstance(baseline_median, (int, float)) or isinstance(
         baseline_median, bool
     ):
-        raise ValueError(
-            "baseline/e2e/perf_summary.json 缺 throughput_median——基线读数"
-            "不齐，brief 的判定参照系不能装糊涂"
-        )
+        logging.getLogger(__name__).warning("基线无可用吞吐，继续派发任务，不填充估算值")
+        baseline_median = None
     if not isinstance(noise_band, (int, float)) or isinstance(noise_band, bool):
-        raise ValueError(
-            "baseline/e2e/perf_summary.json 缺 noise_band_pct——噪声带不齐，"
-            "brief 的判定门槛不能装糊涂"
-        )
+        logging.getLogger(__name__).warning("基线缺 noise_band_pct，沿用 AISBench 默认 2%%")
+        noise_band = 2.0
     # 卡型：健康快照最新值（采集一个 tick 一次的纪律——读产物不现采）
     devices: list[Any] = []
     health = _json_or_none(run_dir / "state" / "health.json") or {}

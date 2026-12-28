@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import logging
 from pathlib import Path
 
 from domain_agents.common.round_budget import DEFAULT_WEIGHTS, PROTOCOL, config, validate_usage
@@ -29,6 +30,10 @@ def read_plan(run_dir):
     for old_name, new_name in (("state/round-plan.json", PLAN), ("state/round-usage.json", USAGE)):
         old, new = Path(run_dir) / old_name, Path(run_dir) / new_name
         if old.exists():
+            if new_name == USAGE and new.exists():
+                # A legacy usage cache must not block reading the frozen plan.
+                logging.getLogger(__name__).warning("新旧预算用量文件同时存在，沿用 budget-usage.json")
+                continue
             if new.exists() and json.loads(old.read_text(encoding="utf-8")) != json.loads(new.read_text(encoding="utf-8")):
                 raise ValueError("conflicting old and new budget state")
             old.replace(new)
@@ -95,6 +100,11 @@ def verify_usage(run_dir, brief, result):
             record_usage(run_dir, brief["domain"], {"completed_rounds": None, "verified": False})
             return None
         if "round_usage" in result or "round_budget" in brief["process"]:
+            # Roles are not allocated business rounds in this run.  A stochastic
+            # agent may still include an informational round_usage block; there
+            # is no allocation to verify, so ignore it instead of failing collect.
+            if brief["process"].get("round_budget") is None:
+                return None
             raise ValueError("round usage without a frozen plan")
         return None
     plan = read_plan(run_dir)
@@ -260,9 +270,11 @@ def finalize_usage(run_dir, stop_reason):
             if result_path.is_file():
                 try:
                     value = verify_usage(root, brief, json.loads(result_path.read_text(encoding="utf-8")))
-                except (ValueError, OSError, KeyError):
+                    if value is not None:
+                        record_usage(root, slot, value)
+                except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError, OverflowError):
+                    # The per-role collection already reports this discrepancy.
                     continue
-                record_usage(root, slot, value)
 
 
 def summary(run_dir):

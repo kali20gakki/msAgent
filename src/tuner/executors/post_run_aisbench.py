@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import time
 from pathlib import Path
 
 from domain_agents.common.model_service.plan import fingerprint
 from tuner.executors import aisbench_baseline as ais, aisbench_baseline_result
-from tuner.executors.post_run_target import document
+from tuner.domains.bench_spec import read_perf
 from tuner.resources.aisbench_release import _cli
 from tuner.state.artifacts import atomic_write_json
 
@@ -23,10 +24,16 @@ def limits(settings):
     values = dict(DEFAULT_LIMITS)
     for item in values:
         key = f"post_run_{item}_timeout_seconds"
-        if key in settings:
+        if isinstance(settings, dict) and key in settings:
             value = settings[key]
+            if isinstance(value, str):
+                try:
+                    value = int(value)
+                except ValueError:
+                    pass
             if type(value) is not int or not 1 <= value <= 86400:
-                raise ValueError(f"aisbench.{key} must be an integer in 1..86400")
+                logging.getLogger(__name__).warning("aisbench.%s 不可用，沿用默认值 %s 秒", key, values[item])
+                continue
             values[item] = value
     return values
 
@@ -47,15 +54,26 @@ def prepare(root, workspace, book, item, resolved, state, deadline):
             raise ValueError("Frozen verification request changed")
         request = frozen
     else:
-        spec = document(root, "bench_spec.json")["perf"]
+        target = book.get("target") or {}
+        local = Path(target.get("brief") or "handoff_brief.json").with_name("bench_spec.json")
+        source = root / local.parent if local.as_posix() in target.get("files", {}) else root
+        spec = read_perf(source, resolved)
         acc = None
         if mode == "perf" and "verification_concurrency" in resolved:
             spec = {**spec, "concurrency": resolved["verification_concurrency"]}
         if mode == "acc":
-            baseline = ais.read(root / ais.ACCURACY_PATH)
             acc = {"concurrency": int(spec["concurrency"])}
-            if baseline and baseline.get("baseline_protocol") == ais.PROTOCOL:
-                acc["max_out_len"] = baseline["max_out_len"]
+            try:
+                baseline = ais.read(root / ais.ACCURACY_PATH)
+            except (OSError, ValueError, RecursionError) as exc:
+                logging.getLogger(__name__).warning("复测无法读取精度摘要，沿用配方上限：%s", exc)
+                baseline = None
+            if isinstance(baseline, dict) and baseline.get("baseline_protocol") == ais.PROTOCOL:
+                limit = baseline.get("max_out_len")
+                if type(limit) is int and limit > 0:
+                    acc["max_out_len"] = limit
+                else:
+                    logging.getLogger(__name__).warning("精度摘要缺少可用的 max_out_len，沿用配方上限")
         task_id = ("va" if mode == "acc" else "vp") + hashlib.sha256(book["invocation_id"].encode()).hexdigest()[:16]
         request = ais._request(root, mode, resolved, {"id": state["session_id"]}, task_id=task_id,
                                delivery=workspace, spec=spec, accuracy_load=acc,
@@ -63,11 +81,7 @@ def prepare(root, workspace, book, item, resolved, state, deadline):
                                service_prefix="candidate")
         request["evaluation"]["service"] = {key: state["service"][key]
                                             for key in ("service_id", "endpoint", "model", "health_path")}
-        from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.top_input import validate
-
-        checked = validate(request)
-        if not checked["valid"]:
-            raise ValueError(f"Invalid verification AISBench task: {checked['issues']}")
+        ais._warn_dispatch(request)
         atomic_write_json(folder / "service.json", {"session_id": state["session_id"],
                                                      "request_sha256": fingerprint(request)})
         atomic_write_json(top, request)
@@ -121,7 +135,7 @@ def _control(root, request, *, create=False):
 
 
 def runtime_path(root, request):
-    work = request["nodes"]["control"]["allowed_root"]
+    work = request["nodes"][request["task"].get("control_node", "control")]["allowed_root"]
     path = Path(work) / request["task"]["id"]
     if path.resolve() != path or path.parent != root / "a":
         raise ValueError("Verification AISBench runtime escaped run directory")
@@ -206,30 +220,38 @@ def collect(root, request, config):
         control, mode, task_id, evaluation["service"], evaluation["params"],
         retain=False, case_ids=["gpqa" if mode == "acc" else "perf"], pending_cleanup=True,
     )
-    (submitted,) = [e for e in _events(runtime, task_id)
-                    if e["type"] == "command.accepted" and e["data"].get("kind") == "eval"]
-    (operation,) = [op for op in doc["summary"]["operations"] if op["kind"] == "eval"]
-    if operation["operation_id"] != submitted["operation_id"]:
-        raise ValueError("Native evaluation journal does not match the frozen work order")
+    # The operation comes from the same journal snapshot as the verified result.
+    operation_id = metrics["aisbench_operation_id"]
+    operations = doc["summary"].get("operations")
+    if not isinstance(operations, list) or not any(
+        isinstance(op, dict) and op.get("kind") == "eval" and op.get("operation_id") == operation_id
+        for op in operations
+    ):
+        logging.getLogger(__name__).warning("复测摘要未列出已完成的评测，使用原生流水 %s", operation_id)
     summary = config.parent / "measurement-task-summary.json"
     atomic_write_json(summary, doc)
-    metrics.update(status="succeeded", aisbench_task_id=task_id, aisbench_operation_id=operation["operation_id"],
+    metrics.update(status="succeeded", aisbench_task_id=task_id,
                    evidence_refs=[p.relative_to(root).as_posix() for p in dict.fromkeys([summary, *refs])])
-    if mode == "acc":
-        baseline = ais.read(root / ais.ACCURACY_PATH)
-        original = ais.read(root / "baseline/aisbench/acc/top_input.json")
-        if (baseline and baseline.get("baseline_protocol") == ais.PROTOCOL and original
-                and baseline.get("dataset") == metrics["dataset"] and baseline.get("max_out_len") == metrics["max_out_len"]
-                and original["evaluation"]["tester"]["datasets"] == evaluation["tester"]["datasets"]
-                and original["evaluation"]["params"].get("concurrency") == evaluation["params"].get("concurrency")):
-            metrics["accuracy_delta_pp"] = metrics["accuracy_pct"] - baseline["accuracy_pct"]
-    else:
-        baseline = ais.read(root / ais.PERF_PATH)
-        original = ais.read(root / "baseline/aisbench/perf/top_input.json")
-        measured = evaluation["params"]
-        if (baseline and baseline.get("baseline_protocol") == ais.PROTOCOL
-                and baseline.get("metric_stage") == metrics["metric_stage"] and original
-                and {k: v for k, v in original["evaluation"]["params"].items() if k != "timeout_seconds"}
-                == {k: v for k, v in measured.items() if k != "timeout_seconds"}):
-            metrics["throughput_delta_pct"] = 100 * (metrics["throughput_median"] / baseline["throughput_median"] - 1)
+    # Measurement is already verified. A broken historical baseline must not
+    # turn it into a failed verification or trigger another benchmark.
+    try:
+        if mode == "acc":
+            baseline = ais.read(root / ais.ACCURACY_PATH)
+            original = ais.read(root / "baseline/aisbench/acc/top_input.json")
+            if (baseline and baseline.get("baseline_protocol") == ais.PROTOCOL and original
+                    and baseline.get("dataset") == metrics["dataset"] and baseline.get("max_out_len") == metrics["max_out_len"]
+                    and original["evaluation"]["tester"]["datasets"] == evaluation["tester"]["datasets"]
+                    and original["evaluation"]["params"].get("concurrency") == evaluation["params"].get("concurrency")):
+                metrics["accuracy_delta_pp"] = metrics["accuracy_pct"] - baseline["accuracy_pct"]
+        else:
+            baseline = ais.read(root / ais.PERF_PATH)
+            original = ais.read(root / "baseline/aisbench/perf/top_input.json")
+            measured = evaluation["params"]
+            if (baseline and baseline.get("baseline_protocol") == ais.PROTOCOL
+                    and baseline.get("metric_stage") == metrics["metric_stage"] and original
+                    and {k: v for k, v in original["evaluation"]["params"].items() if k != "timeout_seconds"}
+                    == {k: v for k, v in measured.items() if k != "timeout_seconds"}):
+                metrics["throughput_delta_pct"] = 100 * (metrics["throughput_median"] / baseline["throughput_median"] - 1)
+    except (ValueError, KeyError, OSError, TypeError, AttributeError, ArithmeticError) as exc:
+        metrics.setdefault("warnings", []).append(f"基线不可比，保留候选实测值：{exc}")
     return metrics

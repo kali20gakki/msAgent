@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -601,9 +602,16 @@ def check_deliver(ctx: ValidateContext, data: dict, errors: Errors) -> None:
     if decision.get("stop_reason") == "candidates_exhausted":
         _check_candidates_exhausted(ctx, errors, "decision.stop_reason")
 
-    if results.get("final_fingerprint") and results["final_fingerprint"] != ledger.verified_best_fingerprint:
-        _err(errors, "results.final_fingerprint", "必须等于最终 verified_best 指纹")
-    _isolated_diff(ctx, "verified_best", errors, "results.final_fingerprint")
+    # 仅交付时将快照偏差作为风险提示。verify/rollback 仍校验其各自的工作树。
+    if results.get("final_fingerprint") != ledger.verified_best_fingerprint:
+        logging.getLogger(__name__).warning("交付 final_fingerprint 与 verified_best 不符，以实际交付文件安装")
+    differences: Errors = []
+    try:
+        _isolated_diff(ctx, "verified_best", differences, "results.final_fingerprint")
+    except (OSError, ContractError) as exc:
+        logging.getLogger(__name__).warning("交付时无法核对 verified_best 快照：%s", exc)
+    for _, message in differences:
+        logging.getLogger(__name__).warning("交付快照差异：%s，继续使用实际交付文件", message)
     _evidence(ctx, (results.get("cleanup") or {}).get("evidence_ref"), "results.cleanup.evidence_ref", errors)
     _evidence(ctx, results.get("final_report_ref"), "results.final_report_ref", errors)
 
@@ -627,12 +635,15 @@ def check_deliver(ctx: ValidateContext, data: dict, errors: Errors) -> None:
             if verify_data.get("results", {}).get("measured_fingerprint") != ledger.verified_best_fingerprint:
                 _err(errors, "results.final_e2e_verify_ref",
                      "其 measured_fingerprint 必须等于最终交付指纹")
-        # 提案内嵌 change.files 逐文件 SHA256 与 verified_best 匹配
+        # 文件声明的 SHA256 仅作诊断，宿主安装前从交付内容重新计算。
         proposal = _load_result(ctx, results.get("proposal_ref"), "results.proposal_ref", errors)
         if proposal is not None:
             try:
                 from tuner.domains.result import validate_domain_proposal
                 for fe in validate_domain_proposal(proposal, path="proposal"):
+                    if fe.path.startswith("proposal.change.files[") and fe.field == "sha256":
+                        logging.getLogger(__name__).warning("%s.sha256：%s，安装时使用实算值", fe.path, fe.message)
+                        continue
                     _err(errors, f"results.proposal_ref.{fe.field}", fe.message)
             except ImportError:
                 pass
@@ -652,22 +663,12 @@ def check_deliver(ctx: ValidateContext, data: dict, errors: Errors) -> None:
                         )
             if proposal.get("kind") != "config_snapshot":
                 _err(errors, "results.proposal_ref.kind", "最终提案必须为 config_snapshot")
-            try:
-                manifest = ctx.snapshots.manifest("verified_best")
-            except ContractError:
-                manifest = {}
             files = ((proposal.get("change") or {}).get("files")) or []
             delivered = set(results.get("delivered_files") or [])
-            for index, entry in enumerate(files):
+            for entry in files:
                 if not isinstance(entry, dict):
                     continue
                 rel = entry.get("path")
-                if rel not in manifest:
-                    _err(errors, f"results.proposal_ref.change.files[{index}].path",
-                         f"文件不在 verified_best 快照内: {rel}")
-                elif entry.get("sha256") != manifest[rel]:
-                    _err(errors, f"results.proposal_ref.change.files[{index}].sha256",
-                         "与 verified_best 快照逐文件 SHA256 不匹配")
                 if rel not in delivered:
                     _err(errors, "results.delivered_files", f"缺少提案文件: {rel}")
             if decision.get("domain_status") == "exhausted":

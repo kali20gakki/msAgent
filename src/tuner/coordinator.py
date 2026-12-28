@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -30,7 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tuner import ladder, process
-from tuner.domains.result import load_result_proposals
+from tuner.domains.result import delivery_status, load_result_proposals, proposal_refs
 from tuner.executors import register_all
 from tuner.executors import report as report_exec
 from tuner.executors.base import ExecutorDeps
@@ -436,10 +437,8 @@ class Coordinator:
         # 2. 五查（世界重推导，每 tick 一次）：服务进程／DB 在飞／卡与端口／
         #    树账／预算。结果落 state/world_checks.json（覆盖写），冻结面读它
         #    落 additive 键——采集一个 tick 一次、判定按需读产物，与 health.json
-        #    同纪律。查3「端口被他人占」在 decide_next_phase 预相位门消费
-        #    （BLOCKED_ENV，可解除停车）；查5 预算仅记录观察结果，不终止活角色。
-        #    KERNEL 租借
-        #    发车后不探端口：脊柱服务已让渡，端口可能被 agent 合法占用。
+        #    同纪律。预检后不因端口归属不明停车。角色接手期间不探端口，
+        #    端口可能被角色合法占用。
         # token 预算账（token_budget_design.md）：每 tick 头幂等
         # ensure——resolved.json 在 env 相位之后才存在，YAML 里的预算只有从第二个
         # tick 起才取得到。CLI 覆盖 YAML；既有账沿用（resume 语义）；fail-open：
@@ -474,25 +473,32 @@ class Coordinator:
             self._advance_domain_state(round_no, phase)
             inputs = self._freeze(phase, round_no)
         context = self._plan_context(phase, round_no, inputs)
-        if self._dispatch_planned(outcome, context) == "yield":
+        planned = self._dispatch_planned(outcome, context)
+        if planned == "yield":
             return outcome
 
         # 5. 任务执行后重新冻结：产物已变，判定须基于最新事实
         if outcome.tasks:
             inputs = self._freeze(phase, round_no)
 
+        # 轮件缺失时以规划器已走到最后一步为准，不能把缺测当成实测成功。
+        if phase in (pm.BASELINE, pm.FINAL_BENCH):
+            inputs["measurement_settled"] = planned == "none"
+        if inputs.get("port_held_by_other") and phase not in (pm.INIT, pm.PREFLIGHT):
+            logging.getLogger(__name__).warning("端口归属未确认，保留原进程，继续调度 %s", phase)
         # 6. 判定与迁移
         decision = decide_next_phase(inputs)
         if decision is None:
-            if (
-                pm.is_domain_phase(phase)
-                and not outcome.tasks
-                and self._domain_can_advance(round_no, phase)
-            ):
-                # #49 同族（域对应物）：files 类跳支、判定记账类迁移规划器
-                # 合法空手——子状态机还有格子可走，停泊即进程退出、下一 tick
-                # 永远不来。放行续走；推不动又派不出才落到 idle 账（stalled）
-                return outcome
+            if pm.is_domain_phase(phase) and not outcome.tasks:
+                if self._domain_can_advance(round_no, phase):
+                    return outcome
+                # 瞬时网关错误的退避是有界等待，不能被连续空转熔断抢先结束。
+                if inputs.get("domain_state") == dm.DOMAIN_SPAWN:
+                    remaining = context.gateway_backoff_remaining_s("domain.collect")
+                    if remaining > 0:
+                        self._idle_ticks = 0
+                        time.sleep(min(1.0, remaining))
+                        return outcome
             return self._handle_idle(outcome)
         return self._apply_decision(outcome, decision, phase)
 
@@ -590,17 +596,13 @@ class Coordinator:
     ) -> None:
         """把一次相位迁移写进进度文件（state.json）。
 
-        入：``source`` 迁移前阶段、``decision`` 出口判定、``source_round`` 迁移前
-        轮号。出：无。源条目按目标收笔（BLOCKED 记 ``blocked``，其余记
-        ``done``），目标条目开笔（BLOCKED 无目录条目，enter 自动跳过）。两笔
-        各自原子落盘，中间态（已 finish 未 enter）无害——读方只见旧一步。
+        离开相位时保留单域失败状态。后续阶段独立进入，不继承这个状态。
         """
-        self.progress.finish(
-            source,
-            decision.reason,
-            round_no=source_round,
-            status="blocked" if decision.target == pm.BLOCKED else "done",
-        )
+        status = "blocked" if decision.target == pm.BLOCKED else "done"
+        if status == "done" and pm.is_domain_phase(source):
+            if decision.predicate_inputs.get("round_outcome") in {"failed", "needs_input", *dm.SITE_BLOCKED_OUTCOMES}:
+                status = "failed"
+        self.progress.finish(source, decision.reason, round_no=source_round, status=status)
         self.progress.enter(decision.target)
 
     def _progress_note(self, kind: str, result: Any, repeat: Any = None) -> None:
@@ -958,6 +960,13 @@ class Coordinator:
             slot_name = self._entry_slot_name(history[index])
             if slot_name is None or slot_name == current_slot:
                 continue
+            # 收账失败时盘上可能仍有临时提案，不能传给下一角色。
+            # history 记录的是迁移前的轮号。进域时轮号加一。
+            prior_round = int(history[index].get("round_no") or 0) + 1
+            if self._read_domain_state(prior_round).get("round_outcome") in {
+                "failed", "needs_input", *dm.SITE_BLOCKED_OUTCOMES
+            }:
+                continue
             macro_cycle = int(history[index].get("macro_cycle") or 0)
             invocation_no = sum(
                 1
@@ -989,8 +998,8 @@ class Coordinator:
             return (), None
         result = self._json_or_none(result_path)
         artifacts: list[str] = []
-        if isinstance(result, dict) and isinstance(result.get("proposals"), list):
-            for rel in result["proposals"]:
+        if isinstance(result, dict) and delivery_status(result) in ("completed", "partial"):
+            for rel in proposal_refs(result):
                 if not isinstance(rel, str) or not rel.strip():
                     continue
                 path = Path(rel)
@@ -1145,10 +1154,10 @@ class Coordinator:
 
             result_name = KERNEL_RESULT_NAME
         try:
-            data = json.loads((workspace / result_name).read_text(encoding="utf-8"))
+            data = json.loads((workspace / result_name).read_bytes())
         except (OSError, ValueError):
             return None
-        return data if isinstance(data, dict) else None
+        return data if isinstance(data, dict) and data else None
 
     def _domain_runtime_extras(self, phase: str, round_no: int) -> dict[str, Any]:
         """出：域 freeze 的运行期注入项（产物推导不出的面——_freeze 域对应物）。"""
@@ -1159,7 +1168,11 @@ class Coordinator:
         disposable = self._domain_disposable_budget_s()
         dispatch_available = disposable
         from tuner.round_budget import summary as round_summary
-        rounds = round_summary(self.run_dir)
+        try:
+            rounds = round_summary(self.run_dir)
+        except (ValueError, OSError, TypeError, AttributeError, KeyError, OverflowError) as exc:
+            logging.getLogger(__name__).warning("轮次用量无法汇总，保留冻结计划，不声明已完成：%s", exc)
+            rounds = None
         if entry is not None:
             min_window = 1 if self._round_plan() and self._round_plan().get("version") == 2 else int(entry.min_run_window_s)
         else:
@@ -1398,21 +1411,20 @@ class Coordinator:
         隔离件兜不了内容，两源都无只留 round_outcome）。
         出＝抄了哪些面（审计进事件 payload）。
         """
-        is_kernel = state.get("slot") == pm.KERNEL_SLOT_KEY
-        if is_kernel and inputs.get("collect_outcome") != "delivered":
-            return []  # An interrupted attempt can leave a provisional result on disk.
+        if inputs.get("collect_outcome") != "delivered":
+            return []  # 启动或安装失败时不能采用盘上未验收的临时交付。
         absorbed: list[str] = []
         result = self._read_domain_result(state, round_no)
-        if is_kernel and result is not None and result.get("status") != inputs.get("result_status"):
+        if result is not None and delivery_status(result) != inputs.get("result_status"):
             result = None
         if result is not None:
-            state["result_status"] = result.get("status")
+            state["result_status"] = delivery_status(result)
             detail = result.get("status_detail")
             if detail is not None:
                 state["status_detail"] = detail
             workspace = self._domain_workspace(state, round_no)
             if workspace is not None:
-                _good, rejected = load_result_proposals(workspace, result)
+                _good, rejected = load_result_proposals(workspace, result, warnings=[], domain=state.get("slot"))
                 if rejected:
                     state["proposals_rejected"] = rejected
                     absorbed.append("proposals_rejected")
@@ -1547,6 +1559,7 @@ class Coordinator:
                                                          "run_deadline": deadline,
                                                          "step_progress": self.progress.update_step})
             self._refresh_workflow_state()
+            self._settle_deferred_task(task, result)
             self._progress_note(
                 task.kind, result, repeat=task.params.get("repeat")
             )
@@ -1563,9 +1576,6 @@ class Coordinator:
             if result.ok:
                 any_ok = True
             else:
-                # 人工类失败一败即停（①）：执行器判定「重试换不出别的结果」时
-                # 不烧满 L4 熔断账——每笔失败烧掉一次完整 agent 调起（算子优化
-                # 吃整个租约窗），撞同一面墙三次只是把人工介入推迟两次调起。
                 if self._apply_task_failure(outcome, task.kind, result.error, result.metrics):
                     return "yield"
         if not ran_any:
@@ -1579,6 +1589,19 @@ class Coordinator:
 
 
     def _apply_task_failure(self, outcome, kind, error, metrics) -> bool:
+        # 基线是后续调优的参照，测量或汇总失败时留在原阶段，解除后从缺失处续跑。
+        # 环境快照缺失只影响诊断，角色和终测仍按各自的容错策略推进。
+        if outcome.phase == pm.BASELINE and kind != "env.snapshot":
+            outcome.stop_reason = "blocked"
+            outcome.detail = f"基线测量失败（{kind}）：{error}。排除原因后 resume --unblock 续跑"
+            self._record_stop("blocked", outcome.detail)
+            return True
+        if pm.is_domain_phase(outcome.phase) and kind == "domain.collect":
+            logging.getLogger(__name__).warning("%s 收账失败，由域状态机判定重试或停留：%s", outcome.phase, error)
+            return False
+        if pm.is_domain_phase(outcome.phase) or outcome.phase in (pm.BASELINE, pm.FINAL_BENCH):
+            logging.getLogger(__name__).warning("%s %s 执行失败，继续后续步骤：%s", outcome.phase, kind, error)
+            return False
         human_required = str((metrics or {}).get("human_required") or "")
         repeated = self._repeated_failures(outcome.phase, outcome.round_no, kind)
         if not human_required and repeated < MAX_KIND_FAILURES:
@@ -1603,8 +1626,9 @@ class Coordinator:
 
         workspace = self._domain_workspace(state, self.machine.round_no)
         record = (read_spawn_record(workspace) or {}) if workspace is not None else {}
+        verification = record.get("post_run_verification")
         return (record.get("spawn_attempt") == state.get("spawn_attempts")
-                and bool((record.get("post_run_verification") or {}).get("enabled"))
+                and isinstance(verification, dict) and bool(verification.get("enabled"))
                 and bool(record.get("pid")))
 
     def _post_run_pending(self, outcome: TickOutcome | None = None) -> bool:
@@ -1618,9 +1642,12 @@ class Coordinator:
         item_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in rows:
             if row["kind"] == KIND:
-                params = Task.from_row(row).params
-                key = (params["book"]["invocation_id"], params["item"])
-                item_rows.setdefault(key, []).append(row)
+                try:
+                    params = Task.from_row(row).params
+                    key = (params["book"]["invocation_id"], params["item"])
+                    item_rows.setdefault(key, []).append(row)
+                except (ValueError, KeyError, AttributeError, TypeError):
+                    logging.getLogger(__name__).warning("复测任务 %s 记录不可读，继续处理其他任务", row["task_id"])
         for row in rows:
             if row["kind"] != "domain.collect":
                 continue
@@ -1628,7 +1655,15 @@ class Coordinator:
             book = metrics.get("post_run_book")
             if not book:
                 continue
+            if not isinstance(book, dict) or not isinstance(book.get("enabled"), list) or not isinstance(
+                book.get("invocation_id"), str
+            ):
+                logging.getLogger(__name__).warning("复测记录 %s 不完整，保留角色交付并继续", row["task_id"])
+                continue
             for item in book["enabled"]:
+                if not isinstance(item, str):
+                    logging.getLogger(__name__).warning("忽略无法识别的复测项 %r", item)
+                    continue
                 matches = item_rows.get((book["invocation_id"], item), [])
                 if any(r["state"] in {"succeeded", "failed"} and r.get("error_class") != "dead_holder"
                        for r in matches):
@@ -1658,25 +1693,15 @@ class Coordinator:
                 budget = deadline - time.monotonic() if deadline is not None else float("inf")
                 self._refresh_workflow_state(dispatched_step=KIND)
                 result = self.dispatcher.execute(task, extra={"post_run_seconds": budget})
+                self._settle_deferred_task(task, result)
                 self._progress_note(KIND, result)
                 outcome.tasks.append(task.task_id)
                 if result.status == "blocked":
                     self.dispatcher.reset_deferred()
-                    if result.metrics.get("human_required"):
-                        outcome.stop_reason = "blocked"
-                        outcome.detail = result.error
-                        self._record_stop("blocked", outcome.detail)
-                    else:
-                        self._wait_for_task(outcome, result.error or "复测资源占用，推迟执行")
+                    self._wait_for_task(outcome, result.error or "复测资源占用，推迟执行")
                     return True
                 outcome.progressed = True
                 self._idle_ticks = 0
-                return True
-            if (outcome is not None and row["state"] == "failed"
-                    and Task.from_row(row).params.get("spawn_attempt")
-                    == self._read_domain_state(outcome.round_no).get("spawn_attempts")
-                    and row["task_id"] not in (self._unblock_stale_ids() or set())
-                    and self._apply_task_failure(outcome, row["kind"], row["error"], metrics)):
                 return True
         return False
 
@@ -1726,6 +1751,16 @@ class Coordinator:
                 round_no=task.round_no,
             )
 
+    def _settle_deferred_task(self, task: Task, result: TaskResult) -> None:
+        """达到原空转上限时只结算本任务，不抢占仍在使用的资源。"""
+        if result.status != "blocked" or self._idle_ticks + 1 < MAX_IDLE_TICKS:
+            return
+        if not (pm.is_domain_phase(task.phase) or task.phase in (pm.BASELINE, pm.FINAL_BENCH)):
+            return
+        if not self.dispatcher.running_count():
+            self.dispatcher.fail_deferred(task, result)
+            logging.getLogger(__name__).warning("%s 等待资源未果，继续调度：%s", task.kind, result.error)
+
     def _wait_for_task(self, outcome: TickOutcome, detail: str) -> None:
         outcome.detail = detail
         if self.dispatcher.running_count():
@@ -1767,11 +1802,15 @@ class Coordinator:
             # 扁平事实（dm.freeze_domain_inputs——单 IO 点）。通用预门四键
             # （篡改/环境/端口/生效不可判）由 _domain_runtime_extras 并入。
             return self._domain_freeze(phase, round_no)
-        manager = self.deps.service_manager()
+        try:
+            service_healthy = self.deps.service_manager().is_running()
+        except Exception as exc:
+            logging.getLogger(__name__).warning("无法确认服务状态，继续按任务记录调度：%s", exc)
+            service_healthy = False
         registry, _ = self._domain_registry()
         tampered, unverified = self._verify_round_artifacts(round_no)
         extra: dict[str, Any] = {
-            "service_healthy": manager.is_running(),
+            "service_healthy": service_healthy,
             "intent_mode": self.params.get("intent_mode", "full_loop"),
             "completed_kinds": self._completed_kinds(phase, round_no),
             "artifact_tamper": tampered,
@@ -1897,6 +1936,7 @@ class Coordinator:
         排除——确定事实不受时钟粒度影响；老事件无键回退时刻判法零回退。
         """
         was_blocked = self.machine.is_blocked
+        retry_agent = was_blocked and self.machine.state.blocked_reason == "BLOCKED_AGENT"
         run_was_stopped = (self.store.get_run() or {}).get("stop_reason") == "blocked"
         self.machine.unblock(detail=detail)
         self.store.update_run(stop_reason=None)
@@ -1920,22 +1960,22 @@ class Coordinator:
                 phase=self.machine.phase,
                 round_no=self.machine.round_no,
             )
-        self._reset_parked_domain_round(resume_human_block=run_was_stopped)
+        self._reset_parked_domain_round(resume_human_block=run_was_stopped, retry_agent=retry_agent)
         self._persist_phase_state()  # noqa: SLF001 - 本方法就是它的公开薄壳
 
-    def _reset_parked_domain_round(self, *, resume_human_block: bool = False) -> None:
+    def _reset_parked_domain_round(self, *, resume_human_block: bool = False, retry_agent: bool = False) -> None:
         """解除后把「可停车续走类终局」的域轮退回发车前，让它真的再试一次。
 
-        触发集＝:data:`dm.REARM_ON_UNBLOCK_OUTCOMES`：
+        * **Agent 失败或未交付**——只在本次解除 BLOCKED_AGENT 时重派，
+          不把宿主安装失败等同样记为 failed 的轮次重新执行。
 
         * **现场类终局**（yield_failed／spawn_busy_refused）——失败原因在
           机器现场（serve 停不掉/卡面未清零），不在本轮工作内容；
-        * **needs_input**（11-19 裁③「都停车等人」）——停车文案承诺「补齐
-          材料、移走旧 result 卷后 resume --unblock 再派」，兑现路径就是这里。
+        * **needs_input**——兼容旧版单独因缺料停泊的检查点。
         * **kernel 人工类失败**——执行器当拍停车，子状态仍在发车或收账。
           解除后丢开当前失败任务行，使用同一工作区重新发车。
 
-        两类的共同点：``round_outcome`` 是持久化字段，unblock 只把相位从
+        ``round_outcome`` 是持久化字段，unblock 只把相位从
         BLOCKED 翻回域相位，子状态仍停在 CONTROL、仍读到同一个 outcome，
         出口判定（control_decision）当场再判同一个终局——承诺结构上不可
         兑现，unblock 多少次都是一拍回弹（真机 115 实锤：卡忙被拒后两次
@@ -1943,7 +1983,7 @@ class Coordinator:
         序列起点）重走让渡与卡面检查；**烧掉旧发车**（尝试号＋1——旧
         spawn/collect 成功行按尝试号键控判定面，不换号则 COLLECT 一直读
         到「已交卷」当场再停车；11-14 needs_input 恢复死锁修复的域机形态）。
-        其余 outcome（交付毕/扫尽/重试尽/预算关门…）是本轮工作的真实结论，
+        其余 outcome（交付毕/扫尽/预算关门…）是本轮工作的真实结论，
         unblock 不得洗掉。
         """
         phase = self.machine.phase
@@ -1951,7 +1991,7 @@ class Coordinator:
             return
         round_no = self.machine.round_no
         state = self._read_domain_state(round_no)
-        if str(state.get("round_outcome") or "") not in dm.REARM_ON_UNBLOCK_OUTCOMES:
+        if not retry_agent and str(state.get("round_outcome") or "") not in dm.REARM_ON_UNBLOCK_OUTCOMES:
             task_kind = {dm.DOMAIN_SPAWN: "domain.spawn", dm.DOMAIN_COLLECT: "domain.collect"}.get(
                 str(state.get("domain_state") or "")
             )
@@ -1973,7 +2013,11 @@ class Coordinator:
         state.pop("round_outcome", None)
         state.pop("result_status", None)
         state.pop("status_detail", None)
+        state.pop("proposals_rejected", None)
         state["spawn_attempts"] = int(state.get("spawn_attempts") or 1) + 1
+        if retry_agent:
+            # 仅本次重派隔离旧交付，后续崩溃恢复仍可直接接收新交付。
+            state["agent_retry_attempt"] = state["spawn_attempts"]
         self._write_domain_state(round_no, state)
         self.store.append_event(
             "domain_round_rearmed",
@@ -1982,8 +2026,7 @@ class Coordinator:
                 "macro_cycle": state.get("macro_cycle"),
                 "domain_state": dm.DOMAIN_YIELD,
                 "spawn_attempts": state["spawn_attempts"],
-                "detail": "停车类终局经 unblock 退回发车前（重走让渡与卡面检查；"
-                "needs_input 须先移走旧 result 卷再派）",
+                "detail": "解除阻塞后在原工作区重新调起当前角色",
             },
             phase=phase,
             round_no=round_no,
@@ -2022,7 +2065,7 @@ class Coordinator:
         import json
 
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_bytes())
         except (OSError, ValueError):
             return None
         return data if isinstance(data, dict) else None
@@ -2267,7 +2310,7 @@ class Coordinator:
         from tuner.round_budget import finalize_usage
         try:
             finalize_usage(self.run_dir, reason)
-        except (ValueError, OSError, KeyError) as exc:
+        except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
             self.store.append_event(
                 "round_usage_verification_failed", {"error": str(exc)}
             )
@@ -2305,17 +2348,21 @@ class Coordinator:
         from tuner.kernel_stop import live_spawned_children
 
         grace = float(self.params.get("close_agent_grace_s", CLOSE_AGENT_GRACE_S))
-        live = live_spawned_children(self.run_dir)
-        if not live:
-            return
-        start = time.monotonic()
-        deadline = start + max(0.0, grace)
-        while live:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(1.0, remaining))
+        try:
             live = live_spawned_children(self.run_dir)
+            if not live:
+                return
+            start = time.monotonic()
+            deadline = start + max(0.0, grace)
+            while live:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(1.0, remaining))
+                live = live_spawned_children(self.run_dir)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("无法确认角色退场，保留现场并继续：%s", exc)
+            return
         self.store.append_event(
             "agent_retreat_window",
             {
@@ -2455,12 +2502,12 @@ class Coordinator:
         from tuner.resources.service import ServiceManager
 
         manager = self.deps.services
-        if manager is None or not (manager.is_running() or (
-                isinstance(manager, ServiceManager) and manager.deployed_service())):
-            return True
         try:
+            if manager is None or not (manager.is_running() or (
+                    isinstance(manager, ServiceManager) and manager.deployed_service())):
+                return True
             stopped = manager.stop()
-        except OSError as exc:
+        except Exception as exc:
             self.store.append_event("service_release_failed", {"reason": reason, "detail": str(exc)},
                                     phase=self.machine.phase, round_no=self.machine.round_no)
             return False

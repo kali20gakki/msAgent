@@ -201,5 +201,9 @@ def test_role_without_a_validator_records_the_claim_instead_of_rejecting_it(tmp_
                                        "round_usage": {**claimed, "allocation_id": "budget-other:hyperparam"}})
     bare = tmp_path / "bare"
     bare.mkdir()
+    # No round budget was allocated to this role; an extra informational
+    # round_usage is ignored rather than failing the whole collect.
+    assert verify_usage(bare, brief, {"brief_id": "hyperparam-call", "round_usage": claimed}) is None
+    brief_with_budget = {**brief, "process": {"round_budget": {"allocation_id": "budget-kernel:hyperparam"}}}
     with pytest.raises(ValueError, match="without a frozen plan"):
-        verify_usage(bare, brief, {"brief_id": "hyperparam-call", "round_usage": claimed})
+        verify_usage(bare, brief_with_budget, {"brief_id": "hyperparam-call", "round_usage": claimed})

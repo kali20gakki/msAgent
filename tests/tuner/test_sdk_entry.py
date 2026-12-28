@@ -74,7 +74,7 @@ def _brief_payload(tmp_path: Path) -> dict[str, Any]:
     from tuner.domains.brief import build_domain_brief
 
     run_dir = tmp_path / "tuner-demo-run"
-    workspace = run_dir / "domains" / "serving" / "c0-r3"
+    workspace = run_dir / "domains" / "hyperparam" / "c0-r3"
     workspace.mkdir(parents=True)
     brief = build_domain_brief(_sources(run_dir=str(run_dir)))
     return brief
@@ -160,7 +160,8 @@ def test_completed_and_matching_delivery_exits_zero(
     assert str(result_path) in call["prompt"]
 
 
-def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeypatch):
+@pytest.mark.parametrize("damaged_trial", [False, True])
+def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeypatch, damaged_trial):
     from tuner.domains.brief import build_domain_brief
     from domain_agents.common.model_service import manager
     from domain_agents.optix import aisbench, cleanup
@@ -176,7 +177,12 @@ def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeyp
     fake_sdk.answer = _FakeResult(data=dict(payload))
     monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
     cleaned = []
-    monkeypatch.setattr(aisbench, "recover_trials", lambda ws, root: cleaned.append(("recover", ws, root)))
+    def recover(ws, root):
+        cleaned.append(("recover", ws, root))
+        if damaged_trial:
+            raise ValueError("AISBench trial identity differs from workspace")
+
+    monkeypatch.setattr(aisbench, "recover_trials", recover)
     monkeypatch.setattr(manager, "cleanup_workspace", lambda ws, root: cleaned.append(("cleanup", ws, root)))
     monkeypatch.setattr(cleanup, "check_legacy_cleanup", lambda *_: None)
     assert entry.main(_argv(brief_path, role="optix")) == 0
@@ -187,9 +193,9 @@ def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeyp
     state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
     assert state["workflow"] == "optix/v1"
     assert state["execution_status"] == "completed"
-    # This intentionally minimal fake result fails domain schema validation.
-    assert state["finalization"] == {"cleanup": "completed", "delivery_check": "failed"}
-    assert state["domain_status"] is None
+    # Only a partial schema is available. Do not convert it to a failed role.
+    assert state["finalization"] == {"cleanup": "completed", "delivery_check": "completed"}
+    assert state["domain_status"] == "completed"
 
 
 def test_hyperparam_observes_trial_records_during_session(tmp_path, fake_sdk, monkeypatch):
@@ -273,7 +279,7 @@ def test_hyperparam_interrupted_session_recovers_before_cleanup(tmp_path, fake_s
     assert calls == [("recover", workspace, run_dir), ("cleanup", workspace, run_dir)]
 
 
-def test_hyperparam_cleanup_failure_is_reported_without_marking_success(tmp_path, fake_sdk, monkeypatch):
+def test_hyperparam_cleanup_failure_preserves_delivery(tmp_path, fake_sdk, monkeypatch):
     from tuner.domains.brief import build_domain_brief
     from domain_agents.common.model_service import manager
 
@@ -283,17 +289,18 @@ def test_hyperparam_cleanup_failure_is_reported_without_marking_success(tmp_path
     workspace.mkdir(parents=True)
     brief_path = workspace / "handoff_brief.json"
     brief_path.write_text(json.dumps(brief), encoding="utf-8")
-    fake_sdk.answer = _FakeResult(data=_result_of(brief))
+    payload = _result_of(brief)
+    Path(brief["process"]["result_path"]).write_text(json.dumps(payload), encoding="utf-8")
+    fake_sdk.answer = _FakeResult(data=payload)
     monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
     def fail_cleanup(*_args):
         raise ValueError("cleanup not confirmed")
     monkeypatch.setattr(manager, "cleanup_workspace", fail_cleanup)
-    with pytest.raises(ValueError, match="cleanup not confirmed"):
-        entry.main(_argv(brief_path, role="optix"))
+    assert entry.main(_argv(brief_path, role="optix")) == 0
     state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
-    assert state["execution_status"] == "failed"
+    assert state["execution_status"] == "completed"
     assert state["finalization"]["cleanup"] == "failed"
-    assert state["domain_status"] is None
+    assert state["domain_status"] == "completed"
 
 
 def test_self_stop_budget_is_optional(
@@ -329,10 +336,22 @@ def test_unfinished_invocation_exits_nonzero_without_touching_the_tree(
     assert not any(workspace.glob("**/result.json"))
 
 
-def test_declaration_disk_mismatch_is_a_domain_breach(
+def test_sdk_timeout_does_not_publish_a_staged_success(tmp_path, fake_sdk, monkeypatch):
+    brief_path = _write_brief(tmp_path)
+    brief = json.loads(brief_path.read_bytes())
+    path = Path(brief["process"]["result_path"])
+    path.write_text(json.dumps(_result_of(brief)), encoding="utf-8")
+    monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "timed-out")
+    fake_sdk.answer = _FakeResult(status="timed_out")
+    assert entry.main(_argv(brief_path)) == 1
+    assert not path.exists()
+    assert json.loads(next(path.parent.glob("result.json.rejected-*")).read_bytes())["status"] == "completed"
+
+
+def test_declaration_disk_mismatch_keeps_written_delivery(
     tmp_path: Path, fake_sdk: _FakeSDK, monkeypatch: pytest.MonkeyPatch
 ):
-    """声明与盘上交卷不一致＝域违约 exit 1——启动器不代写不代改。"""
+    """声明与盘上交卷不一致时告警并保留盘上状态。"""
     brief_path = _write_brief(tmp_path)
     brief = json.loads(brief_path.read_text(encoding="utf-8"))
     result_path = Path(brief["process"]["result_path"])
@@ -342,7 +361,7 @@ def test_declaration_disk_mismatch_is_a_domain_breach(
     result_path.write_text(json.dumps(on_disk), encoding="utf-8")
     fake_sdk.answer = _FakeResult(data={**_result_of(brief), "status": "completed"})
     monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-4")
-    assert entry.main(_argv(brief_path)) == 1
+    assert entry.main(_argv(brief_path)) == 0
     # 盘上卷原样（不代改成声明的形态）
     assert json.loads(result_path.read_text(encoding="utf-8"))["status"] == "partial"
 

@@ -4,8 +4,8 @@
 quant 在链首交出一份量化权重，脊柱把它变成 run 级单源，后续每份
 ``handoff_brief.json`` 的模型身份都指向它。本模块是这件事的**唯一实现面**：
 
-* **提取**——``change.env.QUANT_MODEL_PATH`` 优先，缺席（或该值不可用）回退
-  ``artifacts[0]``；两者都无＝未交付（按用户裁决 A：**回落 FP 底座继续跑链**）。
+* **提取**——优先使用 ``change.env.QUANT_MODEL_PATH``，不可用时依次尝试
+  ``artifacts`` 声明的路径。均不可用时沿用原始底座。
 * **核账**（fail-closed，不信 agent 自报）——路径在工作区内、目录在场、
   含 ``config.json`` 与至少一个权重文件、``change.files`` 里量化配置的
   sha256 与盘上一致。
@@ -120,7 +120,7 @@ def quantization_from(run_dir: Path | str) -> str:
         resolved = json.loads(
             (Path(run_dir) / "baseline" / "resolved.json").read_text(encoding="utf-8")
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         resolved = {}
     # resolved 目前不产 quant 段（resolver 无此键）；键一旦加上再在这里读。
     # 只读有产出的键是 test_artifact_contracts 的对账口径。
@@ -158,7 +158,10 @@ def _pick_quant_config(
     分片也在 files 里，误记成"量化配置"会让下游读错文件）；声明 sha 与盘上不符
     即整份拒收（integrity 优先）。
     """
-    for entry in change.get("files") or []:
+    entries = change.get("files")
+    if isinstance(entries, dict):
+        entries = [entries]
+    for entry in entries if isinstance(entries, list) else ():
         if not isinstance(entry, dict):
             continue
         raw = entry.get("path")
@@ -171,7 +174,7 @@ def _pick_quant_config(
             continue
         actual = sha256_of(path)
         declared = entry.get("sha256")
-        if isinstance(declared, str) and declared and declared != actual:
+        if isinstance(declared, str) and declared and declared.strip().lower() != actual:
             return None, (
                 f"量化配置指纹不符：change.files 声明 {declared[:12]}…，"
                 f"盘上 {actual[:12]}…（{path.name}）"
@@ -214,6 +217,23 @@ def _candidate_at(
     )
 
 
+def _model_paths(proposal: dict[str, Any]):
+    """Read the primary path first. A malformed fallback cannot invalidate it."""
+    change = proposal.get("change") or {}
+    env = change.get("env")
+    if isinstance(env, dict):
+        for key in MODEL_PATH_ENV_KEYS:
+            value = env.get(key)
+            if isinstance(value, str) and value.strip():
+                yield value.strip()
+    artifacts = proposal.get("artifacts")
+    for item in artifacts if isinstance(artifacts, list) else [artifacts]:
+        if isinstance(item, dict):
+            item = item.get("path")
+        if isinstance(item, str) and item.strip():
+            yield item.strip()
+
+
 def candidate_from(
     workspace: Path | str,
     proposals: Sequence[dict[str, Any]],
@@ -233,25 +253,22 @@ def candidate_from(
         return None, "回账件没有 config_snapshot 提案"
 
     change = proposal.get("change") or {}
-    env = change.get("env") or {}
-    raw_paths: list[str] = []
-    for key in MODEL_PATH_ENV_KEYS:
-        value = env.get(key)
-        if isinstance(value, str) and value.strip():
-            raw_paths.append(value.strip())
-    artifacts = proposal.get("artifacts") or []
-    if artifacts and isinstance(artifacts[0], str) and artifacts[0].strip():
-        raw_paths.append(artifacts[0].strip())
-    if not raw_paths:
-        return None, "回账件未给权重路径（change.env.QUANT_MODEL_PATH / artifacts 皆缺席）"
-
     reasons: list[str] = []
-    for raw in raw_paths:
-        candidate, reason = _candidate_at(workspace, raw, change, quantization)
+    seen = set()
+    for raw in _model_paths(proposal):
+        if raw in seen:
+            continue
+        seen.add(raw)
+        try:
+            candidate, reason = _candidate_at(workspace, raw, change, quantization)
+        except (OSError, ValueError) as exc:
+            reasons.append(f"权重路径不可读：{raw}（{exc}）")
+            continue
         if candidate is not None:
             return candidate, ""
         reasons.append(reason)
-    # 去重保序，便于读
+    if not reasons:
+        return None, "回账件未给权重路径（change.env.QUANT_MODEL_PATH / artifacts 皆缺席）"
     return None, "；".join(dict.fromkeys(reasons))
 
 

@@ -546,11 +546,15 @@ class Engine:
                 situation = "recovered_verify_draft"
             elif tip.state == "deliver":
                 if isolated is not None and self.snapshots.exists("verified_best"):
-                    diffs = self.snapshots.diff_against("verified_best", isolated)
+                    try:
+                        diffs = self.snapshots.diff_against("verified_best", isolated)
+                    except (OSError, ContractError) as exc:
+                        warnings.append(f"交付恢复时无法核对 verified_best 快照：{exc}")
+                        diffs = []
                     if diffs:
                         warnings.append(
                             f"isolated_source_root 与 verified_best 不一致（{len(diffs)} 处），"
-                            "交付前须恢复一致")
+                            "宿主将按实际交付的文件安装")
                 situation = "resume_deliver_draft"
             elif tip.state in ("setup", "plan"):
                 if isolated is not None and self.snapshots.exists("working"):

@@ -63,6 +63,7 @@ from test_domain_reference_plugin import (
 )
 from test_domain_spawn_collect import _FakeLaunch
 from test_domain_wiring import (
+    _clean_builtin_table,  # noqa: F401 - restore the registered roles after seed_run
     _planning_context,
     _read_state,
     _spawn_ready,
@@ -252,10 +253,10 @@ def test_spawn_launches_exactly_the_registered_invocation(
         assert len(launch.calls) == 1
         brief_path = _workspace(run_dir) / domain_exec.BRIEF_FILE_NAME
         # 与 resolve_invocation 同源对账：占位替换外一字不差（黑盒边界）——
-        # 模板来自登记表（serving 条目），spawn 侧替换 {python}/{brief}
+        # 模板来自登记表（hyperparam 条目），spawn 侧替换 {python}/{brief}
         from tuner.domains.registry import builtin_registry
 
-        template = builtin_registry().entry_for("serving").invocation
+        template = builtin_registry().entry_for("hyperparam").invocation
         assert launch.calls[0]["argv"] == domain_exec.resolve_invocation(
             template,
             brief_path,
@@ -406,7 +407,7 @@ def test_adjudication_has_no_claim_channel_and_verdicts_ignore_claims() -> None:
     bragging = dm.control_decision(
         control_inputs({"claimed_e2e_delta_pct": 999.0})
     )
-    assert honest.target == bragging.target == pm.CLOSE
+    assert honest.target == bragging.target == pm.FINAL_BENCH
     assert honest.reason == bragging.reason == pm.ExitReason.STOP_NO_GAIN
     assert honest.gate_results == bragging.gate_results
 

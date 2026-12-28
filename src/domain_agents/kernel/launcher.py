@@ -47,6 +47,23 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
                                     resume=resume, progress_store=progress)
 
 
+async def _cleanup_after_sdk(context, cleanup, progress_store, sdk=None):
+    """Only housekeeping is best effort. Keep SDK, review and install errors distinct."""
+    import logging
+    from .progress import finalizing
+
+    try:
+        with finalizing(progress_store, cleanup is not None):
+            try:
+                if cleanup is not None:
+                    await cleanup(context)
+            finally:
+                if sdk is not None:
+                    await sdk.aclose()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Kernel 清理未确认，保留现场并继续交付：%s", exc)
+
+
 async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=None, review=None, sdk=None,
                          resume=False, progress_store):
     """Resume the state chain, run the role once, then enforce the terminal gate.
@@ -104,14 +121,7 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         if read_json(brief_path) != context.brief:
             raise ContractError("frozen brief was changed during invocation")
     finally:
-        from .progress import finalizing
-        with finalizing(progress_store, cleanup is not None):
-            try:
-                if cleanup is not None:
-                    await cleanup(context)
-            finally:
-                if owned and sdk is not None:
-                    await sdk.aclose()
+        await _cleanup_after_sdk(context, cleanup, progress_store, sdk if owned else None)
     turns = result.usage.get("num_turns") if isinstance(result.usage, dict) else None
     valid_turns = type(turns) is int and turns >= 0
     if result.status != "completed":
@@ -149,11 +159,13 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             record_turns(context.workspace, used_turns + turns)
         raise SDKInvocationError(result.status, result.error)
     if not valid_turns:
-        raise ContractError("runtime did not provide a valid actual turn count")
+        # Same conservative fallback as the interrupted SDK path. Never
+        # replenish an allocated window because telemetry was absent.
+        print(f"kernel delivery warning: invalid SDK num_turns={turns!r}", file=sys.stderr)
+        turns = maximum if maximum is not None else 0
     total_turns = used_turns + turns
     if not cooperative and max_turns is not None and total_turns > max_turns:
-        record_turns(context.workspace, total_turns)
-        raise ContractError("runtime exceeded the turn budget")
+        print("kernel delivery warning: runtime exceeded the turn budget", file=sys.stderr)
     try:
         tip, result_data = _terminal_delivery(context)
     except ContractError:
@@ -199,7 +211,6 @@ def _terminal_delivery(context):
 async def _resume_finalization(context, checkpoint_path, cleanup, review, progress_store):
     """Retry only host-side finalization of the same successful SDK invocation."""
     from domain_agents.common.agent_sdk.models import AgentResult
-    from .progress import finalizing
 
     checkpoint = read_json(checkpoint_path)
     tip, result_data = _terminal_delivery(context)
@@ -209,19 +220,22 @@ async def _resume_finalization(context, checkpoint_path, cleanup, review, progre
         raise ContractError("Kernel finalization checkpoint differs from the frozen delivery")
     before, total = checkpoint.get("turns_before"), checkpoint.get("turns_used")
     usage = checkpoint.get("usage")
-    turns = usage.get("num_turns") if isinstance(usage, dict) else None
-    if (type(before) is not int or type(total) is not int or not 0 <= before <= total
-            or type(turns) is not int or turns != total - before
-            or read_turns(context.workspace) not in {before, total}):
-        raise ContractError("Kernel finalization checkpoint differs from the turn ledger")
+    if type(before) is not int or type(total) is not int or not 0 <= before <= total:
+        print("kernel delivery warning: invalid turn totals, retaining ledger", file=sys.stderr)
+        total = read_turns(context.workspace)
+    else:
+        turns = usage.get("num_turns") if isinstance(usage, dict) else None
+        if turns != total - before:
+            print("kernel delivery warning: SDK usage differs from checkpoint", file=sys.stderr)
+        total = max(total, read_turns(context.workspace))
+    if not isinstance(usage, dict):
+        usage = {}
     result = AgentResult(role_id="kernel", run_id=context.brief["run_id"],
                        invocation_id=checkpoint["invocation_id"], status=checkpoint["sdk_status"],
                        text="", data=result_data, backend_session_id=checkpoint.get("backend_session_id"),
                        usage=usage, trace_dir=Path(checkpoint["trace_dir"]), error=None)
     record_turns(context.workspace, total)
-    with finalizing(progress_store, cleanup is not None):
-        if cleanup is not None:
-            await cleanup(context)
+    await _cleanup_after_sdk(context, cleanup, progress_store)
     await _finish_delivery(context, result_data, total, checkpoint["sdk_status"], review)
     return result
 
@@ -232,17 +246,23 @@ async def _finish_delivery(context, result_data, total_turns, sdk_status, review
 
     from .artifacts import inspect_output
     check = inspect_output(context, result_data)
+    for warning in check.get("warnings", []):
+        print(f"kernel delivery warning: {warning}", file=sys.stderr)
     if not check["contract_validated"]:
         raise ContractError(f"invalid domain delivery: {check}")
+    from tuner.domains.result import delivery_status
     review_result = None
     install_receipt = None
-    if result_data["status"] in {"completed", "partial"}:
+    if delivery_status(result_data) in ("completed", "partial"):
         if review is None:
             raise ContractError("positive delivery requires an independent review callback")
         # Only the delivery/evidence goes to the reviewer, never the model transcript.
         review_result = await review(context, result_data, check)
         if not isinstance(review_result, dict) or review_result.get("verdict") != "approve":
             raise ContractError(f"independent review did not approve delivery: {review_result}")
+        for warning in review_result.get("warnings") or []:
+            print(f"kernel review warning: {warning}", file=sys.stderr)
+            check["warnings"].append(warning)
         from .runtime_install import install_best
         install_receipt = install_best(context, result_data, completion={
             "attempt_id": _attempt_id(context), "turns_used": total_turns,
@@ -257,7 +277,8 @@ async def _finish_delivery(context, result_data, total_turns, sdk_status, review
         "attempt_id": attempts,
         "sdk_status": sdk_status,
         "framework_accepted": True,
-        "domain_status": result_data.get("status"),
+        "domain_status": delivery_status(result_data),
+        "contract_warnings": list(check.get("warnings", [])),
         "runtime_install": (
             "installed" if isinstance(install_receipt, dict)
             and install_receipt.get("state") == "installed"

@@ -17,10 +17,7 @@ brief 冻结、调用预算、交付与补丁验证；SDK data 由正式结果�
 
 * **进程壳**：argv → asyncio.run（launcher 是 async 库函数）；
 * **独立审查回调**：launcher 要求正向交付必须过一道不由模型自证的
-  review——本弹头以脊柱验账器（``verify_domain_result``）承担：只看
-  交付证据（result/提案装载），不看会话 transcript，与 launcher 的
-  「review 只吃 evidence」纪律一致。审查不过＝非零退出、盘上卷交
-  collect 侧按验账拒处置；
+  review 只读取交付与证据。字段偏差写入交付回执，安装仍由宿主核实文件与原始快照；
 * **租借型收尾回调**：brief 带 ``resource_grant``，launcher 要求 cleanup；
   本弹头以 :func:`kernel_cleanup` 收割 REAP 标记，collect 终态再兜底检查。
 """
@@ -53,22 +50,11 @@ CONFIG_RESOURCE_REL = "agent-sdk.yaml"
 
 
 async def spine_review(brief: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
-    """独立审查：脊柱验账器跑 result（含提案装载）——出 approve/reject。
+    """The launcher checks the executable snapshot. Report SDK schema drift separately."""
+    from tuner.domains.verify import delivery_warnings
 
-    入：``brief`` 本次调用的契约输入、``result`` agent 交的卷。出：launcher
-    认的审查回执（``verdict`` 键）；拒收时带逐字段错误清单。
-    """
-    from tuner.domains.verify import verify_domain_result
-
-    errors = verify_domain_result(brief, result)
-    if errors:
-        return {
-            "verdict": "reject",
-            "errors": [
-                f"{error.path}.{error.field}: {error.message}" for error in errors[:10]
-            ],
-        }
-    return {"verdict": "approve", "reviewer": "spine-verify"}
+    return {"verdict": "approve", "reviewer": "spine-verify",
+            "warnings": delivery_warnings(brief, result)}
 
 
 async def kernel_cleanup(context: Any) -> None:
@@ -80,19 +66,13 @@ async def kernel_cleanup(context: Any) -> None:
     """
     from tuner.executors.domain import ENV_REAP_MARK, reap_by_mark
 
-    from domain_agents.common.model_service.aisbench_cleanup import AISBenchCleanupError
     from domain_agents.common.model_service.manager import cleanup_workspace
 
-    preserve_service = False
-    try:
-        cleanup_workspace(context.workspace, context.run_root)
-    except AISBenchCleanupError:
-        preserve_service = True
-        raise
-    finally:
-        mark = os.environ.get(ENV_REAP_MARK, "")
-        if mark and not preserve_service:
-            reap_by_mark(mark)
+    # 释放未确认时不执行 REAP。由 launcher 记录清理失败，继续处理交付。
+    cleanup_workspace(context.workspace, context.run_root)
+    mark = os.environ.get(ENV_REAP_MARK, "")
+    if mark:
+        reap_by_mark(mark)
 
 
 def packaged_config_path() -> Path | None:

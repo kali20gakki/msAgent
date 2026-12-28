@@ -213,6 +213,58 @@ def test_new_kernel_dispatch_without_top_input_python_binding(tmp_path, monkeypa
     assert calls == [((runtime, service), {'config': config})]
 
 
+@pytest.mark.parametrize('binding', ['valid', 'stale', 'missing_containers', 'unconfirmed'])
+def test_optix_short_socket_directory_uses_native_ownership(tmp_path, monkeypatch, binding):
+    from domain_agents.common.model_service.aisbench_cleanup import DELIVERY, DISPATCH, kernel_task_id
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    from tuner.resources import aisbench_release
+
+    run = tmp_path / 'tuner-glm-4.7-w8a8-pd'
+    ws = run / 'domains/hyperparam/c0-r1'
+    task = kernel_task_id(ws, 'baseline01', shared=True)
+    runtime, service = _deployment(ws, tmp_path / 'a', task, sequence='baseline01')
+    folder = ws / DISPATCH / 'baseline01'
+    (folder / 'aisbench-task.json').unlink()
+    (folder / 'aisbench-report.json').write_text('{broken', encoding='utf-8')
+    top = json.loads((folder / 'top_input.json').read_text(encoding='utf-8'))
+    top['deliverables'] = {'local_dir': str(ws / DELIVERY)}
+    _write(folder / 'top_input.json', top)
+    control = ws / DELIVERY / task / 'control.json'
+    if binding == 'valid':
+        _write(control, {'tasks': {task: {
+            'self': True, 'host': 'local', 'root': str(runtime), 'allowed_root': str(runtime.parent),
+            'task_root': str(control.parent), 'python': '/venv/bin/python'}}})
+    service.update(bundle_sha256='b', runtime_sha256='r')
+    if binding == 'missing_containers':
+        service.pop('containers')
+    _write(runtime / 'service.json', service)
+    if binding == 'stale':
+        _write(ws / 'evidence/model-service/service.json', service)
+    _write(runtime / 'state.json', {'task_id': task, 'service_id': service['service_id'],
+                                   'state': 'READY' if binding == 'unconfirmed' else 'RELEASED'})
+    monkeypatch.setattr(aisbench_release, '_identity', lambda _: service)
+    monkeypatch.setattr(aisbench_release, 'stop', lambda *a, **kw: pytest.fail('no live release'))
+    if binding == 'unconfirmed':
+        with pytest.raises(ValueError, match='control binding'):
+            cleanup_workspace(ws, run)
+    else:
+        assert cleanup_workspace(ws, run)['stopped']
+
+
+def test_bad_dispatch_does_not_prevent_cleanup_of_other_services(tmp_path, monkeypatch):
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    from tuner.resources import aisbench_release
+
+    ws = tmp_path / 'kernel/c0-r1'
+    _deployment(ws, tmp_path / 'a', 'unrelated', sequence='a', report=False)
+    runtime, _ = _deployment(ws, ws / 'a', 'owned', sequence='b')
+    calls = []
+    monkeypatch.setattr(aisbench_release, 'stop_owned', lambda path, *_: calls.append(path))
+    with pytest.raises(ValueError, match='ownership evidence'):
+        cleanup_workspace(ws, tmp_path)
+    assert calls == [runtime]
+
+
 def test_kernel_rejects_unlinked_shared_task_and_never_releases_it(tmp_path, monkeypatch):
     from domain_agents.common.model_service.manager import cleanup_workspace
     from tuner.resources import aisbench_release

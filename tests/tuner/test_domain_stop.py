@@ -43,7 +43,9 @@ def _spawn_child(workspace: Path, mark: str, *, matching: bool = True):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        return child, (started_epoch if matching else started_epoch + 3600)
+        # GetProcessTimes and time.time() can round the same clock tick
+        # differently. Place the test child inside the recorded interval.
+        return child, (started_epoch - 1 if matching else started_epoch + 3600)
     env = {**os.environ, ENV_REAP_MARK: mark if matching else f"other-{mark}"}
     child = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -71,6 +73,9 @@ def _write_spawn_record(
         ),
         encoding="utf-8",
     )
+    if os.name == "nt":
+        recorded = time.time() + 1
+        os.utime(workspace / SPAWN_FILE_NAME, (recorded, recorded))
 
 
 def _terminate(child) -> None:
@@ -672,9 +677,9 @@ def test_stop_domain_attempts_stops_workspace_services(tmp_path):
     assert "services" not in by_slot["quant"]
 
 
-def test_stop_domain_attempts_reports_service_stop_failure(tmp_path):
-    """fail-soft 方向：注册表坏（停服读账炸）＝回执 stopped False 带错误，
-    收队梯本体不受影响（进程账照收、报告照落）。"""
+def test_stop_domain_attempts_reports_service_stop_failure(tmp_path, monkeypatch):
+    """自动收口时无法确认工作区服务清理，不强杀遗留进程，回执保留错误。"""
+    monkeypatch.setattr("tuner.kernel_stop.reap_by_mark", lambda *_: pytest.fail("unknown service ownership"))
     run_dir = tmp_path / "tuner-demo"
     short = subprocess.Popen(
         [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -684,7 +689,7 @@ def test_stop_domain_attempts_reports_service_stop_failure(tmp_path):
     _write_spawn_record(workspace, short.pid, "bad-reg-mark", started_epoch=time.time())
     _write_service_registry(workspace, content='{"state": "run')
 
-    reports = stop_domain_attempts(run_dir, source="单测")
+    reports = stop_domain_attempts(run_dir, source="run_closed")
     assert reports[0]["state"] == "already_dead"
     assert reports[0]["services"]["stopped"] is False
     assert reports[0]["services"]["error"]

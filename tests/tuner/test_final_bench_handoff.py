@@ -12,6 +12,9 @@ class _Ctx:
         self.resolved = resolved
         self._done = set(done)
 
+    def measurement_failed(self, kind, number=None):
+        return False
+
     def done(self, kind):
         return kind in self._done
 
@@ -159,3 +162,80 @@ def test_final_bench_recomposition_restores_accepted_workload(tmp_path):
     assert perf["params"]["resolved"] == base
     assert json.loads((tmp_path / "final_bench/resolved.json").read_bytes()) == base
     assert recommendation_for(tmp_path)[1]["concurrency"] == 20
+
+
+def test_final_workload_recomputes_requests_and_warmups_for_recommended_concurrency(tmp_path):
+    import json
+    from hashlib import sha256
+    from tuner.executors.final_workload import recommendation_for
+
+    spec_path = tmp_path / "bench_spec.json"
+    spec_path.write_text(json.dumps({
+        "perf": {"concurrency": 16, "formal_requests": 240, "num_warmups": 16}
+    }))
+    composition = tmp_path / "final_bench" / "composition.json"
+    composition.parent.mkdir(parents=True)
+    composition.write_text(json.dumps({"roles": {"hyperparam": {"workload": {
+        "ref": "domains/hyperparam/c0-r1/workload-recommendation.json",
+        "concurrency": 192,
+        "bench_spec_sha256": sha256(spec_path.read_bytes()).hexdigest(),
+    }}}}))
+
+    perf = recommendation_for(tmp_path)[1]
+    assert perf["concurrency"] == 192
+    assert perf["formal_requests"] == 192 * 15
+    assert perf["num_warmups"] == 192
+
+
+def test_final_workload_preserves_larger_explicit_requests(tmp_path):
+    import json
+    from hashlib import sha256
+    from tuner.executors.final_workload import recommendation_for
+
+    spec_path = tmp_path / "bench_spec.json"
+    spec_path.write_text(json.dumps({
+        "perf": {"concurrency": 16, "formal_requests": 4000, "num_warmups": 500}
+    }))
+    composition = tmp_path / "final_bench" / "composition.json"
+    composition.parent.mkdir(parents=True)
+    composition.write_text(json.dumps({"roles": {"hyperparam": {"workload": {
+        "ref": "domains/hyperparam/c0-r1/workload-recommendation.json",
+        "concurrency": 192,
+        "bench_spec_sha256": sha256(spec_path.read_bytes()).hexdigest(),
+    }}}}))
+
+    perf = recommendation_for(tmp_path)[1]
+    assert perf["formal_requests"] == 4000
+    assert perf["num_warmups"] == 500
+
+
+def test_final_workload_invalid_concurrency_falls_back_to_frozen_spec(tmp_path):
+    import json
+    from hashlib import sha256
+    from tuner.executors.final_workload import recommendation_for
+
+    frozen = {"concurrency": 16, "formal_requests": 240, "num_warmups": 16}
+    spec_path = tmp_path / "bench_spec.json"
+    spec_path.write_text(json.dumps({"perf": frozen}))
+    composition = tmp_path / "final_bench" / "composition.json"
+    composition.parent.mkdir(parents=True)
+    composition.write_text(json.dumps({"roles": {"hyperparam": {"workload": {
+        "ref": "domains/hyperparam/c0-r1/workload-recommendation.json",
+        "concurrency": "not-an-int",
+        "bench_spec_sha256": sha256(spec_path.read_bytes()).hexdigest(),
+    }}}}))
+
+    assert recommendation_for(tmp_path)[1] == frozen
+
+
+def test_final_workload_stale_or_malformed_recommendation_is_optional(tmp_path, caplog):
+    import json
+    from tuner.executors.final_workload import performance_spec_for
+
+    (tmp_path / "bench_spec.json").write_text('{"perf":{"concurrency":16}}')
+    composition = tmp_path / "final_bench/composition.json"
+    composition.parent.mkdir()
+    for workload in ({"bench_spec_sha256": "stale"}, ["malformed"]):
+        composition.write_text(json.dumps({"roles": {"hyperparam": {"workload": workload}}}))
+        assert performance_spec_for(tmp_path) == (None, None)
+    assert "沿用冻结负载" in caplog.text

@@ -75,6 +75,44 @@ def test_candidate_accepts_both_path_channels(tmp_path):
     assert candidate2 is not None and candidate2.source_dir == directory.resolve()
 
 
+@pytest.mark.parametrize("artifacts", [
+    "work/round_1/quantized", {"path": "work/round_1/quantized"},
+    ["report.json", None, 4, {"path": []}, "work/round_1/quantized"],
+    ["../outside", {"path": "work/round_1/quantized"}],
+])
+@pytest.mark.parametrize("files", ["normal", "missing", "object"])
+def test_quant_promotes_usable_artifact_after_collect(tmp_path, artifacts, files):
+    from types import SimpleNamespace
+    from tuner.domains.result import load_result_proposals
+    from tuner.executors.domain import _quant_model_delivery
+
+    workspace = tmp_path / "domains/quant/c0-r1"
+    directory, config = _stage_payload(workspace)
+    proposal = _proposal(directory, config)
+    proposal["change"]["env"] = {}
+    proposal["artifacts"] = artifacts
+    if files == "missing":
+        proposal["change"] = {}
+    elif files == "object":
+        proposal["change"]["files"] = proposal["change"]["files"][0]
+    (workspace / "proposal.json").write_text(json.dumps(proposal), encoding="utf-8")
+    good, rejected = load_result_proposals(
+        workspace, {"status": "completed", "proposals": ["proposal.json"]}, warnings=[], domain="quant")
+    assert len(good) == 1 and not rejected
+    result = _quant_model_delivery({"process": {"workspace_dir": str(workspace)}}, good,
+                                   SimpleNamespace(run_dir=tmp_path))
+    assert result["ok"], result
+    assert delivery.load_base(tmp_path)["model_path"] == result["model_path"]
+
+
+@pytest.mark.parametrize("artifacts", [{"path": "bad"}, 42, ["bad"], {"unexpected": []}])
+def test_quant_prefers_usable_env_even_with_malformed_artifacts(tmp_path, artifacts):
+    directory, config = _stage_payload(tmp_path)
+    proposal = {**_proposal(directory, config), "artifacts": artifacts}
+    candidate, reason = delivery.candidate_from(tmp_path, [proposal])
+    assert not reason and candidate.source_dir == directory.resolve()
+
+
 def test_candidate_rejects_escaped_paths_missing_shapes_and_bad_digests(tmp_path):
     workspace = tmp_path / "domains" / "quant" / "c0-r1"
     workspace.mkdir(parents=True)

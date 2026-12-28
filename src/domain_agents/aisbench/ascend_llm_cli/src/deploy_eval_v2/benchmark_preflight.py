@@ -9,6 +9,7 @@ from . import aisbench_cli
 from .durable import atomic_json
 from .json_io import load_json
 from .protocol import ProtocolError
+from .trust_remote import resolve_trust_remote_code
 
 
 def check_accuracy_imports(task):
@@ -39,14 +40,18 @@ def inspect_environment(tester,case,*,config_path=None):
             owners.append(dict(name=distribution.metadata['Name'],version=distribution.version))
     if len(owners)!=1:
         raise ProtocolError('INVALID_INPUT: AISBench console entry point ownership ambiguous or absent')
+    trust_remote_code=resolve_trust_remote_code(
+        tester.get('trust_remote_code','auto'),model_path=str(model))['trust_remote_code']
     if aisbench_cli.task_mode(case) == aisbench_cli.ACC_MODE:
         data=aisbench_cli.accuracy_dataset_for(tester['datasets'][case['dataset_id']])
         dataset_evidence=aisbench_cli.check_accuracy_dataset(data, case.get('num_prompts'))
         dataset_evidence['imports']=check_accuracy_imports(data['task'])
     else:
-        data=aisbench_cli.dataset_for({'datasets':tester['datasets']},case,check_files=True)
+        data=aisbench_cli.dataset_for({'datasets':tester['datasets']},case,check_files=True,
+                                      trust_remote_code=trust_remote_code)
         if data.get('type')=='aisbench_synthetic':
-            dataset_evidence=aisbench_cli.check_synthetic_support(case)
+            dataset_evidence=aisbench_cli.check_synthetic_support(case,
+                                                                  trust_remote_code=trust_remote_code)
         else:
             aisbench_cli.check_dataset(data,case['formal_requests'])
             dataset_evidence=dict(status='CHECKED',path=data['path'])

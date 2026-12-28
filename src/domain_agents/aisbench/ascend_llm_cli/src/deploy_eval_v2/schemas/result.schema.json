@@ -105,6 +105,9 @@
         "scope": {
           "type": "string"
         },
+        "api_mode": {
+          "type": "string"
+        },
         "dataset_samples": {
           "type": "integer",
           "minimum": 1

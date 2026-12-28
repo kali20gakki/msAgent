@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 
 from domain_agents.kernel.context import contained, digest
+from tuner.domains.result import delivery_status, proposal_refs
 from tuner.state.workflow import launch_from_resolved
 
 log = logging.getLogger(__name__)
@@ -12,7 +13,7 @@ log = logging.getLogger(__name__)
 
 def observe_kernel_best(run_dir, brief, result, proposals):
     """Missing/broken observation never changes collection or delivery outcomes."""
-    if brief.get("domain") != "kernel" or result.get("status") not in {"completed", "partial"}:
+    if brief.get("domain") != "kernel" or delivery_status(result) not in {"completed", "partial"}:
         return None
     try:
         root = Path(run_dir).resolve()
@@ -39,7 +40,7 @@ def observe_kernel_best(run_dir, brief, result, proposals):
                                                "deployment": {"nodes": brief["identity"]["hardware"]["nodes"]}})
                 refs = [deliver_path, *([verify_path] if verify_path else [])]
                 return {"throughput": throughput, "accuracy": None, "launch": launch,
-                        "proposal_ref": contained(workspace, result["proposals"][0]).relative_to(root).as_posix(),
+                        "proposal_ref": contained(workspace, proposal_refs(result)[0]).relative_to(root).as_posix(),
                         "evidence_refs": [p.relative_to(root).as_posix() for p in refs]}
             return None
         decision_path = evidence / "workflow/decision-receipt.json"
@@ -63,7 +64,7 @@ def observe_kernel_best(run_dir, brief, result, proposals):
                                        "deployment": {"nodes": brief["identity"]["hardware"]["nodes"]}})
         refs = [decision_path, evidence / "workflow/model-history.json", evidence / "invocation_receipt.json"]
         return {"throughput": record["metrics"]["throughput_qps"], "accuracy": None, "launch": launch,
-                "proposal_ref": contained(workspace, result["proposals"][0]).relative_to(root).as_posix(),
+                "proposal_ref": contained(workspace, proposal_refs(result)[0]).relative_to(root).as_posix(),
                 "evidence_refs": [p.relative_to(root).as_posix() for p in refs]}
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, StopIteration):
         log.exception("Kernel model best could not be observed; retaining Workflow best")

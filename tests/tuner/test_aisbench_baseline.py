@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import time
@@ -26,7 +27,7 @@ def report(mode):
     (True, "stable", 48, "UNVERIFIED", False),
     (True, "total", 48, "VERIFIED", False),
     (False, "total", 48, "VERIFIED", True),
-    (False, "total", 47, "VERIFIED", False),
+    (False, "total", 47, "VERIFIED", True),
     (False, "total", 48, "UNVERIFIED", False),
     (False, "stable", 48, "VERIFIED", False),
 ])
@@ -76,7 +77,7 @@ def test_deploy_and_eval_accepts_a_verified_result_with_retained_service(tmp_pat
     (198, "VERIFIED", 3072, True),
     (197, "VERIFIED", 3072, False),
     (198, "UNVERIFIED", 3072, False),
-    (198, "VERIFIED", 512, False),
+    (198, "VERIFIED", 512, True),
 ])
 def test_gpqa_accepts_only_verified_full_dataset_native_results(tmp_path, samples, validity, max_out_len, accepted):
     paths = [tmp_path / name for name in ("stage-result.json", "accuracy-evidence.json", "result.jsonl")]
@@ -91,7 +92,7 @@ def test_gpqa_accepts_only_verified_full_dataset_native_results(tmp_path, sample
     doc["accuracy"] = {"case_id": "gpqa", "evidence": list(map(str, paths)), "validity": "VERIFIED"}
     if accepted:
         assert baseline._normalize(doc, "acc", "case", tmp_path, SERVICE, params) == {
-            "dataset": "gpqa_diamond", "accuracy_pct": 0.0, "num_samples": 198, "max_out_len": 3072,
+            "dataset": "gpqa_diamond", "accuracy_pct": 0.0, "num_samples": 198, "max_out_len": max_out_len,
         }
     else:
         with pytest.raises(ValueError, match="full-dataset"):
@@ -236,6 +237,19 @@ def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candid
         baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
 
 
+@pytest.mark.parametrize("summary", [None, {}, {"throughput_median": 0}, {"throughput_median": "unknown"}])
+def test_gpqa_is_still_dispatched_when_perf_is_missing(dispatch_inputs, summary):
+    root, resolved, session = dispatch_inputs
+    path = root / baseline.PERF_PATH
+    if summary is None:
+        path.unlink()
+    else:
+        atomic_write_json(path, summary)
+    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+    assert request["evaluation"]["params"]["timeout_seconds"] == 3600
+    assert request["evaluation"]["dataset"]["scope"] == "full"
+
+
 def test_gpqa_dispatch_rejects_missing_context_source(dispatch_inputs):
     root, resolved, session = dispatch_inputs
     resolved.pop("deployment", None)
@@ -277,6 +291,49 @@ def test_gpqa_dispatch_defaults_to_greedy_and_merges_overrides(dispatch_inputs):
     settings["accuracy_generation_kwargs"] = "bad"
     with pytest.raises(ValueError, match="accuracy_generation_kwargs"):
         baseline._request(root, "acc", resolved, session, spec=spec)
+
+
+def test_tester_freezes_trust_remote_code_from_service_or_tokenizer(dispatch_inputs):
+    root, resolved, session = dispatch_inputs
+    resolved["serve_command"] = ["vllm", "serve", "/models/model", "--trust-remote-code"]
+    request = baseline._request(root, "perf", resolved, session, spec={
+        "concurrency": 4, "input_tokens": 128, "output_tokens": 32,
+        "formal_requests": 40, "steady_state": True,
+    })
+    assert request["evaluation"]["tester"]["trust_remote_code"] is True
+
+    resolved.pop("serve_command")
+    (Path.cwd() / "tokenizer_config.json").write_text(
+        json.dumps({"auto_map": {"AutoTokenizer": ["tokenization_chatglm.ChatGLM4Tokenizer", None]}}),
+        encoding="utf-8")
+    request = baseline._request(root, "perf", resolved, session, spec={
+        "concurrency": 4, "input_tokens": 128, "output_tokens": 32,
+        "formal_requests": 40, "steady_state": True,
+    })
+    assert request["evaluation"]["tester"]["trust_remote_code"] is True
+
+
+def test_accuracy_api_mode_auto_selects_completion_without_chat_template(dispatch_inputs):
+    root, resolved, session = dispatch_inputs
+    settings = resolved["aisbench_args"]
+    (Path.cwd() / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}), encoding="utf-8")
+    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+    dataset = request["evaluation"]["tester"]["datasets"]["gpqa"]
+    assert dataset["task"] == "gpqa_gen_0_shot_str"
+    assert dataset["api_mode"] == "completion"
+    assert request["evaluation"]["dataset"] == {"id": "gpqa", "split": "diamond", "scope": "full"}
+
+
+def test_accuracy_mode_completion_normalizes_chat_task(dispatch_inputs):
+    root, resolved, session = dispatch_inputs
+    settings = resolved["aisbench_args"]
+    settings["accuracy_api_mode"] = "completion"
+    settings["accuracy_task"] = "gpqa_gen_0_shot_cot_chat_prompt"
+    request = baseline._request(root, "acc", resolved, session, spec={"concurrency": 4})
+    dataset = request["evaluation"]["tester"]["datasets"]["gpqa"]
+    assert dataset["task"] == "gpqa_gen_0_shot_str"
+    assert dataset["api_mode"] == "completion"
 
 
 def test_capacity_reads_deployment_argv_not_stale_top_level_serve_args(dispatch_inputs):

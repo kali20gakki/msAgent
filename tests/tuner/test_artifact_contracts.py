@@ -39,6 +39,7 @@ SRC = Path(__file__).resolve().parents[2] / "src" / "tuner"
 # 教训：豁免项必须指名道姓说清产出点在哪一行代码，说不出的就不是豁免、是缺产出方。
 COORDINATOR_INJECTED = {
     "service_healthy", "intent_mode", "completed_kinds", "baseline_protocol",
+    "measurement_settled",  # Coordinator._tick 在测量规划器无剩余工作时注入。
     "run_dir_exists", "phase", "round_no",
     "input_request_exhausted", "service_preempted", "baseline_retry_count",
     "profile_retry_count", "profile_num_prompts_ok",
@@ -340,7 +341,7 @@ def test_callable_params_declare_their_absent_behaviour():
 
 
 def test_resolved_config_reads_have_producers():
-    """凡从 ``resolved`` 读的键，解析脚本必须真的产出它。
+    """凡从 ``resolved`` 读的键，配置解析或交付合成必须真的产出它。
 
     **这是第三道扫描缝。** 前两条查的是谓词的 ``inputs.get`` 与规划器的
     ``context.params.get``，第三条（上一次补的）查规划器的 ``context.inputs.get``
@@ -362,6 +363,12 @@ def test_resolved_config_reads_have_producers():
     )
     assert resolver is not None, "找不到解析脚本——它是 resolved.json 的产出方"
     produced = set(re.findall(r'"([a-z_]+)":', resolver.read_text(encoding="utf-8")))
+    # Host composition adds environment changes after resolution, for the
+    # next AISBench deployment. Count only actual assignments to resolved.
+    for producer in (SRC / "final_compose.py", SRC.parent / "domain_agents/optix/delivery.py"):
+        code = producer.read_text(encoding="utf-8")
+        produced.update(re.findall(r'resolved\["([a-z_]+)"\]\s*=(?!=)', code))
+        produced.update(re.findall(r'resolved\.setdefault\("([a-z_]+)", \{\}\)\[\w+\]\s*=(?!=)', code))
 
     reads: set[str] = set()
     for path in list(SRC.rglob("*.py")):

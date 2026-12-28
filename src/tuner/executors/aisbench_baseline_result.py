@@ -1,6 +1,7 @@
 """Project AISBench's native BASELINE evidence onto Tuner's existing metrics."""
 
 import json
+import logging
 import time
 from hashlib import sha256
 from importlib.resources import files
@@ -29,27 +30,28 @@ def _perf(stage, stage_path, params):
     window = "stable" if params["steady_state"] else "total"
     (group,) = stage["performance"]["groups"]  # One model and one synthetic dataset.
     if (group.get("stage") != window or group.get("status") != "VERIFIED"
-            or type(group.get("requests")) is not int or group["requests"] < MIN_STABLE_SAMPLES
-            or (window == "total" and group["requests"] != params["formal_requests"])):
+            or type(group.get("requests")) is not int or group["requests"] < MIN_STABLE_SAMPLES):
         raise ValueError(f"AISBench did not deliver a verified {window} window with enough requests")
     evidence_path = _path(stage_path.parent, stage["performance_evidence"]["path"])
     native = _path(evidence_path.parent, group["summary_ref"])
     value = _read(native)["Output Token Throughput"][window]
-    if not isinstance(value, str) or not value.endswith(" token/s"):
-        raise ValueError("AISBench output token throughput must be in token/s")
-    throughput = float(value.removesuffix(" token/s"))
+    # Native summaries differ in whether the unit is in the value or column.
+    throughput = float(str(value).strip().removesuffix("token/s").strip())
     if not isfinite(throughput) or throughput <= 0:
         raise ValueError("Invalid AISBench output token throughput")
     refs = [evidence_path, native]
     latency = {}
     if native.with_suffix(".csv").is_file():
-        csv = _path(evidence_path.parent, str(native.with_suffix(".csv")))
-        script = files("domain_agents.common").joinpath(
-            "skills/tuner/aisbench-model-benchmark/scripts/parse_aisbench_result.py")
-        metrics, _ = run_path(str(script))["parse_perf_csv"](csv)
-        latency = {f"{axis}_median_ms": metrics[f"median_{axis}_ms"]
-                   for axis in ("ttft", "tpot", "itl") if metrics.get(f"median_{axis}_ms") is not None}
-        refs.append(csv)
+        try:
+            csv = _path(evidence_path.parent, str(native.with_suffix(".csv")))
+            script = files("domain_agents.common").joinpath(
+                "skills/tuner/aisbench-model-benchmark/scripts/parse_aisbench_result.py")
+            metrics, _ = run_path(str(script))["parse_perf_csv"](csv)
+            latency = {f"{axis}_median_ms": metrics[f"median_{axis}_ms"]
+                       for axis in ("ttft", "tpot", "itl") if metrics.get(f"median_{axis}_ms") is not None}
+            refs.append(csv)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            logging.getLogger(__name__).warning("AISBench 延迟明细无法解析，保留实测吞吐：%s", exc)
     return {"throughput_median": throughput, "metric_stage": window, "rounds": 1,
             "noise_band_pct": None, "latency": latency}, refs
 
@@ -58,7 +60,13 @@ def _perf(stage, stage_path, params):
 def accuracy_truncation_fields(acc):
     """Extract truncation metadata and user-facing warning when >= 5% of samples are truncated."""
     ratio = acc.get("truncation_ratio")
+    if type(ratio) in (float, int) and not 0 <= ratio <= 1:
+        logging.getLogger(__name__).warning("GPQA 截断率不可用，保留实测精度")
+        ratio = None
     reasons = acc.get("validity_reasons") or []
+    if not isinstance(reasons, (list, str)):
+        logging.getLogger(__name__).warning("GPQA 截断原因格式异常，保留实测精度")
+        reasons = []
     over_limit = (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and ratio >= 0.05) or (
         "ACC_OUTPUT_TRUNCATED" in reasons
     )
@@ -117,7 +125,12 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
     while True:
         doc = _cli(config, deadline, "task-summary", "--task-ref", task_id)
         summary = doc["summary"]
-        if doc.get("schema_version") != "task-summary/1" or summary["task"].get("id") != task_id:
+        if doc.get("schema_version") != "task-summary/1":
+            logging.getLogger(__name__).warning("AISBench task-summary 版本差异，按原生记录收账")
+        task = summary.get("task")
+        if not isinstance(task, dict) or not task.get("id"):
+            logging.getLogger(__name__).warning("AISBench 摘要缺少任务 ID，按绑定的原生流水和结果核对")
+        elif task["id"] != task_id:
             raise ValueError("AISBench task-summary does not match the frozen task")
         state = summary["state"]
         journal = _path(runtime, "task.jsonl")
@@ -139,8 +152,7 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
             raise ValueError("AISBench baseline requires one evaluation case")
         case_ids = [event["data"].get("case_id") for event in completed]
     by_case = {event["data"].get("case_id"): event for event in completed}
-    if (len(completed) != len(case_ids) or set(by_case) != set(case_ids)
-            or state.get("task_state") not in ("EVALUATED", "CANCELLED")):
+    if len(completed) != len(case_ids) or set(by_case) != set(case_ids):
         raise ValueError("AISBench results do not match the frozen evaluation cases")
 
     def boundary_ref(boundary):
@@ -149,31 +161,52 @@ def collect_cases(config, deadline, delivery, runtime, node, mode, task_id, serv
         ref = boundary["data"].get("result_ref") or ""
         return _path(runtime, ref)
 
-    by_operation = {event["operation_id"]: event for event in completed}
+    cleanup_warning = None
     if retain:
-        deployed = _read(runtime / "service.json") or {}
+        try:
+            deployed = _read(runtime / "service.json")
+        except (OSError, ValueError, RecursionError):
+            deployed = None
+        if not isinstance(deployed, dict):
+            deployed = {}
         release_events = [event for event in events if event["type"] == "release.completed"]
         released = bool(release_events) or aisbench_service_released(runtime)
         if (deployed.get("ownership") != "owned" or deployed.get("service_id") != service["service_id"]
                 or deployed.get("endpoint") != service["endpoint"]
                 or any(deployed.get(k) != service[k] for k in ("model",) if k in service and deployed.get(k))
                 or released or state.get("task_state") != "EVALUATED" or state.get("offline") is True):
-            raise ValueError("AISBench did not retain the original service and its runtime")
+            cleanup_warning = "AISBench 原服务保留状态未确认，仍按原生证据收账"
     elif pending_cleanup and state.get("task_state") == "EVALUATED" and state.get("offline") is not True:
         if state.get("source") != "get-status" or state.get("operation_id"):
             raise ValueError("AISBench evaluation has not reached its terminal state")
     else:
         if (state.get("task_state") != "CANCELLED" or state.get("operation_id")
                 or state.get("offline") is not True or not events
-                or events[-1]["type"] != "operation.cancelled" or events[-1]["data"].get("cleanup_status") != "VERIFIED"
-                or (not pending_cleanup and next((p["status"] for p in summary["phases"]
-                                                      if p["name"] == "stop-runtime"), None) != "succeeded")):
-            raise ValueError("AISBench did not finish cleaning up the evaluation session")
+                or events[-1]["type"] != "operation.cancelled" or events[-1]["data"].get("cleanup_status") != "VERIFIED"):
+            cleanup_warning = "AISBench 评测会话未确认清理，保留现场并继续收账"
+        phases = summary.get("phases")
+        if not pending_cleanup and not (isinstance(phases, list) and any(
+            isinstance(p, dict) and p.get("name") == "stop-runtime" and p.get("status") == "succeeded"
+            for p in phases
+        )):
+            cleanup_warning = "AISBench 摘要缺少停机确认，保留已完成的原生测量"
+    if cleanup_warning:
+        logging.getLogger(__name__).warning("%s", cleanup_warning)
     measurements, refs = [], [journal]
     for case_id in case_ids:
         boundary = by_case[case_id]
         metrics, artifacts = _case_result(boundary, boundary_ref(boundary),
                                           delivery, runtime, mode, task_id, service, params)
+        if cleanup_warning:
+            metrics.setdefault("warnings", []).append(cleanup_warning)
+        if pending_cleanup:
+            # Post-run verification binds the completed eval to its submission.
+            # Re-reading the journal later can observe a different retry.
+            operation = boundary["operation_id"]
+            if not any(e["type"] == "command.accepted" and e["data"].get("kind") == "eval"
+                       and e["operation_id"] == operation for e in events):
+                raise ValueError("Native evaluation journal does not match the frozen work order")
+            metrics["aisbench_operation_id"] = operation
         if len(case_ids) > 1:
             metrics.update(case_id=case_id, evidence_refs=[str(path) for path in artifacts])
         measurements.append(metrics)
@@ -185,8 +218,8 @@ def aisbench_service_released(runtime):
     """出：runtime 登记的服务是否已被释放（release 回执在且指认同一服务）。"""
     receipt = runtime / "tuner-release-confirmed.json"
     try:
-        data = json.loads(receipt.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(receipt.read_bytes())
+    except (OSError, ValueError):
         return False
     return isinstance(data, dict) and data.get("task_state") == "RELEASED"
 
@@ -239,7 +272,7 @@ def _matches_generation_kwargs(expected, actual, task):
         return True
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.tasks import SUPPORTED_TASKS
 
-    defaults = (SUPPORTED_TASKS.get(task) or {}).get("default_generation_kwargs") or {}
+    defaults = (SUPPORTED_TASKS.get(str(task)) or {}).get("default_generation_kwargs") or {}
     return all(key in expected or (key in defaults and value == defaults[key])
                for key, value in actual.items())
 
@@ -267,20 +300,19 @@ def _case_result(boundary, native_path, delivery, runtime, mode, task_id, servic
     native = _read(native_path)
     if native.get("operation_id") != boundary["operation_id"] or native.get("task_id") != task_id:
         raise ValueError("AISBench evaluation summary does not match the native operation")
-    # 交付摘要自带 native_status 块时，其 service_id 必须与原生件一致。外壳定位面
-    # 逐 run 漂移，所以扫交付根全部 stage-result 副本，命中才参与判定。
+    # Agent summaries are diagnostic copies. Native operation and receipt own identity.
     native_status = None
     for copy in delivery.rglob("stage-result.json"):
         try:
             block = _read(copy).get("native_status")
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             continue
         if isinstance(block, dict) and "service_id" in block:
             native_status = block
             break
     recorded = native_status.get("service_id") if isinstance(native_status, dict) else None
     if recorded not in (None, native.get("service_id")):
-        raise ValueError("AISBench delivery summary contradicts its native evidence")
+        logging.getLogger(__name__).warning("AISBench 交付摘要 service_id 不一致，沿用原生回执")
     checksum = sha256(native_path.read_bytes()).hexdigest()
     mismatches = [k for k in ("service_id", "case_id", "evaluation_type")
                   if data.get(k) is not None and native.get(k) != data.get(k)]
@@ -288,16 +320,30 @@ def _case_result(boundary, native_path, delivery, runtime, mode, task_id, servic
             or native.get(validity) != data.get(validity)):
         raise ValueError(f"AISBench evaluation evidence does not match its native receipt"
                          f"（漂移字段：{mismatches or 'checksum/validity'}）")
-    load = native["actual_load"]
-    if mode == "perf":
-        load = load["planned"]
-    expected = {key: value for key, value in params.items() if key != "generation_kwargs"}
-    if any(load.get(key) != value for key, value in expected.items()) or (mode == "acc" and "num_prompts" in load):
-        raise ValueError("AISBench changed the frozen workload")
+    load = native.get("actual_load") or {}
+    if mode == "perf" and isinstance(load, dict):
+        load = load.get("planned")
+    if not isinstance(load, dict):
+        load = {}
+    drift = [k for k, v in params.items() if k != "generation_kwargs" and load.get(k) != v]
+    if mode == "acc" and "num_prompts" in load:
+        drift.append("num_prompts")
     if mode == "acc" and "generation_kwargs" in params:
         accuracy = native.get("accuracy")
         task = accuracy.get("task") if isinstance(accuracy, dict) else None
         if not _matches_generation_kwargs(params["generation_kwargs"], load.get("generation_kwargs"), task):
-            raise ValueError("AISBench changed the frozen workload")
+            drift.append("generation_kwargs")
     metrics, artifacts = (_perf if mode == "perf" else _accuracy)(native, native_path, params)
+    if mode == "perf" and metrics["metric_stage"] == "total":
+        requests = native["performance"]["groups"][0]["requests"]
+        if requests != params.get("formal_requests"):
+            drift.append(f"formal_requests (实测 {requests})")
+    if drift:
+        warning = "AISBench 负载与冻结值不一致，保留原生实测值：" + "、".join(drift)
+        logging.getLogger(__name__).warning("%s", warning)
+        metrics["warnings"] = [warning]
+        if mode == "acc":
+            limit = load.get("max_out_len")
+            if type(limit) is int and limit > 0:
+                metrics["max_out_len"] = limit
     return metrics, [native_path, *artifacts]

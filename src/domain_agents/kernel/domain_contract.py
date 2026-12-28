@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import re
+from contextlib import contextmanager
 from pathlib import PurePosixPath, PureWindowsPath
 
 from .contracts import ContractError
@@ -57,7 +58,7 @@ def _document(data, path: str) -> None:
         raise ContractError(f"{path}: JSON nesting too deep") from exc
 
 
-def _object(value, required: str, optional: str = "", *, path: str) -> dict:
+def _object(value, required: str, optional: str = "", *, path: str, warnings: list[str] | None = None) -> dict:
     if type(value) is not dict:
         _fail(path, "expected object")
     needed = set(required.split())
@@ -67,7 +68,10 @@ def _object(value, required: str, optional: str = "", *, path: str) -> dict:
     if missing:
         _fail(path, f"missing required keys: {', '.join(sorted(missing))}")
     if unknown:
-        _fail(path, f"unknown keys: {', '.join(sorted(unknown))}")
+        message = f"unknown keys: {', '.join(sorted(unknown))}"
+        if warnings is None:
+            _fail(path, message)
+        warnings.append(f"{path}: {message}")
     return value
 
 
@@ -160,20 +164,35 @@ def _validate_user_goal(value, path: str) -> None:
         _num(value["value"], path + ".value", 0)
 
 
-def validate_brief(data: dict, *, expected_domain='kernel') -> None:
+@contextmanager
+def _metadata(warnings):
+    """Only the host records descriptive fields as warnings. Continue checking the grant."""
+    try:
+        yield
+    except ContractError as exc:
+        if warnings is None:
+            raise
+        warnings.append(str(exc))
+
+
+def validate_brief(data: dict, *, expected_domain='kernel', warnings: list[str] | None = None) -> None:
     """Validate one brief; routing expectations are local, not a slot registry."""
     _document(data, "brief")
     _object(data, "schema_version brief_id run_id domain cycle caller identity objective "
             "workload baseline_reference measurement_protocol resource_grant shared_evidence process",
-            "entry", path="brief")
-    _enum(data["schema_version"], ("1.4", "1.5"), "schema_version")
-    for key in ("brief_id", "run_id", "domain", "caller"):
+            "entry", path="brief", warnings=warnings)
+    with _metadata(warnings):
+        _enum(data["schema_version"], ("1.4", "1.5"), "schema_version")
+    for key in ("brief_id", "run_id", "domain"):
         _str(data[key], key)
+    with _metadata(warnings):
+        _str(data["caller"], "caller")
     _str(expected_domain, "expected_domain")
     if data["domain"] != expected_domain:
         _fail("domain", f"expected {expected_domain} local routing")
-    if "entry" in data:
-        _enum(data["entry"], ("first", "reloop"), "entry")
+    with _metadata(warnings):
+        if "entry" in data:
+            _enum(data["entry"], ("first", "reloop"), "entry")
     cycle = _object(data["cycle"], "macro_cycle round", path="cycle")
     _int(cycle["macro_cycle"], "cycle.macro_cycle")
     _int(cycle["round"], "cycle.round", 1)
@@ -186,10 +205,11 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
         parallel = _object(model["parallelism"], "", "tp ep pp", path="identity.model.parallelism")
         for key, value in parallel.items():
             _int(value, f"identity.model.parallelism.{key}")
-    framework = _object(identity["framework"], "name versions", path="identity.framework")
-    _str(framework["name"], "identity.framework.name")
-    versions = _object(framework["versions"], "vllm vllm_ascend torch_npu cann", path="identity.framework.versions")
-    _optional_strings(versions, "vllm vllm_ascend torch_npu cann", "identity.framework.versions")
+    with _metadata(warnings):
+        framework = _object(identity["framework"], "name versions", path="identity.framework")
+        _str(framework["name"], "identity.framework.name")
+        versions = _object(framework["versions"], "vllm vllm_ascend torch_npu cann", path="identity.framework.versions")
+        _optional_strings(versions, "vllm vllm_ascend torch_npu cann", "identity.framework.versions")
     hardware = _object(identity["hardware"], "topology nodes", "interconnect", path="identity.hardware")
     # Upstream validates topology/framework/metric/op as strings, not new enums.
     _str(hardware["topology"], "identity.hardware.topology")
@@ -252,10 +272,12 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _int(protocol["measure_runs"], "measurement_protocol.measure_runs", 1)
     _bool(protocol["golden_check"], "measurement_protocol.golden_check")
     _map(protocol["bench_protocol"], "measurement_protocol.bench_protocol", nonempty=True)
-    _optional_strings(protocol, "note", "measurement_protocol")
+    with _metadata(warnings):
+        _optional_strings(protocol, "note", "measurement_protocol")
     grant = data["resource_grant"]
     if grant is not None:
-        _object(grant, "nodes service_ports ownership release_terms self_test", "lease_window_s", path="resource_grant")
+        _object(grant, "nodes service_ports ownership release_terms self_test", "lease_window_s",
+                path="resource_grant", warnings=warnings)
         _nodes(grant["nodes"], "resource_grant.nodes")
         _map(grant["service_ports"], "resource_grant.service_ports", nonempty=True)
         for host, ports in grant["service_ports"].items():
@@ -264,7 +286,7 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
                 _int(port, f"resource_grant.service_ports.{host}[{i}]")
         _optional_int(grant.get("lease_window_s"), "resource_grant.lease_window_s", 1)
         _optional_strings(grant, "ownership release_terms self_test", "resource_grant")
-    shared = _object(data["shared_evidence"], "prior_artifacts", path="shared_evidence")
+    shared = _object(data["shared_evidence"], "prior_artifacts", path="shared_evidence", warnings=warnings)
     _strings(shared["prior_artifacts"], "shared_evidence.prior_artifacts")
     process = _object(data["process"],
                       "workspace_dir result_path read_only_paths budget time_budget",
@@ -276,8 +298,9 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
         except ValueError as exc:
             raise ContractError(str(exc)) from exc
     if "round_budget" in process:
-        if data["schema_version"] != "1.5":
-            _fail("schema_version", "round_budget requires brief schema 1.5")
+        with _metadata(warnings):
+            if data["schema_version"] != "1.5":
+                _fail("schema_version", "round_budget requires brief schema 1.5")
         from domain_agents.common.round_budget import validate_grant
         try:
             validate_grant(process["round_budget"])
@@ -300,12 +323,13 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _optional_int(budget.get("max_turns"), "process.budget.max_turns", 1)
     # v1.4 time_budget: run-level clock account; null = no wall-clock budget.
     # remaining_disposable_s may be negative (closing reserve already eating in).
-    if process["time_budget"] is not None:
-        clock = _object(process["time_budget"], "total_s elapsed_s remaining_disposable_s",
-                        path="process.time_budget")
-        for key in ("total_s", "elapsed_s"):
-            _num(clock[key], f"process.time_budget.{key}", 0)
-        _num(clock["remaining_disposable_s"], "process.time_budget.remaining_disposable_s")
+    with _metadata(warnings):
+        if process["time_budget"] is not None:
+            clock = _object(process["time_budget"], "total_s elapsed_s remaining_disposable_s",
+                            path="process.time_budget")
+            for key in ("total_s", "elapsed_s"):
+                _num(clock[key], f"process.time_budget.{key}", 0)
+            _num(clock["remaining_disposable_s"], "process.time_budget.remaining_disposable_s")
 
 
 def _relative_pointer(value, path: str) -> None:

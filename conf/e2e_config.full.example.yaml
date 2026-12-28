@@ -39,6 +39,9 @@ aisbench:
   gpqa_dataset_dir: /datasets/gpqa                     # 必填，控制端含全量 gpqa_diamond.csv
   model_path: /models/example-model                   # PD 控制端评测素材覆盖，混部使用 tokenizer
   accuracy_max_out_len: 8192                          # 向导默认且最低 8192
+  accuracy_api_mode: auto                            # auto | chat | completion；completion 仅适合没有 chat_template、非对话微调的模型
+  accuracy_task: auto                                # auto 或具体 task；completion 默认 gpqa_gen_0_shot_str
+  trust_remote_code: auto                            # auto | true | false；自定义 tokenizer（如原始 ChatGLM）可显式 true
   accuracy_generation_kwargs:
     temperature: 0                                    # 向导固定为 0
   performance_metric_stage: stable                   # 手写配置另接受 total，向导生成 stable

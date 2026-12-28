@@ -18,6 +18,7 @@ from domain_agents.common.model_service.inputs import bind_model
 from tuner import delivery
 from tuner.domains.brief import baseline_bindings, serving_env_from_resolved
 from tuner.domains.handoff import PROTECTED_ENV, binding_warnings
+from tuner.domains.result import delivery_status, proposal_refs
 
 COMPOSITION_REL = Path("final_bench") / "composition.json"
 RESOLVED_REL = Path("final_bench") / "resolved.json"
@@ -54,7 +55,7 @@ _CONFIG_ERRORS = (OSError, KeyError, ValueError, TypeError, IndexError, Attribut
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_bytes())
     except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
@@ -102,9 +103,11 @@ def _result_path(run_dir: Path, slot: str, accepted: dict | None, warnings: list
 def _proposal(path: Path, source: str, warnings: list[str], rejected: list[str]) -> tuple[dict, dict]:
     """Read the launch delta only. Domain contracts were checked at collect."""
     result = _read_json(path) or {}
-    refs = result.get("proposals")
+    if delivery_status(result) not in ("completed", "partial"):
+        warnings.append(f"{source} 没有可采用的正向交付，沿用已有启动参数")
+        return result, {}
     candidates = []
-    for ref in refs if isinstance(refs, list) else ():
+    for ref in proposal_refs(result):
         if not isinstance(ref, str) or ref in rejected:
             continue
         file = path.parent / ref
@@ -346,7 +349,7 @@ def _apply_proposal(
     if adapter is not None:
         brief = _read_json(path.parent / "handoff_brief.json") or {}
         details = adapter.compose_delivery(resolved, brief, proposal, path.parent)
-        role.update(status="partial" if result.get("status") == "partial" else "applied",
+        role.update(status="partial" if delivery_status(result) == "partial" else "applied",
                     result=_rel(run_dir, path), proposal=proposal.get("id"), **details)
         return
     if source == "hyperparam":
@@ -354,7 +357,7 @@ def _apply_proposal(
         if proposal.get("kind") == "pd_parameter_delta":
             keys = _pd_delta(resolved, change["pd_parameter_delta"], warnings)
             if keys:
-                status = "partial" if result.get("status") == "partial" else "applied"
+                status = "partial" if delivery_status(result) == "partial" else "applied"
                 role.update(status=status, changed_keys=keys, env_keys=[])
             return
     if proposal.get("kind") != "config_snapshot":
@@ -384,6 +387,16 @@ def _apply_proposal(
         flags, keys = {}, []
     if not isinstance(keys, list):
         keys = list(flags)
+    elif source == "hyperparam":
+        # Explicit removals only appear in changed_keys. Keep them, but a
+        # stale list must not hide other changes present in the snapshot.
+        missing = [k for k, v in flags.items() if k not in keys and not _same(v, baseline_flags.get(k))]
+        if missing:
+            warnings.append(f"{source} changed_keys 有遗漏，按实际快照补充变更")
+            keys = [*keys, *missing]
+    elif not any(isinstance(k, str) and k for k in keys) and flags:
+        warnings.append(f"{source} changed_keys 为空，按实际快照计算差异")
+        keys = list(flags)
     if source == "quant":
         # bind_model already selected the model, tokenizer and quantization.
         bound = {"model", "served-model-name", "quantization", "tokenizer", "tokenizer-path"}
@@ -398,7 +411,7 @@ def _apply_proposal(
     )
     if source == "hyperparam":
         if applied or applied_env:
-            role["status"] = "partial" if result.get("status") == "partial" else "applied"
+            role["status"] = "partial" if delivery_status(result) == "partial" else "applied"
         role.update(changed_keys=applied, env_keys=applied_env)
 
 
@@ -493,20 +506,23 @@ def compose_final_resolved(
                 continue
         entry = accepted.get(slot, {}) if accepted is not None else {}
         workload = entry.get("workload") if isinstance(entry, dict) else None
+        if workload and not isinstance(workload, dict):
+            warnings.append(f"{slot} 负载建议不可读，沿用冻结负载")
+            workload = None
         if path is None:
-            if workload and entry.get("workload_result") and not workload["requires_proposal"]:
+            if workload and entry.get("workload_result") and not workload.get("requires_proposal"):
                 roles[slot]["workload"] = workload
                 roles[slot]["workload_result"] = entry["workload_result"]
             continue
         candidate = copy.deepcopy(resolved)
         try:
-            rejected = accepted[slot].get("rejected", []) if accepted is not None else []
+            rejected = entry.get("rejected") or [] if isinstance(entry, dict) else []
             _apply_proposal(candidate, run_dir, composition, slot, path, rejected)
         except _CONFIG_ERRORS as exc:
             warnings.append(f"{slot} 提案无法应用（{type(exc).__name__}），沿用已有配置")
         else:
             resolved = candidate
-            if workload and roles[slot]["status"] in {"applied", "partial"} and workload["requires_proposal"]:
+            if workload and roles[slot]["status"] in {"applied", "partial"} and workload.get("requires_proposal", True):
                 roles[slot]["workload"] = workload
     if resolved != baseline_resolved:
         try:

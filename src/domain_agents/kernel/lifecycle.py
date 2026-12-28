@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import logging
 import os
 import re
 import signal
@@ -257,13 +258,16 @@ def _delivery_committed(context, attempt_id):
     except ContractError:
         receipt = None
     if isinstance(receipt, dict):
-        return (
-            receipt.get("framework_accepted") is True
-            and receipt.get("sdk_status") == "completed"
-            and receipt.get("attempt_id") == attempt_id
-            and receipt.get("brief_sha256") == digest(context.brief)
-            and receipt.get("result_sha256") == digest(result)
-        )
+        if (receipt.get("framework_accepted") is not True
+                or receipt.get("sdk_status") != "completed"
+                or receipt.get("attempt_id") != attempt_id):
+            return False
+        if (receipt.get("brief_sha256") != digest(context.brief)
+                or receipt.get("result_sha256") != digest(result)):
+            if receipt.get("runtime_install") != "installed":
+                return False
+            logging.getLogger(__name__).warning("Kernel 同次调用已安装，launcher 回执摘要不一致")
+        return True
     try:
         legacy = read_json(context.evidence / "invocation_receipt.json")
     except ContractError:

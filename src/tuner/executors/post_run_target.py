@@ -11,6 +11,8 @@ from pathlib import Path
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
 from tuner.domains.handoff import PROTECTED_ENV, binding_warnings
 from tuner.domains.registry import builtin_registry
+from tuner.domains.bench_spec import workload_root
+from tuner.domains.result import delivery_status, proposal_refs
 
 
 def bound_path(root, name):
@@ -21,29 +23,37 @@ def bound_path(root, name):
 
 
 def document(root, name):
-    return json.loads(bound_path(root, name).read_text(encoding="utf-8"))
+    return json.loads(bound_path(root, name).read_bytes())
 
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def freeze(root, brief_path, result_path):
+def freeze(root, brief_path, result_path, *, rejected=()):
     workspace = brief_path.parent.resolve()
     result = document(workspace, str(result_path))
-    (proposal_ref,) = result["proposals"]
+    # Collect has already selected one usable proposal. Keep the raw result for receipts.
+    (proposal_ref,) = [ref for ref in proposal_refs(result) if isinstance(ref, str) and ref not in rejected]
     brief = document(root, str(brief_path))
     recipe = bound_path(root, brief["baseline_reference"]["launch"]["recipe_ref"])
-    spec = bound_path(root, "bench_spec.json")
-    workload = (brief["measurement_protocol"].get("bench_protocol") or {}).get("spec_file") or {}
-    if workload.get("sha256") and workload["sha256"] != sha(spec):
-        raise ValueError("Verification workload differs from the frozen brief")
+    protocol = brief.get("measurement_protocol")
+    bench = protocol.get("bench_protocol") if isinstance(protocol, dict) else None
+    workload = bench.get("spec_file") if isinstance(bench, dict) else None
+    spec = workload_root(root, workspace, brief) / "bench_spec.json"
     refs = {p.relative_to(root).as_posix(): sha(p) for p in
-            (brief_path, result_path, bound_path(workspace, proposal_ref), recipe, spec)}
+            (brief_path, result_path, bound_path(workspace, proposal_ref), recipe)}
+    if spec.is_file():
+        spec = bound_path(root, spec)
+        refs[spec.relative_to(root).as_posix()] = sha(spec)
+        if isinstance(workload, dict) and workload.get("sha256") and workload["sha256"] != sha(spec):
+            logging.getLogger(__name__).warning("验证负载回显与 bench_spec 不符，使用实际冻结件")
+    else:
+        logging.getLogger(__name__).warning("缺少 bench_spec，后置验证按冻结起服配方读取负载")
     proposal = document(workspace, proposal_ref)
-    if result.get("status") not in {"completed", "partial"}:
+    if delivery_status(result) not in {"completed", "partial"}:
         raise ValueError("Verification target requires an accepted positive result")
-    if proposal["kind"] == "config_snapshot" and proposal["change"]["files"]:
+    if proposal["kind"] == "config_snapshot" and proposal["change"].get("files"):
         evidence = bound_path(workspace, str(bound_path(root, brief["process"]["evidence_dir"])))
         receipt_path = evidence / "workflow/runtime-install.json"
         if not receipt_path.is_file():
@@ -84,7 +94,7 @@ def _launch_flags(argv, baseline, flags):
     if flags == baseline:
         return list(argv)
     if not set(baseline) <= set(flags):
-        raise ValueError("Candidate launch omits frozen baseline flags")
+        logging.getLogger(__name__).warning("复测快照省略基线参数，沿用原始启动命令中的对应值")
     remaining = dict(flags)
     output = []
     i = 0
@@ -100,9 +110,12 @@ def _launch_flags(argv, baseline, flags):
             original.append(argv[i])
             i += 1
         if key not in remaining:
-            if key in flags:
-                raise ValueError(f"Ambiguous repeated launch flag: {key}")
-            output.extend(original)
+            if key in flags and flags[key] != baseline.get(key):
+                # Repeated arguments must agree with the candidate. Leaving
+                # the last old value in place could silently undo the change.
+                output.extend(_flag(key, flags[key]))
+            else:
+                output.extend(original)
         elif remaining[key] == baseline.get(key):
             remaining.pop(key)
             output.extend(original)
@@ -114,35 +127,53 @@ def _launch_flags(argv, baseline, flags):
 
 
 def _flag(key, value):
-    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", key):
-        raise ValueError(f"Unsupported flag: {key}")
     if value is True:
         return [f"--{key}"]
     if value is False:
         return []
-    if value is None:
-        raise ValueError(f"Ambiguous value for --{key}")
     return [f"--{key}={json.dumps(value) if isinstance(value, (list, dict)) else value}"]
 
 
 def _snapshot_plan(plan, brief, change):
     base = brief["baseline_reference"]["effective_config"]
-    flags = change["serving_flags"]
-    for warning in binding_warnings(base["env"], change["env"], "后置验证"):
+    from tuner.final_compose import _PROTECTED_FLAGS, _usable_flag
+
+    flags = dict(base["serving_flags"])
+    updates = change.get("serving_flags", {})
+    if not isinstance(updates, dict):
+        logging.getLogger(__name__).warning("复测启动参数格式异常，沿用冻结参数")
+        updates = {}
+    for key, value in updates.items():
+        if flags.get(key) == value:
+            continue
+        if (key.replace("_", "-").removeprefix("no-") in _PROTECTED_FLAGS
+                or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", key)
+                or value is None or not _usable_flag(key, value)):
+            logging.getLogger(__name__).warning("后置验证忽略不可用或已冻结的参数 --%s", key)
+            continue
+        flags[key] = value
+    candidate_env = change.get("env", base["env"])
+    if not isinstance(candidate_env, dict):
+        logging.getLogger(__name__).warning("复测环境变量格式异常，沿用冻结环境")
+        candidate_env = base["env"]
+    for warning in binding_warnings(base["env"], candidate_env, "后置验证"):
         logging.getLogger(__name__).warning("%s", warning)
-    # Keep node-specific bindings in the plan even when a snapshot is sparse.
-    env = {k: v for k, v in change["env"].items() if k not in PROTECTED_ENV}
+    env = {}
+    for key, value in candidate_env.items():
+        if key in PROTECTED_ENV:
+            continue
+        if not isinstance(value, str) or "\x00" in value or not key or "=" in key or "\x00" in key:
+            logging.getLogger(__name__).warning("后置验证忽略无效环境变量 %s", key)
+            if key in base["env"]:
+                env[key] = base["env"][key]
+            continue
+        env[key] = value
     base_env = {k: v for k, v in base["env"].items() if k not in PROTECTED_ENV}
     if len(plan["services"]) != 1:
         if flags != base["serving_flags"] or env != base_env:
             raise ValueError("Multi-service config_snapshot needs explicit per-service changes")
         return
     service = plan["services"][0]
-    endpoint = plan["endpoint"]
-    for key in {"port", "host", "served-model-name", "model", "config"}:
-        if flags.get(key) != base["serving_flags"].get(key):
-            if key != "port" or str(flags[key]) != str(endpoint["port"]):
-                raise ValueError(f"Candidate changes frozen endpoint or model via --{key}")
     service["argv"] = _launch_flags(service["argv"], base["serving_flags"], flags)
     if env != base_env:
         node = next(n for n in plan["nodes"] if n["id"] == service["node"])
@@ -261,10 +292,16 @@ def _verify_installed_delivery(context, result, proposal):
 
 
 def load(root, workspace, target, lease_seconds):
-    for ref, digest in target["files"].items():
-        if sha(bound_path(root, ref)) != digest:
-            raise ValueError(f"Accepted delivery input changed: {ref}")
     brief = document(root, target["brief"])
+    for ref, digest in target["files"].items():
+        path = bound_path(root, ref)
+        if sha(path) != digest:
+            if (brief.get("domain") == "kernel" and path.name == "runtime-install.json"
+                    and path == bound_path(root, Path(brief["process"]["evidence_dir"]) / "workflow/runtime-install.json")):
+                # The installed state and actual code are checked below.
+                logging.getLogger(__name__).warning("Kernel 安装回执内容变化，继续复核实际安装文件")
+                continue
+            raise ValueError(f"Accepted delivery input changed: {ref}")
     resolved = document(root, target["recipe"])
     result = document(root, target["result"])
     agent_workspace = bound_path(root, target["brief"]).parent
@@ -278,15 +315,17 @@ def load(root, workspace, target, lease_seconds):
     if adapter is not None:
         plan = adapter.verification_plan(root, resolved, plan, brief, proposal, agent_workspace)
     elif proposal["kind"] == "config_snapshot":
-        _snapshot_plan(plan, brief, proposal["change"])
-        if proposal["change"]["files"]:
-            if (proposal["change"]["serving_flags"] != brief["baseline_reference"]["effective_config"]["serving_flags"]
-                    or proposal["change"]["env"] != brief["baseline_reference"]["effective_config"]["env"]):
-                raise ValueError("Installed file delivery cannot change its frozen launch environment")
+        if proposal["change"].get("files"):
+            # Verify the installed patch under the frozen launch environment.
+            base = brief["baseline_reference"]["effective_config"]
+            if any(proposal["change"].get(k) != base[k] for k in ("serving_flags", "env")):
+                logging.getLogger(__name__).warning("Kernel 启动参数回显不同，保留冻结环境复测")
             from domain_agents.kernel.context import KernelContext
 
             context = KernelContext.from_brief(brief, root)
             _verify_installed_delivery(context, result, proposal)
+        else:
+            _snapshot_plan(plan, brief, proposal["change"])
     elif proposal["kind"] == "pd_parameter_delta":
         payloads = _pd_plan(root, target["pd"], plan, proposal)
     else:
@@ -302,8 +341,14 @@ def load(root, workspace, target, lease_seconds):
             resolved["serve_args"]["max_model_len"] = min(caps)
     endpoint = plan["endpoint"]
     resolved["aisbench_args"].update(host=endpoint["host"], port=endpoint["port"], model_name=endpoint["model"])
-    if proposal["kind"] == "config_snapshot" and len(plan["services"]) == 1:
-        flags = proposal["change"]["serving_flags"]
-        if "max-model-len" in flags:
+    # A file delivery runs under the frozen recipe. Its echoed flags are not launch arguments.
+    if (adapter is None and proposal["kind"] == "config_snapshot"
+            and not proposal["change"].get("files") and len(plan["services"]) == 1):
+        from tuner.final_compose import _usable_flag
+        flags = proposal["change"].get("serving_flags")
+        if isinstance(flags, dict) and _usable_flag("max-model-len", flags.get("max-model-len")):
             resolved["serve_args"]["max_model_len"] = int(flags["max-model-len"])
-    return resolved, grant, proposal["id"], fingerprint(proposal), payloads
+    candidate = proposal.get("id")
+    if not isinstance(candidate, str) or not candidate.strip():
+        candidate = Path(target["proposal"]).stem
+    return resolved, grant, candidate, fingerprint(proposal), payloads

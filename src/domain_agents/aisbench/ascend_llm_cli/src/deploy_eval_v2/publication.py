@@ -1,5 +1,6 @@
 """Immutable runtime payloads. Receiver never extracts untrusted archive paths."""
 import hashlib
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -31,31 +32,57 @@ def valid_name(name):
             path.suffix in ('.py', '.json') and '__pycache__' not in path.parts)
 
 
+def _runtime_sources(package):
+    """Map the CLI and its shared sync engine into a single deploy_eval_v2 tree."""
+    for path in sorted(package.rglob('*')):
+        yield 'deploy_eval_v2/'+path.relative_to(package).as_posix(), path
+
+    # A repackaged runtime already carries the pinned copy. An independent CLI
+    # without msagent can still publish deployments that don't need model sync.
+    if not (package/'model_sync.py').is_file() or (package/'_artifact_transfer').is_dir():
+        return
+    # Prefer the same checkout as the CLI, even with another msagent on sys.path.
+    agents = next((p for p in package.absolute().parents if p.name == 'domain_agents'), None)
+    source = agents/'common/artifact_transfer' if agents else None
+    if source is None or not (source/'__init__.py').is_file():
+        # Installed CLI and msagent can live in different package directories.
+        try:
+            spec = find_spec('domain_agents.common.artifact_transfer')
+        except (ImportError, ValueError):
+            return
+        if not spec or not spec.origin:
+            return
+        source = Path(spec.origin).parent
+    for path in sorted(source.glob('*.py')):
+        if path.name != '__main__.py':
+            yield 'deploy_eval_v2/_artifact_transfer/'+path.name, path
+
+
 def build_archive(package, destination):
     package, destination = Path(package), Path(destination)
     if package.is_symlink():
         raise ProtocolError('INVALID_INPUT: package symlink')
     files = {}
+    sources = {}
     total = 0
-    for path in sorted(package.rglob('*')):
+    for name, path in _runtime_sources(package):
         if path.is_symlink():
             raise ProtocolError('INVALID_INPUT: package contains symlink')
         if not path.is_file() or '__pycache__' in path.parts or path.suffix not in ('.py', '.json'):
             continue
-        name = 'deploy_eval_v2/'+path.relative_to(package).as_posix()
         size = path.stat().st_size
         total += size
         if not valid_name(name) or size > MAX_FILE or total > MAX_TOTAL or len(files) >= MAX_FILES:
             raise ProtocolError('INVALID_INPUT: runtime payload limit')
         files[name] = dict(sha256=hash_file(path), size=size)
+        sources[name] = path
     if 'deploy_eval_v2/server.py' not in files or 'deploy_eval_v2/__init__.py' not in files:
         raise ProtocolError('INVALID_INPUT: incomplete runtime package')
     manifest = dict(schema_version='1.0', files=files)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(destination, 'x', compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr('manifest.json', canonical(manifest))
-        for name in files:
-            path = package/str(PurePosixPath(name).relative_to('deploy_eval_v2'))
+        for name, path in sources.items():
             archive.write(path, name)
     return dict(runtime_sha256=digest(manifest), archive_sha256=hash_file(destination),
                 archive=str(destination), file_count=len(files))

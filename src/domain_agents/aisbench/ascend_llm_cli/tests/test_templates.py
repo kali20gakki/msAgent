@@ -79,6 +79,7 @@ class TemplateTest(unittest.TestCase):
 
     def test_dataset_binding_matches_schema_after_fill(self):
         validator("eval-bindings.schema.json", "dataset").validate(fill(load("dataset-aisbench-task.json")))
+        validator("eval-bindings.schema.json", "dataset").validate(fill(load("dataset-aisbench-task-str.json")))
         validator("eval-bindings.schema.json", "dataset").validate(fill(load("dataset-aisbench-gsm8k.json")))
         validator("eval-bindings.schema.json", "dataset").validate(load("dataset-synthetic.json"))
 

@@ -14,14 +14,18 @@ from tuner.tasks.model import RunnerContext, Task
 
 
 @pytest.mark.parametrize(('mode', 'problem'), [
+    ('acc', 'invalid_truncation_reason'), ('perf', 'missing_summary_id'),
+    ('acc', 'missing_phases'), ('acc', 'missing_phases_still_running'),
     ('perf', None), ('perf', 'owned_released'), ('perf', 'owned_wrong_service'),
     ('perf', 'owned_not_stopped'), ('perf', 'wrong_window'), ('perf', 'wrong_service'), ('perf', 'offline'),
-    ('perf', 'different_workload'), ('perf', 'tampered'), ('perf', 'summary_without_service_id'),
+    ('perf', 'different_workload'), ('perf', 'request_count'), ('perf', 'tampered'), ('perf', 'summary_without_service_id'),
     ('perf', 'nested_native_status_service_id'), ('perf', 'contradicting_native_status_service_id'),
     ('acc', None), ('acc', 'subset'), ('acc', 'cleanup'), ('acc', 'unverified'),
     ('acc', 'renamed_handle'), ('acc', 'renamed_handle_wrong_endpoint'),
     ('acc', 'renamed_handle_loopback_alias'), ('acc', 'default_generation_kwargs'),
     ('acc', 'changed_generation_kwargs'),
+    ('acc', 'generation_extra_default'), ('acc', 'generation_configured_missing'),
+    ('acc', 'generation_configured_changed'),
 ])
 def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, mode, problem):
     task = 'base'
@@ -61,7 +65,7 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         atomic_json(benchmark / 'outputs/run/performances/service/dataset.json', {
             'Output Token Throughput': {'stable': '13 token/s', 'total': '21 token/s'},
         })
-        groups = [dict(stage='stable' if problem == 'wrong_window' else 'total', status='VERIFIED', requests=40,
+        groups = [dict(stage='stable' if problem == 'wrong_window' else 'total', status='VERIFIED', requests=42 if problem == 'request_count' else 40,
                        summary_ref='outputs/run/performances/service/dataset.json')]
         evidence = benchmark / 'performance-evidence.json'
         atomic_json(evidence, {'groups': groups})
@@ -74,6 +78,14 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
             load['generation_kwargs'] = {'temperature': 0, 'top_p': 0.95}
         elif problem == 'changed_generation_kwargs':
             load['generation_kwargs'] = {'temperature': 0, 'top_p': 0.5}
+        elif problem == 'generation_extra_default':
+            load['generation_kwargs'] = {'temperature': 0, 'top_p': 0.95}
+        elif problem == 'generation_configured_missing':
+            params['generation_kwargs'] = {'temperature': 0, 'top_p': 0.95}
+            load['generation_kwargs'] = {'temperature': 0}
+        elif problem == 'generation_configured_changed':
+            params['generation_kwargs'] = {'temperature': 0, 'top_p': 0.95}
+            load['generation_kwargs'] = {'temperature': 0, 'top_p': 0.9}
         evidence = benchmark / 'accuracy-evidence.json'
         atomic_json(evidence, {})
         atomic_json(benchmark / 'validated.json', {'predictions_ref': 'native/predictions.jsonl'})
@@ -83,6 +95,8 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
                                     task='gpqa_gen_0_shot_cot_chat_prompt',
                                     num_samples=30 if problem == 'subset' else 198, value=22.0,
                                     subset=problem == 'subset', unit='percent'))
+    if problem == 'invalid_truncation_reason':
+        result['accuracy']['validity_reasons'] = 42
     atomic_json(native_path, result)
     artifact_ref = native_path.relative_to(runtime).as_posix()
     checksum = sha256(native_path.read_bytes()).hexdigest()
@@ -142,7 +156,14 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
 
     def cli(bound, _deadline, action, *args):
         assert bound == config and action == 'task-summary' and args == ('--task-ref', task)
-        return summarize(binding, task, status=status)
+        doc = summarize(binding, task, status=status)
+        if problem == 'missing_summary_id':
+            doc['summary']['task'].pop('id')
+        if problem in ('missing_phases', 'missing_phases_still_running'):
+            from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import task_snapshot
+            doc['summary'].pop('phases', None)
+            monkeypatch.setattr(task_snapshot, 'runtime_stopped', lambda _: problem == 'missing_phases')
+        return doc
 
     monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
     args = (config, time.monotonic() + 10, delivery, runtime, node, mode, task, original, params)
@@ -155,14 +176,20 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         def collect_result():
             return aisbench_baseline_result.collect(*args, retain=owned)
 
-    if problem and problem not in ('summary_without_service_id', 'nested_native_status_service_id',
+    advisory = ('offline', 'cleanup', 'missing_phases_still_running',
+                'different_workload', 'request_count', 'contradicting_native_status_service_id',
+                'changed_generation_kwargs', 'generation_configured_missing', 'generation_configured_changed')
+    if problem and problem not in advisory and problem not in ('summary_without_service_id', 'nested_native_status_service_id',
                                    'renamed_handle', 'renamed_handle_loopback_alias',
-                                   'default_generation_kwargs', 'owned_released'):
+                                   'invalid_truncation_reason', 'missing_summary_id', 'missing_phases',
+                                   'default_generation_kwargs', 'generation_extra_default', 'owned_released'):
         with pytest.raises(ValueError):
             collect_result()
     else:
         _, metrics, refs = collect_result()
         assert native_path in refs
+        if problem in advisory and problem != 'contradicting_native_status_service_id':
+            assert metrics["warnings"]
         assert metrics['throughput_median' if owned else 'accuracy_pct'] == (21.0 if owned else 22.0)
 
 

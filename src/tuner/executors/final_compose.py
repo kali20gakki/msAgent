@@ -31,7 +31,7 @@ def run(context: Any, deps: ExecutorDeps) -> Any:
         )
     except ValueError as exc:
         return failed(
-            f"FINAL_BENCH delivery-stack composition failed: {exc}",
+            f"Final Bench 配置组装失败：{exc}。请核对 baseline/resolved.json 与收账记录后恢复",
             ERROR_CONTRACT,
         )
 
@@ -39,7 +39,7 @@ def run(context: Any, deps: ExecutorDeps) -> Any:
         write_final_composition(deps.run_dir, resolved, composition)
     except OSError as exc:
         return failed(
-            f"FINAL_BENCH composition write failed: {exc}",
+            f"Final Bench 配置写入失败：{exc}。请确认 final_bench 目录可写且磁盘空间充足后恢复",
             ERROR_CONTRACT,
         )
 

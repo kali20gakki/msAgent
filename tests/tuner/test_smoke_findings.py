@@ -122,25 +122,23 @@ def _stub_baseline_measurements(coordinator):
 
     session = {"id": "original"}
 
-    def measure(rel, metrics):
-        atomic_write_json(coordinator.run_dir / rel, {
-            **metrics, "baseline_protocol": ais.PROTOCOL, "service_session": session,
-        })
+    def measure(context, kind, **fields):
+        _write_round(coordinator.run_dir, "baseline", kind, context.task.params["round"],
+                     service_session=session, **fields)
         return succeeded()
 
-    def perf(_):
+    def perf(context):
         # 起服并入 perf 派单：stub 也要落 AISBench 的服务登记（BL-1/BL-5 读它），
         # 否则门禁恒假——与真机「service_lease 无产出方」是同一类坑
         atomic_write_json(coordinator.run_dir / "a" / ais.DEPLOY_TASK_ID / "service.json", {
             "service_id": "original", "ownership": "owned",
             "endpoint": "http://127.0.0.1:8000", "model": "model",
         })
-        return measure(ais.PERF_PATH, {
-            "throughput_median": 180, "metric_stage": "stable", "evidence_refs": [],
-        })
+        return measure(context, "perf", output_throughput=180)
 
     coordinator.dispatcher.registry.register(ais.PERF, perf)
-    coordinator.dispatcher.registry.register(ais.GPQA, lambda _: measure(ais.ACCURACY_PATH, {"accuracy_pct": 20}))
+    coordinator.dispatcher.registry.register(
+        ais.GPQA, lambda context: measure(context, "accuracy", accuracy_pct=20))
 
 
 # ------------------------------------------------- 缺陷二：服务登记与 PID 命名空间
@@ -332,7 +330,7 @@ def test_baseline_completes_and_advances_directly_to_the_chain_head(tmp_path):
     """基线阶段整段跑完后迁往域链入口（11-25 量化前置后是 quant）。
 
     修复前此路径不可达：服务起好的那个 tick 阶段即被判死。本用例锁定完整序列
-    （起服务 → aisbench 性能 → aisbench 精度 → 快照 → 摘要）与随后的迁移。
+    （起服务 → 性能轮与汇总 → 快照 → 精度轮与汇总 → 摘要）与随后的迁移。
     """
     coordinator = make_coordinator(tmp_path)
     _stub_baseline_measurements(coordinator)
@@ -345,13 +343,285 @@ def test_baseline_completes_and_advances_directly_to_the_chain_head(tmp_path):
         transitions = [(h["from"], h["to"]) for h in coordinator.machine.state.history]
         assert (pm.BASELINE, pm.DOMAIN_QUANT) in transitions, f"实际迁移：{transitions}"
         kinds = [row["kind"] for row in coordinator.store.tasks_by_state("succeeded")]
-        assert kinds.count("baseline.aisbench_perf") == kinds.count("baseline.aisbench_gpqa") == 1
+        assert kinds.count("baseline.aisbench_perf") == kinds.count("baseline.aisbench_gpqa") == 3
+        assert kinds.count("report.perf_aggregate") == kinds.count("report.accuracy_aggregate") == 1
         assert not {"bench.perf", "bench.golden", "bench.aggregate", "report.golden_compare"} & set(kinds)
         summary = json.loads((coordinator.run_dir / "baseline/baseline.json").read_text(encoding="utf-8"))
         assert summary["throughput_median"] == 180 and summary["gpqa"]["accuracy_pct"] == 20
         assert summary["bench_lock"] and "golden_baseline_consistency" not in summary
     finally:
         coordinator.close()
+
+
+@pytest.mark.parametrize("kind", [
+    "baseline.aisbench_perf", "baseline.aisbench_gpqa", "report.perf_aggregate",
+    "report.accuracy_aggregate", "report.baseline_summary",
+])
+def test_failed_baseline_stops_before_tuning_and_unblock_retries(tmp_path, kind):
+    from tuner.executors.base import failed
+    from tuner.round_budget import read_plan
+
+    co = make_coordinator(tmp_path, params={"total_rounds": 10})
+    _stub_baseline_measurements(co)
+    registry = co.dispatcher.registry
+    original = registry.get(kind)
+    registry.register(kind, lambda _: failed("measurement unavailable", "contract"))
+    try:
+        stopped = co.run(max_ticks=25)
+        assert stopped.stop_reason == "blocked" and stopped.phase == pm.BASELINE
+        assert kind in stopped.detail and "measurement unavailable" in stopped.detail
+        assert [r["kind"] for r in co.store.tasks_by_state("failed")] == [kind]
+        assert not any(r["kind"] == "domain.spawn" for r in co.store.tasks_by_state("succeeded"))
+        assert read_plan(co.run_dir) is None
+        registry.register(kind, original)
+        co.unblock()
+        for _ in range(20):
+            if co.machine.phase == pm.DOMAIN_QUANT:
+                break
+            assert co.tick().stop_reason is None
+        assert co.machine.phase == pm.DOMAIN_QUANT
+        assert read_plan(co.run_dir)["total_rounds"] == 10
+    finally:
+        co.close()
+
+
+def test_baseline_noise_stops_before_gpqa(tmp_path):
+    from tuner.executors import aisbench_baseline as ais
+    from tuner.executors.base import succeeded
+
+    co = make_coordinator(tmp_path)
+
+    def measure(ctx):
+        number = ctx.task.params["round"]
+        _write_round(co.run_dir, "baseline", "perf", number, output_throughput=[1000, 1000, 1101][number - 1])
+        return succeeded()
+
+    co.dispatcher.registry.register(ais.PERF, measure)
+    try:
+        outcome = co.run(max_ticks=25)
+        assert outcome.stop_reason == "blocked" and "5.05%" in outcome.detail
+        assert not any(row["kind"] in {ais.GPQA, "domain.spawn"} for row in co.store.tasks_by_round(1))
+        assert not (co.run_dir / "baseline/baseline.json").exists()
+    finally:
+        co.close()
+
+
+@pytest.mark.parametrize("case", [
+    "kernel_rejected", "no_final_measurements", "spawn_failed", "hash_mismatch", "gateway",
+    "post_run_busy", "spawn_busy", "empty_aggregate", "compose_failed",
+])
+def test_workflow_continues_through_failures_and_uses_accepted_optimizations(tmp_path, case, monkeypatch):
+    """真实 tick、任务库、状态迁移、终测合成与汇总。只替换角色进程和硬件。"""
+    from tuner.executors import aisbench_baseline as ais
+    from tuner.executors.base import artifact, failed, succeeded
+    from tuner.state.artifacts import atomic_write_json
+
+    co = make_coordinator(tmp_path, params={"total_rounds": 10} if case == "no_final_measurements" else {})
+    if case == "gateway":
+        from tuner.phases.handlers import PlanContext
+        from tuner.executors.base import ERROR_GATEWAY_TRANSIENT
+        # 保留真实退避计算，压缩等待时长。
+        original = PlanContext.gateway_backoff_remaining_s
+        delays = []
+
+        def short_wait(self, kind):
+            remaining = original(self, kind)
+            if remaining > 0:
+                delays.append(remaining)
+                return 0.001 if len(delays) <= 10 else 0
+            return 0
+
+        monkeypatch.setattr(PlanContext, "gateway_backoff_remaining_s", short_wait)
+    root = co.run_dir
+    registry = co.dispatcher.registry
+    launched, measured, final_commands = [], [], []
+
+    def measure(ctx):
+        p = ctx.task.params
+        scope = p["scope"]
+        kind = "perf" if ctx.task.kind == ais.PERF else "accuracy"
+        measured.append((scope, kind, p["round"]))
+        if scope == "final_bench":
+            final_commands.append(p["resolved"]["serve_command"])
+            if case == "no_final_measurements":
+                return failed("no measurements", "contract", metrics={"human_required": "aisbench_baseline_rejected"})
+            if case == "spawn_failed" and kind == "perf" and p["round"] == 1:
+                return succeeded()  # 终测没有有效轮件也不能反复重派同一测量。
+        _write_round(root, scope, kind, p["round"], accuracy_pct=70.0 if scope == "baseline" else 74.0)
+        return succeeded()
+
+    def spawn(ctx):
+        p = ctx.task.params
+        launched.append((p["slot"], p["brief"]))
+        if case == "spawn_failed" and p["slot"] == "kernel":
+            return failed("cannot start", "script")
+        return succeeded(metrics={"pid": 123})
+
+    def collect(ctx):
+        slot = ctx.task.params["slot"]
+        if slot == "quant":
+            metrics = {"status": "exhausted", "proposals": 0}
+            if case in {"post_run_busy", "spawn_busy"}:
+                from tuner.executors.post_run_verifier import PROTOCOL
+                co.resources.acquire("other", ["service"])
+                metrics["post_run_book"] = {"invocation_id": "quant", "enabled": ["performance"],
+                                            "protocol": PROTOCOL, "target": {"candidate": "best"}}
+            return succeeded(metrics=metrics)
+        if slot == "kernel":
+            atomic_write_json(root / "kernel/c0-r1/kernel_result.json",
+                              {"status": "completed", "proposals": ["unaccepted.json"]})
+            if case == "hash_mismatch":
+                return failed("hash mismatch", "contract", metrics={"validation_errors": ["hash mismatch"]})
+            if case == "gateway" and ctx.task.params["spawn_attempt"] == 1:
+                return failed("503", ERROR_GATEWAY_TRANSIENT, metrics={"exit_without_result": True})
+            return failed("installed file hash mismatch", "contract",
+                          metrics={"human_required": "kernel_install_recovery_pending"})
+        path = "domains/hyperparam/c0-r1/result.json"
+        atomic_write_json(root / path, {"status": "completed", "proposals": ["best.json"]})
+        atomic_write_json((root / path).with_name("best.json"),
+                          {"id": "best", "kind": "config_snapshot", "change": {"serving_flags": {"max-num-seqs": 64}}})
+        return succeeded(metrics={"status": "completed", "proposals": 1},
+                         artifacts=[artifact(path, "domain_result")])
+
+    def stop(ctx):
+        # 测试持有方主动释放。等待期间协调器不能强制收回其资源。
+        if ((case == "post_run_busy" and ctx.task.phase == pm.DOMAIN_KERNEL)
+                or (case == "spawn_busy" and ctx.task.phase == pm.DOMAIN_HYPERPARAM)):
+            assert co.resources.holder_of("service") == "other"
+            co.resources.release_by_task("other")
+        return failed("service release unconfirmed", "environment")
+
+    if case == "empty_aggregate":
+        aggregate = registry.get("report.perf_aggregate")
+        registry.register("report.perf_aggregate",
+                          lambda ctx: succeeded() if ctx.task.phase == pm.FINAL_BENCH else aggregate(ctx))
+    if case == "compose_failed":
+        registry.register("final.compose", lambda _: failed("compose failed", "script"))
+    registry.register(ais.PERF, measure)
+    registry.register(ais.GPQA, measure)
+    registry.register("service.stop", stop)
+    registry.register("domain.spawn", spawn)
+    registry.register("domain.collect", collect)
+    try:
+        outcome = co.run(max_ticks=65)
+        assert outcome.stop_reason == "closed", outcome
+        expected = ["quant", "kernel", "hyperparam"]
+        if case in {"hash_mismatch", "gateway"}:
+            expected.insert(2, "kernel")
+        if case == "gateway":
+            assert delays
+        if case == "spawn_busy":
+            expected.remove("kernel")
+            assert any(row["kind"] == "domain.spawn" and row["phase"] == pm.DOMAIN_KERNEL
+                       and row["error_class"] == "resource_busy" for row in co.store.tasks_by_state("failed"))
+        if case in {"post_run_busy", "spawn_busy"}:
+            failures = [row for row in co.store.tasks_by_state("failed") if row["kind"] == "domain.post_run_verifier"]
+            assert len(failures) == 1 and failures[0]["error_class"] == "resource_busy"
+        if case == "no_final_measurements":
+            from tuner.round_budget import read_plan
+            plan = read_plan(root)
+            assert plan["total_rounds"] == 10
+            assert sum(a["assigned_rounds"] for a in plan["allocations"].values()) == 10
+        assert [slot for slot, _ in launched] == expected
+        assert all("assembly_error" not in brief for _, brief in launched), launched
+        assert not any("unaccepted.json" in str(brief) for _, brief in launched)
+        assert len(set(measured)) == len(measured) == 12
+        assert (root / "baseline/baseline.json").exists()
+        assert (root / "final_report.md").exists()
+        if case in {"no_final_measurements", "empty_aggregate", "spawn_failed"}:
+            assert not (root / "final_bench/baseline.json").exists()
+        else:
+            summary = json.loads((root / "final_bench/baseline.json").read_bytes())
+            assert summary["throughput_delta_pct"] == 0
+        if case != "no_final_measurements":
+            assert final_commands and all("--max-num-seqs=64" in cmd for cmd in final_commands)
+    finally:
+        co.close()
+
+
+@pytest.mark.parametrize("slot,failure,with_plan", [
+    ("hyperparam", "missing", True), ("hyperparam", "missing", False),
+    ("hyperparam", "FAILED: timeout", False), ("quant", "cancelled", True),
+    ("hyperparam", "empty", False), ("hyperparam", "no_candidate_file", False),
+])
+def test_agent_failure_parks_and_restarts_same_role_after_reopening_run(
+        tmp_path, monkeypatch, slot, failure, with_plan):
+    """真实发车、收账、阶段落盘与重开。模拟 SDK 进程、硬件和测量。"""
+    from tuner.executors import domain
+    from tuner.phases.handlers import PlanContext
+    from tuner.state.artifacts import atomic_write_json
+
+    params = {"skip_domains": ["kernel"] if slot == "quant" else ["quant", "kernel"]}
+    if with_plan:
+        params["total_rounds"] = 10
+    co = make_coordinator(tmp_path, params=params)
+    _stub_baseline_measurements(co)
+    attempts = []
+    resumed = False
+
+    def launch(argv, *, cwd, stderr_path, **kwargs):
+        attempts.append(cwd)
+        result = cwd / "result.json"
+        if resumed:
+            assert not result.exists()
+            atomic_write_json(result, {"status": "completed", "proposals": ["best.json"]})
+            atomic_write_json(cwd / "best.json", {"id": "best", "kind": "config_snapshot",
+                              "change": {"serving_flags": {"max-num-seqs": 64}}})
+        elif failure == "missing":
+            (cwd / "trials").mkdir(exist_ok=True)
+            (cwd / "trials/previous").touch()
+            stderr_path.write_text("API Error: Request rejected (429) Budget has been exceeded!")
+        elif failure == "empty":
+            atomic_write_json(result, {})
+        else:
+            atomic_write_json(result, {"status": "completed" if failure == "no_candidate_file" else failure,
+                                       "proposals": ["missing.json"]})
+        return 424242, None
+
+    monkeypatch.setattr(domain, "_launch", launch)
+    monkeypatch.setattr(domain, "_pid_alive", lambda _: False)
+    monkeypatch.setattr(domain, "_cleanup_after_exit", lambda *args: ([], None))
+    monkeypatch.setattr(domain, "wait_cards_free", lambda *args: ({}, None))
+    # 首次自动重试无需真实等待 60s。人工解除后保留旧退避，验证不会拦住重派。
+    backoff = PlanContext.gateway_backoff_remaining_s
+    monkeypatch.setattr(PlanContext, "gateway_backoff_remaining_s",
+                        lambda ctx, kind: backoff(ctx, kind) if resumed else 0)
+    try:
+        outcome = co.run(max_ticks=40)
+        assert outcome.stop_reason == "blocked", outcome
+        phase = pm.DOMAIN_QUANT if slot == "quant" else pm.DOMAIN_HYPERPARAM
+        assert co.machine.state.blocked_from == phase
+        assert co.machine.state.blocked_reason == "BLOCKED_AGENT"
+        assert not any(h["to"] in (pm.FINAL_BENCH, pm.CLOSE) for h in co.machine.state.history)
+        assert len(attempts) == (2 if failure in ("missing", "empty") else 1)
+        assert not (co.run_dir / "final_report.md").exists()
+        original_round = co.machine.round_no
+        co.close()
+        co = make_coordinator(tmp_path, params=params)
+        assert co.machine.is_blocked
+        resumed = True
+        co.unblock()
+        assert co.machine.phase == phase and co.machine.round_no == original_round
+        expected = pm.DOMAIN_HYPERPARAM if slot == "quant" else pm.FINAL_BENCH
+        for _ in range(12):
+            if co.machine.phase == expected:
+                break
+            tick = co.tick()
+            assert not tick.stop_reason, tick
+        assert co.machine.phase == expected
+        assert len(attempts) == (3 if failure in ("missing", "empty") else 2)
+        assert len(set(attempts)) == 1
+        assert co._read_domain_state(original_round)["round_outcome"] == "delivered"
+        if slot == "hyperparam":
+            assert not co.tick().stop_reason  # final.compose 使用恢复后的新交付
+            resolved = json.loads((co.run_dir / "final_bench/resolved.json").read_bytes())
+            assert "--max-num-seqs=64" in resolved["serve_command"]
+        if failure == "missing":
+            assert (attempts[0] / "trials/previous").exists()
+        else:
+            assert list(attempts[0].glob("result.json.rejected-*"))
+    finally:
+        co.close()
 
 
 def test_orphan_reaping_clears_service_lease(tmp_path):

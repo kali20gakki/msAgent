@@ -8,14 +8,23 @@ existing evidence shape and ``MODEL_SYNC_*`` error codes.
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 import re
 from pathlib import Path
 
-from domain_agents.common.artifact_transfer import execute
-from domain_agents.common.artifact_transfer import evidence as transfer_evidence
-from domain_agents.common.artifact_transfer.contract import TransferError
-
 from .protocol import ProtocolError, encode, envelope, now
+
+
+def _transfer_engine():
+    """Only sync and its deploy gate need the engine. Frozen review is pure."""
+    if find_spec(f"{__package__}._artifact_transfer") is not None:
+        # Prefer the version frozen into this runtime over any host installation.
+        from . import _artifact_transfer as transfer
+        from ._artifact_transfer import evidence
+    else:
+        from domain_agents.common import artifact_transfer as transfer
+        from domain_agents.common.artifact_transfer import evidence
+    return transfer, evidence
 
 
 def sync_mode(plan: dict) -> str:
@@ -217,9 +226,10 @@ def run(request: dict, config: dict, *, remote_factory=None):
         "finished_at": now(),
     }
     transfer_plan = _transfer_plan(spec, mode, evidence_dir)
+    transfer, transfer_evidence = _transfer_engine()
     try:
-        receipt = execute(transfer_plan, remote_factory=remote_factory)
-    except TransferError as error:
+        receipt = transfer.execute(transfer_plan, remote_factory=remote_factory)
+    except transfer.TransferError as error:
         code = _map_code(error.code)
         source = error.details.get("source") or {}
         target = error.details.get("target") or {}
@@ -281,9 +291,10 @@ def verify_ready(plan: dict, bindings: dict, *, remote_factory=None):
     spec = derive_spec(plan, bindings)
     if spec is None:
         return {"status": "DISABLED"}
+    transfer, _ = _transfer_engine()
     try:
-        receipt = execute(_transfer_plan(spec, "verify"), remote_factory=remote_factory)
-    except TransferError as error:
+        receipt = transfer.execute(_transfer_plan(spec, "verify"), remote_factory=remote_factory)
+    except transfer.TransferError as error:
         raise ProtocolError(_map_code(error.code)) from error
     target = receipt.get("target") or {}
     return {"status": "READY", "target": spec["target"]["node"],

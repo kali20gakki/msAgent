@@ -324,8 +324,54 @@ def validate_domain_proposal(data: Any, *, path: str) -> list[FieldError]:
     return errors
 
 
+def reported_status(result: dict[str, Any]) -> str | None:
+    """Only a declared exhausted status establishes a completed negative search."""
+    status = str(result.get("status") or "").strip().lower()
+    if status in STATUS_VALUES:
+        return status
+    # Recognize a leading state plus an optional explanation. Do not search the
+    # whole message: "partial: last trial failed" still delivers a usable result.
+    head = re.split(r"[:：,，;；(（\[\s]", status, maxsplit=1)[0]
+    if head in STATUS_VALUES:
+        return head
+    if re.match(
+        r"^(?:(?:execution|run|task|agent)[_ -]+)?"
+        r"(?:error|fail(?:ed|ure)?|time(?:d)?[_ -]*out|cancel(?:led|ed)?|abort(?:ed)?|"
+        r"unsuccessful|stopped|interrupted|terminated|crashed|killed|执行失败|已?(?:失败|超时|停止|取消|中止))"
+        r"(?![a-z0-9])", status
+    ):
+        return "failed"
+    return None
+
+
+def delivery_status(result: dict[str, Any]) -> str:
+    """Route the business status without modifying the original delivery."""
+    return reported_status(result) or ("partial" if result.get("proposals") else "exhausted")
+
+
+def proposal_refs(result: dict[str, Any]) -> list:
+    """Use the first spelling of each path without changing the signed delivery."""
+    refs = result.get("proposals")
+    if isinstance(refs, (str, dict)):
+        refs = [refs]
+    unique = []
+    seen = set()
+    for ref in refs if isinstance(refs, list) else ():
+        if isinstance(ref, dict):
+            ref = ref.get("path")
+        if not isinstance(ref, str) or not ref.strip():
+            continue
+        ref = ref.strip()
+        path = Path(ref)
+        if path not in seen:
+            seen.add(path)
+            unique.append(ref)
+    return unique
+
+
 def load_result_proposals(
-    workspace: Path, result: dict[str, Any]
+    workspace: Path, result: dict[str, Any], *, warnings: list[str] | None = None,
+    domain: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """路径制装载（五裁②——脊柱解析提案产物件）。
 
@@ -343,9 +389,13 @@ def load_result_proposals(
     rejected: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_priorities: set[int] = set()
-    entries = result.get("proposals")
+    # SDK validators retain their strict contract. Host readers can consume a
+    # usable change independently of optional descriptions and display fields.
+    entries = proposal_refs(result) if warnings is not None else result.get("proposals")
     if not isinstance(entries, list):
         entries = []
+    if warnings is not None and delivery_status(result) not in ("completed", "partial"):
+        return [], []
     for entry in entries:
         if not _is_str(entry):
             rejected.append(
@@ -361,8 +411,8 @@ def load_result_proposals(
         if not artifact_path.is_absolute():
             artifact_path = workspace / artifact_path
         try:
-            data = json.loads(artifact_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            data = json.loads(artifact_path.read_bytes())
+        except (OSError, ValueError, RecursionError) as exc:
             rejected.append(
                 {
                     "path": entry,
@@ -380,9 +430,58 @@ def load_result_proposals(
                 }
             )
             continue
+        if warnings is not None:
+            change = data.get("change")
+            if isinstance(change, dict):
+                # A malformed echo cannot discard another usable change.
+                change = {"files": [], "env": {}, "serving_flags": {}, **change}
+                for face in ("env", "serving_flags"):
+                    if not isinstance(change[face], dict):
+                        warnings.append(f"{entry} {face} 格式异常，保留其他可用变更")
+                        change[face] = {}
+                if change["files"] is None:
+                    change["files"] = []
+                    warnings.append(f"{entry} files 为 null，按无文件处理")
+                if domain == "kernel" and isinstance(change["files"], list):
+                    change["files"] = [
+                        {**item, "sha256": item["sha256"].lower()}
+                        if isinstance(item, dict) and isinstance(item.get("sha256"), str) else item
+                        for item in change["files"]
+                    ]
+                data = {**data, "change": change}
         errors = validate_domain_proposal(data, path=entry)
-        # 跨支唯一性（装载层单点）：id 是账本/artifacts 的关联键、priority 是
-        # 逐测次序键——后来者拒收记账，不拦先到者
+        if warnings is not None:
+            warnings.extend(f"{entry} {e.path}.{e.field}: {e.message}" for e in errors)
+        if domain == "kernel":
+            # Both deliver and collect read the same proposal. The installer
+            # computes the digest from bytes, so a bad claim cannot hide it.
+            errors = [e for e in errors if not (
+                e.path.startswith("proposal.change.files[") and e.field == "sha256")]
+        if warnings is not None:
+            # Partition existing findings once. Only the executable part
+            # of the change determines whether this proposal can be used.
+            # Quant can deliver weights through artifacts alone. Its model
+            # reader checks the directory, weight files and declared config
+            # digest, independently of a launch-parameter snapshot.
+            quant_weights = (domain == "quant" and data.get("kind") == "config_snapshot"
+                             and (data.get("artifacts") or (isinstance(change, dict) and change.get("env"))))
+            errors = [e for e in errors if (
+                (e.path == "proposal" and e.field in ("kind", "change"))
+                or (e.path == "proposal.change" and e.field == "pd_parameter_delta")
+                or (not quant_weights and e.path == "proposal.change" and e.field in (
+                    "files", "serving_flags", "env", "config_snapshot"))
+                or (not quant_weights and e.path.startswith("proposal.change.files[") and e.field in (
+                    "entry", "path", "sha256", "content"))
+            )]
+            if not _is_str(data.get("id")):
+                data["id"] = artifact_path.stem
+            if type(data.get("priority")) is not int or data["priority"] < 1:
+                data["priority"] = len(good) + 1
+        # The strict SDK validator keeps its unique priority rule. A host
+        # must not discard a distinct winning proposal for a sorting conflict.
+        if warnings is not None and not errors and data["priority"] in seen_priorities:
+            warnings.append(f"{entry} priority 重复，按交付顺序排在已有提案之后")
+            data["priority"] = max(seen_priorities) + 1
         if not errors and _is_str(data.get("id")):
             if data["id"] in seen_ids:
                 errors.append(
@@ -824,7 +923,7 @@ def _check_change(
     if baseline_flags is not None:
         if not isinstance(baseline_flags, dict):
             _err(errors, f"{where}.change", "baseline_flags", "应为对象（旗标名→基线值）")
-        elif isinstance(changed, list) and not set(baseline_flags) <= set(changed):
+        elif isinstance(changed, list) and all(isinstance(k, str) for k in changed) and not set(baseline_flags) <= set(changed):
             _err(
                 errors,
                 f"{where}.change",

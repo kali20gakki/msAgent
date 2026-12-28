@@ -14,10 +14,8 @@
 * ``DOMAIN_COLLECT`` — 收账（有界轮询派 ``domain.collect``；still_running
   停留下 tick；失败形态〔验账拒/无卷退出〕按进程纪律重试一次，
   再败＝域轮负）；
-* ``DOMAIN_CONTROL`` — 终态（不派任务）：交卷直通后按 result 的 status
-  自申报路由（needs_input 停车等补料、failed/exhausted/completed 终局语义
-  优先于占位闸）＋三闸 → 相位出口（:func:`control_decision` 产顶层
-  ``Decision``）。
+* ``DOMAIN_CONTROL`` — Agent 失败或未交付时停在原角色等待恢复。
+  宿主安装、校验等单域问题仍允许后续角色及终测执行。
 
 **测量在 agent 单元内**（11-19 定谳：所有 agent 均为租借型自足单元，自己
 起服、自己测，不依赖脊柱）：APPLY/MEASURE/ADJUDICATE 三态随定谳退役——
@@ -122,29 +120,17 @@ ROUND_OUTCOMES = (
     "delivered",  # 交卷有提案（RESULT_DELIVERED）
     "no_proposals",  # 交卷零提案（RESULT_NO_PROPOSALS）
     "exhausted",  # 搜索空间扫尽＝域轮 declared_negative（RESULT_EXHAUSTED）
-    "needs_input",  # 要补料（RESULT_NEEDS_INPUT——停车等补料）
-    "failed",  # 重试尽＝域轮负（ROUND_FAILED——⑥e 域对应物）
-    "yield_failed",  # 让渡失败（现场问题→BLOCKED）
-    "spawn_busy_refused",  # 卡面未清零（现场问题→BLOCKED）
+    "needs_input",
+    "failed",
+    "yield_failed",  # 旧检查点
+    "spawn_busy_refused",
 )
 
-# 链推进可发生的终局（换域的合法前置——failed 也推进：链上其他域不该被
-# 一个坏插件扣住整条链；needs_input/现场类停车不推进）
-CHAIN_ADVANCING_OUTCOMES = frozenset(
-    {"delivered", "no_proposals", "exhausted", "failed"}
-)
-
-# 现场类终局：失败原因在机器现场（serve 停不掉／卡面未清零），不在本轮工作
-# 内容里。它们是唯一承诺「修好现场后 resume --unblock 续走」的出口，故
-# unblock 时须把域轮退回发车前重试（Coordinator._reset_site_blocked_domain_
-# round）——判定面与重置面读同一份词表，分成两处手抄必漂移。
+# Agent 自身失败与安装失败共用 failed，在 CONTROL 先按收账事实区分。
+CHAIN_ADVANCING_OUTCOMES = frozenset(ROUND_OUTCOMES) - {"needs_input"}
 SITE_BLOCKED_OUTCOMES = frozenset({"yield_failed", "spawn_busy_refused"})
 
-# 解除停车后须把域轮退回发车前的终局全集：现场类之外，needs_input 停车
-# （11-19 裁③「都停车等人」）的恢复承诺＝补料＋移走旧 result 卷再
-# resume --unblock——不退回发车前的话，outcome 恒 needs_input 会让
-# control_decision 当场再停车（与现场类同一拍回弹坑，unblock 多少次都
-# 回同一格）。
+# 兼容历史上因现场或缺料而停泊的检查点。
 REARM_ON_UNBLOCK_OUTCOMES = SITE_BLOCKED_OUTCOMES | {"needs_input"}
 
 # 迁移原因 → round_outcome（_mutate_domain_state 落账用；RESULT_REJECTED_RETRY
@@ -354,9 +340,7 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
 
     交卷直通（11-19 定谳：测量在 agent 单元内）：COLLECT 见 delivered 即按
     status 路由进 CONTROL——有提案/零提案/扫尽/要补料都是本轮工作的真实
-    终局，脊柱不再逐提案复测。失败处理分层：任务失败**不在本层重试**——
-    进程面重试走 ``spawn_attempts``（MAX_DOMAIN_SPAWN_ATTEMPTS 计），任务
-    级连败走协调器既有熔断器（3 败 blocked）。
+    终局。可恢复的进程故障有限重试，终态失败由当前域结算。
     """
     state = str(inputs.get("domain_state") or "")
     if state == DOMAIN_CONTROL or state not in DOMAIN_STATES:
@@ -367,7 +351,7 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
     # **停泊而非收口**:时间预算的「墙到了正常收」是终局,token 预算的
     # 「烧穿了等修订」是停泊——
     # BLOCKED 语义=等人工动作(改预算)后继续,resume --token-budget N
-    # 修订即解,与 needs_input 停车同形态。
+    # 修订后解除。
     # fail-open:token_meter_error 在场(计量失明)时 token_exhausted 由查6
     # 保证为 False,老 run 键缺席同样不点火。判序在最前(先于任何域内推进)。
     if inputs.get("token_exhausted") and not inputs.get("token_meter_error"):
@@ -384,10 +368,9 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
 
     if state == DOMAIN_YIELD:
         if inputs.get("stop_failed"):
-            # 自家 serve 停不掉＝现场问题（外部依赖/僵尸占用），相位层 BLOCKED
-            return _decision(
-                DOMAIN_CONTROL, DomainReason.YIELD_FAILED, inputs
-            )
+            # 不假报服务已停止。发车仍会检查实际占用，不抢占其他进程。
+            return _decision(DOMAIN_SPAWN, DomainReason.YIELD_DONE, inputs,
+                             gates={"service_stopped": False})
         if inputs.get("service_stopped"):
             return _decision(DOMAIN_SPAWN, DomainReason.YIELD_DONE, inputs)
         return None
@@ -407,15 +390,16 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
                 gates={"dispatch_gate": False},
             )
         if spawn_outcome == "busy":
-            # 卡面未清零（gpus_busy_at_handoff）：外部占用不抢——跳过域轮，
-            # 相位层 BLOCKED（改好现场 resume --unblock 续走）
+            # 确认卡忙时不抢占，只结束当前域。
             return _decision(
                 DOMAIN_CONTROL,
                 DomainReason.SPAWN_BUSY_REFUSED,
                 inputs,
                 gates={"cards_free": False},
             )
-        return None  # 在途/失败计数走熔断器
+        if spawn_outcome in ("failed", "budget_refused"):
+            return _decision(DOMAIN_CONTROL, DomainReason.ROUND_FAILED, inputs)
+        return None
 
     if state == DOMAIN_COLLECT:
         outcome = inputs.get("collect_outcome")
@@ -438,8 +422,10 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
                 return _decision(
                     DOMAIN_CONTROL, DomainReason.RESULT_NEEDS_INPUT, inputs
                 )
-            # status=failed：进程纪律内重试一次
-            return _retry_or_fail(inputs)
+            # 已明确报失败的交卷再次发车只会读回同一份结果。
+            return _decision(DOMAIN_CONTROL, DomainReason.ROUND_FAILED, inputs)
+        if outcome == "failed":
+            return _decision(DOMAIN_CONTROL, DomainReason.ROUND_FAILED, inputs)
         if outcome in ("verify_rejected", "crashed", "expired", "missing"):
             return _retry_or_fail(inputs)
         return None  # still_running / 在途
@@ -482,131 +468,27 @@ def _retry_or_fail(inputs: dict[str, Any]) -> DomainDecision:
 # ---------------------------------------------------------------- 相位出口（CONTROL）
 
 
-def _needs_input_park(inputs: dict[str, Any]) -> "pm.Decision" | None:
-    """needs_input＝停车等补料（11-19 裁③「都停车等人」——全槽位统一口径）。
-
-    出：停车决策；非 needs_input 终局＝None（调用方按原判序走）。
-
-    agent 报缺料没开工不是终局——BLOCKED 可解除停车，人补料后恢复。恢复后
-    要真正再调一次 agent 须先移走盘上这份 needs_input 卷（spawn 闸①见卷在
-    场即 already_finished 不重跑）；unblock 侧由
-    :data:`REARM_ON_UNBLOCK_OUTCOMES` 把域轮退回发车前（不退则 outcome 恒
-    needs_input、本判定当场再停车）。工作区路径按槽位布局名指认——kernel
-    槽与域槽的卷名/目录不同（布局统一另批走）。
-    """
-    outcome = inputs.get("round_outcome")
+def _agent_block_detail(inputs: dict[str, Any]) -> str:
+    """只有 Agent 自身失败或未交付需要重派。宿主安装、验收失败单独结算。"""
     status = inputs.get("result_status")
-    if outcome != "needs_input" and status != "needs_input":
-        return None
-    slot = str(inputs.get("slot") or "")
-    detail_text = str(inputs.get("status_detail") or "agent status=needs_input")
-    # 量化域（链首）缺料＝**回落而非停车**（11-25 D2-A 的补齐面）：
-    # 量化是"换底座"的手段，它的工具链不到位不该把整条链扣死；有下一域就带着
-    # 原始 FP 模型继续，终报「量化底座」段点名未启用。其余槽位维持"停车等补料"
-    # （kernel 缺料必须等人，不能带着半成品往下跑）。
-    if slot == "quant":
-        next_phase = inputs.get("next_domain_phase")
-        if isinstance(next_phase, str) and next_phase:
-            return pm.Decision(
-                target=next_phase,
-                reason=pm.ExitReason.SWITCH_DOMAIN,
-                gate_results={"KA-1": True},
-                predicate_inputs=inputs,
-                detail=detail_text
-                + "——量化域缺料未交出权重：按 D2-A 回落原始 FP 模型继续下一域"
-                "（终报「量化底座」段会点名未启用）",
-            )
-    if slot == pm.KERNEL_SLOT_KEY:
-        # 配额已履行后 kernel 报 needs_input＝"还要更多轮"（它自己已出
-        # stop/quota_fulfilled 判定）：配额模式只走一遍分配好的链，不能再给它
-        # 加轮——按链尽处理（有下一域就推进，否则按配额收口），不要扣死在停车。
-        if inputs.get("round_budget_fulfilled"):
-            next_phase = inputs.get("next_domain_phase")
-            if isinstance(next_phase, str) and next_phase:
-                return pm.Decision(
-                    target=next_phase,
-                    reason=pm.ExitReason.SWITCH_DOMAIN,
-                    gate_results={"KA-1": False},
-                    predicate_inputs=inputs,
-                    detail=detail_text
-                    + "——本次调用配额已履行（round_budget_fulfilled），按链序推进下一域",
-                )
-            return pm.Decision(
-                target=pm.FINAL_BENCH,
-                reason=pm.ExitReason.STOP_ROUND_QUOTA,
-                gate_results={"KA-1": False, "round_budget_fulfilled": True},
-                predicate_inputs=inputs,
-                detail=detail_text + "——配额已履行且链内无下一域，进入优化后基线对比",
-            )
-        from tuner.domains.brief import kernel_round_dir
-        from tuner.domains.kernel_slot import KERNEL_RESULT_NAME
-
-        workspace = kernel_round_dir(
-            Path(str(inputs.get("run_dir") or ".")),
-            int(inputs.get("macro_cycle") or 0),
-            int(inputs.get("slot_invocation_no") or 0),
-        )
-        result_ref = f"{workspace / KERNEL_RESULT_NAME}"
-    else:
-        workspace = (
-            Path(str(inputs.get("run_dir") or "."))
-            / "domains" / slot
-            / f"c{int(inputs.get('macro_cycle') or 0)}-r{int(inputs.get('slot_invocation_no') or 0)}"
-        )
-        result_ref = f"{workspace / 'result.json'}"
-    return pm.Decision(
-        target=pm.BLOCKED,
-        reason="blocked_needs_input",
-        gate_results={"KA-1": True},
-        predicate_inputs=inputs,
-        blocked_reason="BLOCKED_KERNEL_NEEDS_INPUT",
-        detail=detail_text
-        + f"——补齐所缺材料、移走/改名本次调用的交卷卷（{result_ref}）后 "
-        "resume --unblock 再派（spawn 闸①见卷在场即不重跑）",
-    )
+    outcome = inputs.get("round_outcome")
+    if status == "failed" or (outcome == "failed" and inputs.get("collect_outcome") == "delivered"):
+        return "Agent 返回失败、取消或超时"
+    if status == "needs_input" or outcome == "needs_input":
+        return "Agent 请求补充输入，尚未交付结果"
+    if outcome == "failed" and inputs.get("collect_outcome") in ("crashed", "missing", "expired"):
+        return "Agent 退出后未取得有效结果，已用完本轮自动重试"
+    if inputs.get("agent_failed"):
+        return "Agent 执行失败"
+    # 旧收账记录没有 has_delivery，仅在明确无提案时按未交付处理。
+    if inputs.get("has_delivery") is False or (outcome == "no_proposals" and not inputs.get("has_delivery")):
+        return "Agent 未交付可用结果"
+    return ""
 
 
 def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
-    """CONTROL 终态的相位出口（交卷直通后的路由——五裁①＋11-19 定谳）。
-
-    入：``inputs`` 冻结事实（round_outcome/result_status/
-    cycle_gain_pct/macro_cycle/remaining_disposable_s/min_run_window_s/round_no/
-    max_rounds/search_space_remaining/next_domain_phase/env_blocking）。出：顶层
-    ``Decision``（BLOCKED/DOMAIN_<next>/CLOSE）。
-
-    **脊柱自判**（五裁①——状态切换权＝脊柱状态机按产物状态自行判断；
-    插件不再建议，本函数不消费任何插件申报的控制面字段）。判序（11-25 起：
-    目标达成快通道已随 ``--goal`` 下线，判序第一位删除）：
-
-    1. **needs_input** → BLOCKED(BLOCKED_KERNEL_NEEDS_INPUT)（裁③：停车
-       等补料，先于预算门——停车可恢复、收口是终局，缺料不该被饿死成
-       预算收口）；
-    2. **预算门**（可支配余量撑不起下一轮最小足迹）→ CLOSE(STOP_BUDGET)
-       （保终报窗——收口优先于任何推进）；
-    3. **脊柱世界态 env_blocking** → BLOCKED_ENV（现场问题——五查快照面，
-       修好 resume --unblock 续走）；
-    4. **现场类终局**（yield_failed/spawn_busy_refused——serve 停不掉/
-       卡面未清零）→ BLOCKED_ENV（同上，产物状态自判）；
-    5. **链推进**（本轮终局在 :data:`CHAIN_ADVANCING_OUTCOMES` 且链序内
-       还有下一域）→ DOMAIN_<next>(SWITCH_DOMAIN)（链序前向不回跳；
-       failed 也推进——链上其他域不该被一个坏插件扣住整条链）；
-    6. 配额模式 → CLOSE(stop_round_budget_*)（已分配域链结束）；
-    7. 其余（链尾／非终局入口）→ **三闸**：全开 → 本次运行的链首
-       (RELOOP_SELF)（现役不可达：无实测增益→衰减门恒关）；关门时
-       **链尾＋正结果 → CLOSE(STOP_CHAIN_COMPLETED)**（11-25 D6：活干完了），
-       failed→CLOSE_WITH_ERROR、exhausted→STOP_EXHAUSTED，partial 才按首关闸
-       报（budget→STOP_BUDGET／decay→STOP_NO_GAIN／max_rounds→STOP_MAX_ROUNDS／
-       search_space→STOP_EXHAUSTED）。
-
-    衰减闸输入恒缺席（claims 永不进门——§9.1 不变式；三态退役后脊柱
-    实测增益的来源也消失）：增益 None＝关门（无证据不续走，保守侧）。
-    """
+    """先保留可恢复的失败现场，再判定预算、换域和终测。"""
     gates: dict[str, bool] = {}
-    # 目标达成快通道已随 --goal 下线（11-25 D5）：原判序第一位删除。
-
-    parked = _needs_input_park(inputs)
-    if parked is not None:
-        return parked
 
     # token 超限停泊门:时间预算门与 token 门同时开火时,BLOCKED 优先于
     # CLOSE——时间预算的「墙到了收口」是终局,token 预算的「烧穿了等修订」
@@ -621,6 +503,19 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             blocked_reason="BLOCKED_TOKEN_BUDGET",
             detail="token 预算已耗尽——停泊等修订(resume --token-budget N 续跑,"
             "拒发闸随 effective_tokens 翻新自动解除;时间预算余量不再参与判停)",
+        )
+
+    # 两种轮次预算及无预算模式都必须先停车，否则链尾会直接进入终测并关闭 run。
+    declared = str(inputs.get("status_detail") or "").strip()
+    if problem := _agent_block_detail(inputs):
+        return pm.Decision(
+            target=pm.BLOCKED,
+            reason="blocked_agent",
+            blocked_reason="BLOCKED_AGENT",
+            gate_results=gates,
+            predicate_inputs=inputs,
+            detail=f"{inputs.get('slot') or '当前角色'} {problem}。{declared} "
+                   "排除原因后使用 resume --unblock 从当前角色续跑。",
         )
 
     disposable = inputs.get("remaining_budget_s")
@@ -646,17 +541,6 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             "resume --unblock 续走（五裁①：现场判定收归脊柱自有账户）",
         )
     outcome = inputs.get("round_outcome")
-    if outcome in SITE_BLOCKED_OUTCOMES:
-        return pm.Decision(
-            target=pm.BLOCKED,
-            reason="blocked_env",
-            gate_results=gates,
-            predicate_inputs=inputs,
-            blocked_reason="BLOCKED_ENV",
-            detail="让渡/发车现场问题（serve 停不掉或卡面未清零）"
-            "——修好现场后 resume --unblock 续走",
-        )
-
     next_phase = inputs.get("next_domain_phase")
     if (
         outcome in CHAIN_ADVANCING_OUTCOMES
@@ -668,8 +552,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             reason=pm.ExitReason.SWITCH_DOMAIN,
             gate_results=gates,
             predicate_inputs=inputs,
-            detail=f"域轮终局（{outcome}）＋链内未访域——链序前向推进"
-            "（脊柱自判：五裁①）",
+            detail=f"域轮终局（{outcome}），继续下一域。{declared}",
         )
 
     if inputs.get("budget_caps_active"):
@@ -682,10 +565,13 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
                            predicate_inputs=inputs, gate_results={"allocation_chain_finished": True},
                            detail="已分配域链结束；配额履行情况见 budget-usage.json，进入优化后基线对比")
 
-    # 三闸（链尾 reloop／非终局 CONTROL 入口兜底——全走同一条续走判据）。
-    # 搜索空间门吃 status：交卷自申报终局（failed/exhausted/completed——
-    # needs_input 已在前面停车）＝没料可挖，搜索空间关；partial/无申报
-    # （ROUND_FAILED 等）＝还有料，按 extras 的值走
+    if outcome in {"failed", *SITE_BLOCKED_OUTCOMES}:
+        return pm.Decision(
+            target=pm.FINAL_BENCH, reason=pm.ExitReason.STOP_EXHAUSTED,
+            predicate_inputs=inputs, gate_results=gates,
+            detail=f"末域未交付（{outcome}），使用已验收的优化终测。{declared}",
+        )
+    # 只有 partial 可能继续搜索。
     status_for_search = str(inputs.get("result_status") or "partial")
     gates = reloop_gates(
         cycle_gain_pct=inputs.get("cycle_gain_pct"),
@@ -721,9 +607,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             predicate_inputs=inputs,
             detail="域链走尽：链内已无下一域，末域交 completed——进入优化后基线对比",
         )
-    if status == "failed":
-        close_reason: str = pm.ExitReason.CLOSE_WITH_ERROR
-    elif status in ("exhausted", "completed"):
+    if status in ("exhausted", "completed"):
         close_reason = pm.ExitReason.STOP_EXHAUSTED
     else:
         closed = [name for name, open_ in gates.items() if not open_]
@@ -735,16 +619,11 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
         }
         close_reason = reason_by_gate[closed[0]]
     detail = f"关门闸：{'、'.join(name for name, open_ in gates.items() if not open_)}"
-    if status in ("failed", "exhausted", "completed"):
+    if status in ("exhausted", "completed"):
         detail = f"agent 自申报终局（status={status}）优先于占位闸——{detail}"
-    declared = str(inputs.get("status_detail") or "").strip()
     if declared:
         detail = f"{declared}——{detail}"
-    close_target = (
-        pm.CLOSE
-        if close_reason in (pm.ExitReason.CLOSE_WITH_ERROR, pm.ExitReason.STOP_BUDGET)
-        else pm.FINAL_BENCH
-    )
+    close_target = pm.CLOSE if close_reason == pm.ExitReason.STOP_BUDGET else pm.FINAL_BENCH
     return pm.Decision(
         target=close_target,
         reason=close_reason,
@@ -842,9 +721,9 @@ def _collect_outcome_of(row: dict[str, Any] | None) -> str | None:
         return None
     if not _task_succeeded(row):
         metrics = _metrics_of(row)
-        if metrics.get("human_required") == "post_run_cleanup_pending":
-            return None
-        if metrics.get("validation_errors"):
+        if metrics.get("human_required") and not metrics.get("stopped_by_human"):
+            return "failed"
+        if metrics.get("validation_errors") or metrics.get("kernel_finalization"):
             return "verify_rejected"
         if metrics.get("exit_without_result") or metrics.get("result_unparseable"):
             return "crashed"
@@ -856,7 +735,7 @@ def _collect_outcome_of(row: dict[str, Any] | None) -> str | None:
         return "still_running"
     if "status" in metrics:
         return "delivered"
-    return None
+    return "missing"
 
 
 def _spawn_outcome_of(row: dict[str, Any] | None) -> str | None:
@@ -876,12 +755,12 @@ def _spawn_outcome_of(row: dict[str, Any] | None) -> str | None:
             return "busy"
         if _metrics_of(row).get("budget_gate_refused"):
             return "budget_refused"
-        return None  # 其余失败走熔断器
+        return "failed"
     if _metrics_of(row).get("already_finished"):
         return "already_finished"
     if _metrics_of(row).get("pid"):
         return "launched"
-    return None
+    return "failed"
 
 
 def freeze_domain_inputs(
@@ -939,6 +818,8 @@ def freeze_domain_inputs(
 
     # 派发事实（任务行；行键面见 _latest_task docstring）
     attempt = inputs["spawn_attempts"]
+    if state.get("agent_retry_attempt") == attempt:
+        inputs["retry_agent"] = True
     collect_row = _latest_task(
         task_rows, "domain.collect", equals=("spawn_attempt", attempt)
     )
@@ -950,14 +831,21 @@ def freeze_domain_inputs(
     # 当前尝试的死因是否人工来源（最新一笔 collect 失败行的 stopped_by_human
     # 指标——kernel 走退出报告 stop_source、其他域走 stopped-by.json 标记）
     if collect_row is not None and not _task_succeeded(collect_row):
-        stopped_by = _metrics_of(collect_row).get("stopped_by_human")
+        metrics = _metrics_of(collect_row)
+        stopped_by = metrics.get("stopped_by_human")
         if stopped_by:
             inputs["death_stopped_by_human"] = str(stopped_by)
+        elif inputs["collect_outcome"] == "failed" and not metrics.get("kernel_finalization") and (
+            metrics.get("kernel_exit") or metrics.get("exit_without_result") or metrics.get("result_unparseable")
+        ):
+            inputs["agent_failed"] = True
     if collect_row is not None and _task_succeeded(collect_row):
         metrics = _metrics_of(collect_row)
         # proposals＝装载过的好提案支数（坏支在 metrics.proposals_rejected 记
         # 账——五裁② 坏一支拒一支不拦整轮，坏支不进计数）
         inputs["proposal_count"] = int(metrics.get("proposals") or 0)
+        if "has_delivery" in metrics:
+            inputs["has_delivery"] = metrics["has_delivery"]
         rejected = metrics.get("proposals_rejected")
         if isinstance(rejected, list):
             inputs["proposals_rejected"] = rejected
@@ -966,7 +854,7 @@ def freeze_domain_inputs(
 
     stop_row = _latest_task(task_rows, "service.stop")
     inputs["service_stopped"] = _task_succeeded(stop_row)
-    inputs["stop_failed"] = bool(stop_row) and not _task_succeeded(stop_row)
+    inputs["stop_failed"] = bool(stop_row) and not _task_in_flight(stop_row) and not _task_succeeded(stop_row)
 
     if extra:
         inputs.update(extra)

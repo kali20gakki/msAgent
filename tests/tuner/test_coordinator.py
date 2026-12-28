@@ -80,6 +80,13 @@ PREFLIGHT_OK = {
     "msprof_mcp_available": True,
     "msprof_analyze_available": True,
     "hyperparam_env_ok": True,
+    # These loop tests use fake services. Model the SDK and gateway like other probes.
+    "agent_runtime_missing": [],
+    "agent_sdk_importable": True,
+    "claude_cli_path": "/bin/claude",
+    "claude_version": "1.0.0 (test)",
+    "anthropic_key_set": True,
+    "gateway_reachable": True,
     # cannbot 知识面（PF-17）满绿：真探针在本机无知识库会触发真 clone
     "cannbot_skills_ok": True,
     "cannbot_resolve_level": "default",
@@ -291,9 +298,7 @@ def make_coordinator(
     收场（不带人工类判据——走 L4 熔断账而非一败即停）。
     出：已接好假依赖的 :class:`Coordinator`。
 
-    ``fail_kind`` 是熔断回归钉的失败源：起服并入 ``baseline.aisbench_perf`` 后，
-    BASELINE 首个派发的就是它；而它的真实失败带 ``human_required``（一败即停），
-    验不了「同动作 N 败才熔断」——所以熔断用例用它注入一个可重试的普通失败。
+    失败计数和人工解除仍适用于环境预检，测量和单角色的失败单独结算。
     """
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir(exist_ok=True)
@@ -676,15 +681,15 @@ def test_loop_writes_intent_artifact(tmp_path):
 
 def test_loop_blocks_after_repeated_failures(tmp_path):
     """同一动作反复失败即判阻塞：规划器每 tick 会重派同一步，不设限会一直空转。"""
-    coordinator = make_coordinator(tmp_path, fail_kind="baseline.aisbench_perf")
+    coordinator = make_coordinator(tmp_path, fail_kind="env.resolve")
     try:
         outcome = coordinator.run(max_ticks=20)
         assert outcome.stop_reason == "blocked"
-        assert "baseline.aisbench_perf" in outcome.detail
+        assert "env.resolve" in outcome.detail
         failures = [
             row
             for row in coordinator.store.tasks_by_state("failed")
-            if row["kind"] == "baseline.aisbench_perf"
+            if row["kind"] == "env.resolve"
         ]
         assert len(failures) == MAX_KIND_FAILURES
         # 文案契约钉（S2 验收面发现）：停泊文案须携带真实失败文本。隐式拼接
@@ -707,7 +712,7 @@ def test_unblocked_retry_gets_a_fresh_failure_account(tmp_path):
     零 agent 会话——量具修复环（#51/#53 窗的停派递修法）结构性轮不到开。新账
     下重试要再烧满 ``MAX_KIND_FAILURES`` 才回阻塞，修复环有机会在两连败时接管。
     """
-    coordinator = make_coordinator(tmp_path, fail_kind="baseline.aisbench_perf")
+    coordinator = make_coordinator(tmp_path, fail_kind="env.resolve")
     try:
         first = coordinator.run(max_ticks=20)
         assert first.stop_reason == "blocked"
@@ -717,14 +722,14 @@ def test_unblocked_retry_gets_a_fresh_failure_account(tmp_path):
                 [
                     row
                     for row in coordinator.store.tasks_by_state("failed")
-                    if row["kind"] == "baseline.aisbench_perf"
+                    if row["kind"] == "env.resolve"
                 ]
             )
 
         assert _service_failures() == MAX_KIND_FAILURES
         coordinator.unblock(detail="命令行解除")
         second = coordinator.run(max_ticks=20)
-        assert second.stop_reason == "blocked", "病因未除（服务仍坏）最终仍须回人工"
+        assert second.stop_reason == "blocked", "病因未除（环境解析仍失败）最终仍须回人工"
         assert _service_failures() == 2 * MAX_KIND_FAILURES, (
             "解除后的重试按新账烧满才会再熔断，而不是一败即续旧账再熔断"
         )
@@ -746,7 +751,7 @@ def test_unblocked_boundary_tie_does_not_resurrect_old_account(tmp_path, monkeyp
     """
     from tuner.state import store as store_module
 
-    coordinator = make_coordinator(tmp_path, fail_kind="baseline.aisbench_perf")
+    coordinator = make_coordinator(tmp_path, fail_kind="env.resolve")
     try:
         first = coordinator.run(max_ticks=20)
         assert first.stop_reason == "blocked"
@@ -762,12 +767,12 @@ def test_unblocked_boundary_tie_does_not_resurrect_old_account(tmp_path, monkeyp
         assert events and events[-1]["ts"] == last_finished, "tie 注入须先自证成立"
 
         second = coordinator.run(max_ticks=20)
-        assert second.stop_reason == "blocked", "病因未除（服务仍坏）最终仍须回人工"
+        assert second.stop_reason == "blocked", "病因未除（环境解析仍失败）最终仍须回人工"
         total = len(
             [
                 row
                 for row in coordinator.store.tasks_by_state("failed")
-                if row["kind"] == "baseline.aisbench_perf"
+                if row["kind"] == "env.resolve"
             ]
         )
         assert total == 2 * MAX_KIND_FAILURES, (
@@ -779,7 +784,7 @@ def test_unblocked_boundary_tie_does_not_resurrect_old_account(tmp_path, monkeyp
 
 def test_unblocked_event_snapshots_stale_failure_ids(tmp_path):
     """run_unblocked 落点名快照：解除时刻已在账的失败行 id 全集进事件 payload。"""
-    coordinator = make_coordinator(tmp_path, fail_kind="baseline.aisbench_perf")
+    coordinator = make_coordinator(tmp_path, fail_kind="env.resolve")
     try:
         first = coordinator.run(max_ticks=20)
         assert first.stop_reason == "blocked"
@@ -1257,12 +1262,9 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path, monkeypatch):
     """
     from tuner.executors import env as env_exec
 
-    msmodeling = tmp_path / "msmodeling"
-    (msmodeling / ".agents" / "skills" / "optix-assistant").mkdir(parents=True)
-    optix_py = tmp_path / "optix_python"
-    optix_py.write_text("", encoding="utf-8")
-    monkeypatch.setenv("MSMODELING_ROOT", str(msmodeling))
-    monkeypatch.setenv("OPTIX_PYTHON", str(optix_py))
+    knowledge = tmp_path / "optix-knowledge"
+    knowledge.mkdir()
+    monkeypatch.setenv("TUNER_OPTIX_KNOWLEDGE", str(knowledge))
     monkeypatch.setattr(env_exec.shutil, "which", lambda name: f"/bin/{name}" if name in {"python", "msprof-mcp"} else None)
     monkeypatch.setattr(env_exec.importlib.util, "find_spec", lambda name: object() if name == "msprof_analyze" else None)
     # agent 后端链（PF-13/PF-14）与 msprof 同属"由 env.preflight_check 查明的
@@ -1546,14 +1548,14 @@ def test_pause_takes_effect_between_ticks(tmp_path, monkeypatch):
 
 
 def _blocked_with_injected_metrics(tmp_path, *, human_required):
-    """同一条真失败（服务起不来）跑两遍，只差执行器回执里有没有人工类判据。"""
+    """同一条真失败（环境配置不可用）跑两遍，只差执行器回执里有没有人工类判据。"""
     tmp_path.mkdir(parents=True, exist_ok=True)
-    coordinator = make_coordinator(tmp_path, fail_kind="baseline.aisbench_perf")
+    coordinator = make_coordinator(tmp_path, fail_kind="env.resolve")
     original = coordinator.dispatcher.execute
 
     def execute(task, extra=None):
         result = original(task, extra=extra)
-        if task.kind == "baseline.aisbench_perf" and human_required and not result.ok:
+        if task.kind == "env.resolve" and human_required and not result.ok:
             result.metrics["human_required"] = "驱动缺失——重试换不出结果"
         return result
 
@@ -1563,7 +1565,7 @@ def _blocked_with_injected_metrics(tmp_path, *, human_required):
         failures = [
             row
             for row in coordinator.store.tasks_by_state("failed")
-            if row["kind"] == "baseline.aisbench_perf"
+            if row["kind"] == "env.resolve"
         ]
         return outcome, failures
     finally:
@@ -1718,9 +1720,10 @@ def test_kernel_human_required_collect_can_rearm_once_after_unblock(tmp_path, mo
         monkeypatch.setattr(coordinator.dispatcher, "execute", execute)
         context = coordinator._plan_context(phase, round_no, inputs())
         outcome = TickOutcome(phase=phase, round_no=round_no)
-        assert coordinator._dispatch_planned(outcome, context) == "yield"
-        assert outcome.stop_reason == "blocked"
-        assert "一败即停" in outcome.detail
+        assert coordinator._dispatch_planned(outcome, context) == "failed"
+        assert not outcome.stop_reason
+        # 仍能恢复此前版本因该失败而停泊的检查点。
+        coordinator._record_stop("blocked", "旧检查点")
         assert inputs()["domain_state"] == dm.DOMAIN_COLLECT
         assert inputs()["spawn_attempts"] == 2
 

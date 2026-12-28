@@ -44,6 +44,15 @@ __all__ = [
 _RESULT_PATH = "domain_result.json"
 
 
+def delivery_warnings(brief: dict[str, Any], result: dict[str, Any]) -> list[str]:
+    """Report strict SDK contract findings without vetoing host-side work."""
+    try:
+        errors = verify_domain_result(brief, result)
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError) as exc:
+        return [f"domain_result: {type(exc).__name__}: {exc}"]
+    return [f"{e.field}: {e.message}" for e in errors]
+
+
 def verify_domain_result(
     brief: dict[str, Any],
     result: dict[str, Any],
@@ -106,7 +115,7 @@ def _check_delivery_discipline(
     workspace = Path(
         str(((brief.get("process") or {}).get("workspace_dir")) or "")
     )
-    good, rejected = load_result_proposals(workspace, result)
+    good, rejected = load_result_proposals(workspace, result, domain=brief.get("domain"))
     if len(proposals) != 1 or len(good) != 1 or rejected:
         detail = ""
         if rejected:

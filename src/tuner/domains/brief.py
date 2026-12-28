@@ -33,9 +33,7 @@ resolved.json 冻结件，且该件**必须**进 ``process.read_only_paths``—�
 **v1.3 增量**（bench_protocol 改形）：量具口径外挂 run 级
 ``bench_spec.json``——冻结件在场时 ``bench_protocol`` 只带
 tool/tool_version/spec_file{path, sha256} 引用，spec 同步进读侧白名单，
-并与 workload 的负载形状做同源对账（两处同出 e2e_config，不一致＝冻结件
-过期，装配期拒绝）；冻结件缺席＝内联形（存量 run resume 按现行 resolved
-面走，不回改不补冻）。
+并与 workload 对账。漂移时采用冻结负载，冻结件不可用时沿用内联形。
 
 **输入侧清零**（S1-5「未验证参考不进 brief」纪律的承接面）：先验只收
 调起方点名的 ``prior_artifacts``——生成器不自己去翻 run 目录猜「什么算
@@ -44,9 +42,7 @@ tool/tool_version/spec_file{path, sha256} 引用，spec 同步进读侧白名单
 **确定性**：``brief_id`` 由 (slot, macro_cycle, round) 决定——同轮重生成
 （崩溃恢复重发车）不换对账键，result 对账跨重试稳定。
 
-**失败形态**：装配期 fail-closed——单源缺关键面（版本四键不全、卡号坐标
-解析不出、起服 argv 不成形）直接 :class:`ValueError`，不生成半份 brief
-（校验器会拒的件，生成器就不该吐出来）。
+**失败形态**：卡号坐标解析不出、起服 argv 不成形等缺少执行输入时抛 ValueError。
 
 产物形态由 :func:`~tuner.domains.handoff.validate_domain_brief`
 钉死；本模块只装配不落盘（写盘归 spawn 执行器——生成与交付分离，测试面
@@ -56,6 +52,7 @@ tool/tool_version/spec_file{path, sha256} 引用，spec 同步进读侧白名单
 from __future__ import annotations
 
 import json
+import logging
 import socket
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -442,7 +439,7 @@ def _argv_from_resolved(resolved: dict[str, Any]) -> list[str]:
 
 
 def _versions_from_snapshot(env_versions: dict[str, Any]) -> dict[str, str]:
-    """env_versions.json 盘面 → 版本四键（缺一键＝装配期炸，不生成半份 brief）。
+    """env_versions.json 盘面 → 版本四键，缺项沿用 unknown。
 
     真实落盘结构（``executors/env.py::versions()``）＝
     ``{captured_at, values: {...}, unknown: [...]}``——版本键嵌在 ``values``
@@ -460,12 +457,9 @@ def _versions_from_snapshot(env_versions: dict[str, Any]) -> dict[str, str]:
     }
     missing = [k for k in ("vllm", "vllm_ascend", "torch_npu", "cann") if not normalized.get(k)]
     if missing:
-        raise ValueError(
-            f"env_versions 快照缺版本键：{'、'.join(missing)}"
-            "——identity 的版本面单源不齐，brief 不生成（先补快照）"
-        )
+        logging.getLogger(__name__).warning("env_versions 版本回显缺 %s，标注 unknown", missing)
     return {
-        key: str(normalized[key])
+        key: str(normalized.get(key) or "unknown")
         for key in ("vllm", "vllm_ascend", "torch_npu", "cann")
     }
 
@@ -563,10 +557,7 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     # 同引同 hash）；缺席＝内联形（spec 冻结面之前的存量 run resume——按
     # 现行 resolved 面走，不回改不补冻）
     spec_path = run_dir / bench_spec.SPEC_REL
-    if spec_path.is_file():
-        bench_protocol = bench_spec.spec_reference(spec_path)
-    else:
-        bench_protocol = {"tool": "aisbench", **perf}
+    bench_protocol = {"tool": "aisbench", **perf}
 
     # identity.model 的可推导增面：dtype/quantization/并行度从 serve_command
     # 旗标单源抄送（解析不出的键缺席——不臆造）
@@ -676,35 +667,18 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     if sources.dataset_ref:
         workload["dataset_ref"] = sources.dataset_ref
 
-    # workload↔spec 同源对账：两处同出 e2e_config（workload 抄 resolved 的
-    # 现行键、spec 是冻结件的上游名翻译），不一致＝spec 是过期冻结件——
-    # 装配期拒绝，不带一口径两说法的 brief 出去
     if spec_path.is_file():
         try:
-            frozen_spec = json.loads(spec_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(
-                f"bench_spec.json 不可读（{spec_path}）：{exc}"
-                "——引用面须可对账，先修复或重冻 spec"
-            ) from exc
-        frozen_perf = frozen_spec.get("perf") if isinstance(frozen_spec, dict) else {}
-        drifted = [
-            f"{key}: spec={frozen_perf.get(key)!r} vs resolved={workload[short]!r}"
-            for key, short in (
-                ("input_tokens", "isl"),
-                ("output_tokens", "osl"),
-                ("concurrency", "conc"),
-            )
-            if not isinstance(frozen_perf, dict)
-            or frozen_perf.get(key) != workload[short]
-        ]
-        if drifted:
-            raise ValueError(
-                "bench_spec.json 与当前 resolved 的负载形状不一致（"
-                + "；".join(drifted)
-                + "）——spec 是过期冻结件：e2e_config 变更后须重发车重冻，"
-                "不得带双源漂移的量具口径进 brief"
-            )
+            frozen_perf = json.loads(spec_path.read_text(encoding="utf-8"))["perf"]
+            shape = {short: int(frozen_perf[key]) for key, short in (
+                ("input_tokens", "isl"), ("output_tokens", "osl"), ("concurrency", "conc"))}
+            bench_protocol = bench_spec.spec_reference(spec_path)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            logging.getLogger(__name__).warning("bench_spec 不可用，使用 resolved 内联负载：%s", exc)
+        else:
+            if any(workload[key] != value for key, value in shape.items()):
+                logging.getLogger(__name__).warning("brief 负载与 resolved 有差异，采用冻结值 %s", shape)
+                workload.update(shape)
 
     # 读侧白名单：起服完整性契约——recipe 指针必须在场（绑死，不靠调用方
     # 自觉）；先验产物路径（agent 要读的上一槽位输出）随行；去重保序。

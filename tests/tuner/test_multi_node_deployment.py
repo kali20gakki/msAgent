@@ -427,7 +427,7 @@ def test_kernel_cli_candidate_preserves_frozen_plan_without_lease(monkeypatch, t
     assert "frozen deployment" in capsys.readouterr().out
 
 
-def test_cleanup_reaps_local_children_even_when_remote_cleanup_fails(tmp_path):
+def test_cleanup_preserves_service_owner_when_remote_cleanup_fails(tmp_path):
     import asyncio
     from types import SimpleNamespace
     from domain_agents.kernel.kernel_agent_entry import kernel_cleanup
@@ -436,7 +436,7 @@ def test_cleanup_reaps_local_children_even_when_remote_cleanup_fails(tmp_path):
          patch("tuner.executors.domain.reap_by_mark") as reap:
         with pytest.raises(PlanError):
             asyncio.run(kernel_cleanup(SimpleNamespace(workspace=tmp_path, run_root=tmp_path)))
-        reap.assert_called_once_with("own-mark")
+        reap.assert_not_called()
 
 
 def test_malformed_kernel_result_still_stops_registered_deployment(tmp_path):

@@ -277,6 +277,49 @@ def test_probe_uses_effective_tokenizer_directory(tmp_path, monkeypatch):
     assert first["tokenizer_fingerprint"] != probe.probe(args)["tokenizer_fingerprint"]
 
 
+def test_probe_reports_chat_template_capability(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    spec = importlib.util.spec_from_file_location("setup_probe", SKILL / "scripts/probe_environment.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    monkeypatch.setattr(probe, "run", lambda *_: {"stdout": ""})
+    monkeypatch.setattr(probe, "candidates", lambda _: [])
+    tokenizer = tmp_path / "tokenizer"
+    tokenizer.mkdir()
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    (tokenizer / "tokenizer.json").write_text("tokenizer", encoding="utf-8")
+    (tokenizer / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}), encoding="utf-8")
+    args = SimpleNamespace(model_path=tmp_path, tokenizer_path=tokenizer, gpqa_dir=None,
+                           port=[], peer_ip=None, python_candidate=[])
+    assert probe.probe(args)["chat_template_available"] is False
+    (tokenizer / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": "{{ messages }}"}), encoding="utf-8")
+    assert probe.probe(args)["chat_template_available"] is True
+
+
+def test_probe_reports_trust_remote_code_requirement(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    spec = importlib.util.spec_from_file_location("setup_probe", SKILL / "scripts/probe_environment.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    monkeypatch.setattr(probe, "run", lambda *_: {"stdout": ""})
+    monkeypatch.setattr(probe, "candidates", lambda _: [])
+    tokenizer = tmp_path / "tokenizer"
+    tokenizer.mkdir()
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    (tokenizer / "tokenizer.json").write_text("tokenizer", encoding="utf-8")
+    args = SimpleNamespace(model_path=tmp_path, tokenizer_path=tokenizer, gpqa_dir=None,
+                           port=[], peer_ip=None, python_candidate=[])
+    assert probe.probe(args)["trust_remote_code_required"] is None
+    (tokenizer / "tokenizer_config.json").write_text(
+        json.dumps({"auto_map": {"AutoTokenizer": ["tokenization_chatglm.ChatGLM4Tokenizer", None]}}),
+        encoding="utf-8")
+    assert probe.probe(args)["trust_remote_code_required"] is True
+
+
 def test_gpqa_measurement_matches_task_without_dumping_questions(tmp_path):
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.tasks.gpqa_gen_0_shot_cot_chat_prompt import GPQA_COT_CHAT_PROMPT
     spec = importlib.util.spec_from_file_location("measure", SKILL / "scripts/measure_gpqa_prompt.py")
@@ -301,6 +344,53 @@ def test_gpqa_measurement_matches_task_without_dumping_questions(tmp_path):
     path.write_text(header + row, encoding="utf-8")
     with pytest.raises(ValueError, match="198"):
         module.measure(path, Tokenizer())
+
+
+def test_setup_accepts_optional_accuracy_protocol_fields(tmp_path):
+    data = intent()
+    data["config"]["aisbench"].update(
+        accuracy_api_mode="completion", accuracy_task="gpqa_gen_0_shot_str")
+    result = build(data)
+    assert result["status"] == "ready_for_review", result
+    assert result["config"]["aisbench"]["accuracy_api_mode"] == "completion"
+    assert result["config"]["aisbench"]["accuracy_task"] == "gpqa_gen_0_shot_str"
+
+
+@pytest.mark.parametrize(("available", "mode", "task"), [
+    (False, "completion", "gpqa_gen_0_shot_str"),
+    (True, "chat", "gpqa_gen_0_shot_cot_chat_prompt"),
+])
+def test_setup_generates_mode_from_tokenizer_chat_template_probe(tmp_path, available, mode, task):
+    data = intent()
+    data["facts"]["control"]["chat_template_available"] = available
+    result = build(data)
+    assert result["status"] == "ready_for_review", result
+    assert result["config"]["aisbench"]["accuracy_api_mode"] == mode
+    assert result["config"]["aisbench"]["accuracy_task"] == task
+
+
+def test_gpqa_measurement_supports_completion_prompt(tmp_path):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.tasks.gpqa_gen_0_shot_str import GPQA_PROMPT
+    spec = importlib.util.spec_from_file_location("measure", SKILL / "scripts/measure_gpqa_prompt.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.COMPLETION_PROMPT == GPQA_PROMPT
+
+    class Tokenizer:
+        def apply_chat_template(self, *args, **kwargs):
+            raise AssertionError("completion mode must not need a chat template")
+
+        def encode(self, text, *, add_special_tokens):
+            assert not add_special_tokens
+            return [1] * (42 if "second" in text else 23)
+
+    path = tmp_path / "gpqa_diamond.csv"
+    header = "Question,Correct Answer,Incorrect Answer 1,Incorrect Answer 2,Incorrect Answer 3\n"
+    row = "question,first,second,third,fourth\n"
+    path.write_text(header + row * 198, encoding="utf-8")
+    assert module.measure(path, Tokenizer(), api_mode="completion") == {
+        "rows": 198, "max_tokens": 42, "min_tokens": 42}
+    assert build(intent())["config"]["aisbench"]["accuracy_api_mode"] == "auto"
 
 
 def test_probe_hbm_parser_does_not_assume_64gb():
