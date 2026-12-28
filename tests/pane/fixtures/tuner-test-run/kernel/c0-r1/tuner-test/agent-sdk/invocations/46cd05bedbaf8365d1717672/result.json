@@ -1,0 +1,87 @@
+{
+ "role_id": "test-optimizer",
+ "run_id": "tuner-test",
+ "invocation_id": "d0dddb38bd724b24905d786d2904777e",
+ "status": "completed",
+ "text": "Selected candidate `cache-layout` for op `transpose_copy`: accuracy_pass=true and the largest positive saving among eligible candidates (400 us vs 200 us for `tile-copy`); `unsafe-skip` was excluded despite its 700 us raw saving because accuracy_pass=false. Savings arithmetic: 800 - 400 = 400 us saved, projected total latency 2000 - 400 = 1600 us, projected_e2e_gain_pct = 400/2000*100 = 20.0. That 20.0% is a predicted latency-reduction ratio in these synthetic fixtures, not a throughput speedup ",
+ "data": {
+  "status": "success",
+  "role_id": "test-optimizer",
+  "run_token": "f6b4b59c538a3966169f2cfc",
+  "receipt": "a802c6c6356bb3319c14446f0aa1d868",
+  "synthetic": true,
+  "selected_op": "transpose_copy",
+  "candidate_id": "cache-layout",
+  "baseline_us": 800,
+  "candidate_us": 400,
+  "saved_us": 400,
+  "accuracy_pass": true,
+  "total_latency_us": 2000,
+  "projected_total_latency_us": 1600,
+  "projected_e2e_gain_pct": 20.0,
+  "selection_rule": "exclude accuracy_pass=false, then maximize saved_us = baseline_us - candidate_us",
+  "excluded_candidates": [
+   {
+    "id": "unsafe-skip",
+    "reason": "accuracy_pass=false",
+    "would_be_saved_us": 700
+   }
+  ],
+  "other_eligible_candidates": [
+   {
+    "id": "tile-copy",
+    "saved_us": 200
+   }
+  ],
+  "nested_review": {
+   "role_id": "test-reviewer",
+   "run_token": "f6b4b59c538a3966169f2cfc",
+   "receipt": "4b5279c8f110b81e0f15bd3a236a873b",
+   "scope": "optimizer",
+   "candidate_id": "cache-layout",
+   "saved_us": 400,
+   "projected_e2e_gain_pct": 20.0,
+   "approved": true,
+   "status": "success",
+   "verified": {
+    "baseline_us": 800,
+    "candidate_us": 400,
+    "accuracy_pass": true,
+    "total_latency_us": 2000,
+    "projected_total_latency_us": 1600,
+    "selected_op": "transpose_copy",
+    "operator_tunable": true,
+    "excluded_candidates": [
+     {
+      "id": "unsafe-skip",
+      "reason": "accuracy_pass=false",
+      "would_be_saved_us": 700
+     }
+    ],
+    "other_eligible_candidates": [
+     {
+      "id": "tile-copy",
+      "saved_us": 200
+     }
+    ]
+   },
+   "checks": {
+    "accuracy_requirements_hold": true,
+    "candidate_valid_and_eligible": true,
+    "savings_arithmetic_correct": true,
+    "selection_rule_applied_correctly": true
+   },
+   "notes": [
+    "Fixture values independently retrieved; no optimizer-supplied numbers were reused.",
+    "unsafe-skip has larger raw saving (700) but is correctly excluded on accuracy grounds.",
+    "20.0% is a predicted latency-reduction ratio in synthetic data, not a throughput speedup.",
+    "All data is synthetic; no hardware commands were run and no source was modified."
+   ]
+  }
+ },
+ "backend_session_id": "11446093-7899-4eed-a1eb-fa00c13c14e1",
+ "native_agent_id": "aea2515e0cbd2c58b",
+ "usage": {},
+ "trace_dir": "./kernel/c0-r1/tuner-test/agent-sdk/invocations/46cd05bedbaf8365d1717672",
+ "error": null
+}

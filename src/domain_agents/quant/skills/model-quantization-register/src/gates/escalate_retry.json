@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/escalate_gate.py",
+  "expect": "pass",
+  "mode": "retry"
+}

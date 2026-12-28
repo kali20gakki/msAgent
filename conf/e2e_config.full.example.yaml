@@ -1,0 +1,233 @@
+# MSAgent e2e_config.yaml 全字段样例
+# 路径、主机和容器均为示例。使用时复制为自己的 e2e_config.yaml，并通过 --config 指定路径。
+# 当前启用双机 PD。单机混部时删除 deployment，使用下方的单机部署参数。
+# 单机 PD 仍保留 deployment：合并为一个 local 节点，P/D 指向该节点并使用互斥卡组和不同端口。
+# 整份文件用于查字段。正式运行时只填写所需配置，并核实模型、卡和部署参数。
+
+# 模型及环境
+model_path: /models/example-model                   # 必填，控制端权重目录
+served_model_name: example-model                     # 可省，默认从权重目录名推导
+tokenizer: /models/example-model                     # 可省，默认 model_path
+soc: a2                                              # 可省，填写实际芯片代际
+vllm_ascend_root: /workspace/vllm-ascend              # Kernel 源码位置按现场填写
+vllm_root: /workspace/vllm
+torch_npu_python: /opt/aisbench-env/bin/python         # 可省，通常沿用 AISBench 环境
+
+envs:
+  cli_runtime:
+    python: /opt/msagent-env/bin/python               # 必须与实际运行 Tuner 的环境一致
+  aisbench_env:
+    python: /opt/aisbench-env/bin/python              # 正式运行需要，两节点核验同一路径
+    environment: {}                                  # 可省，环境变量名到字符串值的映射
+
+# 单机混部部署参数。配置 deployment 时，实例参数由服务图提供。
+port: 18080
+npu_devices: "0,1"                                    # 混部也可写 "auto"，向导优先生成明确卡号
+tensor_parallel_size: 2                              # 与混部分配卡数一致
+serve_args:
+  dtype: auto
+  gpu_memory_utilization: 0.85
+  max_model_len: 16384                                # 结合实际 GPQA prompt 和输出预算计算
+  max_num_batched_tokens: 8192
+  max_num_seqs: 16
+  block_size: 16
+extra_serve_args: []                                  # 其他 vLLM 参数，按 argv token 写成字符串列表
+# 示例需要相应版本和模型支持
+# extra_serve_args: ["--distributed-executor-backend", "mp"]
+
+aisbench:
+  gpqa_dataset_dir: /datasets/gpqa                     # 必填，控制端含全量 gpqa_diamond.csv
+  model_path: /models/example-model                   # PD 控制端评测素材覆盖，混部使用 tokenizer
+  accuracy_max_out_len: 8192                          # 向导默认且最低 8192
+  accuracy_api_mode: auto                            # auto | chat | completion；completion 仅适合没有 chat_template、非对话微调的模型
+  accuracy_task: auto                                # auto 或具体 task；completion 默认 gpqa_gen_0_shot_str
+  trust_remote_code: auto                            # auto | true | false；自定义 tokenizer（如原始 ChatGLM）可显式 true
+  accuracy_generation_kwargs:
+    temperature: 0                                    # 向导固定为 0
+  performance_metric_stage: stable                   # 手写配置另接受 total，向导生成 stable
+  post_run_accuracy_timeout_seconds: 7200
+  post_run_performance_timeout_seconds: 1800
+  pd_guard_root: /var/lib/deploy-eval-v2/guard          # PD 专用，可省
+  model_sync:
+    mode: auto                                       # 已有容器双机 PD 默认 auto，也可写 "off"
+  perf:
+    input_len: 3000
+    output_len: 1000
+    batch_size: 16
+    num_prompts: 240                                 # 向导要求至少 15 × batch_size
+    num_warmups: 16                                   # resolver 缺省为 3，向导可按并发推导
+    request_rate: 0
+    seed: 0
+    temperature: 0                                    # 向导只支持 0
+    shared_prefix_ratio: 0                            # 向导只支持 0
+    # timeout_sec: 1800                               # 冻结性能 spec 支持的平台字段，当前向导因 OptiX 兼容性要求省略
+
+# 三类预算可按需整段省略。以下为字段示例，保留注释时不限制预算。
+# round_budget:
+#   total_rounds: 12
+#   weights: {quant: 1, hyperparam: 1}               # kernel 已指定固定轮数
+#   exact_rounds: {kernel: 3}
+# time_budget:
+#   total_minutes: 240
+#   weights: {quant: 1, hyperparam: 1}               # kernel 已指定固定时长
+#   exact_minutes: {kernel: 60}
+# token_budget:
+#   total_tokens: "2m"                               # 正整数，或使用 k / m 后缀
+#   metric: total                                    # total（默认）或 io
+
+kernel:
+  max_rounds: null                                    # 不限，与全局 round_budget 的轮数上限互斥
+  no_gain_rounds: 3                                   # null 禁用该早停阈值
+  no_gain_pct: 0.0
+  health_timeout_sec: 3600                            # AISBench 服务就绪等待秒数
+  cann_auto_clone: true
+  candidate_readmission_ban: true
+
+optix:
+  search_trials: 15
+  allow_concurrency_search: true                      # 向导生成值，正式解析器缺省为 false
+  forbidden_changes: []                              # 接受字段，勿依赖它强制执行自定义限制
+  ttft_limit_ms: null                                # 仅 Hyperparam，首个 token 延迟上限（毫秒）
+  tpot_limit_ms: null                                # 仅 Hyperparam，后续每个 token 平均耗时上限（毫秒）
+
+knowledge:
+  enabled: true
+  # root: /workspace/shared/knowledge                # 可省，由环境/用户数据目录派生
+
+# PD 分离部署。假设控制端在 Prefill 容器内，Decode 使用 SSH。
+# 以下 argv 和 KV connector 都是结构示例，按实际 vLLM-Ascend 版本选用。
+deployment:
+  schema_version: model-service-v1
+  mechanism: pd_disaggregated
+  health_timeout_seconds: 1800                        # 示例覆盖
+  interconnect:
+    type: ethernet
+    hccl: null                                       # 可填描述字符串
+
+  nodes:
+    - id: p
+      host: 192.0.2.10                                # 容器间可达的实际地址
+      transport: local                               # Tuner 所在容器
+      workspace: /workspace/msagent-deploy/p
+      model_path: /models/example-model
+      cards: [0, 1]                                  # 物理卡号
+      runtime_device_ids: [0, 1]                     # 与 cards 逐项对应的容器逻辑卡号
+      ports: [18080, 18100, 33000]
+      env: {}
+      # tools: [npu-smi]                             # 额外的节点工具探测要求
+      # role: prefill                               # 节点元数据，实际角色由 services[].role 确定
+      # npu: Ascend910B3                            # 节点硬件元数据
+      # memory_gb_per_card: 64                      # 填真实单卡显存
+    - id: d
+      host: 192.0.2.11
+      transport: ssh
+      ssh:
+        destination: user@192.0.2.11                  # host 和 destination 的主机部分保持一致
+        port: 22                                     # 非默认实际端口通过 SSH config 别名设置
+      container:
+        name: model-runtime
+        # id: "<64位小写十六进制 Docker 容器 ID>"     # name 或 id 至少填一项
+        # image: "<实际镜像标识>"                    # 可选的镜像身份
+      workspace: /workspace/msagent-deploy/d
+      model_path: /models/example-model-d             # 每节点路径可不同；由 argv 引用同一值
+      cards: [0, 1]
+      runtime_device_ids: [0, 1]
+      ports: [18200, 33100]
+      env: {}
+
+  services:
+    - id: prefill
+      node: p
+      role: prefill
+      cards: [0, 1]
+      argv:
+        - vllm
+        - serve
+        - /models/example-model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - "18100"
+        - --tensor-parallel-size
+        - "2"
+        - --served-model-name
+        - example-model
+        - --max-model-len
+        - "16384"
+        - --max-num-seqs
+        - "16"
+        - --kv-transfer-config
+        - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_producer","kv_port":33000,"engine_id":"prefill"}'
+      env: {}                                       # 可配置服务环境变量，设备可见性由卡映射派生
+      # cwd: /workspace/vllm-ascend                 # 可选服务工作目录
+      ports: [18100, 33000]                          # 使用 HCCL_IF_BASE_PORT 时须同步声明对应端口
+      readiness:
+        kind: http
+        url: http://192.0.2.10:18100/v1/models
+        model: example-model
+        # 通用服务图还支持 TCP 的 host/port、command 的 argv、process。
+        # AISBench 的 PD 使用 HTTP 探针。以下只展示其他形态的字段。
+        # TCP 示例：{kind: tcp, host: "192.0.2.10", port: 18100}
+        # 命令示例：{kind: command, argv: ["/usr/bin/true"]}
+      depends_on: []                                # PD 模型实例不接受自定义启动依赖
+
+    - id: decode
+      node: d
+      role: decode
+      cards: [0, 1]
+      argv:
+        - vllm
+        - serve
+        - /models/example-model-d
+        - --host
+        - "0.0.0.0"
+        - --port
+        - "18200"
+        - --tensor-parallel-size
+        - "2"
+        - --served-model-name
+        - example-model
+        - --max-model-len
+        - "16384"
+        - --max-num-seqs
+        - "16"
+        - --kv-transfer-config
+        - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_consumer","kv_port":33100,"engine_id":"decode"}'
+      ports: [18200, 33100]
+      readiness:
+        kind: http
+        url: http://192.0.2.11:18200/v1/models
+        model: example-model
+
+    - id: router
+      node: p
+      role: router
+      cards: []
+      cwd: /workspace/vllm-ascend/examples/disaggregated_prefill_v1
+      argv:
+        - /opt/aisbench-env/bin/python
+        - load_balance_proxy_server_example.py
+        - --host
+        - "0.0.0.0"
+        - --port
+        - "18080"
+        - --prefiller-hosts
+        - "192.0.2.10"
+        - --prefiller-ports
+        - "18100"
+        - --decoder-hosts
+        - "192.0.2.11"
+        - --decoder-ports
+        - "18200"
+      ports: [18080]
+      depends_on: [prefill, decode]
+      readiness:
+        kind: http
+        url: http://192.0.2.10:18080/healthcheck
+
+  endpoint:
+    service: router
+    host: 192.0.2.10
+    port: 18080
+    model: example-model
+    health_path: /healthcheck

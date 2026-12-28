@@ -1,0 +1,156 @@
+# yaml-language-server: $schema=../common/agent_sdk/agent-sdk.schema.json
+# Source profile; pass config_path explicitly. MCP commands must be installed.
+version: 1
+backend: claude
+backends:
+  claude: {}
+skill_roots:
+  operator: package:domain_agents.kernel/skills/operator
+  tuner: package:domain_agents.common.skills/tuner
+  accuracy: package:domain_agents.common.skills/accuracy
+  profiler: package:domain_agents.common.skills/profiler
+  basic: package:domain_agents.common.skills/basic
+  benchmark: package:domain_agents.common.skills/benchmark
+  # aisbench 工具树是命名空间包（无 __init__.py），package: 锚定经
+  # importlib.resources 取不到普通路径；相对形式在 editable 树与
+  # site-packages 轮两形态下都解析到 domain_agents/aisbench/skills。
+  aisbench: ../aisbench/skills
+  # profile-agent 工具树同因（数据目录、非 Python 包），同用相对锚。
+  profile-agent: ../profile-agent/skills
+mcp_servers:
+  msprof-mcp:
+    transport: stdio
+    command: msprof-mcp
+    args: []
+  cannbot-skills:
+    transport: stdio
+    command: python
+    args: [-m, domain_agents.common.cannbot_mcp]
+roles:
+  kernel:
+    system_prompt:
+      files:
+      - agent.md
+    skills:
+    # 流程由 agent.md 主持；按职责显式选择操作技能。
+    # 模型部署/释放走共享 model_service（SSH/Docker/多节点）；
+    # Kernel 委托 aisbench-agent 测量整网性能，整网精度由编排层测量。
+    # 整网 profiling 采集分析委托 profile-agent 原生子代理（见 subagents）。
+    - tuner:vllm-model-service
+    - tuner:aisbench-model-benchmark
+    - tuner:hotspot-op-attribution
+    - tuner:vllm-operator-e2e-test
+    - tuner:ascend-op-rebuild
+    - tuner:tuning-evidence-report
+    - tuner:tuner-workflow-controller
+    - tuner:operator-accuracy-suite-generator
+    - tuner:operator-performance-suite-generator
+    - tuner:operator-fusion-analysis
+    - tuner:glue-waste-elimination
+    - tuner:triton-pattern-cards
+    - operator:ops-performance-tuning
+    - operator:msot-msopprof-operator-profiler
+    - operator:mssanitizer-basic-usage
+    - operator:msdebug-basic-usage
+    - operator:mstx-report-soft-sync
+    - accuracy:compare-result-analyzer
+    # 整网分析栈随 E 相位委托给 profile-agent 子代理；profiler 组只留
+    # 流程内仍点名的 op-mfu-profiler（证据报告的算子 MFU 面）。
+    - profiler:op-mfu-profiler
+    - basic:github-raw-fetch
+    - benchmark:run-aisbench-evaluation
+    mcp:
+    - msprof-mcp
+    - cannbot-skills
+    tools:
+      builtin:
+      - read_file
+      - search
+      - write_file
+      - edit_file
+      - shell
+      # report_progress 已退役：进度面由状态机 engine 在迁移时被动刷新 state.json
+      application: []
+      mcp:
+      - msprof-mcp/get_flow_data
+      - msprof-mcp/find_slices
+      - msprof-mcp/execute_sql_query
+      - msprof-mcp/analyze_overlap
+      - msprof-mcp/analyze_kernel_details
+      - msprof-mcp/get_operator_details
+      - msprof-mcp/analyze_op_statistic
+      - msprof-mcp/get_op_type_details
+      - msprof-mcp/get_csv_info
+      - msprof-mcp/search_csv_by_field
+      - msprof-mcp/get_profiler_config
+      - msprof-mcp/analyze_communication
+      - msprof-mcp/execute_sql
+      - msprof-mcp/execute_sql_to_csv
+      - msprof-mcp/create_dispatch_view
+      - cannbot-skills/cannbot_list_skills
+      - cannbot-skills/cannbot_search
+      - cannbot-skills/cannbot_read_skill
+      - cannbot-skills/cannbot_read_file
+    limits: {}
+    # 整网 profiling 采集分析委托子代理执行（Agent 按注册名调起）。
+    # 子代理同后端/同 env/无角色时限 → 原生同会话路径；根调用与每次
+    # Agent spawn 共扣 launcher 所设 max_calls（spawn 不免费，见
+    # launcher 修正注释）。
+    subagents:
+    - profile-agent
+    - aisbench-agent
+
+  # 整网 profiling 子代理：提示词随 profile-agent 包分发（AGENT.md），
+  # 技能取其包内两技能；工具面按其 AGENT.md 声明（Read/Glob/Grep/Bash）。
+  # 不给它 MCP 与下级子代理；服务生命周期与循环控制留在 kernel 角色。
+  profile-agent:
+    description: >-
+      Ascend NPU 整网 profiling 采集与分析子代理。collect 模式对在线服务做
+      预检、start/stop_profile 采集、逐 rank 离线解析与完整性检查并按目标
+      分析热点/通信/搬运证据；existing 模式只读分析已有 profiling 数据。
+      输入为统一 profiling-task.json（purpose/data_source/workload/
+      requirements/constraints/output），输出 report.md 与证据路径。不改
+      部署与负载、不重启服务、不决定模型循环停止。
+    system_prompt:
+      files:
+      - ../profile-agent/AGENT.md
+    skills:
+    - profile-agent:vllm-ascend-profiling-collect
+    - profile-agent:operator-npu-analyzer
+    tools:
+      builtin:
+      - read_file
+      - search
+      - shell
+      application: []
+      mcp: []
+    limits: {}
+
+  # 整网部署/评测/释放子代理：提示词直接加载 aisbench 包的 AGENTS.md，技能取该包的
+  # router/plan/deployment/eval/release 五个阶段技能——按 top_input 的 task.action
+  # 只做指定的一件（eval_only / deploy_only / deploy_and_eval / release_only），
+  # 保留/回退/循环停止判定留在 kernel 角色。需写请求/计划文件，工具面含写与编辑。
+  # 不给 MCP 与下级子代理。
+  aisbench-agent:
+    description: >-
+      Ascend vLLM 模型服务子代理（deploy-eval-v2 CLI），负责部署、评测和释放。
+      按 AISBench 包的任务契约执行；不决定保留/回退/停止、不做 profiling、不改源码。
+    system_prompt:
+      files:
+      - ../aisbench/AGENTS.md
+    skills:
+    - aisbench:ascend-llm-router
+    - aisbench:ascend-llm-plan
+    - aisbench:ascend-llm-deployment
+    - aisbench:ascend-llm-eval
+    - aisbench:ascend-llm-release
+    tools:
+      builtin:
+      - read_file
+      - search
+      - write_file
+      - edit_file
+      - shell
+      application: []
+      mcp: []
+    limits: {}

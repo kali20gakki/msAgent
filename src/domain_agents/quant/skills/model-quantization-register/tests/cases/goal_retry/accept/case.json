@@ -1,0 +1,12 @@
+{
+  "observation": {
+    "status": "failed",
+    "source": {
+      "kind": "test",
+      "code": "gate_invalid"
+    }
+  },
+  "verdict": {
+    "run_outcome": "fail"
+  }
+}

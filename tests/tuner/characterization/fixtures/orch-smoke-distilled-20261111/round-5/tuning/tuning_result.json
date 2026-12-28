@@ -1,0 +1,59 @@
+{
+  "round": 5,
+  "op": "RecurrentGatedDeltaRule",
+  "edit_round": 2,
+  "converged": false,
+  "build_failed": false,
+  "precision_pass": true,
+  "op_speedup_pct": 6.164,
+  "gain_threshold_pct": 5.0,
+  "critic_verdict": "advise",
+  "comparison": "round-5/tuning/RecurrentGatedDeltaRule/comparison.md",
+  "stop_reason": "iteration open: round-2 candidate measured at out-of-noise +6.164% (past 5.0% target line, 21.053us vs baseline 22.436us); closeout withheld pending op.edit acceptance + critic review of the round-2 candidate; untried mechanism families remain",
+  "fingerprint": "8f952f814ff2a3cf7769e45f014806fed5f92fbdc0a0e7817ffeb2f3039e4ef0",
+  "fingerprint_note": "control-plane edit_fingerprint binding (accuracy.json/perf.json measured_diff_sha256); raw git-diff file hash is d6ff62384e0f71e61d0398c11472d3767f87441b13a7b66a4a9ea248789ce3c4, different caliber",
+  "baseline_us": 22.436,
+  "after_us": 21.053,
+  "noise_band_pct": 5.0,
+  "in_noise": false,
+  "accuracy_task": "r005-op.accuracy-0026",
+  "perf_task": "r005-op.perf-0027",
+  "perf_retest_note": "independent re-measure request r005-op.perf-0028 deduplicated by control plane (same fingerprint -> artifact reuse, no re-run); same-fingerprint independent re-measurement unavailable by design",
+  "bound_verdict_task": "r005-op.bound_verdict-0022",
+  "accuracy_artifact": "round-5/tuning/RecurrentGatedDeltaRule/rounds/2/accuracy.json",
+  "perf_artifact": "round-5/tuning/RecurrentGatedDeltaRule/rounds/2/perf.json",
+  "board_artifact": "round-5/tuning/RecurrentGatedDeltaRule/rounds/2/perf_bench.log",
+  "board_us": {
+    "B1": {"baseline": 11.305, "after": 11.187, "delta_pct": -1.04},
+    "B4_gate": {"baseline": 22.436, "after": 21.053, "delta_pct": -6.164},
+    "B8": {"baseline": 29.508, "after": 28.926, "delta_pct": -1.97}
+  },
+  "board_note": "graph-replay median: warmup 10, capture 50 launches, replay_reps=5 (median per replay); all three cases improved, none regressed",
+  "variable": "round-2 single variable: state prefetch moved earlier in ProcessHead (PrefetchState before CopyInQKV in op_kernel/arch35/recurrent_gated_delta_rule.h, realV_==0 early-exit semantics preserved verbatim) plus matching op_host tiling UB accounting (op_host/recurrent_gated_delta_rule_tiling.cpp); tree diff is cumulative including the measured-and-retained round-1 variable (cuSeqlens/ssmStateIndices UB bulk transfer)",
+  "files_changed": [
+    "csrc/attention/recurrent_gated_delta_rule/op_kernel/arch35/recurrent_gated_delta_rule.h",
+    "csrc/attention/recurrent_gated_delta_rule/op_host/recurrent_gated_delta_rule_tiling.cpp"
+  ],
+  "redirect_remedy": "critic.json (edit_round=1) verdict=redirect asked for (a) multi-round median timing evidence and (b) precision coverage chain / tolerance source / shape-dtype caliber; answered in materials: round-5/tuning/RecurrentGatedDeltaRule/critic_redirect_supplement.md (declared in op.edit materials key), incl. round-2 accuracy error fingerprints bit-identical to round-1 (numerics untouched) and board-level median structure",
+  "history": {
+    "round1": {
+      "edit_task": "r005-op.edit-0022",
+      "accuracy_task": "r005-op.accuracy-0020",
+      "perf_task": "r005-op.perf-0021",
+      "fingerprint": "7c2bbc60b1572d6156286c162ee7c7f1a5a0548045fcb1984b7b16ff160a864f",
+      "after_us": 21.612,
+      "speedup_pct": 3.673,
+      "in_noise": true,
+      "critic_verdict": "redirect",
+      "variable": "cuSeqlens+ssmStateIndices UB bulk-copy eliminating GM scalar loads",
+      "retained": true
+    }
+  },
+  "bound_summary": "primary=scalar GM read latency/sync bubbles (5 read sites; scalar wait/stall B4 3.93+1.32us, B8 5.31+2.56us), secondary=block imbalance (max/avg 1.587/1.296); MTE-bandwidth excluded (MTE2 41-45GB/s)",
+  "untried_mechanisms": [
+    "op_host tiling block params",
+    "UB pipelining / double buffering",
+    "B1 small-batch path"
+  ],
+  "e2e_caveat": "operator-level speedup only; E2E attribution bounded by 11.04% run-to-run dispersion, subject to control-plane same-caliber re-verification"
+}

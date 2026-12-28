@@ -1,0 +1,8 @@
+{
+  "id": "fp_eval",
+  "kind": "agent",
+  "executor": "main",
+  "skills": [],
+  "task": "执行者：main。\n状态子 skill：model-quantization-run/states/FP_EVAL/SKILL.md（任务协议、交付物模板、提交格式、自检都在这里，先读它）。\n辅助：aisbench-agent（deploy_and_eval 的 acc；清理未释放时再派 release_only）。不派性能。\n按其要求交付并提交 observation。",
+  "require_evidence": true
+}

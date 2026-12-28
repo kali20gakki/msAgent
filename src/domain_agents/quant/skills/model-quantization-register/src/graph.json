@@ -1,0 +1,421 @@
+{
+  "init": "GOAL",
+  "terminal": [
+    "COMPLETED",
+    "FAILED"
+  ],
+  "context_schema": {
+    "type": "object",
+    "properties": {
+      "model_path": {
+        "type": "string"
+      },
+      "save_path": {
+        "type": "string"
+      },
+      "device_type": {
+        "type": "string",
+        "enum": [
+          "npu",
+          "cpu"
+        ]
+      }
+    },
+    "additionalProperties": true
+  },
+  "budgets": {
+    "rounds": 20,
+    "env_retries": 3,
+    "fp_eval_retries": 3,
+    "strategy_retries": 3,
+    "quant_retries": 3,
+    "eval_retries": 3,
+    "summary_retries": 2,
+    "escalate_retries": 3
+  },
+  "states": {
+    "GOAL": {
+      "measure": 10,
+      "execution": {
+        "kind": "human",
+        "action": "goal"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "goal_ok",
+          "to": "ENV_QUANT",
+          "gate": "goal_ok",
+          "max_takes": 10
+        },
+        {
+          "id": "goal_retry",
+          "to": "GOAL",
+          "gate": "goal_retry",
+          "max_takes": 3
+        },
+        {
+          "id": "goal_abort",
+          "to": "FAILED",
+          "gate": "goal_abort",
+          "max_takes": 1
+        }
+      ],
+      "context_gate": "ctx_goal"
+    },
+    "ENV_QUANT": {
+      "measure": 9,
+      "execution": {
+        "kind": "agent",
+        "action": "env_quant"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "env_ok_fp_eval",
+          "to": "FP_EVAL",
+          "gate": "env_ok_fp_eval",
+          "max_takes": 10
+        },
+        {
+          "id": "env_ok_strategy",
+          "to": "STRATEGY",
+          "gate": "env_ok_strategy",
+          "max_takes": 10
+        },
+        {
+          "id": "env_retry",
+          "to": "ENV_QUANT",
+          "gate": "env_retry",
+          "max_takes": 3
+        },
+        {
+          "id": "env_disk_low",
+          "to": "ESCALATE",
+          "gate": "env_disk_low",
+          "max_takes": 1
+        },
+        {
+          "id": "env_fatal",
+          "to": "FAILED",
+          "gate": "env_fatal",
+          "max_takes": 1
+        },
+        {
+          "id": "env_fail",
+          "to": "ESCALATE",
+          "gate": "env_fail",
+          "max_takes": 1
+        }
+      ]
+    },
+    "FP_EVAL": {
+      "measure": 8,
+      "execution": {
+        "kind": "agent",
+        "action": "fp_eval"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "fp_eval_ok",
+          "to": "STRATEGY",
+          "gate": "fp_eval_ok",
+          "max_takes": 10
+        },
+        {
+          "id": "fp_eval_retry",
+          "to": "FP_EVAL",
+          "gate": "fp_eval_retry",
+          "max_takes": 3
+        },
+        {
+          "id": "fp_eval_fail",
+          "to": "ESCALATE",
+          "gate": "fp_eval_fail",
+          "max_takes": 1
+        }
+      ],
+      "context_gate": "ctx_fp_eval"
+    },
+    "STRATEGY": {
+      "measure": 7,
+      "execution": {
+        "kind": "agent",
+        "action": "strategy"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "strategy_summary",
+          "to": "SUMMARY",
+          "gate": "summary_ready",
+          "max_takes": 20
+        },
+        {
+          "id": "strategy_next",
+          "to": "ADAPT",
+          "gate": "strategy_ok",
+          "on_take": [
+            "decrement:rounds"
+          ],
+          "max_takes": 20
+        },
+        {
+          "id": "strategy_retry",
+          "to": "STRATEGY",
+          "gate": "strategy_retry",
+          "max_takes": 3
+        },
+        {
+          "id": "strategy_none",
+          "to": "ESCALATE",
+          "gate": "strategy_none",
+          "max_takes": 1
+        }
+      ],
+      "context_gate": "ctx_strategy"
+    },
+    "ADAPT": {
+      "measure": 6,
+      "execution": {
+        "kind": "agent",
+        "action": "adapt"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "adapt_ok",
+          "to": "QUANTIZE",
+          "gate": "adapt_ok",
+          "max_takes": 20
+        },
+        {
+          "id": "adapt_fail",
+          "to": "ESCALATE",
+          "gate": "adapt_fail",
+          "max_takes": 1
+        }
+      ]
+    },
+    "QUANTIZE": {
+      "measure": 5,
+      "execution": {
+        "kind": "script",
+        "action": "quantize"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "quant_ok",
+          "to": "EVALUATE",
+          "gate": "quant_ok",
+          "max_takes": 20
+        },
+        {
+          "id": "quant_retry",
+          "to": "QUANTIZE",
+          "gate": "quant_retry",
+          "max_takes": 3
+        },
+        {
+          "id": "quant_env_fail",
+          "to": "ENV_QUANT",
+          "gate": "quant_env_fail",
+          "max_takes": 2
+        },
+        {
+          "id": "quant_scheme_fail",
+          "to": "STRATEGY",
+          "gate": "quant_scheme_fail",
+          "on_take": [
+            "decrement:rounds"
+          ],
+          "max_takes": 20
+        },
+        {
+          "id": "quant_model_fail",
+          "to": "ESCALATE",
+          "gate": "quant_model_fail",
+          "max_takes": 1
+        },
+        {
+          "id": "quant_fatal",
+          "to": "FAILED",
+          "gate": "quant_fatal",
+          "max_takes": 1
+        },
+        {
+          "id": "quant_fail",
+          "to": "ESCALATE",
+          "gate": "quant_fail",
+          "max_takes": 3
+        }
+      ]
+    },
+    "EVALUATE": {
+      "measure": 4,
+      "execution": {
+        "kind": "agent",
+        "action": "evaluate"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "eval_fail",
+          "to": "ESCALATE",
+          "gate": "eval_fail",
+          "max_takes": 1
+        },
+        {
+          "id": "eval_retry",
+          "to": "EVALUATE",
+          "gate": "eval_retry",
+          "max_takes": 3
+        },
+        {
+          "id": "eval_done",
+          "to": "STRATEGY",
+          "gate": "eval_valid",
+          "max_takes": 20
+        }
+      ],
+      "context_gate": "ctx_evaluate"
+    },
+    "ESCALATE": {
+      "measure": 2,
+      "execution": {
+        "kind": "human",
+        "action": "escalate"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "escalate_retry",
+          "to": "ESCALATE",
+          "gate": "escalate_retry",
+          "max_takes": 3
+        },
+        {
+          "id": "escalate_abort",
+          "to": "FAILED",
+          "gate": "escalate_abort",
+          "max_takes": 1
+        },
+        {
+          "id": "resume_goal",
+          "to": "GOAL",
+          "gate": "resume_goal",
+          "max_takes": 2
+        },
+        {
+          "id": "resume_env",
+          "to": "ENV_QUANT",
+          "gate": "resume_env",
+          "max_takes": 3
+        },
+        {
+          "id": "resume_fp_eval",
+          "to": "FP_EVAL",
+          "gate": "resume_fp_eval",
+          "max_takes": 3
+        },
+        {
+          "id": "resume_strategy",
+          "to": "STRATEGY",
+          "gate": "resume_strategy",
+          "max_takes": 3
+        },
+        {
+          "id": "resume_adapt",
+          "to": "ADAPT",
+          "gate": "resume_adapt",
+          "max_takes": 2
+        },
+        {
+          "id": "resume_quantize",
+          "to": "QUANTIZE",
+          "gate": "resume_quantize",
+          "max_takes": 3
+        },
+        {
+          "id": "resume_evaluate",
+          "to": "EVALUATE",
+          "gate": "resume_evaluate",
+          "max_takes": 3
+        },
+        {
+          "id": "resume_summary",
+          "to": "SUMMARY",
+          "gate": "resume_summary",
+          "max_takes": 2
+        }
+      ]
+    },
+    "COMPLETED": {
+      "measure": 0,
+      "edges": [],
+      "outcome": "pass"
+    },
+    "FAILED": {
+      "measure": 0,
+      "edges": [],
+      "outcome": "fail"
+    },
+    "SUMMARY": {
+      "measure": 3,
+      "execution": {
+        "kind": "agent",
+        "action": "summarize"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "summary_pass",
+          "to": "COMPLETED",
+          "gate": "summary_pass",
+          "max_takes": 3
+        },
+        {
+          "id": "summary_retry",
+          "to": "SUMMARY",
+          "gate": "summary_retry",
+          "max_takes": 3
+        },
+        {
+          "id": "summary_fail",
+          "to": "FAILED",
+          "gate": "summary_fail",
+          "max_takes": 1
+        }
+      ]
+    }
+  }
+}

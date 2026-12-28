@@ -1,0 +1,127 @@
+{
+  "schema_version": "top-input/3",
+  "task": {
+    "id": "case-perf-existing-dual-01",
+    "action": "deploy_and_eval",
+    "eval_mode": "perf",
+    "on_idle": "release_owned",
+    "control_node": "n1"
+  },
+  "envs": {
+    "cli_runtime": {
+      "python": "/srv/venvs/deploy-eval/bin/python"
+    },
+    "aisbench_env": {
+      "python": "/usr/local/bin/python3"
+    }
+  },
+  "nodes": {
+    "n1": {
+      "host": "node-01.example",
+      "allowed_root": "/srv/work",
+      "guard_root": "/srv/guard",
+      "model_paths": {
+        "qwen3-8b": "/models/Qwen3-8B"
+      },
+      "network": {
+        "ip": "192.0.2.11",
+        "interface": "eth0"
+      },
+      "container": {
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "self": true
+      },
+      "container_work_root": "/srv/containers/work",
+      "authorization": {
+        "preempt_other_processes": false,
+        "create_work_root": true
+      }
+    },
+    "n2": {
+      "host": "example@192.0.2.12",
+      "allowed_root": "/srv/work",
+      "guard_root": "/srv/guard",
+      "model_paths": {
+        "qwen3-8b": "/models/Qwen3-8B"
+      },
+      "network": {
+        "ip": "192.0.2.12",
+        "interface": "eth0"
+      },
+      "container": {
+        "id": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        "image": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+      },
+      "container_work_root": "/srv/containers/work",
+      "authorization": {
+        "preempt_other_processes": false,
+        "create_work_root": true
+      }
+    }
+  },
+  "deployment": {
+    "id": "case-perf-existing-dual-01",
+    "topology": "colocated",
+    "model": {
+      "id": "qwen3-8b",
+      "served_name": "qwen3-8b"
+    },
+    "instances": [
+      {
+        "id": "srv",
+        "role": "mixed",
+        "nodes": [
+          {
+            "node": "n1",
+            "devices": [
+              6,
+              7
+            ]
+          },
+          {
+            "node": "n2",
+            "devices": [
+              6,
+              7
+            ]
+          }
+        ],
+        "ports": {
+          "http": 8020,
+          "master": 29501
+        }
+      }
+    ],
+    "endpoint": {
+      "instance": "srv",
+      "port": "http"
+    }
+  },
+  "evaluation": {
+    "tester": {
+      "host": "node-01.example",
+      "work_root": "/srv/work",
+      "model_path": "/models/Qwen3-8B",
+      "machine_id": "0123456789abcdef0123456789abcdef",
+      "container": {
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "image": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "container_work_root": "/srv/containers/work/case-perf-existing-dual-01-tester",
+      "datasets": {
+        "synthetic": {
+          "type": "aisbench_synthetic"
+        }
+      }
+    }
+  },
+  "deliverables": {
+    "local_dir": "/srv/deliverables"
+  },
+  "constraints": [
+    "不修改 .agents/ 下的技能与 CLI 源码",
+    "不创建、启动、停止或删除已有容器",
+    "不读取历史任务目录、归档或回收站",
+    "阶段流程只用 deploy-eval-v2 CLI"
+  ]
+}

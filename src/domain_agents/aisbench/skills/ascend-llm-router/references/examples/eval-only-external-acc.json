@@ -1,0 +1,69 @@
+{
+  "schema_version": "top-input/3",
+  "task": {
+    "id": "case-eval-01",
+    "action": "eval_only",
+    "eval_mode": "acc",
+    "control_node": "n1"
+  },
+  "envs": {
+    "cli_runtime": {
+      "python": "/srv/venvs/deploy-eval/bin/python"
+    },
+    "aisbench_env": {
+      "python": "/workspace/venvs/aisbench/bin/python"
+    }
+  },
+  "nodes": {
+    "n1": {
+      "host": "node-02.example",
+      "allowed_root": "/srv/work",
+      "network": {
+        "ip": "192.0.2.41",
+        "interface": "eth0"
+      },
+      "container": {
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "self": true
+      },
+      "container_work_root": "/srv/work"
+    }
+  },
+  "evaluation": {
+    "service": {
+      "endpoint": "http://192.0.2.41:8020",
+      "model": "qwen3-8b"
+    },
+    "tester": {
+      "host": "node-02.example",
+      "work_root": "/srv/work",
+      "model_path": "/models/Qwen3-8B",
+      "machine_id": "0123456789abcdef0123456789abcdef",
+      "container": {
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "image": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "container_work_root": "/srv/containers/tester/case-eval-01-tester",
+      "datasets": {
+        "gpqa": {
+          "type": "aisbench_task",
+          "task": "gpqa_gen_0_shot_cot_chat_prompt",
+          "path": "/datasets/gpqa"
+        }
+      }
+    },
+    "dataset": {
+      "id": "gpqa",
+      "split": "diamond",
+      "scope": "full"
+    }
+  },
+  "deliverables": {
+    "local_dir": "/srv/deliverables"
+  },
+  "constraints": [
+    "不修改 .agents/ 下的技能与 CLI 源码",
+    "不读取历史任务目录、归档或回收站",
+    "阶段流程只用 deploy-eval-v2 CLI"
+  ]
+}

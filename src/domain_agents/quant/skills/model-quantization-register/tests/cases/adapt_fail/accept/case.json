@@ -1,0 +1,13 @@
+{
+  "observation": {
+    "status": "failed",
+    "state_failure": "adapter_or_model",
+    "source": {
+      "kind": "test",
+      "code": "unsupported"
+    }
+  },
+  "verdict": {
+    "run_outcome": "fail"
+  }
+}

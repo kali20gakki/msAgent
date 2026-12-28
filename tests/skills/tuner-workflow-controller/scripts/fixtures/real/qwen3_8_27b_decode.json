@@ -1,0 +1,29 @@
+{
+  "source": "116.204.45.24:/data1/xm/tuner-test-202609291430（2026-09-29 Qwen3.8-27B 会话）",
+  "note": "e2e_perf/baseline/perf_decode_r{1,2,3}.json 与 e2e_perf/profile/perf_decode_prof.json 的真实实测值；模型路径等环境信息已脱敏",
+  "baseline_rounds_throughput": [
+    168.8153195061717,
+    181.86715833176765,
+    176.37595846657064
+  ],
+  "baseline_median": 176.37595846657064,
+  "baseline_ttft_median_ms": 910.3051462152507,
+  "baseline_itl_median_ms": 38.530052572628115,
+  "profile_side_throughput": 162.2063533925067,
+  "bench_lock": {
+    "seed": 0,
+    "temperature": 0,
+    "num_prompts": 64,
+    "max_concurrency": 8,
+    "request_rate": "inf",
+    "burstiness": 1.0
+  },
+  "golden_consistency": 0.97,
+  "selected_op": "RecurrentGatedDeltaRule",
+  "derived": {
+    "noise_band_pct": 7.4,
+    "gain_profile_vs_median_pct": -8.03,
+    "gain_r2_vs_median_pct": 3.11,
+    "gain_r1_vs_median_pct": -4.29
+  }
+}

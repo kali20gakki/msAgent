@@ -1,0 +1,26 @@
+{
+  "derived_state": {
+    "rounds_completed": 1,
+    "rounds_total": 1,
+    "current_effective_round": 0,
+    "current_effective_commit": null,
+    "cumulative_gain_vs_baseline_pct": -0.58,
+    "consecutive_no_gain": 1,
+    "user_goal_pct": 5.0,
+    "max_rounds": 1,
+    "corrupt_rounds": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ]
+  },
+  "round_directive": {
+    "directive": "rollback",
+    "rollback_to": null,
+    "note": "回退到上一生效态（非 baseline）；round-N 产物保留，action 字段回填后重跑判定"
+  },
+  "action": "rollback_then_stop_max_rounds",
+  "reason": "已完成 1 轮 ≥ max_rounds=1（可经 e2e_config.yaml 覆盖）"
+}

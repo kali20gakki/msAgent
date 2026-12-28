@@ -1,0 +1,48 @@
+{
+  "purpose": "分析 Prefill 阶段的热点算子，识别主要性能瓶颈",
+  "data_source": {
+    "type": "collect",
+    "service": {
+      "proxy": {
+        "host": "192.168.1.20",
+        "port": 8000
+      },
+      "nodes": [
+        {
+          "name": "node-a-prefill",
+          "host": "192.168.1.10",
+          "port": 8003,
+          "stage": "prefill",
+          "model": "Qwen3.5-27B"
+        },
+        {
+          "name": "node-b-decode",
+          "host": "192.168.1.11",
+          "port": 8003,
+          "stage": "decode",
+          "model": "Qwen3.5-27B"
+        }
+      ]
+    },
+    "targets": ["node-a-prefill"]
+  },
+  "workload": {
+    "input_tokens": 4096,
+    "output_tokens": 32,
+    "concurrency": 1,
+    "request_count": 3
+  },
+  "requirements": [
+    "识别 Prefill 阶段累计耗时最高的 Top 10 算子",
+    "分析热点算子的调用次数与耗时分布",
+    "给出潜在优化方向及相关证据"
+  ],
+  "constraints": {
+    "max_collection_rounds": 2,
+    "allow_service_restart": false
+  },
+  "output": {
+    "profile_dir": "./results/prefill/profiling",
+    "analysis_dir": "./results/prefill/analysis"
+  }
+}

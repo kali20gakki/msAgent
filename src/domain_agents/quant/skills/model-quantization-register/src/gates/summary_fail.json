@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/summary_gate.py",
+  "expect": "pass",
+  "mode": "fail"
+}

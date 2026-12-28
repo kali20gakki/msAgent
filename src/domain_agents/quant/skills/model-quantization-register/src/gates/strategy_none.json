@@ -1,0 +1,9 @@
+{
+  "kind": "script",
+  "script": "gates/flow_gate.py",
+  "expect": "pass",
+  "mode": "failure",
+  "state_failures": [
+    "strategy_no_solution"
+  ]
+}

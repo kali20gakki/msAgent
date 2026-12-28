@@ -1,0 +1,13 @@
+{
+  "observation": {
+    "status": "failed",
+    "state_failure": "env_retryable",
+    "source": {
+      "kind": "test",
+      "code": "env_retryable"
+    }
+  },
+  "verdict": {
+    "run_outcome": "fail"
+  }
+}

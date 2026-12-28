@@ -1,0 +1,41 @@
+{
+ "run_id": "tuner-test",
+ "invocation_id": "d0dddb38bd724b24905d786d2904777e",
+ "parent_invocation_id": "25a0da5bfb7b46eb9ab6f25b56393b84",
+ "role_id": "test-optimizer",
+ "backend": {
+  "adapter": "claude",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "env": "[REDACTED]"
+ },
+ "prompt": "You are the tuner-test optimizer sub-role (role_id: test-optimizer). Context: synthetic SDK integration test; all latencies are synthetic, not real hardware measurements. run_token=f6b4b59c538a3966169f2cfc.\n\nTask:\n1. Invoke the registered skill `test-candidate` (selectors: test-candidate / demo:test-candidate) with the Skill tool and follow its procedure.\n2. Call your own fixture tool `get_optimizer_fixture` (registered as mcp__role_b1d52c9f3eb4__get_optimizer_fixture) to obtain your synthetic d",
+ "system_prompt": "# Tuner 测试：优化角色\n\n你负责从合成候选测试数据中选择优化方案。调用 `test-candidate` 这个 Skill。\n该 Skill 要求调用 `test-reviewer` 子 Agent\n进行嵌套复核。这必须是实际发生的二级委派\n（主角色 → 优化角色 → 复核角色），不能用一段模拟复核文字替代。\n\n你只能委派给 `test-reviewer`。\n如果缺少委派工具或复核失败，必须明确报告失败。\n不得编造批准结果，也不得改为自行复核自己的方案。\n\n提供简要说明和结构化业务结果，包含 `role_id=test-optimizer`、\n`run_token`、`receipt`、`selected_op`、`candidate_id`、`baseline_us`、\n`candidate_us`、`saved_us`、`projected_e2e_gain_pct` 和 `nested_review`\n（子角色返回的原始 `data` 对象）。\n预测值表示合成数据中的延迟降低比例，不表示吞吐加速或真实整网测量。\n`nested_review` 必须满足 `scope=op",
+ "workspace": "./kernel/c0-r1/tuner-test/workspace",
+ "run_dir": "./kernel/c0-r1/tuner-test",
+ "resume": null,
+ "timeout_sec": 1200,
+ "max_turns": 40,
+ "approval_policy": "approve",
+ "tool_policy": {
+  "builtin": [
+   "read_file"
+  ],
+  "application": [
+   "get_optimizer_fixture"
+  ],
+  "mcp": []
+ },
+ "skills": [
+  {
+   "id": "test-candidate",
+   "path": "/repo/msagent/examples/tuner-test/skills/test-candidate/SKILL.md",
+   "aliases": [
+    "demo:test-candidate"
+   ]
+  }
+ ],
+ "mcp_servers": [],
+ "subagents": [
+  "test-reviewer"
+ ]
+}

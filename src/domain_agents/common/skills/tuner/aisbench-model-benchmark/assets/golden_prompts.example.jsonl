@@ -1,0 +1,5 @@
+{"question": "把这句话翻译成英文：今天天气很好。", "answer": "The weather is nice today."}
+{"question": "计算：17 * 23 等于多少？请直接给出数字。", "answer": "391"}
+{"question": "中国最长的河流是哪一条？", "answer": "长江"}
+{"question": "请解释什么是快速排序算法，不超过三句话。", "answer": "快速排序是一种分治排序算法：选一个基准元素把数组 partition 成小于和大于基准的两部分，再对两部分递归排序，最后拼接。平均时间复杂度 O(n log n)，最坏 O(n^2)。"}
+{"question": "水在标准大气压下的沸点是多少摄氏度？", "answer": "100"}

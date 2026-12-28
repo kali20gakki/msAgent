@@ -1,0 +1,49 @@
+# yaml-language-server: $schema=./agent-sdk.schema.json
+# 安装为 .tuner/agent-sdk.yaml，将 Schema 放在旁边。
+# 部署凭据和 CLAUDE_MODEL 放在工作目录的 .env 中。
+version: 1
+backends:
+  claude: {}
+    # 可选覆盖项（启用前将 {} 改为映射）。
+    # 默认使用工作目录的 .env 和启动环境。
+    # model: sonnet
+    # env:
+    #   ANTHROPIC_API_KEY: "${TUNER_API_KEY}"
+    #   ANTHROPIC_BASE_URL: "${TUNER_BASE_URL}"
+
+# 所有角色共享的目录分组；启用前先部署对应目录。
+skill_roots: {}
+  # operator: ../skills/operator
+  # tuner: ../skills/tuner
+  # basic: ../skills/basic
+
+roles:
+  # Tuner only reads post_run_accuracy_test and post_run_performance_test on registered roles.
+  # Both default to false and are frozen for each tuning invocation.
+  operator:
+    description: Inspect an operator and propose optimizations using repository evidence.
+    system_prompt:
+      inline: |
+        Inspect the supplied operator and return an optimization proposal.
+        Cite repository evidence. Do not modify files or claim measured gains.
+      # files: [../tuner/prompts/operator.md]
+    # model: opus  # 可选：为此角色覆盖模型，仍使用相同 Claude 后端。
+    skills: []
+      # 启用前将 [] 改为列表，可混用以下写法：
+      # - operator:ops-performance-tuning
+      # - tuner:*
+      # - basic:*
+      # - ../.claude/skills/operator-guide
+      # - {id: custom-guide, path: ../skills/custom/guide/SKILL.md}
+    mcp: []        # 顶层 mcp_servers 中声明的 ID。
+    tools:
+      # Omit builtin (or use default) for CC defaults; [] disables ordinary builtins.
+      builtin: [read_file, search]
+      application: []
+      mcp: []      # 精确工具授权，例如 knowledge/search。
+    subagents: []  # Reference child role IDs; define description on each child role.
+    limits:
+      timeout_sec: 600
+
+application_tools: {}
+mcp_servers: {}

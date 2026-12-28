@@ -1,3 +1,6 @@
-# 仓库统一以 LF 存储；Windows 检出也保持 LF，避免 CRLF→LF 告警与内容漂移
-* text=auto eol=lf
 *.sh text eol=lf
+
+# characterization 语料库：冻结快照按字节入库/出库——-text 禁一切 EOL
+# 转换（本机 core.autocrlf=true 全局开，无此行则 Linux LF 语料被静默
+# CRLF 化，违反「入库即冻结、不得回改内容」纪律）
+tests/characterization/fixtures/** -text

@@ -1,0 +1,305 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "Partial evidence is allowed. Runtime validation additionally checks unique operator/tensor ids, reference membership/order and finite numbers.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 2
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "hardware": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "dtype": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "shape": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "layout": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "calls_per_step": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "operators": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "kind": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "launch_us": {
+            "type": "number",
+            "minimum": 0
+          },
+          "output_bytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    },
+    "intermediates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "after": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "consumers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            },
+            "uniqueItems": true
+          },
+          "external_consumers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            },
+            "uniqueItems": true
+          },
+          "is_graph_output": {
+            "type": "boolean"
+          },
+          "preserve_write": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "bytes"
+        ]
+      }
+    },
+    "baseline": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "accuracy_checked": {
+          "type": "boolean"
+        },
+        "kernel_us": {
+          "type": "number",
+          "minimum": 0
+        },
+        "evidence_ref": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dependencies_verified": {
+          "type": "boolean"
+        },
+        "side_effects_safe": {
+          "type": "boolean"
+        },
+        "same_stream": {
+          "type": "boolean"
+        },
+        "on_chip_feasible": {
+          "type": "boolean"
+        },
+        "evidence_refs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "estimate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fused_launch_us": {
+          "type": "number",
+          "minimum": 0
+        },
+        "effective_gm_bandwidth_gbps": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "extra_device_us": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^(baseline\\.kernel_us|context\\.calls_per_step|estimate\\.(fused_launch_us|effective_gm_bandwidth_gbps|extra_device_us)|operators\\..+\\.launch_us)$": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "measured",
+                "estimated",
+                "historical"
+              ]
+            },
+            "evidence_ref": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "method": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "implementation_match": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "consumers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "uniqueItems": true
+          },
+          "materialized": {
+            "type": "boolean"
+          },
+          "evidence_ref": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+            "kind": {
+              "enum": ["tile", "existing_api"]
+            },
+            "api": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "validation_ref": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+          "capacity_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "reserve_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "evidence_ref": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "buffers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "copies": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

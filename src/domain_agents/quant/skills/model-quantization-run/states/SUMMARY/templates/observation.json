@@ -1,0 +1,14 @@
+{
+  "status": "ok",
+  "state_failure": null,
+  "evidence": [
+    {
+      "path": "review_report.md",
+      "sha256": "<sha256>"
+    },
+    {
+      "path": "review_index.md",
+      "sha256": "<sha256>"
+    }
+  ]
+}

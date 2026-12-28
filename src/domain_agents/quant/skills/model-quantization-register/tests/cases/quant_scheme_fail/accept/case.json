@@ -1,0 +1,13 @@
+{
+  "observation": {
+    "status": "failed",
+    "state_failure": "quant_config_invalid",
+    "source": {
+      "kind": "test",
+      "code": "quant_config_invalid"
+    }
+  },
+  "verdict": {
+    "run_outcome": "fail"
+  }
+}

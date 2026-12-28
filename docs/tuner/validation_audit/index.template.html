@@ -1,0 +1,40 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MSAgent · 校验与中断源码索引</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#1a3346;background:#f2f6f7;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1620px;margin:auto;padding:24px 3%}h1{font-size:27px;margin:4px 0}header{background:#10354b;color:#f6fafb}header p{color:#c4dce7;margin:8px 0 0}small{font-size:13px;color:#9ce5cf}a{color:#006d75}header a{color:#b4eede}
+nav,section{display:flex;align-items:center;flex-wrap:wrap;gap:9px}input,select,button{border:1px solid #b7cbd1;border-radius:6px;background:white;padding:9px 12px;color:#15354a;font:inherit}input{min-width:240px;flex:1}button{cursor:pointer;font-size:14px;padding:6px 11px}button:hover{background:#d5f2ef}button:disabled{opacity:.45}section{margin:14px 0}strong{margin-right:auto}#msg{color:#415d68}table{width:100%;background:white;border-collapse:collapse;table-layout:fixed;font-size:14px}td,th{vertical-align:top;text-align:left;padding:12px;overflow-wrap:anywhere;border-bottom:1px solid #dfe8ec}th{position:sticky;top:0;background:#dce9ed}td b{color:#056661}code{font:13px/1.55 Consolas,monospace;white-space:pre-wrap;word-break:break-word}td div{max-height:12em;overflow:auto}tr:hover{background:#f4fbfc}summary{cursor:pointer;color:#006d75}@media(max-width:780px){thead{display:none}tr,td{display:block}td{padding:8px}tr{margin-bottom:14px}}
+</style>
+<header><main><small>MSAGENT　/　TUNER-ORCHESTRATION　 ·　 @REV@</small><h1>校验与中断源码索引</h1>
+<p>@COUNT@ 个文件 · @ROWS@ 条语法记录　<a href="README.md">阅读中断路径与实验分析</a></p>
+<p>记录包括异常处理、返回值和局部拒绝。数量不代表独立规则数或中断次数。点击行号打开固定版本源码，JSON Schema 以字段路径定位。</p></main></header>
+<main><nav><input id="q" aria-label="搜索" type="search" placeholder="搜错误原文、文件、字段或函数，空格表示同时匹配"><select id="g" aria-label="范围"><option value="">全部模块</option></select><select id="t" aria-label="类型"><option value="">全部类型</option></select><button id="reset">清空</button></nav>
+<section id="quick">常用排查</section>
+<section><strong id="msg">正在解压本地索引…</strong><button id="prev">上一页</button><button id="next">下一页</button></section>
+<table><thead><tr><th style="width:13%">模块与类型</th><th style="width:26%">位置与函数</th><th style="width:27%">附近的分支条件</th><th>表达式与同函数内包围它的捕获类型</th></tr></thead><tbody id="rows"></tbody></table></main>
+<script>
+const $=id=>document.getElementById(id), n=70;let page=0,all=[],found=[];
+function el(tag,s){let e=document.createElement(tag);e.textContent=s;return e}
+function render(){
+ let holder=$('rows');holder.replaceChildren();$('msg').textContent=found.length+' 条匹配　·　第 '+(page+1)+' / '+Math.max(1,Math.ceil(found.length/n))+' 页';
+ $('prev').disabled=!page;$('next').disabled=(page+1)*n>=found.length;
+ for(let [m,k,p,l,f,c,x,h] of found.slice(page*n,(page+1)*n)){
+  let tr=el('tr',''),a=el('td',''),b=el('td',''),d=el('td',''),e=el('td',''),link=el('a',p+':'+l);
+  link.href='https://gitcode.com/ykstart/msagent/blob/@SHA@/'+p.split('/').map(encodeURIComponent).join('/')+'#L'+l;link.target='_blank';link.rel='noopener';
+  a.append(el('b',m),el('br',''),k);b.append(link,el('br',''),el('code',f));let cond=el('div','');cond.append(el('code',c||'—'));d.append(cond);
+  let div=el('div','');div.append(el('code',x));e.append(div);if(h)e.append(el('b','捕获范围　'+h));
+  tr.append(a,b,d,e);holder.append(tr)
+ }
+}
+function filter(){let terms=$('q').value.toLowerCase().trim().split(/\s+/);page=0;found=all.filter(r=>(!$('g').value||$('g').value===r[0])&&(!$('t').value||$('t').value===r[1])&&terms.every(w=>r.search.includes(w)));render()}
+function reset(q=''){$('q').value=q;$('g').value=$('t').value='';filter()}
+async function start(){
+ let buf=Uint8Array.from(atob('@DATA@'),c=>c.charCodeAt(0));
+ all=await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
+ for(let r of all)r.search=r.join(' ').toLowerCase();
+ for(let [i,id] of ['g','t'].entries())for(let v of [...new Set(all.map(r=>r[i]))].sort())$(id).append(el('option',v));
+ for(let q of ['human_required','BLOCKED_','changed the frozen workload','round_usage','runtime_install','domain_contract','validation_errors','degraded_collect','stop_reason','check_deliver']){let b=el('button',q);b.onclick=()=>reset(q);$('quick').append(b)}
+ for(let id of ['q','g','t'])$(id).oninput=filter;
+ $('prev').onclick=()=>{page--;render()};$('next').onclick=()=>{page++;render()};$('reset').onclick=()=>reset();filter()
+}
+start().catch(e=>$('msg').textContent='加载失败，请用新版 Edge 或 Chrome 打开。 '+e.message)
+</script></html>

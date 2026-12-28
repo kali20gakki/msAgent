@@ -1,0 +1,42 @@
+{
+  "round": 6,
+  "executed": true,
+  "verified": true,
+  "verify_unavailable": false,
+  "unavailable_note": "",
+  "target_commit": "c21cfc80d2b172b04390efa273a6d3eb3141af09",
+  "steps": {
+    "verify_mode": "full",
+    "verify_form": "python_layer",
+    "restore_code": "/vllm-workspace/vllm-ascend：主工作树已丢弃已跟踪改动，按名单处理 0 个新建文件",
+    "trees": [
+      "/vllm-workspace/vllm-ascend"
+    ],
+    "health_timeout_sec": 900.0,
+    "health_wait_sec": 285.0,
+    "restart_service": "就绪（285s）",
+    "verify": {
+      "code_ok": true,
+      "code_note": "各树无已跟踪改动",
+      "effective": {
+        "new_process": true,
+        "maps": false,
+        "no_jit_fallback": true,
+        "maps_note": "python 层改动不经 mmap，该层对本形态不适用非未通过——生效证据＝进程新起（重启加载 HEAD 版 .py）＋冒烟；maps 实测照记：maps 中未见期望的加载路径：/vllm-workspace/vllm-ascend、/vllm-workspace/vllm-ascend/vllm_ascend",
+        "smoke_note": "冒烟请求（model=Qwen3.8-27B）→ HTTP 200",
+        "layer_status": {
+          "new_process": "pass",
+          "maps": "fail",
+          "smoke": "pass"
+        },
+        "layer_notes": {
+          "new_process": "新进程号 645563（旧 None）",
+          "maps": "python 层改动不经 mmap，该层对本形态不适用非未通过——生效证据＝进程新起（重启加载 HEAD 版 .py）＋冒烟；maps 实测照记：maps 中未见期望的加载路径：/vllm-workspace/vllm-ascend、/vllm-workspace/vllm-ascend/vllm_ascend",
+          "smoke": "冒烟请求（model=Qwen3.8-27B）→ HTTP 200"
+        }
+      },
+      "effective_status": "pass"
+    },
+    "partial_restore": "账本 keep 的是带工作树改动的态（diff_sha256 非干净树指纹），本序列已回到提交基态——保守方向合法但非账本记的那个实现；完整恢复需 keep 时的快照（轮间回退件的范畴），下一轮度量请按基线口径理解读数"
+  }
+}

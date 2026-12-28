@@ -1,0 +1,198 @@
+[
+  {
+    "id": "deepseek-v4-single",
+    "models": [
+      "DeepSeek-V4-Flash-0731-w8a8"
+    ],
+    "topology": "colocated",
+    "soc": "a2",
+    "vllm_ascend_prefix": "0.30",
+    "reference": "experiments/deepseek-v4-lessons.md",
+    "scope": "Ascend910B3 A2 64GiB x8, W8A8 DeepSeek-V4-Flash-0731, dspark7 and ascend quantization; verify exact v0.30 build",
+    "config": {
+      "serve_args": {
+        "dtype": "bfloat16",
+        "gpu_memory_utilization": 0.9,
+        "max_model_len": 720000,
+        "max_num_batched_tokens": 8192,
+        "max_num_seqs": 32,
+        "block_size": 128
+      },
+      "extra_serve_args": [
+        "--trust-remote-code",
+        "--data-parallel-size",
+        "1",
+        "--enable-expert-parallel",
+        "--tokenizer-mode",
+        "deepseek_v4",
+        "--tool-call-parser",
+        "deepseek_v4",
+        "--enable-auto-tool-choice",
+        "--reasoning-parser",
+        "deepseek_v4",
+        "--no-disable-hybrid-kv-cache-manager",
+        "--model-loader-extra-config",
+        "{\"enable_multithread_load\": true, \"num_threads\": 128}",
+        "--quantization",
+        "ascend",
+        "--attention_config.indexer_kv_dtype",
+        "int8",
+        "--speculative-config",
+        "{\"method\": \"dspark\", \"num_speculative_tokens\": 7, \"enforce_eager\": true}",
+        "--compilation-config",
+        "{\"cudagraph_mode\": \"FULL_DECODE_ONLY\"}"
+      ],
+      "aisbench": {
+        "accuracy_max_out_len": 8192,
+        "performance_metric_stage": "stable",
+        "perf": {
+          "num_prompts": 512,
+          "batch_size": 32,
+          "input_len": 2048,
+          "output_len": 512,
+          "request_rate": 0,
+          "seed": 0,
+          "temperature": 0,
+          "num_warmups": 2
+        }
+      }
+    },
+    "tp": 8,
+    "weight_precision": "w8a8"
+  },
+  {
+    "id": "gpt-oss-120b-single",
+    "models": [
+      "gpt-oss-120b"
+    ],
+    "topology": "colocated",
+    "soc": "a2",
+    "vllm_ascend_prefix": "0.30",
+    "reference": "experiments/gpt-oss-120b-lessons.md",
+    "scope": "BF16 historical A2/v0.30 only; verify actual weight precision, memory and flags; no host/path reuse",
+    "config": {
+      "serve_args": {
+        "dtype": "bfloat16",
+        "gpu_memory_utilization": 0.9,
+        "max_model_len": 32768,
+        "max_num_batched_tokens": 8192,
+        "max_num_seqs": 32,
+        "block_size": 128
+      },
+      "extra_serve_args": [
+        "--trust-remote-code",
+        "--enable-expert-parallel",
+        "--reasoning-parser",
+        "openai_gptoss",
+        "--model-loader-extra-config",
+        "{\"enable_multithread_load\": true, \"num_threads\": 128}",
+        "--compilation-config",
+        "{\"cudagraph_mode\": \"PIECEWISE\", \"cudagraph_capture_sizes\": [1, 2, 4, 8, 16, 24, 32]}"
+      ],
+      "aisbench": {
+        "accuracy_max_out_len": 16384,
+        "performance_metric_stage": "stable",
+        "perf": {
+          "num_prompts": 512,
+          "batch_size": 32,
+          "input_len": 2048,
+          "output_len": 512,
+          "request_rate": 0,
+          "seed": 0,
+          "temperature": 0,
+          "num_warmups": 8
+        }
+      }
+    },
+    "tp": 8,
+    "weight_precision": "bfloat16"
+  },
+  {
+    "id": "qwen3-8b-single",
+    "models": [
+      "Qwen3-8B"
+    ],
+    "topology": "colocated",
+    "soc": "a2",
+    "vllm_ascend_prefix": "0.30",
+    "reference": "experiments/qwen3-8b-lessons.md",
+    "scope": "BF16 historical A2/v0.30 only; verify actual weight precision, memory and flags; no host/path reuse",
+    "config": {
+      "serve_args": {
+        "dtype": "bfloat16",
+        "gpu_memory_utilization": 0.9,
+        "max_model_len": 16384,
+        "max_num_batched_tokens": 40960,
+        "max_num_seqs": 256,
+        "block_size": 128
+      },
+      "extra_serve_args": [
+        "--trust-remote-code",
+        "--distributed-executor-backend",
+        "mp",
+        "--no-enable-prefix-caching",
+        "--compilation-config",
+        "{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[4,8,64,72,76,80,96,100,120,140,144,160,192,216,240,252,288,320,336,360,384,400,408,416,420,432,480,540,576,600]}",
+        "--additional-config",
+        "{\"pa_shape_list\":[32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256]}"
+      ],
+      "aisbench": {
+        "accuracy_max_out_len": 8192,
+        "perf": {
+          "num_prompts": 640,
+          "batch_size": 64,
+          "input_len": 3000,
+          "output_len": 1000,
+          "request_rate": 0,
+          "seed": 0,
+          "temperature": 0,
+          "num_warmups": 8
+        }
+      }
+    },
+    "tp": 4,
+    "weight_precision": "bfloat16"
+  },
+  {
+    "id": "glm-4.7-flash-single",
+    "models": [
+      "GLM-4.7-Flash"
+    ],
+    "topology": "colocated",
+    "soc": "a2",
+    "vllm_ascend_prefix": "0.30",
+    "reference": "experiments/glm-4.7-flash-single.historical.yaml",
+    "scope": "BF16 A2 TP4 v0.30 with MLA compatibility requirements; verify dependencies",
+    "config": {
+      "serve_args": {
+        "dtype": "bfloat16",
+        "gpu_memory_utilization": 0.9,
+        "max_model_len": 12288,
+        "max_num_batched_tokens": 8192,
+        "max_num_seqs": 64,
+        "block_size": 16
+      },
+      "extra_serve_args": [
+        "--trust-remote-code",
+        "--no-enable-prefix-caching",
+        "--additional-config",
+        "{\"enable_mlapo\": false}"
+      ],
+      "aisbench": {
+        "accuracy_max_out_len": 8192,
+        "perf": {
+          "num_prompts": 640,
+          "batch_size": 64,
+          "input_len": 3000,
+          "output_len": 1000,
+          "request_rate": 0,
+          "seed": 0,
+          "temperature": 0,
+          "num_warmups": 8
+        }
+      }
+    },
+    "tp": 4,
+    "weight_precision": "bfloat16"
+  }
+]

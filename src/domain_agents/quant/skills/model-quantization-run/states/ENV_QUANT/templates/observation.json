@@ -1,0 +1,10 @@
+{
+  "status": "ok",
+  "state_failure": null,
+  "evidence": [
+    {
+      "path": "env_quant.json",
+      "sha256": "<sha256>"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "observation": {
+    "status": "failed",
+    "state_failure": "resource_exhausted",
+    "source": {
+      "kind": "test",
+      "code": "resource_exhausted"
+    }
+  },
+  "verdict": {
+    "run_outcome": "fail"
+  }
+}

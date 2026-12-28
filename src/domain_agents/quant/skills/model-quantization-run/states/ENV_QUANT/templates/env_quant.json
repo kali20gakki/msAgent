@@ -1,0 +1,21 @@
+{
+  "status": "ok",
+  "state_failure": null,
+  "device_type": "<npu|cpu>",
+  "requested_indices": [
+    "<本地卡号>"
+  ],
+  "visible_devices": [
+    "<可见卡号>"
+  ],
+  "msmodelslim": {
+    "path": "<workdir>/msmodelslim",
+    "version": "<version>",
+    "commit": "<commit>"
+  },
+  "save_probe": {
+    "path": "<save_path>",
+    "run_id": "<run_id>"
+  },
+  "source": null
+}

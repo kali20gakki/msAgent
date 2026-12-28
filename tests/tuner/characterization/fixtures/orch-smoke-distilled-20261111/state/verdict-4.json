@@ -1,0 +1,15 @@
+{
+  "derived_state": {
+    "rounds_found": 0,
+    "rounds_completed": 0,
+    "json_less_rounds": [
+      1,
+      2,
+      3,
+      4
+    ]
+  },
+  "round_directive": null,
+  "action": "continue",
+  "reason": "零可判轮、轮摘要从未产出＝候选流收口形态（REJECT 负向申报出口、回退收口均不经 E2E 复测）×候选池未干涸——无判定输入但有后续候选，回流程重采集热点试下一候选"
+}

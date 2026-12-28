@@ -1,0 +1,166 @@
+# PD 分离 / 多机部署模板（适配 AISBench deploy-eval-v2 部署校验）
+#
+# 注意事项：
+# 1. prefill / decode 的 argv 必须以 [vllm, serve, ...] 开头，禁止 /bin/bash 包装脚本；
+#    --kv-transfer-config 中必须显式包含 kv_connector、kv_role、kv_port、engine_id。
+# 2. prefill / decode 的 ports 必须与 {--port, kv_port}（或含 HCCL_IF_BASE_PORT）严格一致。
+# 3. router 的 argv 必须以 Python 解释器（python3 / 绝对路径 python3）+ .py 脚本开头；
+#    脚本路径可写绝对路径，或写相对路径并配合 cwd（会自动拼接）。
+# 4. 单机容器内运行（transport: local）不要填写 container 字段；跨机（transport: ssh）才填 container。
+
+model_path: /models/example-model
+served_model_name: example-model
+port: 18000
+npu_devices: "4,5,6,7"
+soc: a2
+
+# 两个执行环境入口（容器内绝对路径），只允许这两个。
+envs:
+  cli_runtime:
+    python: /workspace/envs/msagent/bin/python
+  aisbench_env:
+    python: /opt/aisbench-env/bin/python
+
+aisbench:
+  model_path: /models/example-model          # 控制端 tokenizer / 模型路径
+  gpqa_dataset_dir: /workspace/datasets/gpqa # PF-8 必查：含 gpqa_diamond.csv
+  accuracy_max_out_len: 8192
+  # accuracy_api_mode: auto  # auto | chat | completion；completion 仅适合没有 chat_template、非对话微调的模型
+  # accuracy_task: auto  # auto 或具体 task；completion 默认 gpqa_gen_0_shot_str
+  # trust_remote_code: auto  # auto | true | false；自定义 tokenizer（如原始 ChatGLM）可显式 true
+  # existing 双机 PD 默认自动同步权重；仅在需要跳过时覆盖为 "off"。
+  # model_sync:
+  #   mode: "off"
+  perf:
+    num_prompts: 240
+    input_len: 3000
+    output_len: 1000
+    batch_size: 16
+    num_warmups: 2
+    request_rate: 0
+    seed: 0
+    temperature: 0
+
+deployment:
+  schema_version: model-service-v1
+  mechanism: pd_disaggregated
+  health_timeout_seconds: 1800
+  interconnect:
+    type: ethernet
+    hccl: null
+  nodes:
+    - id: prefill-node
+      host: 192.168.0.10
+      # 单机容器内跑 PD 时用 transport: local，且不写 container 字段；
+      # 跨机节点用 transport: ssh，并配置 ssh 与 container 字段：
+      transport: ssh
+      ssh:
+        destination: user@192.168.0.10
+        port: 22
+      container:
+        name: model-runtime
+      workspace: /work/tuner/deployment-a
+      cards: [0, 1]
+      runtime_device_ids: [0, 1]
+      ports: [18000, 18100, 33000]
+      model_path: /models/example-model
+    - id: decode-node
+      host: 192.168.0.11
+      transport: ssh
+      ssh:
+        destination: user@192.168.0.11
+        port: 22
+      container:
+        name: model-runtime
+      workspace: /work/tuner/deployment-b
+      cards: [0, 1]
+      runtime_device_ids: [0, 1]
+      ports: [18200, 33100]
+      model_path: /models/example-model
+  services:
+    - id: prefill
+      node: prefill-node
+      role: prefill
+      cards: [0, 1]
+      argv:
+        - vllm
+        - serve
+        - /models/example-model
+        - --host
+        - 0.0.0.0
+        - --port
+        - "18100"
+        - --tensor-parallel-size
+        - "2"
+        - --served-model-name
+        - example-model
+        - --max-model-len
+        - "16384"
+        - --kv-transfer-config
+        - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_producer","kv_port":"33000","engine_id":"prefill"}'
+      ports: [18100, 33000]
+      readiness:
+        kind: http
+        url: http://127.0.0.1:18100/v1/models
+        model: example-model
+    - id: decode
+      node: decode-node
+      role: decode
+      cards: [0, 1]
+      argv:
+        - vllm
+        - serve
+        - /models/example-model
+        - --host
+        - 0.0.0.0
+        - --port
+        - "18200"
+        - --tensor-parallel-size
+        - "2"
+        - --served-model-name
+        - example-model
+        - --max-model-len
+        - "16384"
+        - --kv-transfer-config
+        - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_consumer","kv_port":"33100","engine_id":"decode"}'
+      ports: [18200, 33100]
+      readiness:
+        kind: http
+        url: http://127.0.0.1:18200/v1/models
+        model: example-model
+    - id: router
+      node: prefill-node
+      role: router
+      cards: []
+      cwd: /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1
+      argv:
+        - python3
+        - load_balance_proxy_server_example.py
+        - --host
+        - 0.0.0.0
+        - --port
+        - "18000"
+        - --prefiller-hosts
+        - 192.168.0.10
+        - --prefiller-ports
+        - "18100"
+        - --decoder-hosts
+        - 192.168.0.11
+        - --decoder-ports
+        - "18200"
+      ports: [18000]
+      depends_on: [prefill, decode]
+      readiness:
+        kind: http
+        url: http://127.0.0.1:18000/healthcheck
+  endpoint:
+    service: router
+    host: 192.168.0.10
+    port: 18000
+    model: example-model
+
+kernel:
+  max_rounds: null
+  no_gain_rounds: 3
+  no_gain_pct: 0.0
+  cann_auto_clone: true

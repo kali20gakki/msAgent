@@ -1,0 +1,35 @@
+{
+  "implementation_fingerprint": "replace-with-current-source-hash",
+  "workload_ref": "../brief.json",
+  "targets": [
+    {
+      "target": "host/container-id",
+      "rank": 0,
+      "device": 4,
+      "format": "trace_view.json",
+      "path": "../profiling/rank0/trace_view.json",
+      "phase": "decode",
+      "graph_mode": "FULL_AND_PIECEWISE"
+    }
+  ],
+  "source_files": [
+    {
+      "path": "../source/model.py",
+      "context": "actual loaded model forward; record source hash in source-evidence.md"
+    }
+  ],
+  "selected_hotspots": [
+    {
+      "id": "hotspot-selected-by-kernel",
+      "name": "DynamicQuant",
+      "shape": "record measured shape or unknown",
+      "evidence_refs": ["../hotspots.json#selected-item", "../profiling/report.md"]
+    }
+  ],
+  "parameters": {
+    "min_repeats": 2,
+    "max_ops": 6,
+    "max_hints": 20,
+    "gap_us": 100
+  }
+}

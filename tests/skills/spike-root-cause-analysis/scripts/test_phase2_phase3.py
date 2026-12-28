@@ -1,19 +1,3 @@
-# -------------------------------------------------------------------------
-# This file is part of the MindStudio project.
-# Copyright (c) 2026 Huawei Technologies Co.,Ltd.
-#
-# MindStudio is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#
-#          http://license.coscl.org.cn/MulanPSL2
-#
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-# -------------------------------------------------------------------------
-
 #!/usr/bin/env python3
 """
 Phase 2/3 脚本单元测试: phase2_root_cause_selector / phase3_trace_analyzer
@@ -26,7 +10,7 @@ import unittest
 sys.path.insert(
     0,
     os.path.join(
-        os.path.dirname(__file__), "..", "..", "..", "..", "skills", "accuracy", "spike-root-cause-analysis", "scripts"
+        os.path.dirname(__file__), "..", "..", "..", "..", "src", "domain_agents", "common", "skills", "accuracy", "spike-root-cause-analysis", "scripts"
     ),
 )
 

@@ -1,0 +1,19 @@
+{
+  "observation": {
+    "status": "ok",
+    "round": 1,
+    "eval": {
+      "datasets": {
+        "gpqa_main": {
+          "score": 37.05,
+          "config_digest": "abc",
+          "evidence": {
+            "path": "eval/gpqa_main/result.json",
+            "sha256": "abc",
+            "size_bytes": 12
+          }
+        }
+      }
+    }
+  }
+}

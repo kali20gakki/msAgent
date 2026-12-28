@@ -1,0 +1,10 @@
+{
+  "kind": "script",
+  "script": "gates/flow_gate.py",
+  "expect": "pass",
+  "mode": "retry",
+  "state_failures": [
+    "transient"
+  ],
+  "budget_key": "quant_retries"
+}
