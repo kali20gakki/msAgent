@@ -1,7 +1,0 @@
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-
-artifacts/*
-!artifacts/.gitignore

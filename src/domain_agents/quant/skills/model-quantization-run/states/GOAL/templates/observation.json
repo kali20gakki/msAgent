@@ -1,0 +1,19 @@
+{
+  "status": "ok",
+  "state_failure": null,
+  "evidence": [],
+  "model_path": "<模型绝对路径>",
+  "model_type": "<HuggingFace 官方模型名，如 Qwen3-8B>",
+  "save_path": "round_<N>/quantized",
+  "device_type": "<npu|cpu>",
+  "device_indices": [
+    "<本地卡号>"
+  ],
+  "accuracy_requirement": {
+    "per_dataset": {
+      "<数据集>": {
+        "max_loss": "<与 eval score 同刻度的数字：score 0-100 制时允许掉 1 分写 1.0>"
+      }
+    }
+  }
+}

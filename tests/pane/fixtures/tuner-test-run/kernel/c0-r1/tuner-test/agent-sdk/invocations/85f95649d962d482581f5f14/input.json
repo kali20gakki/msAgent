@@ -1,0 +1,39 @@
+{
+ "run_id": "tuner-test",
+ "invocation_id": "ce7c857caec24ac6a99fc9d805397d5e",
+ "parent_invocation_id": "25a0da5bfb7b46eb9ab6f25b56393b84",
+ "role_id": "test-analyst",
+ "backend": {
+  "adapter": "claude",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "env": "[REDACTED]"
+ },
+ "prompt": "You are the tuner-test hotspot analysis sub-role (role_id: test-analyst). Context: this is a synthetic SDK integration test; all latencies are synthetic, not real hardware measurements.\n\nTask:\n1. Invoke the registered skill `test-hotspot` (selectors: test-hotspot / demo:test-hotspot) with the Skill tool to learn the analysis procedure, and follow its instructions.\n2. Call your own fixture tool `get_analyst_fixture` (registered as mcp__role_867df52a1ed7__get_analyst_fixture) to obtain your synthe",
+ "system_prompt": "# Tuner 测试：热点分析角色\n\n你负责分析合成的热点测试数据。调用 `test-hotspot` 这个 Skill，\n并按其步骤执行。调用你自己的 `get_analyst_fixture` 工具，\n不得复用父角色的回执。提供简要说明和结构化业务结果，包含\n`role_id=test-analyst`、`run_token`、`receipt`、`selected_op` 和 `hotspot_us`。\n\n你是叶子角色，独立完成分析，不调用其他子 Agent 或启动其他进程。\n所有耗时结论都必须注明来自合成测试数据。",
+ "workspace": "./kernel/c0-r1/tuner-test/workspace",
+ "run_dir": "./kernel/c0-r1/tuner-test",
+ "resume": null,
+ "timeout_sec": 1200,
+ "max_turns": 40,
+ "approval_policy": "approve",
+ "tool_policy": {
+  "builtin": [
+   "read_file"
+  ],
+  "application": [
+   "get_analyst_fixture"
+  ],
+  "mcp": []
+ },
+ "skills": [
+  {
+   "id": "test-hotspot",
+   "path": "/repo/msagent/examples/tuner-test/skills/test-hotspot/SKILL.md",
+   "aliases": [
+    "demo:test-hotspot"
+   ]
+  }
+ ],
+ "mcp_servers": [],
+ "subagents": []
+}

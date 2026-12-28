@@ -1,0 +1,103 @@
+{
+  "round": 4,
+  "op": "ConcatD",
+  "source": "vllm-ascend",
+  "dsl": "triton",
+  "op_source_repo": "vllm-ascend",
+  "op_source_path": "/vllm-workspace/vllm-ascend：vllm_ascend/ops/triton/fla/gdn_rearrange.py（新文件）+ vllm_ascend/ops/gdn.py（AscendGatedDeltaNetAttention.rearrange_mixed_qkv override）+ vllm_ascend/patch/worker/patch_qwen3_5.py（一行生产注册）",
+  "op_wrapper_entry": "QwenGatedDeltaNetAttention.rearrange_mixed_qkv（vllm qwen_gdn_linear_attn.py:808-842 生产实现，经 patch_qwen3_5.py 绑定替换为 vllm-ascend override）",
+  "op_shapes_topn": [["512;512;1536", "DT_BF16;DT_BF16;DT_BF16"], ["92160;92160;276480", "DT_BF16;DT_BF16;DT_BF16"]],
+
+  "converged": true,
+  "stop_reason": "goal_reached",
+  "build_failed": false,
+  "precision_pass": true,
+  "op_speedup_pct": 21.137,
+  "gain_threshold_pct": 5.0,
+  "critic_verdict": "advise",
+  "critic_verdict_note": "键控审面 critic.json（round-4/tuning/ConcatD/critic.json，edit_round=2 键控）verdict=advise：口径一致、单变量改动、bitwise 精度经调用链证明覆盖被改符号与实际调用 shape、bound 有数据与反证核查、PRIMARY 收益出噪声带，结论成立。保留意见如实转录：① T=180 形态回退约 2.07x（机制在大 T 失效，后续轮可评估尺寸阈值路由回退）；② comparison.md「kernel 耗时」标签与 bound.json 变体① -5.86% 符号为表述瑕疵（数据本体无误）；③ 异常位型未单列（纯搬运性质下不构成缺口）；④ fallback_selfcheck 原始输出未附（仅作补充证据）",
+  "comparison": "round-4/tuning/ConcatD/comparison.md",
+
+  "baseline_us": 149.46,
+  "after_us": 117.868,
+  "delta_pct": -21.137,
+  "speedup_ratio": 1.268,
+  "in_noise": false,
+  "noise_band_pct": 5.0,
+  "goal_pass_line_us": 141.987,
+
+  "caliber": {
+    "benchmark_command": "/usr/local/python3.12.13/bin/python3 /data1/xm/orch-smoke/tuner-Qwen3.8-27B-20261104104243/round-4/tuning/ConcatD/concatd_bench.py --warmup 10 --rounds 30 --group 5",
+    "accuracy_command": "/usr/local/python3.12.13/bin/python3 /data1/xm/orch-smoke/tuner-Qwen3.8-27B-20261104104243/round-4/tuning/ConcatD/concatd_bench.py --accuracy",
+    "accuracy_regex": "\"accuracy\":\\s*\"pass\"",
+    "accuracy_suite_error_codes": [2],
+    "measured_chain": "rearrange_mixed_qkv 完整链（torch.split 三段非连续视图 → reshape 物化 ×3 → torch.cat → 偏移切片，机制 B 收益面=整链）",
+    "shape": "T=1 decode 链 [512;512;1536]→2560（canonical，median_us 即该口径）；T=180 prefill 形态 [92160;92160;276480]→460800 在 median_us_t180 字段",
+    "dtype": "bfloat16",
+    "unit": "us_per_call",
+    "timing_method": "event（torch.npu.Event 分组计时，取 median）",
+    "warmup": 10,
+    "repeat": 30,
+    "group": 5,
+    "timing_direction": "lower（耗时类，数值小为改善）",
+    "timing_json_field": "median_us",
+    "frozen_by": "round-4/tuning/ConcatD/plan.json + scope.json（op.plan i-r004-0004 → task r004-op.plan-0004 接纳冻结）",
+    "impl_auto_resolve": "量具运行时解析：vllm_ascend override 在场（post-edit）经 patch 绑定生产类读数，否则回落 vllm 原始实现（baseline）——同一 benchmark_command 同一指纹贯穿基线与 after，量具无自跑偏差"
+  },
+
+  "mechanism": "M-B1（机制族 M-B 搬运浪费/胶水开销，glue-waste-elimination 机制 B 布局直写；同型案例 references/cases/gdn-fused-decode-prep.md）rearrange 实现替换，单一变量三件一体（均落 /vllm-workspace/vllm-ascend，树指纹 370a9fcdd0df970f5abb096ec13551d875cceab48a14c9978cdad523a5b3c4c2，8636B）：① 新文件 vllm_ascend/ops/triton/fla/gdn_rearrange.py——静态置换格缓存（纯形状函数，(device,q,k,v,T) 键，int32，上限 T≤512/64 条）+ torch.index_select 单 gather 直写 [q_flat;k_flat;v_flat] 最终布局 + 越界包络（2D/宽度==q+k+v/stride(1)==1/非空）不满足时经 _rearrange_eager 逐字回退原 eager 链；② vllm_ascend/ops/gdn.py AscendGatedDeltaNetAttention.rearrange_mixed_qkv override；③ patch_qwen3_5.py 一行注册 _GDN_PATCH_TARGET.rearrange_mixed_qkv（生产绑定）。热点根因（现读代码实证）：生产实现 torch.split 三段非连续视图 → reshape(-1) 各物化拷贝 → torch.cat 拼回 → 按偏移切片拆开，拼了再拆纯往返，eager 下 4 kernel 干 3 kernel 的活；替换后 4 kernel→1 gather、dispatch 11→6。不触碰 HEAD keep-patch（get_conv_weights_t）；纯 .py 改动无编译/对齐/生效门。",
+
+  "reading_rounds": {
+    "round1_after_us": 117.868,
+    "round1_speedup_pct": 21.137,
+    "round1_tasks": "精度 r004-op.accuracy-0012（4/4 bitwise pass，T=1/2/7/180，torch.equal，impl=vllm-ascend-override(post-edit)）→ 性能 r004-op.perf-0013（median_us 117.868，in_noise=false）",
+    "round2_note": "round 2 为同轮补证重提（critic r004-op.critic-0018 redirect：缺精度报告与 accuracy_covers import 链、comparison.md shape/dtype 栏空缺）——代码零改动，rounds/2/patch.diff 与 rounds/1/patch.diff 及当前树 git diff 逐字节同指纹 370a9fcd…，轮 1 同指纹机器读数按指纹对账对该编辑继续有效（先测后提契约的对账口径）；补证材料 4 份（accuracy_covers.md / precision_report.md / caliber_note.md / fallback_selfcheck.py）随 rounds/2/edit.json materials 登记，critic 复审已开（critic.json verdict=advise，edit_round=2 键控）",
+    "t180_disclosure": "T=180 形态明细回退约 2.07x（单 gather 在大 T 的随机索引访存劣于连续布局拷贝），窗口加权净收益仍为正且 canonical T=1 decode 口径出噪声带（如实披露见 caliber_note.md）；critic 保留意见①建议后续轮评估尺寸阈值路由回退",
+    "variant_ladder": "plain triton 251.524µs（r004-op.perf-0008，−68.3% 负优化回退）→ cached-launch triton 158.212µs（r004-op.perf-0011，−5.86% 负优化回退）→ 单 gather 117.868µs（r004-op.perf-0013，+21.137% 采纳）；每步精度 4/4 bitwise pass（r004-op.accuracy-0007/0010/0012）"
+  },
+
+  "bound": {
+    "verdict": "HOST/LAUNCH 调度开销（host-dispatch-bound 胶水链；device 侧纯搬运无瓶颈）",
+    "confidence": 0.85,
+    "channel": "msopprof",
+    "artifact": "round-4/tuning/ConcatD/bound.json",
+    "basis": "msprof op CLI --aic-metrics=PipeUtilization 采集（round-4/tuning/ConcatD/msopprof，canonical T=1 loop，100 launch 窗口）：ConcatD 99 实例 Task Duration 均值 4.372µs——device 侧ConcatD 本体极小，链级时延由 host 侧 dispatch 与拷贝次数主导，机制 B（4 launch→1 gather）直击该主项"
+  },
+
+  "remaining_mechanisms": [],
+  "exhausted_mechanisms": [
+    {"mechanism": "M-B1-变体A/B：布局直写 Triton kernel（plain JITFunction launch 与 cached-CompiledKernel 直启两个实现变体）", "evidence": "run_test 正式读数：plain launch 251.524µs vs 冻结基线 149.46µs（-68.3%，task r004-op.perf-0008）；cached CompiledKernel 直启 158.212µs（-5.86%，task r004-op.perf-0011）。两轮精度均 4/4 bitwise pass（r004-op.accuracy-0007/0010）。结论：本栈 triton 单 launch host 成本（python JITFunction 段 ~250µs、launcher C 侧地板 ~150µs）高于其替换的 4 个 torch dispatch，冻结 microbench 口径下为负优化，回退。"},
+    {"mechanism": "M-A 静态输入物化提升（cache hoisting 变换结果）", "evidence": "结构性不适用（glue-waste-elimination §2.1 判据1 输入静态性不满足）：rearrange_mixed_qkv 的输入是激活张量（conv1d 输出逐 step 变化），非多次调用间不变的静态输入。本轮最终实现内的静态置换格缓存不属 M-A：缓存对象是纯形状函数（位置格、数据无关、无失效路径），是 M-B 实现的组成部分。"},
+    {"mechanism": "M-B2 l2norm×2 折叠进同一 kernel", "evidence": "不实施：l2norm×2 位于 rearrange 下游的 _forward_core 链内，不在本轮冻结基准恒等链（rearrange_mixed_qkv 单函数）内，折叠须扩量具换口径并重建基线（round-4 单轮预算内不展开）；且最终实现已定型为单 gather（无自定义 kernel 体可折叠），l2norm 折叠的收益面需独立归因。"},
+    {"mechanism": "M-P record-only：向 vllm 上游报告 eager 路径劣化", "evidence": "record-only：非代码改动。cat+切片往返本为 torch.compile 单拷贝 kernel 设计、eager 路径劣化；本轮 M-B1 落地后该 eager 劣化在生产路径已消除（4 kernel→1 gather、dispatch 11→6、+21.14%），上游建议随收口归档。"}
+  ],
+
+  "tree_final": "工程仓 /vllm-workspace/vllm-ascend = HEAD c21cfc80d + 370a9fcdd0df970f5abb096ec13551d875cceab48a14c9978cdad523a5b3c4c2（三件一体 M-B1，git diff 8636B；当前树 git diff、rounds/1/patch.diff、rounds/2/patch.diff 三方逐字节同指纹，2026-11-05 会话内实测核验）；测后零改码",
+  "rollback_path": "round-4/tuning/ConcatD/rounds/1/patch.diff（git apply -R 可精确回退；或对三件 git checkout + 删除新文件 gdn_rearrange.py）",
+
+  "closure_prereqs": {
+    "same_fingerprint_machine_readings": "rounds/1/accuracy.json（r004-op.accuracy-0012，pass=true，measured_diff_sha256=370a9fcd…）+ rounds/1/perf.json（r004-op.perf-0013，measured=true，after_us=117.868，measured_diff_sha256=370a9fcd…）；当前树 git diff sha256=370a9fcd…（2026-11-05 会话内实测核验）= rounds/2/patch.diff = rounds/1/patch.diff——编辑、声明与机器读数四方同指纹对账闭环（轮 2 代码零改动重提，指纹口径下轮 1 读数对其继续有效）",
+    "keyed_critic": "round-4/tuning/ConcatD/critic.json：verdict=advise，edit_round=2 键控，evidence 引用 rounds/2/patch.diff + comparison.md + bound.json + 4 份补证材料；critic-0018 首审 redirect 的三缺口（精度报告本体/accuracy_covers 链/shape-dtype 栏）已由补证材料与复审闭合",
+    "contract_violations_pending": "无未清 contract_violation：本轮调起无「被接纳提案执行失败」任务清单；历史被拒均为提案门禁静态校验（op.plan args_incomplete×4 / evidence_incomplete×1），无任务级执行失败需要同 kind 成功重跑清账",
+    "run_test_in_accept": "run_test 在 ACCEPT 子状态被控制面拒绝（hint：本子状态推进不靠测量）；同指纹读数按四方指纹对账申报如上，测量主权与复测裁决归控制面"
+  },
+
+  "kernel_disappearance_confirmation": "glue 3.4 门 3 待审查侧复采核实：改后采集窗口内 ConcatD 及同链 reshape 物化拷贝 kernel 应消失、由单 gather kernel 替代——bound.json 采集为基线侧（msopprof/20261105-070750，ConcatD 99 实例在场），改后复采归控制面/审查，本轮不代跑",
+
+  "e2e_note": "本结论仅为算子级（链级 microbench）净收益 +21.137%（149.46→117.868µs，同口径前后对照，in_noise=false，超 5.0% 目标与 ±5% 噪声带）；整网吞吐收益由控制面在同口径下复验后裁决，此处不作主张。E2E 冻结口径（output_throughput 基线 70.123，轮间离散度 11.04% > 目标 5%）与本链级读数分属两口径，小于 11% 的 E2E 差异不可归因；链上界≈1-2% stage、案例经验乘子 ×2 → E2E 预期 2-4%（预期管理已在 plan rationale 声明）。",
+
+  "handover": "round-4/tuning/ConcatD/handover-attempt3-accept-submit-closure-prereqs-declared.md",
+  "evidence_pointers": {
+    "accuracy": "round-4/tuning/ConcatD/rounds/1/accuracy.json",
+    "perf": "round-4/tuning/ConcatD/rounds/1/perf.json",
+    "perf_bench_log": "round-4/tuning/ConcatD/rounds/1/perf_bench.log",
+    "baseline_bench_log": "round-4/tuning/ConcatD/baseline_bench.log",
+    "bound": "round-4/tuning/ConcatD/bound.json",
+    "msopprof": "round-4/tuning/ConcatD/msopprof/20261105-070750",
+    "critic": "round-4/tuning/ConcatD/critic.json",
+    "plan": "round-4/tuning/ConcatD/plan.json",
+    "scope": "round-4/tuning/ConcatD/scope.json",
+    "patch": "round-4/tuning/ConcatD/rounds/1/patch.diff（=rounds/2/patch.diff=当前树 git diff，370a9fcd…）",
+    "materials": ["round-4/tuning/ConcatD/accuracy_covers.md", "round-4/tuning/ConcatD/precision_report.md", "round-4/tuning/ConcatD/caliber_note.md", "round-4/tuning/ConcatD/fallback_selfcheck.py"]
+  }
+}

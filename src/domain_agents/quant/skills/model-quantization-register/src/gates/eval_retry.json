@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/eval_valid.py",
+  "expect": "pass",
+  "mode": "invalid"
+}

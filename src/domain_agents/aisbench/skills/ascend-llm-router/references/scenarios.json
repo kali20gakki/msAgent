@@ -1,0 +1,236 @@
+{
+  "schema_version": "top-input-scenarios/1",
+  "coverage": "只登记已有 example 的路由，不是支持范围的全部。owned 的其余组合、单机 PD、双机 PD 评测、双机混部其余组合均无示例，按 references/top-input.md §2 与 contract.md 组装，不得因缺示例改判运行时模式。self 是 existing 的节点标记，不单独设场景。",
+  "scenarios": [
+    {
+      "id": "colocated-existing-deploy-only",
+      "action": "deploy_only",
+      "eval_mode": null,
+      "topology": "colocated",
+      "runtime": "existing_container",
+      "example": "examples/colocated-existing-deploy-only.json",
+      "playbook": "playbooks/colocated-existing-deploy-only.md",
+      "required_facts": [
+        "task.action=deploy_only",
+        "task.on_idle=keep_service",
+        "nodes.<id>.container",
+        "nodes.<id>.container.self=true",
+        "nodes.<id>.container_work_root",
+        "nodes.<id>.network",
+        "nodes.<id>.model_paths",
+        "envs.aisbench_env.python",
+        "deployment.topology=colocated",
+        "deployment.instances[0].devices",
+        "deployment.instances[0].ports.http"
+      ],
+      "cli": [
+        "prepare-inputs (stage=deploy)",
+        "package-runtime",
+        "draft-review",
+        "freeze-inputs",
+        "check-ready",
+        "publish-task",
+        "start-task",
+        "deploy"
+      ]
+    },
+    {
+      "id": "colocated-owned-deploy-eval-acc",
+      "action": "deploy_and_eval",
+      "eval_mode": "acc",
+      "topology": "colocated",
+      "runtime": "owned_container",
+      "example": "examples/colocated-owned-deploy-eval-acc.json",
+      "playbook": "playbooks/colocated-owned-deploy-eval-acc.md",
+      "required_facts": [
+        "task.action=deploy_and_eval",
+        "task.eval_mode=acc",
+        "nodes.<id>.model_paths",
+        "deployment.image（sha256 摘要）",
+        "nodes.<id>.network",
+        "envs.aisbench_env.python",
+        "deployment.topology=colocated",
+        "evaluation.tester",
+        "evaluation.tester.datasets.<dataset-id>",
+        "evaluation.dataset"
+      ],
+      "cli": [
+        "package-runtime",
+        "draft-review",
+        "freeze-inputs",
+        "check-ready",
+        "publish-task",
+        "start-task",
+        "deploy",
+        "eval",
+        "release (on_idle=release_owned)"
+      ]
+    },
+    {
+      "id": "colocated-existing-deploy-eval-perf",
+      "action": "deploy_and_eval",
+      "eval_mode": "perf",
+      "topology": "colocated",
+      "runtime": "existing_container",
+      "example": "examples/colocated-existing-deploy-eval-perf.json",
+      "playbook": "playbooks/colocated-existing-deploy-eval-perf.md",
+      "required_facts": [
+        "task.action=deploy_and_eval",
+        "task.eval_mode=perf",
+        "nodes.<id>.container",
+        "nodes.<id>.container.self=true",
+        "nodes.<id>.container_work_root",
+        "nodes.<id>.network",
+        "nodes.<id>.model_paths",
+        "deployment.topology=colocated",
+        "envs.aisbench_env.python",
+        "evaluation.tester",
+        "evaluation.tester.datasets.synthetic"
+      ],
+      "cli": [
+        "package-runtime",
+        "draft-review",
+        "freeze-inputs",
+        "check-ready",
+        "publish-task",
+        "start-task",
+        "deploy",
+        "eval",
+        "release (on_idle=release_owned)"
+      ]
+    },
+    {
+      "id": "colocated-existing-deploy-eval-acc",
+      "action": "deploy_and_eval",
+      "eval_mode": "acc",
+      "topology": "colocated",
+      "runtime": "existing_container",
+      "example": "examples/colocated-existing-deploy-eval-acc.json",
+      "playbook": "playbooks/colocated-existing-deploy-eval-acc.md",
+      "required_facts": [
+        "task.action=deploy_and_eval",
+        "task.eval_mode=acc",
+        "nodes.<id>.container",
+        "nodes.<id>.container.self=true",
+        "nodes.<id>.container_work_root",
+        "nodes.<id>.network",
+        "nodes.<id>.model_paths",
+        "envs.aisbench_env.python",
+        "deployment.topology=colocated",
+        "evaluation.tester",
+        "evaluation.tester.datasets.<dataset-id>",
+        "evaluation.dataset"
+      ],
+      "cli": [
+        "package-runtime",
+        "draft-review",
+        "freeze-inputs",
+        "check-ready",
+        "publish-task",
+        "start-task",
+        "deploy",
+        "eval",
+        "release (on_idle=release_owned)"
+      ]
+    },
+    {
+      "id": "colocated-dual-host-existing-deploy-eval-perf",
+      "action": "deploy_and_eval",
+      "eval_mode": "perf",
+      "topology": "colocated",
+      "runtime": "existing_container",
+      "example": "examples/colocated-dual-host-existing-deploy-eval-perf.json",
+      "playbook": "playbooks/colocated-dual-host-existing-deploy-eval-perf.md",
+      "required_facts": [
+        "task.action=deploy_and_eval",
+        "task.eval_mode=perf",
+        "nodes.<id>.container（每个节点）",
+        "nodes.<control-node>.container.self=true",
+        "nodes.<id>.container_work_root（每个节点）",
+        "nodes.<id>.network（每个节点）",
+        "nodes.<id>.model_paths（每个节点）",
+        "envs.aisbench_env.python",
+        "deployment.topology=colocated",
+        "deployment.instances[0].nodes（跨两节点 mixed）",
+        "deployment.instances[0].ports.http + ports.master",
+        "evaluation.tester",
+        "evaluation.tester.datasets.synthetic"
+      ],
+      "cli": [
+        "package-runtime",
+        "draft-review",
+        "freeze-inputs",
+        "check-ready",
+        "publish-task",
+        "start-task",
+        "model-sync",
+        "deploy",
+        "eval",
+        "release (on_idle=release_owned)"
+      ]
+    },
+    {
+      "id": "pd-dual-host-existing-deploy-only",
+      "action": "deploy_only",
+      "eval_mode": null,
+      "topology": "pd",
+      "runtime": "existing_container",
+      "example": "examples/pd-dual-host-existing-deploy-only.json",
+      "playbook": "playbooks/pd-dual-host-existing-deploy-only.md",
+      "required_facts": [
+        "task.action=deploy_only",
+        "task.on_idle=keep_service",
+        "nodes.<id>.container（每个节点）",
+        "nodes.<control-node>.container.self=true",
+        "nodes.<id>.container_work_root（每个节点）",
+        "nodes.<id>.network（每个节点）",
+        "nodes.<id>.model_paths（每个节点）",
+        "envs.aisbench_env.python（每个节点共用）",
+        "nodes.<proxy-node>.paths.proxy_program",
+        "deployment.topology=pd",
+        "deployment.kv_transfer.connector",
+        "deployment.instances（prefill + decode + proxy）",
+        "deployment.endpoint.instance=<proxy>"
+      ],
+      "cli": [
+        "prepare-inputs (stage=deploy)",
+        "package-runtime",
+        "draft-review",
+        "freeze-inputs",
+        "check-ready",
+        "publish-task",
+        "start-task",
+        "deploy"
+      ]
+    },
+    {
+      "id": "eval-only-external-acc",
+      "action": "eval_only",
+      "eval_mode": "acc",
+      "topology": null,
+      "runtime": null,
+      "example": "examples/eval-only-external-acc.json",
+      "playbook": "playbooks/eval-only-external-acc.md",
+      "required_facts": [
+        "task.action=eval_only",
+        "task.eval_mode=acc",
+        "nodes.<id>.host=控制端兼测试机",
+        "evaluation.service.endpoint",
+        "evaluation.service.model",
+        "evaluation.tester",
+        "evaluation.tester.datasets.<dataset-id>",
+        "evaluation.dataset"
+      ],
+      "cli": [
+        "prepare-inputs (stage=eval)",
+        "package-runtime",
+        "draft-review",
+        "freeze-inputs",
+        "check-ready",
+        "publish-task",
+        "start-task",
+        "eval"
+      ]
+    }
+  ]
+}

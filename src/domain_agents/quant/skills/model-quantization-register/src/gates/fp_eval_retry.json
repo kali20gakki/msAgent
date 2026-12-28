@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/fp_eval_ok.py",
+  "expect": "pass",
+  "mode": "invalid"
+}

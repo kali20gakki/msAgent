@@ -1,0 +1,4 @@
+{
+  "description": "The msAgent Tuner pane: start or watch a Tuner run, its phases and tasks, and the Agent SDK's root agent and native subagents as they work",
+  "modules": ["./register.ts"]
+}

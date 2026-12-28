@@ -1,0 +1,16 @@
+{
+  "observation": {
+    "status": "failed",
+    "state_failure": "transient",
+    "source": {
+      "kind": "test",
+      "code": "transient"
+    }
+  },
+  "verdict": {
+    "run_outcome": "fail"
+  },
+  "budget": {
+    "quant_retries": 1
+  }
+}

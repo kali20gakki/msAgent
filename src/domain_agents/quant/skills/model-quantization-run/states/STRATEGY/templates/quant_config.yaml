@@ -1,0 +1,8 @@
+apiversion: <apiversion>
+spec:
+  process: <process>
+  runner: <runner>
+  save:
+    - type: "ascendv1_saver"
+      part_file_size: 4
+  dataset: <dataset>

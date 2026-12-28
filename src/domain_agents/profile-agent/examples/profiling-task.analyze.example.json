@@ -1,0 +1,20 @@
+{
+  "purpose": "分析已有 Profiling 数据，识别主要性能瓶颈",
+  "data_source": {
+    "type": "existing",
+    "profiles": [
+      {
+        "path": "/path/to/profile_output",
+        "stage_hint": "prefill"
+      }
+    ]
+  },
+  "requirements": [
+    "检查 Profiling 数据的完整性",
+    "分析主要热点算子及其耗时分布",
+    "给出性能瓶颈判断、证据及优化建议"
+  ],
+  "output": {
+    "analysis_dir": "./results/prefill/analysis"
+  }
+}

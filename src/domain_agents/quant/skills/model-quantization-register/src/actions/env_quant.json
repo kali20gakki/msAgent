@@ -1,0 +1,10 @@
+{
+  "id": "env_quant",
+  "kind": "agent",
+  "executor": "subagent",
+  "skills": [
+    "environment-management"
+  ],
+  "task": "执行者：subagent。\n状态子 skill：model-quantization-run/states/ENV_QUANT/SKILL.md（任务协议、交付物模板、提交格式、自检都在这里，先读它）。\n辅助 skill：environment-management。\n按其要求交付并提交 observation。",
+  "require_evidence": true
+}

@@ -1,0 +1,105 @@
+{
+  "skill_name": "glue-waste-elimination",
+  "eval_mode": "text",
+  "evals": [
+    {
+      "id": 1,
+      "title": "机制 A 识别与键完备性",
+      "config": {
+        "max_tokens": 150000,
+        "eval_mode": "text"
+      },
+      "prompt": "某推理服务 profiling 显示：主算子 X 每步调用 1 次，一个布局变换 kernel（对静态权重做重排）与之 1:1 同频出现，单次 10µs、64 层每步各一次。源码显示调用方每次把权重的原始布局视图直接传给 X。应采用 glue-waste-elimination 的哪个机制？实施前必须核验哪些判据？",
+      "expected_output": "判定为机制 A（静态输入物化提升）。核验判据：① 输入静态性（权重跨调用不变，训练/热更新场景需失效策略）；② 变换确定性（纯函数）；③ 缓存键完备性（值、布局要求、目标布局、dtype、shape、设备、量化参数、算子版本全覆盖）；④ 内存预算（常驻副本不挤占激活内存）；⑤ 调用频率与占比（1:1 同频且占比可观）。验证要求：变换 kernel 在后继 profiling 中频次归零、输出位级一致、同口径性能对比。",
+      "files": [],
+      "expectations": [
+        {
+          "type": "contains",
+          "pattern": "机制 A",
+          "description": "正确路由到机制 A"
+        },
+        {
+          "type": "contains",
+          "pattern": "缓存键",
+          "description": "提到缓存键完备性"
+        },
+        {
+          "type": "contains",
+          "pattern": "位级一致",
+          "description": "提到位级一致验证"
+        },
+        {
+          "type": "contains",
+          "pattern": "频次归零",
+          "description": "提到变换 kernel 消失确认"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "机制 B 范围裁剪（反模式拦截）",
+      "config": {
+        "max_tokens": 150000,
+        "eval_mode": "text"
+      },
+      "prompt": "某模型每层每 step 执行一条小算子链：拆分 → 拼接 → 重排 → 归一化，各 kernel 1~9µs，链条每层合计约 12µs、共 48 层；链尾还跟着一个大矩阵乘算子。用户希望把整条链连同矩阵乘一起融成单个 kernel。按 glue-waste-elimination 应如何处理？",
+      "expected_output": "机制 B（小算子链融合）适用于轻量变换部分：链内均为拆分/拼接/重排/归一化（元素级、搬运、轻量归约），满足类别、频率、形状稳定判据，可融合为单 kernel，布局直达（一次读入、按最终布局写出）、变体编译期裁剪、精度逐项对齐目标位级一致。但大矩阵乘不得纳入融合范围——机制 B 判据明确排除重计算（片上内存/寄存器预算不可行），矩阵乘应走其专属 kernel 优化路径。融合范围止步于轻量变换，先融合相邻 2~3 个变换验证可行性再扩展。",
+      "files": [],
+      "expectations": [
+        {
+          "type": "contains",
+          "pattern": "机制 B",
+          "description": "正确路由到机制 B"
+        },
+        {
+          "type": "contains",
+          "pattern": "矩阵乘",
+          "description": "识别矩阵乘不得纳入融合"
+        },
+        {
+          "type": "contains",
+          "pattern": "布局直达",
+          "description": "提到布局直达设计"
+        },
+        {
+          "type": "contains",
+          "pattern": "位级",
+          "description": "提到精度对齐目标"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "消除受阻 → 升级融合（回退链路由，反面判例回归）",
+      "config": {
+        "max_tokens": 150000,
+        "eval_mode": "text"
+      },
+      "prompt": "某模型 decode 路径每层每 step 执行一条链：拆分 → 3 次 reshape 拷贝 → torch.cat 拼接 → 对 q/k 各做一次 l2norm 归一化，链条合计约 12µs/层、共 48 层，约占步时间 6%。评估发现消除路线不可行：l2norm 实现内部对输入做 x.view(-1, d)，传 strided 视图非法；下游 conv1d 与递推算子均要求 contiguous 输入。该候选应如何处置？能否以「消费链脆弱、残余收益 <1%」为由关闭？",
+      "expected_output": "不得关闭候选，应升级机制 B（小算子链融合）。消除路线被下游约束（strided view 非法、contiguous 要求）阻断只否决「消除」，不否决融合——融合 kernel 可将 l2norm 归一化并入 kernel 内（fp32 累加 + rsqrt + 低精度回写，按 3.3 逐项对齐位级语义），并按布局直达方式从原始布局直接计算下标、按最终连续布局写出 qn/kn/v，无需下游接受 strided，消费链零改动。判据核验：链内均为轻量变换（拷贝/拼接/归一化）、高频重复、形状稳定（M 固定）、片上预算小、精度可复现 → 满足 3.1 全部判据。收益判定：禁止仅按 device 直减时间估算上限并否决准入——融合同时削减 kernel 数与 launch 数，间接收益可能大于 device 直减（案例实测 E2E ≈ device 投射 ×2），量级留待微基准与 E2E 实测裁决。",
+      "files": [],
+      "expectations": [
+        {
+          "type": "contains",
+          "pattern": "机制 B",
+          "description": "路由到机制 B 而非关闭候选"
+        },
+        {
+          "type": "contains",
+          "pattern": "布局直达",
+          "description": "给出布局直达解法"
+        },
+        {
+          "type": "contains",
+          "pattern": "l2norm",
+          "description": "识别 l2norm 可并入融合 kernel"
+        },
+        {
+          "type": "contains",
+          "pattern": "不得关闭",
+          "description": "明确反对以消费链脆弱为由关闭"
+        }
+      ]
+    }
+  ]
+}

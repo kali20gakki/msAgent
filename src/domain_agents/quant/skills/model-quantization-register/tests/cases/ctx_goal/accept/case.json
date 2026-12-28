@@ -1,0 +1,19 @@
+{
+  "observation": {
+    "status": "ok",
+    "model_path": "/mnt/weight/Qwen3-8B",
+    "model_type": "Qwen3-8B",
+    "save_path": "round_1/quantized",
+    "device_type": "npu",
+    "device_indices": [
+      7
+    ],
+    "accuracy_requirement": {
+      "per_dataset": {
+        "gpqa_main": {
+          "max_loss": 1.0
+        }
+      }
+    }
+  }
+}

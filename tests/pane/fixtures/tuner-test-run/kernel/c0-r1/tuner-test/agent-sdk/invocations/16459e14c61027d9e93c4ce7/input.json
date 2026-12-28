@@ -1,0 +1,50 @@
+{
+ "run_id": "tuner-test",
+ "invocation_id": "25a0da5bfb7b46eb9ab6f25b56393b84",
+ "parent_invocation_id": null,
+ "role_id": "test-main",
+ "backend": {
+  "adapter": "claude",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "env": "[REDACTED]"
+ },
+ "prompt": "Run the complete synthetic tuner test. run_token=f6b4b59c538a3966169f2cfc. Invoke your dispatch skill, perform all three direct child calls, ensure the optimizer performs its nested reviewer call, then invoke your summary skill. Each role must call its own fixture tool and preserve its receipt.",
+ "system_prompt": "# Tuner 测试：主角色\n\n你负责协调合成的算子优化任务。这是 SDK 集成测试，所有耗时均为合成测试数值，\n不是真实硬件测量结果。\n\n先调用 `test-dispatch` 这个 Skill，由它规定委派流程。\n子调用返回后，调用 `test-summary` 这个 Skill 汇总最终结果。\n\n将分析、优化、复核任务分别交给 `test-analyst`、`test-optimizer` 和 `test-reviewer` 子 Agent。\n不得代替它们完成任务，也不得编造子调用结果。子调用必须按顺序执行。\n每次子 Agent 必须成功完成，且返回的业务数据是非 `null` 的对象；\n否则如实返回失败结果。\n\n最终提供简要说明和以下结构化业务结果：\n`{\"role_id\":\"test-main\",\"run_token\":\"...\",\"receipt\":\"...\",\n\"analysis\":{...},\"optimization\":{...},\"final_review\":{...}}`。\n完整保留子角色实际返回的 `data` 对象，包括各自回执。\n最终复核必须使用 `scop",
+ "workspace": "./kernel/c0-r1/tuner-test/workspace",
+ "run_dir": "./kernel/c0-r1/tuner-test",
+ "resume": null,
+ "timeout_sec": 1200,
+ "max_turns": 40,
+ "approval_policy": "approve",
+ "tool_policy": {
+  "builtin": [
+   "read_file"
+  ],
+  "application": [
+   "get_main_fixture"
+  ],
+  "mcp": []
+ },
+ "skills": [
+  {
+   "id": "test-dispatch",
+   "path": "/repo/msagent/examples/tuner-test/skills/test-dispatch/SKILL.md",
+   "aliases": [
+    "demo:test-dispatch"
+   ]
+  },
+  {
+   "id": "test-summary",
+   "path": "/repo/msagent/examples/tuner-test/skills/test-summary/SKILL.md",
+   "aliases": [
+    "demo:test-summary"
+   ]
+  }
+ ],
+ "mcp_servers": [],
+ "subagents": [
+  "test-analyst",
+  "test-optimizer",
+  "test-reviewer"
+ ]
+}

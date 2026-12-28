@@ -1,0 +1,42 @@
+version: 1
+backend: claude
+backends:
+  claude: {}
+skill_roots:
+  aisbench: ../aisbench/skills
+roles:
+  optix:
+    post_run_accuracy_test: false
+    post_run_performance_test: false
+    system_prompt:
+      files: [SKILL.md, metrics-diagnosis.md]
+    tools:
+      builtin: [read_file, search, write_file, edit_file, shell]
+      application: [report_progress]
+    limits: {}
+    subagents:
+    - aisbench-agent
+
+  aisbench-agent:
+    description: >-
+      Ascend vLLM 模型服务子代理（deploy-eval-v2 CLI），负责部署、评测和释放。
+      按 AISBench 包的任务契约执行；不决定保留/回退/停止、不做 profiling、不改源码。
+    system_prompt:
+      files:
+      - ../aisbench/AGENTS.md
+    skills:
+    - aisbench:ascend-llm-router
+    - aisbench:ascend-llm-plan
+    - aisbench:ascend-llm-deployment
+    - aisbench:ascend-llm-eval
+    - aisbench:ascend-llm-release
+    tools:
+      builtin:
+      - read_file
+      - search
+      - write_file
+      - edit_file
+      - shell
+      application: []
+      mcp: []
+    limits: {}

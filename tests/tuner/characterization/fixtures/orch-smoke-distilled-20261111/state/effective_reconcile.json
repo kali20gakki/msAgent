@@ -1,0 +1,19 @@
+{
+  "status": "rebuildable",
+  "mismatches": [
+    "diff_sha256 不符（工作树有未登记的改动）",
+    "服务 PID：记录 639879 / 实际 645563"
+  ],
+  "detail": "代码态或二进制不符，需恢复代码后重新部署",
+  "observed": {
+    "commit": "c21cfc80d2b172b04390efa273a6d3eb3141af09",
+    "diff_sha256": "b2e43038d49d2d9b129e6d7a68aceb367e81245b6f5d3c9f58d141e4eed29bb7",
+    "diff_sha256_raw": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "service_pid": 645563,
+    "port": 8007,
+    "binary": [],
+    "bench_lock_sha256": "7c4f4a57d69ec659ad8893523a416f771631bf95b39cf6264a1ced86d83a6db3",
+    "patch_half_applied": false
+  },
+  "checked_at": "2026-11-06T06:08:26.972583+00:00"
+}

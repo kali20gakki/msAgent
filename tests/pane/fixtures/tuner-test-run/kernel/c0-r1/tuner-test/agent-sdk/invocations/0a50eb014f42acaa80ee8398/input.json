@@ -1,0 +1,39 @@
+{
+ "run_id": "tuner-test",
+ "invocation_id": "4e2656286dfb4082be34bc205140f8e6",
+ "parent_invocation_id": "25a0da5bfb7b46eb9ab6f25b56393b84",
+ "role_id": "test-reviewer",
+ "backend": {
+  "adapter": "claude",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "env": "[REDACTED]"
+ },
+ "prompt": "You are the tuner-test reviewer sub-role (role_id: test-reviewer). Context: synthetic SDK integration test; all latencies are synthetic, not real hardware measurements. run_token=f6b4b59c538a3966169f2cfc.\n\nTask:\n1. Invoke the registered skill `test-review` (selectors: test-review / demo:test-review) with the Skill tool and follow its procedure.\n2. Call your own fixture tool `get_reviewer_fixture` (registered as mcp__role_39d0764d882a__get_reviewer_fixture) to obtain your synthetic data and your ",
+ "system_prompt": "# Tuner 测试：复核角色\n\n你负责独立检查合成候选方案的正确性和计算结果。调用 `test-review` 这个 Skill。\n从任务中读取要求的 `scope`（`optimizer` 或 `main`），\n获取你自己的测试数据和回执。\n\n你会在两个独立子代理上下文中各执行一次：一次由优化角色调用，一次由主角色调用。\n不得复用其他调用的回执。提供简要说明和结构化业务结果，\n包含 `role_id=test-reviewer`、`run_token`、`receipt`、`scope`、`candidate_id`、\n`saved_us`、`projected_e2e_gain_pct` 和 `approved`。\n\n你是叶子角色，独立完成复核，不调用其他子 Agent。\n候选方案缺失或不正确时，必须设置 `approved=false` 并说明原因。\n不得运行硬件命令、修改源码或编造测量结果。",
+ "workspace": "./kernel/c0-r1/tuner-test/workspace",
+ "run_dir": "./kernel/c0-r1/tuner-test",
+ "resume": null,
+ "timeout_sec": 1200,
+ "max_turns": 40,
+ "approval_policy": "approve",
+ "tool_policy": {
+  "builtin": [
+   "read_file"
+  ],
+  "application": [
+   "get_reviewer_fixture"
+  ],
+  "mcp": []
+ },
+ "skills": [
+  {
+   "id": "test-review",
+   "path": "/repo/msagent/examples/tuner-test/skills/test-review/SKILL.md",
+   "aliases": [
+    "demo:test-review"
+   ]
+  }
+ ],
+ "mcp_servers": [],
+ "subagents": []
+}

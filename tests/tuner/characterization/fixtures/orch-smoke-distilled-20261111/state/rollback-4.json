@@ -1,0 +1,42 @@
+{
+  "round": 4,
+  "executed": true,
+  "verified": true,
+  "verify_unavailable": false,
+  "unavailable_note": "",
+  "target_commit": null,
+  "steps": {
+    "verify_mode": "full",
+    "target_source": "双缺（参数无 target_commit、生效态无记录〔keep 未跑〕）——按丢弃未提交改动语义回退到 HEAD",
+    "verify_form": "python_layer",
+    "restore_code": "/vllm-workspace/vllm-ascend：主工作树已丢弃已跟踪改动，按名单处理 0 个新建文件；另按 git 真态动态摘除 1 个名单外索引新条目（vllm_ascend/ops/triton/fla/gdn_rearrange.py）",
+    "trees": [
+      "/vllm-workspace/vllm-ascend"
+    ],
+    "health_timeout_sec": 900.0,
+    "health_wait_sec": 290.0,
+    "restart_service": "就绪（290s）",
+    "verify": {
+      "code_ok": true,
+      "code_note": "各树无已跟踪改动",
+      "effective": {
+        "new_process": true,
+        "maps": false,
+        "no_jit_fallback": true,
+        "maps_note": "python 层改动不经 mmap，该层对本形态不适用非未通过——生效证据＝进程新起（重启加载 HEAD 版 .py）＋冒烟；maps 实测照记：maps 中未见期望的加载路径：/vllm-workspace/vllm-ascend、/vllm-workspace/vllm-ascend/vllm_ascend",
+        "smoke_note": "冒烟请求（model=Qwen3.8-27B）→ HTTP 200",
+        "layer_status": {
+          "new_process": "pass",
+          "maps": "fail",
+          "smoke": "pass"
+        },
+        "layer_notes": {
+          "new_process": "新进程号 591468（旧 None）",
+          "maps": "python 层改动不经 mmap，该层对本形态不适用非未通过——生效证据＝进程新起（重启加载 HEAD 版 .py）＋冒烟；maps 实测照记：maps 中未见期望的加载路径：/vllm-workspace/vllm-ascend、/vllm-workspace/vllm-ascend/vllm_ascend",
+          "smoke": "冒烟请求（model=Qwen3.8-27B）→ HTTP 200"
+        }
+      },
+      "effective_status": "pass"
+    }
+  }
+}

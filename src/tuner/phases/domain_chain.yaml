@@ -1,0 +1,9 @@
+# 部署级域链。仅使用已接入的调优角色 quant、kernel、hyperparam。
+# chain_order 决定默认执行顺序；移除角色时同步删除其出边和入边。
+# 链首可达所有槽位（含自身），其余槽位可达后续槽位及链首。
+# 单次运行通过 --skip-domains 跳过角色；FINAL_BENCH、CLOSE、BLOCKED 由编排器管理。
+chain_order: [quant, kernel, hyperparam]
+transitions:
+  quant: [quant, kernel, hyperparam]
+  kernel: [hyperparam, quant]
+  hyperparam: [quant]

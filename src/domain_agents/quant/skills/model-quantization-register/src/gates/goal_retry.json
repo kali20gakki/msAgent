@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/goal_ok.py",
+  "expect": "pass",
+  "mode": "invalid"
+}

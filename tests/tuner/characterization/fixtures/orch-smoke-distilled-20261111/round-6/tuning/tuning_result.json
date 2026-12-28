@@ -1,0 +1,67 @@
+{
+  "op": "ConcatD",
+  "round": 6,
+  "source": "vllm-ascend",
+  "dsl": "torch",
+  "converged": true,
+  "build_failed": false,
+  "op_speedup_pct": 50.593,
+  "gain_threshold_pct": 5.0,
+  "critic_verdict": "approve",
+  "comparison": "round-6/tuning/comparison.md",
+  "precision_pass": true,
+  "precision_state": "三道门禁全过。进入门禁：基线板 baseline_board_20261106T044734Z.json precision=pass（mismatch=0，maxAbsErr=0.0，maxRelErr=0.0，量具修复后重测基线 kernel_avg_us=137770.8µs）。每轮门禁：r006-op.accuracy-0011 pass=true（先测后测性能；verdict_basis=exit_code+accuracy_regex；指纹 39dfcccc5fca6d7241bc3ec95936d49ca7e2bd1152941c2c3331fdd296c904a5；7 形态 T∈{1,2,3,7,8,180,1261} 全 OK——A 生产输出 vs 参考实现 int16 视图位级相等含特值行+shape/dtype/contiguous 契约，B l2norm_fwd 稠密索引消费者位级相等；RESULT: PASS）。性能步：r006-op.perf-0012 after=68068.5µs 同指纹。结论门禁：round board 复核 round1_board_20261106T050038Z.json precision=pass（mismatch=0，kernel_avg_us=68068.5 与 perf.json 一致）；comparison.md 由控制面审查前从两锚点生成（baseline_board_20261106T044734Z vs round1_board_20261106T050038Z，两侧 precision 均 pass）。",
+  "baseline": {
+    "metric": "mix_us（4 冻结生产形态按每窗 launch 权重加权的 per-call device 时间，direction=lower；站点=gdn rearrange_mixed_qkv 生产实现本体，bench 经 patch 模块 import 把当前树实现置于生产类上，编辑前后同仪器）",
+    "value_us": 137770.8,
+    "timing_method": "图重放短 kernel 纪律（accepted plan 口径）：每 case 10 eager warmup + 位级语义自检（失败 exit 3）+ 20 次 launch 捕入单张 NPUGraph + 30 轮图重放夹 npu device event，per-call=中位(elapsed)/20；mix_us=Σ(case_median_us×生产权重)，末行纯 JSON（timing_json_field=mix_us）",
+    "artifact": "round-6/tuning/ConcatD/baseline/baseline_board_20261106T044734Z.json",
+    "case_breakdown_us": "B8 [8,2560] 10.520×9648=101,497（73.7%）；B1 [1,2560] 5.249×6288=33,006（24.0%）；T180 12.409×96=1,191；T1261 21.634×96=2,077"
+  },
+  "after": {
+    "value_us": 68068.5,
+    "delta_pct": -50.593,
+    "speedup_pct": 50.593,
+    "in_noise": false,
+    "artifact": "round-6/tuning/ConcatD/rounds/1/perf.json",
+    "board_artifact": "round-6/tuning/ConcatD/rounds/1/round1_board_20261106T050038Z.json",
+    "task": "r006-op.perf-0012",
+    "fingerprint": "39dfcccc5fca6d7241bc3ec95936d49ca7e2bd1152941c2c3331fdd296c904a5"
+  },
+  "stop_conditions": {
+    "target_achieved": "达标：单轮 op 级改善 +50.593% ≥ 5.0% 目标线（gain_threshold_pct），且三道精度门禁全过（进入门=基线板 precision pass；每轮门=accuracy-0011 pass 先于 perf-0012；结论门=两侧板 precision 均 pass，comparison.md 审查前生成）。远超 ±5.0% 噪声带，in_noise=false。",
+    "candidates_exhausted": "机制清单收口（op.edit 提交件）：remaining_mechanisms=[]，exhausted_mechanisms=[M2/M3/M4] 各 {mechanism,evidence} 字典——M2 l2norm 并入同一 kernel（跨消费者语义，超单变量范围，plan 记录不动）、M3 输出侧 2-input v-cat（gdn.py:436 异站点，plan cases 已排除并记录）、M4 csrc 平面输出 kernel（备援，M1 已实测达标触发条件未成立）。达标停止优先于耗尽停止。",
+    "hardware_limit_evidence": null
+  },
+  "mechanisms_summary": {
+    "M1_fused_triton_rearrange_mechanism_B": "已行使并达标（本轮唯一变量）：gdn.py 新增 _REARRANGE_BLOCK=512 + _gdn_rearrange_qkv_kernel（triton，grid=(T,(q+k+v)/512)，每程序 512 元素行内 [q|k|v] 一次直写三块连续输出）+ AscendGatedDeltaNetAttention.rearrange_mixed_qkv 覆写（None 直通/空 T/非连续/非 512 倍数维度四路回退，回退体=原逐字语义）+ patch_qwen3_5.py 绑定一行（import 即生效，无生效门）。生产链 split→reshape(-1)×3→cat(dim=0) 的 4-kernel 序列（3×Slice 拷贝+ConcatD）→单 kernel。实测 mix 137770.8→68068.5µs（-50.593%）。bound 判读支撑：SCALAR BOUND（聚合 scalar 76.7%/峰值 96.8%；ConcatD scalar 84.4% med 4.48µs、Slice 58.7% med 2.18µs；B8/B1 小形态占 mix 97.7%，MTE 远未饱和）——4→1 消 3/4 launch 与对应 scalar 装载，数据搬运字节只减不增（大形态 19.4MB→12.9MB）。",
+    "M2_l2norm_fused_into_same_kernel": "记录不动（跨消费者语义）：l2norm_fwd 按 i_t*D 稠密索引消费 q/k 输出，并入同一 kernel 改变消费者 kernel 边界而非被测站点语义，超出本轮单变量范围。",
+    "M3_output_side_2input_vcat": "记录不动（异站点）：gdn.py:436 输出侧 2-input v-cat（E2E profile n=144/2824.4µs/窗），与被测站点异函数，并入会破坏单变量归因。",
+    "M4_csrc_flat_output_kernel": "备援未启动：cann_auto_clone 已预授权（克隆件 cann-ops-nn/ 在 run 目录），仅当 M1 triton 路实测失败时经新 op.plan 启动（届时补 align_command+effectiveness）；M1 已实测达标，触发条件未成立，关闭。"
+  },
+  "edits_this_round": [
+    {
+      "edit_round": 1,
+      "intent": "i-r006-0002",
+      "task": "r006-op.edit-0013",
+      "variable": "M1（机制 B 融合）：gdn.py _gdn_rearrange_qkv_kernel + rearrange_mixed_qkv 覆写（含四路回退）+ patch_qwen3_5.py L199 后绑定一行——rearrange 站点 4-kernel 序列→单 kernel；单变量=rearrange 站点布局直达",
+      "diff_artifact": "提交件 diff=工作树 git diff 原文（控制面从 /vllm-workspace/vllm-ascend 收 diff 并据它回退）；paste-exact 源=harness/m1_rearrange_draft.py（上树前机械核验逐字一致：模块级 kernel/常量全等、方法体 44/44 行全等）",
+      "files": ["vllm_ascend/ops/gdn.py", "vllm_ascend/patch/worker/patch_qwen3_5.py"],
+      "accuracy_task": "r006-op.accuracy-0011",
+      "perf_task": "r006-op.perf-0012"
+    }
+  ],
+  "engineering_tree_state": "/vllm-workspace/vllm-ascend：vllm_ascend/ops/gdn.py（+81）与 vllm_ascend/patch/worker/patch_qwen3_5.py（+1）两文件 M1 编辑在树，与 accuracy/perf 读数同指纹 39dfcccc…；py_compile 两文件通过；git status 仅这两文件；回退由控制面按提交件 diff 执行（或 git checkout -- vllm_ascend/ops/gdn.py vllm_ascend/patch/worker/patch_qwen3_5.py）",
+  "evidence_artifacts": [
+    "round-6/tuning/ConcatD/plan.json",
+    "round-6/tuning/ConcatD/scope.json",
+    "round-6/tuning/ConcatD/baseline/baseline_board_20261106T044734Z.json",
+    "round-6/tuning/ConcatD/rounds/1/accuracy.json",
+    "round-6/tuning/ConcatD/rounds/1/perf.json",
+    "round-6/tuning/ConcatD/rounds/1/round1_board_20261106T050038Z.json",
+    "round-6/tuning/ConcatD/bound_report.json",
+    "round-6/tuning/ConcatD/msopprof/20261106-044736/",
+    "harness/m1_rearrange_draft.py"
+  ],
+  "notes": "【口径】基准口径=accepted plan（量具修复重提后冻结）：benchmark_command=gdn_rearrange_bench.py --warmup 10 --rounds 30 --group 20（timing_json_field=mix_us，direction=lower），benchmark_files 声明 bench+common 两脚本入量具身份；anchor 276441.5µs/窗为 E2E 足迹参照（ConcatD 205659.8+Slice 70781.7），bench mix 基线 137770.8µs 同仪器冻结，前后对比成立。【量具修复史】连败两笔同根因（bench CAPTURE_LAUNCHES UnboundLocalError + common reference_rearrange/bits_equal 缺 import torch），均已修并沙箱冒烟验证后经 op.plan 重提（benchmark_files 声明）清账——修复只动 run 目录 harness，未进工程仓。【bound】SCALAR BOUND（初筛 r006-op.bound_analyze-0010，row_count=8556）：聚合 scalar 76.7%/96.8%，逐 kernel ConcatD 84.4%/4.48µs、Slice 58.7%/2.18µs；mix 分解 B8+B1 占 97.7% 与数据量脱钩；判读含三条反证与置信度 0.8（op.bound_verdict-0011 已接纳排队，agent_finished 时随 op.edit 按序落盘）。【预期 vs 实测】plan 预期 mix −80%±，实测 −50.593%：fused kernel 单发 device 开销高于乐观估计（B8 估 ~3µs 实测 ~5µs 量级），方向与机制账本一致，达标线远超。【整网预期管理】ConcatD 整机占比 2.201%，op 级 −50.593% 线性折算整网天花板 ~1.1%，低于 11.04% 轮间噪声带（3 轮）——整网收益由控制面同口径多轮复验裁决，本申报仅算子级结论。【精度语义】融合 kernel 输出与原 4-kernel 链位级相等（7 形态 int16 视图含 NaN/±0/非规格化特值行）、contiguous 契约不变、l2norm 消费者位级相等；回退分支覆盖 None/空 T/非连续/非 512 倍数维度；上游调用链由 E2E golden 一致率（底座 1.0）兜底。【预算】本会话 run_test 2/12（accuracy 1 + perf 1），bound_analyze 1/3。【回灌】候选已登记（i-r006-0002→r006-op.edit-0013）直达审查；REDEPLOY 阶段按 ascend-op-rebuild / vllm-operator-e2e-test Step 1 走，需三层生效确认与 rollback_path（回退件=本轮提交 diff 的逆 patch，纯 .py 两文件）。"
+}

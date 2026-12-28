@@ -1,0 +1,78 @@
+{
+ "role_id": "test-analyst",
+ "run_id": "tuner-test",
+ "invocation_id": "ce7c857caec24ac6a99fc9d805397d5e",
+ "status": "completed",
+ "text": "Skill `test-hotspot` applied: among the operator_tunable=true hotspots, transpose_copy (800 us) is selected as the largest. All latencies are synthetic test values from the deterministic tuner-test fixture, not real hardware measurements. Status: success. My own fixture tool call returned run_token=f6b4b59c538a3966169f2cfc with a per-call receipt; the tunable set is transpose_copy 800 us and matmul 500 us (host_wait 700 us is excluded because operator_tunable=false), so transpose_copy qualifies ",
+ "data": {
+  "status": "success",
+  "role_id": "test-analyst",
+  "run_token": "f6b4b59c538a3966169f2cfc",
+  "receipt": "fbcdc26485d3db0ca2bfe1f91920b8ec",
+  "selected_op": "transpose_copy",
+  "hotspot_us": 800,
+  "synthetic": true,
+  "selection_rule": "max latency_us among hotspots with operator_tunable=true",
+  "total_latency_us": 2000,
+  "tunable_latency_us": 1300,
+  "non_tunable_latency_us": 700,
+  "hotspots": [
+   {
+    "op": "transpose_copy",
+    "latency_us": 800,
+    "operator_tunable": true
+   },
+   {
+    "op": "matmul",
+    "latency_us": 500,
+    "operator_tunable": true
+   },
+   {
+    "op": "host_wait",
+    "latency_us": 700,
+    "operator_tunable": false
+   }
+  ],
+  "qualified_hotspots": [
+   "transpose_copy",
+   "matmul"
+  ],
+  "candidates": [
+   {
+    "id": "cache-layout",
+    "op": "transpose_copy",
+    "baseline_us": 800,
+    "candidate_us": 400,
+    "saved_us": 400,
+    "accuracy_pass": true,
+    "eligible": true
+   },
+   {
+    "id": "unsafe-skip",
+    "op": "transpose_copy",
+    "baseline_us": 800,
+    "candidate_us": 100,
+    "saved_us": 700,
+    "accuracy_pass": false,
+    "eligible": false
+   },
+   {
+    "id": "tile-copy",
+    "op": "transpose_copy",
+    "baseline_us": 800,
+    "candidate_us": 600,
+    "saved_us": 200,
+    "accuracy_pass": true,
+    "eligible": true
+   }
+  ],
+  "recommended_candidate": "cache-layout",
+  "recommended_saved_us": 400,
+  "projected_total_latency_us": 1600
+ },
+ "backend_session_id": "11446093-7899-4eed-a1eb-fa00c13c14e1",
+ "native_agent_id": "a9b35dd7222b61ba3",
+ "usage": {},
+ "trace_dir": "./kernel/c0-r1/tuner-test/agent-sdk/invocations/85f95649d962d482581f5f14",
+ "error": null
+}

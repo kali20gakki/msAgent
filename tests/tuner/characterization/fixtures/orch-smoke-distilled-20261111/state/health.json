@@ -1,0 +1,2365 @@
+{
+  "latest": {
+    "sampled_at": "2026-11-06T06:08:25.867534+00:00",
+    "values": {
+      "disk_free_gb": 5216.3,
+      "npu_devices": [
+        {
+          "id": 0,
+          "name": "910B4",
+          "health": "OK",
+          "power_w": 90.4,
+          "temp_c": 36.0,
+          "chip": 0,
+          "bus_id": "0000:C1:00.0",
+          "aicore_pct": 0.0,
+          "hbm_used_mb": 27874,
+          "hbm_total_mb": 32768
+        },
+        {
+          "id": 1,
+          "name": "910B4",
+          "health": "OK",
+          "power_w": 91.5,
+          "temp_c": 35.0,
+          "chip": 0,
+          "bus_id": "0000:01:00.0",
+          "aicore_pct": 0.0,
+          "hbm_used_mb": 27876,
+          "hbm_total_mb": 32768
+        },
+        {
+          "id": 2,
+          "name": "910B4",
+          "health": "OK",
+          "power_w": 93.5,
+          "temp_c": 36.0,
+          "chip": 0,
+          "bus_id": "0000:C2:00.0",
+          "aicore_pct": 0.0,
+          "hbm_used_mb": 27870,
+          "hbm_total_mb": 32768
+        },
+        {
+          "id": 3,
+          "name": "910B4",
+          "health": "OK",
+          "power_w": 92.6,
+          "temp_c": 35.0,
+          "chip": 0,
+          "bus_id": "0000:02:00.0",
+          "aicore_pct": 0.0,
+          "hbm_used_mb": 27869,
+          "hbm_total_mb": 32768
+        },
+        {
+          "id": 4,
+          "name": "910B4",
+          "health": "OK",
+          "power_w": 82.3,
+          "temp_c": 36.0,
+          "chip": 0,
+          "bus_id": "0000:81:00.0",
+          "aicore_pct": 0.0,
+          "hbm_used_mb": 2875,
+          "hbm_total_mb": 32768
+        },
+        {
+          "id": 5,
+          "name": "910B4",
+          "health": "OK",
+          "power_w": 88.4,
+          "temp_c": 36.0,
+          "chip": 0,
+          "bus_id": "0000:41:00.0",
+          "aicore_pct": 0.0,
+          "hbm_used_mb": 2942,
+          "hbm_total_mb": 32768
+        },
+        {
+          "id": 6,
+          "name": "910B4",
+          "health": "OK",
+          "power_w": 84.3,
+          "temp_c": 36.0,
+          "chip": 0,
+          "bus_id": "0000:82:00.0",
+          "aicore_pct": 0.0,
+          "hbm_used_mb": 3035,
+          "hbm_total_mb": 32768
+        },
+        {
+          "id": 7,
+          "name": "910B4",
+          "health": "OK",
+          "power_w": 84.5,
+          "temp_c": 37.0,
+          "chip": 0,
+          "bus_id": "0000:42:00.0",
+          "aicore_pct": 0.0,
+          "hbm_used_mb": 2874,
+          "hbm_total_mb": 32768
+        }
+      ],
+      "npu_temp_max_c": 37.0,
+      "npu_power_max_w": 93.5,
+      "service_rss_mb": 3101.2,
+      "service_pid": 645563,
+      "service_rss_baseline_mb": 3160.5,
+      "service_rss_growth": 0.98
+    },
+    "hard": [],
+    "soft": [],
+    "unknown": []
+  },
+  "samples": [
+    {
+      "sampled_at": "2026-11-06T04:47:34.996263+00:00",
+      "values": {
+        "disk_free_gb": 5218.8,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.7,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28090,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.8,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28082,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 86.9,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28076,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28075,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 118.4,
+            "temp_c": 39.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 4718,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 99.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2990,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.9,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2937,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 138.0,
+            "temp_c": 44.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 3896,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 44.0,
+        "npu_power_max_w": 138.0,
+        "service_rss_mb": 3160.5,
+        "service_pid": 591468,
+        "service_rss_baseline_mb": 3142.0,
+        "service_rss_growth": 1.01
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T04:52:19.182198+00:00",
+      "values": {
+        "disk_free_gb": 5217.61,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.0,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28088,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.9,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28082,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.0,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28076,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.0,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28075,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 118.4,
+            "temp_c": 40.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 4717,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 100.1,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2990,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.7,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2936,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 137.5,
+            "temp_c": 45.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 3895,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 45.0,
+        "npu_power_max_w": 137.5,
+        "service_rss_mb": 3160.5,
+        "service_pid": 591468,
+        "service_rss_baseline_mb": 3142.0,
+        "service_rss_growth": 1.01
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:04:49.844578+00:00",
+      "values": {
+        "disk_free_gb": 5216.31,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.1,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28088,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.8,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28082,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.0,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28076,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.0,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28075,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.1,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2955,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 94.7,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2942,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2975,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.5,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2985,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 94.7,
+        "service_rss_mb": 3160.5,
+        "service_pid": 591468,
+        "service_rss_baseline_mb": 3142.4,
+        "service_rss_growth": 1.01
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:04:51.147997+00:00",
+      "values": {
+        "disk_free_gb": 5216.31,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 83.9,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28088,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.9,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28082,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 86.9,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28076,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28075,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2955,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 94.7,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2942,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2975,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2985,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 94.7,
+        "service_rss_mb": 3160.5,
+        "service_pid": 591468,
+        "service_rss_baseline_mb": 3142.4,
+        "service_rss_growth": 1.01
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:06:48.959501+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.0,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28088,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.8,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28082,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 86.9,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28075,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 86.9,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28075,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.2,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2955,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 94.6,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2942,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2975,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.5,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2985,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 94.6,
+        "service_rss_mb": 3160.5,
+        "service_pid": 591468,
+        "service_rss_baseline_mb": 3142.4,
+        "service_rss_growth": 1.01
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:28:16.607203+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27945,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 85.1,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27946,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27940,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.2,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27938,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2874,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.5,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2878,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 37.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.5,
+            "temp_c": 37.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2873,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 37.0,
+        "npu_power_max_w": 88.5,
+        "service_rss_mb": 3158.2,
+        "service_pid": 639879,
+        "service_rss_baseline_mb": 3142.4,
+        "service_rss_growth": 1.01
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:28:17.746010+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 37.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27945,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 85.0,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27946,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27939,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.2,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27938,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2874,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.5,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2878,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.4,
+            "temp_c": 37.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2873,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 37.0,
+        "npu_power_max_w": 88.5,
+        "service_rss_mb": 3158.2,
+        "service_pid": 639879,
+        "service_rss_baseline_mb": 3143.0,
+        "service_rss_growth": 1.0
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:29:36.972260+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28015,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 85.0,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28016,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28010,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28008,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.1,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2874,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.3,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2878,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2873,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 88.3,
+        "service_rss_mb": 3158.4,
+        "service_pid": 639879,
+        "service_rss_baseline_mb": 3160.5,
+        "service_rss_growth": 1.0
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:30:51.295722+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28015,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 85.1,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28016,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28009,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.3,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28009,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.9,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2959,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 94.7,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2942,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 92.0,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2955,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.5,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2937,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 94.7,
+        "service_rss_mb": 3158.5,
+        "service_pid": 639879,
+        "service_rss_baseline_mb": 3160.5,
+        "service_rss_growth": 1.0
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:32:06.322120+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28015,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 85.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28017,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28010,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.3,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28008,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.5,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2874,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2877,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.5,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 88.4,
+        "service_rss_mb": 3158.5,
+        "service_pid": 639879,
+        "service_rss_baseline_mb": 3160.5,
+        "service_rss_growth": 1.0
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:32:07.448585+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28015,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 85.1,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28016,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28009,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.2,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28008,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2874,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.5,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2877,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.1,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.5,
+            "temp_c": 37.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 37.0,
+        "npu_power_max_w": 88.5,
+        "service_rss_mb": 3158.5,
+        "service_pid": 639879,
+        "service_rss_baseline_mb": 3160.5,
+        "service_rss_growth": 1.0
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:33:25.877545+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.1,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28015,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 85.1,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28016,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.0,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28009,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28009,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.3,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2959,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 94.6,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2942,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2873,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2938,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 94.6,
+        "service_rss_mb": 3158.5,
+        "service_pid": 639879,
+        "service_rss_baseline_mb": 3160.5,
+        "service_rss_growth": 1.0
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T05:33:27.103214+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28015,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 85.1,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28016,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28009,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 28009,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.1,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2958,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 94.5,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2942,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.1,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2938,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 94.5,
+        "service_rss_mb": 3158.5,
+        "service_pid": 639879,
+        "service_rss_baseline_mb": 3160.5,
+        "service_rss_growth": 1.0
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    },
+    {
+      "sampled_at": "2026-11-06T06:03:13.080997+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.0,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2907,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.8,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2909,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.0,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2885,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 86.9,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2884,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.1,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2939,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2877,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 89.8,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2943,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2946,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 89.8
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": [
+        "服务进程号未知，RSS 未采到"
+      ]
+    },
+    {
+      "sampled_at": "2026-11-06T06:03:14.231183+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.1,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2907,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.8,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2909,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 86.9,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2885,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2884,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2939,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2878,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2873,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2946,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 88.3
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": [
+        "服务进程号未知，RSS 未采到"
+      ]
+    },
+    {
+      "sampled_at": "2026-11-06T06:03:15.475092+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 83.9,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2908,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.8,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2909,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 86.9,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2886,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.0,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2885,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2939,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.3,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2878,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2873,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2946,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 90.2
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": [
+        "服务进程号未知，RSS 未采到"
+      ]
+    },
+    {
+      "sampled_at": "2026-11-06T06:03:16.702876+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.0,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2908,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.9,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2909,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 86.9,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2886,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2885,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2939,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.3,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2877,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2946,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 88.3
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": [
+        "服务进程号未知，RSS 未采到"
+      ]
+    },
+    {
+      "sampled_at": "2026-11-06T06:03:17.897685+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 83.9,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2908,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.9,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2909,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 86.9,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2886,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2885,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.2,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2939,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2877,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2946,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 88.3
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": [
+        "服务进程号未知，RSS 未采到"
+      ]
+    },
+    {
+      "sampled_at": "2026-11-06T06:03:19.062954+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.0,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2908,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.8,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2909,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.0,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2886,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 87.1,
+            "temp_c": 34.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2885,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.2,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2940,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.3,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2877,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.2,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2872,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2946,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 36.0,
+        "npu_power_max_w": 88.3
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": [
+        "服务进程号未知，RSS 未采到"
+      ]
+    },
+    {
+      "sampled_at": "2026-11-06T06:08:25.867534+00:00",
+      "values": {
+        "disk_free_gb": 5216.3,
+        "npu_devices": [
+          {
+            "id": 0,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 90.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C1:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27874,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 1,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 91.5,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:01:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27876,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 2,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 93.5,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:C2:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27870,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 3,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 92.6,
+            "temp_c": 35.0,
+            "chip": 0,
+            "bus_id": "0000:02:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 27869,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 4,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 82.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:81:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2875,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 5,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 88.4,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:41:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2942,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 6,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.3,
+            "temp_c": 36.0,
+            "chip": 0,
+            "bus_id": "0000:82:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 3035,
+            "hbm_total_mb": 32768
+          },
+          {
+            "id": 7,
+            "name": "910B4",
+            "health": "OK",
+            "power_w": 84.5,
+            "temp_c": 37.0,
+            "chip": 0,
+            "bus_id": "0000:42:00.0",
+            "aicore_pct": 0.0,
+            "hbm_used_mb": 2874,
+            "hbm_total_mb": 32768
+          }
+        ],
+        "npu_temp_max_c": 37.0,
+        "npu_power_max_w": 93.5,
+        "service_rss_mb": 3101.2,
+        "service_pid": 645563,
+        "service_rss_baseline_mb": 3160.5,
+        "service_rss_growth": 0.98
+      },
+      "hard": [],
+      "soft": [],
+      "unknown": []
+    }
+  ]
+}

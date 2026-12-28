@@ -1,0 +1,11 @@
+{
+  "round": "<N>",
+  "quant_config": {
+    "path": "round_<N>/quant_config.yaml",
+    "sha256": "<sha256>"
+  },
+  "inputs": {
+    "history_refs": []
+  },
+  "decision": "<本轮为什么选这个配置、与上一轮差在哪>"
+}

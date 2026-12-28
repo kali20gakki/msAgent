@@ -1,0 +1,25 @@
+{
+  "status": "ok",
+  "state_failure": null,
+  "round": "<N>",
+  "eval_result_path": "round_<N>/eval_result.json",
+  "eval": {
+    "datasets": {
+      "<数据集>": {
+        "score": "<分数>",
+        "config_digest": "<sha256>",
+        "evidence": {
+          "path": "eval/<数据集>/<原始输出>",
+          "sha256": "<sha256>",
+          "size_bytes": "<字节数>"
+        }
+      }
+    }
+  },
+  "evidence": [
+    {
+      "path": "round_<N>/eval_result.json",
+      "sha256": "<sha256>"
+    }
+  ]
+}

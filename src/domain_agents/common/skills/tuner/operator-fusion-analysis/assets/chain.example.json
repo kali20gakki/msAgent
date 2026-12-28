@@ -1,0 +1,159 @@
+{
+  "schema_version": 2,
+  "context": {
+    "model": "example-model",
+    "hardware": "Ascend 950DT",
+    "dtype": "bf16",
+    "shape": "tokens=128, hidden=4096",
+    "layout": "contiguous",
+    "calls_per_step": 32
+  },
+  "operators": [
+    {
+      "name": "rms_norm",
+      "kind": "norm",
+      "launch_us": 3.2,
+      "output_bytes": 1048576
+    },
+    {
+      "name": "rope",
+      "kind": "elementwise",
+      "launch_us": 2.1,
+      "output_bytes": 1048576
+    },
+    {
+      "name": "quant",
+      "kind": "quant",
+      "launch_us": 2.8,
+      "output_bytes": 524288
+    }
+  ],
+  "intermediates": [
+    {
+      "id": "norm_out",
+      "after": "rms_norm",
+      "bytes": 1048576,
+      "consumers": [
+        "rope"
+      ],
+      "external_consumers": [],
+      "is_graph_output": false,
+      "preserve_write": false
+    },
+    {
+      "id": "rope_out",
+      "after": "rope",
+      "bytes": 1048576,
+      "consumers": [
+        "quant"
+      ],
+      "external_consumers": [],
+      "is_graph_output": false,
+      "preserve_write": false
+    }
+  ],
+  "baseline": {
+    "accuracy_checked": true,
+    "kernel_us": 8.1,
+    "evidence_ref": "example-only/baseline.json"
+  },
+  "verification": {
+    "dependencies_verified": true,
+    "side_effects_safe": true,
+    "same_stream": true,
+    "on_chip_feasible": true,
+    "evidence_refs": [
+      "example-only/source-and-tiling-review.md"
+    ]
+  },
+  "estimate": {
+    "fused_launch_us": 3.2,
+    "effective_gm_bandwidth_gbps": 800,
+    "extra_device_us": 0.5
+  },
+  "provenance": {
+    "baseline.kernel_us": {
+      "kind": "measured",
+      "evidence_ref": "example-only/baseline.json",
+      "method": "example_only_replace_with_actual_method",
+      "implementation_match": true
+    },
+    "context.calls_per_step": {
+      "kind": "measured",
+      "evidence_ref": "example-only/baseline.json",
+      "method": "example_only_replace_with_actual_method",
+      "implementation_match": true
+    },
+    "operators.rms_norm.launch_us": {
+      "kind": "measured",
+      "evidence_ref": "example-only/baseline.json",
+      "method": "example_only_replace_with_actual_method",
+      "implementation_match": true
+    },
+    "operators.rope.launch_us": {
+      "kind": "measured",
+      "evidence_ref": "example-only/baseline.json",
+      "method": "example_only_replace_with_actual_method",
+      "implementation_match": true
+    },
+    "operators.quant.launch_us": {
+      "kind": "measured",
+      "evidence_ref": "example-only/baseline.json",
+      "method": "example_only_replace_with_actual_method",
+      "implementation_match": true
+    },
+    "estimate.fused_launch_us": {
+      "kind": "estimated",
+      "evidence_ref": "example-only/cost-model.md",
+      "method": "example_only_replace_with_actual_method",
+      "implementation_match": true
+    },
+    "estimate.effective_gm_bandwidth_gbps": {
+      "kind": "estimated",
+      "evidence_ref": "example-only/cost-model.md",
+      "method": "example_only_replace_with_actual_method",
+      "implementation_match": true
+    },
+    "estimate.extra_device_us": {
+      "kind": "estimated",
+      "evidence_ref": "example-only/cost-model.md",
+      "method": "resource_model",
+      "implementation_match": true
+    }
+  },
+  "outputs": [
+    {
+      "id": "quant_output",
+      "consumers": [
+        "caller"
+      ],
+      "materialized": true,
+      "evidence_ref": "example-only/source-and-tiling-review.md"
+    }
+  ],
+  "resources": [
+    {
+      "id": "per-core-UB",
+      "capacity_bytes": 196608,
+      "reserve_bytes": 32768,
+      "buffers": [
+        {
+          "id": "tile-input-bf16",
+          "bytes": 8192,
+          "copies": 2
+        },
+        {
+          "id": "fp32-intermediate",
+          "bytes": 16384,
+          "copies": 1
+        },
+        {
+          "id": "tile-output",
+          "bytes": 8192,
+          "copies": 1
+        }
+      ],
+      "evidence_ref": "example-only/source-and-tiling-review.md"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "status": "ok",
+  "state_failure": null,
+  "round": "<N>",
+  "adapt_result_path": "round_<N>/adapt_result.json",
+  "evidence": [
+    {
+      "path": "round_<N>/adapt_result.json",
+      "sha256": "<sha256>"
+    }
+  ]
+}

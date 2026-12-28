@@ -1,0 +1,102 @@
+# yaml-language-server: $schema=../common/agent_sdk/agent-sdk.schema.json
+# 量化域代理（quant slot）的角色配置。
+# 由 tuner.domains.sdk_entry 以 --role quant 调起（角色 ID 由 entry.py 固定）；
+# 配置随包分发，换 profile 用 --config 或 TUNER_DOMAIN_AGENT_CONFIG 覆盖。
+#
+# 分工：主角色跑量化流本身（model-quantization-run 技能）；环境/适配/策略三块
+# 各是一个子 agent。起服、精度评测和释放交给 aisbench-agent（deploy_and_eval
+# 只派 acc；未释放再派 release_only）。
+# 子角色是包内实现分工，不进 tuner 感知面——编排器只认槽位 quant 与它的
+# brief/result。
+version: 1
+backend: claude
+backends:
+  claude: {}
+skill_roots:
+  quant: package:domain_agents.quant/skills
+  agfsm: package:domain_agents.common.skills/agfsm
+  tuner: package:domain_agents.common.skills/tuner
+  # aisbench 工具树是命名空间包（无 __init__.py），package: 锚定经
+  # importlib.resources 取不到普通路径；相对形式在 editable 树与 site-packages
+  # 轮两形态下都解析到 domain_agents/aisbench/skills。
+  aisbench: ../aisbench/skills
+roles:
+  quant:
+    description: 量化域代理：按 handoff_brief 跑量化调优流，自测选优，交一支 config_snapshot 与 result.json。
+    system_prompt:
+      files:
+        - agent.md
+    skills:
+      - quant:model-quantization-run
+      - agfsm:agfsm-run
+    tools:
+      builtin: [read_file, search, write_file, edit_file, shell]
+      application: []
+    limits: {}
+    subagents:
+      - quant-env
+      - quant-adapt
+      - aisbench-agent
+      - quant-strategy
+
+  quant-env:
+    description: 量化环境子 agent（ENV_QUANT）：设备/容器/依赖/写盘/磁盘，交 env_quant.json。
+    system_prompt:
+      files: [roles/quant-env/agent.md]
+    skills:
+      - quant:environment-management
+    tools:
+      builtin: [read_file, write_file, shell]
+      application: []
+    limits: {}
+    subagents: []
+
+  quant-adapt:
+    description: 模型适配子 agent（ADAPT）：adapter 可用性与量化配置，交 adapt_result.json。
+    system_prompt:
+      files: [roles/quant-adapt/agent.md]
+    skills:
+      - quant:model-adaptation
+    tools:
+      builtin: [read_file, write_file, edit_file, shell]
+      application: []
+    limits: {}
+    subagents: []
+
+  # 部署/评测/释放子代理：提示词随 aisbench 包分发，技能与 kernel 对齐为
+  # router/plan/deployment/eval/release 五阶段。quant 实际派 deploy_and_eval
+  # 的 acc（数据集由派单给出，缺省 GPQA；拓扑随冻结配方）以及必要时的
+  # release_only。
+  # 保留/回退判定留在 quant 角色。
+  aisbench-agent:
+    description: >-
+      Ascend vLLM 模型服务评测子代理（deploy-eval-v2 CLI）。可执行 deploy_and_eval、
+      deploy_only、eval_only、release_only。quant 派的是 deploy_and_eval 的
+      acc（数据集由派单给出，缺省 GPQA；拓扑为单机混部、单机 PD 或双机 PD）
+      以及必要时的 release_only。不决定量化保留或回退，
+      不做 profiling，不改源码。
+    system_prompt:
+      files: [../aisbench/AGENTS.md]
+    skills:
+      - aisbench:ascend-llm-router
+      - aisbench:ascend-llm-plan
+      - aisbench:ascend-llm-deployment
+      - aisbench:ascend-llm-eval
+      - aisbench:ascend-llm-release
+    tools:
+      builtin: [read_file, search, write_file, edit_file, shell]
+      application: []
+    limits: {}
+    subagents: []
+
+  quant-strategy:
+    description: 调优决策子 agent（STRATEGY）：整层回退二分定本轮 k，交 quant_config.yaml + strategy.json。
+    system_prompt:
+      files: [roles/quant-strategy/agent.md]
+    skills:
+      - quant:tuning-strategy
+    tools:
+      builtin: [read_file, write_file, shell]
+      application: []
+    limits: {}
+    subagents: []

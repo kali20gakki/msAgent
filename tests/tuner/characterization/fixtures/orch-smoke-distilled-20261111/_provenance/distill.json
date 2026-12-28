@@ -1,0 +1,122 @@
+{
+  "schema": 1,
+  "source": "orch-smoke-20261104104243",
+  "generated_at": "2026-11-11T09:11:30.522541+00:00",
+  "keep_event_types": [
+    "phase_decision",
+    "op_decision",
+    "code_change"
+  ],
+  "kept_event_counts": {
+    "phase_decision": 1038,
+    "op_decision": 23,
+    "code_change": 13
+  },
+  "excluded": {
+    "state/coordinator.db": "SQLite 取证真源非移交档案面（replay 只认 jsonl）＋过尺寸帽",
+    "events 其余类型": "回放/走链零消费",
+    "round 工作区大件（msopprof/编译产物/服务日志）": "回放/走链零消费"
+  },
+  "synthesized": [
+    "round-6/hotspots_neutral.json"
+  ],
+  "files": [
+    {
+      "rel": "state/phase.json",
+      "bytes": 439781
+    },
+    {
+      "rel": "state/code_id.json",
+      "bytes": 1923
+    },
+    {
+      "rel": "state/health.json",
+      "bytes": 61894
+    },
+    {
+      "rel": "state/intent.json",
+      "bytes": 267
+    },
+    {
+      "rel": "state/op-r1.json",
+      "bytes": 118
+    },
+    {
+      "rel": "state/op-r2.json",
+      "bytes": 118
+    },
+    {
+      "rel": "state/op-r3.json",
+      "bytes": 118
+    },
+    {
+      "rel": "state/op-r4.json",
+      "bytes": 118
+    },
+    {
+      "rel": "state/op-r5.json",
+      "bytes": 118
+    },
+    {
+      "rel": "state/op-r6.json",
+      "bytes": 123
+    },
+    {
+      "rel": "state/rejected_ops.json",
+      "bytes": 405
+    },
+    {
+      "rel": "state/effective_state.json",
+      "bytes": 941
+    },
+    {
+      "rel": "state/effective_reconcile.json",
+      "bytes": 737
+    },
+    {
+      "rel": "state/verdict-4.json",
+      "bytes": 440
+    },
+    {
+      "rel": "state/verdict-6.json",
+      "bytes": 675
+    },
+    {
+      "rel": "state/rollback-4.json",
+      "bytes": 1960
+    },
+    {
+      "rel": "state/rollback-6.json",
+      "bytes": 2045
+    },
+    {
+      "rel": "final_report.md",
+      "bytes": 1031
+    },
+    {
+      "rel": "round-1/tuning/tuning_result.json",
+      "bytes": 3934
+    },
+    {
+      "rel": "round-2/tuning/tuning_result.json",
+      "bytes": 3426
+    },
+    {
+      "rel": "round-3/tuning/tuning_result.json",
+      "bytes": 4978
+    },
+    {
+      "rel": "round-4/tuning/tuning_result.json",
+      "bytes": 12400
+    },
+    {
+      "rel": "round-5/tuning/tuning_result.json",
+      "bytes": 4040
+    },
+    {
+      "rel": "round-6/tuning/tuning_result.json",
+      "bytes": 9089
+    }
+  ],
+  "total_bytes": 3931785
+}

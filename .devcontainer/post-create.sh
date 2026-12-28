@@ -1,18 +1,24 @@
 #!/bin/bash
+# -*- coding: utf-8 -*-
 # -------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
 # This file is part of the MindStudio project.
-# Copyright (c) 2026 Huawei Technologies Co.,Ltd.
 #
 # MindStudio is licensed under Mulan PSL v2.
 # You can use this software according to the terms and conditions of the Mulan PSL v2.
 # You may obtain a copy of Mulan PSL v2 at:
 #
-#          http://license.coscl.org.cn/MulanPSL2
+#    http://license.coscl.org.cn/MulanPSL2
 #
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
+# -------------------------------------------------------------------------
+# -------------------------------------------------------------------------
+# 容器首次创建后的幂等初始化脚本 (msagent)
+# 所有动作必须幂等，失败不阻塞容器创建
+# 不用 set -e 以保持设计意图，但启用 pipefail 和未定义变量检测
 # -------------------------------------------------------------------------
 set -uo pipefail
 
@@ -127,6 +133,24 @@ install_build_deps() {
     fi
 }
 
+install_aisbench_cli() {
+    # 控制面只有两个环境入口：cli_runtime 复用本仓 msagent 环境，
+    # aisbench_env 由业务镜像提供。deploy-eval-v2 随 msagent 安装，控制面即可用。
+    log "Installing AISBench CLI (deploy-eval-v2)..."
+    local pkg="$PWD/src/domain_agents/aisbench/ascend_llm_cli"
+    if [ ! -d "$pkg" ]; then
+        warn "ascend_llm_cli not found: $pkg"
+        return
+    fi
+    if command -v uv &>/dev/null; then
+        uv pip install -e "$pkg" || warn "uv pip install deploy-eval-v2 failed"
+    else
+        python3 -m pip install -e "$pkg" || warn "pip install deploy-eval-v2 failed"
+    fi
+    python3 -c "import jsonschema, deploy_eval_v2" \
+        || warn "deploy-eval-v2 import check failed"
+}
+
 sync_git_identity() {
     log "Syncing Git identity..."
     local gitconfig="$HOME/.devcontainer-host-gitconfig"
@@ -189,6 +213,7 @@ log "Starting container initialization (msagent)..."
 configure_user_bin
 configure_python3
 install_build_deps
+install_aisbench_cli
 sync_git_identity
 append_dev_hint_once
 install_pre_commit_hook
