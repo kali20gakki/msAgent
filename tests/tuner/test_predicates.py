@@ -238,7 +238,7 @@ def test_baseline_retries_on_preemption_then_blocks():
     assert exhausted.blocked_reason == "BLOCKED_SERVICE_PREEMPTED"
 
 
-def test_kernel_agent_needs_input_keeps_final_bench():
+def test_kernel_agent_needs_input_blocks_before_final_bench():
     decision = decide_next_phase(_inputs(
         pm.DOMAIN_KERNEL,
         domain_state="DOMAIN_CONTROL",
@@ -250,7 +250,7 @@ def test_kernel_agent_needs_input_keeps_final_bench():
         macro_cycle=0,
         slot_invocation_no=1,
     ))
-    assert decision is not None and decision.target == pm.FINAL_BENCH
+    assert decision is not None and decision.target == pm.BLOCKED
     assert "缺输入" in decision.detail
 
 

@@ -232,14 +232,14 @@ def test_decide_stays_when_not_yet_delivered() -> None:
     assert predicates._domain_phase(_inputs("partial", domain_state="DOMAIN_COLLECT")) is None  # noqa: SLF001
 
 
-def test_decide_needs_input_keeps_final_bench() -> None:
+def test_decide_needs_input_waits_for_resume() -> None:
     decision = predicates.decide_next_phase(
         {**_inputs("needs_input", round_outcome="needs_input",
                    status_detail="缺 kernel_context"),
          "phase": pm.DOMAIN_KERNEL}
     )
     assert decision is not None
-    assert decision.target == pm.FINAL_BENCH
+    assert decision.target == pm.BLOCKED
     assert "kernel_context" in decision.detail
 
 
@@ -327,17 +327,17 @@ def test_decide_closes_budget_when_the_run_wall_clock_is_insufficient() -> None:
     assert decision.reason == pm.ExitReason.STOP_BUDGET
 
 
-def test_decide_failed_with_diagnostics_and_final_bench() -> None:
+def test_decide_failed_blocks_with_diagnostics() -> None:
     decision = dm.control_decision(
         _inputs("failed", round_outcome="failed", status_detail="崩了")
     )
     assert decision is not None
-    assert decision.target == pm.FINAL_BENCH
+    assert decision.target == pm.BLOCKED
     assert "崩了" in decision.detail
 
 
 def test_decide_next_phase_dispatches_to_the_kernel_agent_decider() -> None:
-    """无下一域时，缺料也应进入终测。"""
+    """无下一域时，缺料也应在原角色等待。"""
     inputs = {
         "phase": pm.DOMAIN_KERNEL,
         "domain_state": "DOMAIN_CONTROL",
@@ -354,7 +354,7 @@ def test_decide_next_phase_dispatches_to_the_kernel_agent_decider() -> None:
     }
     decision = predicates.decide_next_phase(inputs)
     assert decision is not None
-    assert decision.target == pm.FINAL_BENCH
+    assert decision.target == pm.BLOCKED
     assert "缺料" in decision.detail
 
 
@@ -555,7 +555,7 @@ def test_planner_respawns_with_next_attempt_after_a_failed_collect(
         coordinator.close()
 
 
-def test_kernel_needs_input_keeps_result_and_advances(tmp_path: Path) -> None:
+def test_kernel_needs_input_keeps_result_and_blocks(tmp_path: Path) -> None:
     coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
     try:
         workspace = kernel_round_dir(run_dir, 0, 1)
@@ -592,7 +592,7 @@ def test_kernel_needs_input_keeps_result_and_advances(tmp_path: Path) -> None:
 
         inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)
         decision = predicates.decide_next_phase(inputs)
-        assert decision.target == pm.DOMAIN_HYPERPARAM
+        assert decision.target == pm.BLOCKED
         assert "缺 kernel_context" in decision.detail
         assert result_path.exists()
     finally:
@@ -691,7 +691,7 @@ def test_unblock_into_kernel_rearms_and_plan_refires_the_brief(tmp_path: Path) -
         _seed_kernel_task(coordinator, "domain.collect", 1, "succeeded")
         coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001 - COLLECT→CONTROL
         inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
-        # 兼容历史上因缺料停泊的检查点；新运行直接进入下一域。
+        # 兼容历史上因缺料停泊的检查点。
         decision = pm.Decision(target=pm.BLOCKED, reason="blocked_needs_input",
                                blocked_reason="BLOCKED_KERNEL_NEEDS_INPUT", predicate_inputs=inputs)
         from tuner.coordinator import TickOutcome

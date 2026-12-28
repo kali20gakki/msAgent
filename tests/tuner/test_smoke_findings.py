@@ -460,7 +460,7 @@ def test_workflow_continues_through_failures_and_uses_accepted_optimizations(tmp
     def collect(ctx):
         slot = ctx.task.params["slot"]
         if slot == "quant":
-            metrics = {"status": "failed", "proposals": 0}
+            metrics = {"status": "exhausted", "proposals": 0}
             if case in {"post_run_busy", "spawn_busy"}:
                 from tuner.executors.post_run_verifier import PROTOCOL
                 co.resources.acquire("other", ["service"])
@@ -476,8 +476,6 @@ def test_workflow_continues_through_failures_and_uses_accepted_optimizations(tmp
                 return failed("503", ERROR_GATEWAY_TRANSIENT, metrics={"exit_without_result": True})
             return failed("installed file hash mismatch", "contract",
                           metrics={"human_required": "kernel_install_recovery_pending"})
-        if case == "no_final_measurements":
-            return failed("no delivery", "script", metrics={"exit_without_result": True})
         path = "domains/hyperparam/c0-r1/result.json"
         atomic_write_json(root / path, {"status": "completed", "proposals": ["best.json"]})
         atomic_write_json((root / path).with_name("best.json"),
@@ -524,7 +522,6 @@ def test_workflow_continues_through_failures_and_uses_accepted_optimizations(tmp
             plan = read_plan(root)
             assert plan["total_rounds"] == 10
             assert sum(a["assigned_rounds"] for a in plan["allocations"].values()) == 10
-            expected.append("hyperparam")
         assert [slot for slot, _ in launched] == expected
         assert all("assembly_error" not in brief for _, brief in launched), launched
         assert not any("unaccepted.json" in str(brief) for _, brief in launched)
@@ -538,6 +535,91 @@ def test_workflow_continues_through_failures_and_uses_accepted_optimizations(tmp
             assert summary["throughput_delta_pct"] == 0
         if case != "no_final_measurements":
             assert final_commands and all("--max-num-seqs=64" in cmd for cmd in final_commands)
+    finally:
+        co.close()
+
+
+@pytest.mark.parametrize("slot,failure,with_plan", [
+    ("hyperparam", "missing", True), ("hyperparam", "missing", False),
+    ("hyperparam", "FAILED: timeout", False), ("quant", "cancelled", True),
+    ("hyperparam", "empty", False), ("hyperparam", "no_candidate_file", False),
+])
+def test_agent_failure_parks_and_restarts_same_role_after_reopening_run(
+        tmp_path, monkeypatch, slot, failure, with_plan):
+    """真实发车、收账、阶段落盘与重开。模拟 SDK 进程、硬件和测量。"""
+    from tuner.executors import domain
+    from tuner.phases.handlers import PlanContext
+    from tuner.state.artifacts import atomic_write_json
+
+    params = {"skip_domains": ["kernel"] if slot == "quant" else ["quant", "kernel"]}
+    if with_plan:
+        params["total_rounds"] = 10
+    co = make_coordinator(tmp_path, params=params)
+    _stub_baseline_measurements(co)
+    attempts = []
+    resumed = False
+
+    def launch(argv, *, cwd, stderr_path, **kwargs):
+        attempts.append(cwd)
+        result = cwd / "result.json"
+        if resumed:
+            assert not result.exists()
+            atomic_write_json(result, {"status": "completed", "proposals": ["best.json"]})
+            atomic_write_json(cwd / "best.json", {"id": "best", "kind": "config_snapshot",
+                              "change": {"serving_flags": {"max-num-seqs": 64}}})
+        elif failure == "missing":
+            (cwd / "trials").mkdir(exist_ok=True)
+            (cwd / "trials/previous").touch()
+            stderr_path.write_text("API Error: Request rejected (429) Budget has been exceeded!")
+        elif failure == "empty":
+            atomic_write_json(result, {})
+        else:
+            atomic_write_json(result, {"status": "completed" if failure == "no_candidate_file" else failure,
+                                       "proposals": ["missing.json"]})
+        return 424242, None
+
+    monkeypatch.setattr(domain, "_launch", launch)
+    monkeypatch.setattr(domain, "_pid_alive", lambda _: False)
+    monkeypatch.setattr(domain, "_cleanup_after_exit", lambda *args: ([], None))
+    monkeypatch.setattr(domain, "wait_cards_free", lambda *args: ({}, None))
+    # 首次自动重试无需真实等待 60s。人工解除后保留旧退避，验证不会拦住重派。
+    backoff = PlanContext.gateway_backoff_remaining_s
+    monkeypatch.setattr(PlanContext, "gateway_backoff_remaining_s",
+                        lambda ctx, kind: backoff(ctx, kind) if resumed else 0)
+    try:
+        outcome = co.run(max_ticks=40)
+        assert outcome.stop_reason == "blocked", outcome
+        phase = pm.DOMAIN_QUANT if slot == "quant" else pm.DOMAIN_HYPERPARAM
+        assert co.machine.state.blocked_from == phase
+        assert co.machine.state.blocked_reason == "BLOCKED_AGENT"
+        assert not any(h["to"] in (pm.FINAL_BENCH, pm.CLOSE) for h in co.machine.state.history)
+        assert len(attempts) == (2 if failure in ("missing", "empty") else 1)
+        assert not (co.run_dir / "final_report.md").exists()
+        original_round = co.machine.round_no
+        co.close()
+        co = make_coordinator(tmp_path, params=params)
+        assert co.machine.is_blocked
+        resumed = True
+        co.unblock()
+        assert co.machine.phase == phase and co.machine.round_no == original_round
+        expected = pm.DOMAIN_HYPERPARAM if slot == "quant" else pm.FINAL_BENCH
+        for _ in range(12):
+            if co.machine.phase == expected:
+                break
+            tick = co.tick()
+            assert not tick.stop_reason, tick
+        assert co.machine.phase == expected
+        assert len(attempts) == (3 if failure in ("missing", "empty") else 2)
+        assert len(set(attempts)) == 1
+        assert co._read_domain_state(original_round)["round_outcome"] == "delivered"
+        if slot == "hyperparam":
+            assert not co.tick().stop_reason  # final.compose 使用恢复后的新交付
+            resolved = json.loads((co.run_dir / "final_bench/resolved.json").read_bytes())
+            assert "--max-num-seqs=64" in resolved["serve_command"]
+        if failure == "missing":
+            assert (attempts[0] / "trials/previous").exists()
+        else:
+            assert list(attempts[0].glob("result.json.rejected-*"))
     finally:
         co.close()
 

@@ -720,8 +720,8 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     # 网关瞬时抖动退避（B24）：上一次 collect 判定为共享网关自愈窗口内的
     # 瞬时信号时，新发车按递增退避等够时间——真错误（非此 error_class）
     # 不受影响，仍原速进入下面的发车/熔断
-    backoff_s = context.gateway_backoff_remaining_s("domain.collect")
-    if backoff_s > 0:
+    # 人工解除已确认可以重试，旧尝试的退避只约束自动重派。
+    if not inputs.get("retry_agent") and context.gateway_backoff_remaining_s("domain.collect") > 0:
         return []
     from tuner.domains import registry as dreg
 
@@ -746,6 +746,8 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
         "min_run_window_s": 1 if frozen_plan and frozen_plan.get("version") == 2 else int(entry.min_run_window_s),
         "spawn_attempt": attempt,
     }
+    if inputs.get("retry_agent"):
+        params["retry_agent"] = True
     try:
         if slot == pm.KERNEL_SLOT_KEY:
             brief = _kernel_brief_at_plan(context)

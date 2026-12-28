@@ -451,12 +451,32 @@ def test_control_reloop_gate_closed_reasons():
     assert decision.reason == pm.ExitReason.STOP_BUDGET
 
 
-def test_control_internal_failure_keeps_final_bench():
+def test_control_explicit_failure_blocks_even_with_a_proposal():
     decision = dm.control_decision(
-        _control(round_outcome="failed", result_status="failed")
+        _control(round_outcome="failed", result_status="failed", proposal_count=1)
     )
-    assert decision.target == pm.FINAL_BENCH
-    assert "failed" in decision.detail
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_AGENT"
+    assert "resume --unblock" in decision.detail
+
+
+def test_control_missing_delivery_beats_switch_budget_and_final_bench():
+    for facts in ({"next_domain_phase": pm.DOMAIN_KERNEL}, {"budget_caps_active": True},
+                  {"round_budget_active": True}, {"remaining_budget_s": 0}, {}):
+        for collect in ("crashed", "expired", "missing"):
+            decision = dm.control_decision(_control(
+                round_outcome="failed", collect_outcome=collect, spawn_attempts=2, **facts))
+            assert decision.target == pm.BLOCKED
+        decision = dm.control_decision(_control(round_outcome="no_proposals", **facts))
+        assert decision.target == pm.BLOCKED
+
+
+def test_control_usable_alternative_and_installation_failure_do_not_park():
+    for facts in ({"round_outcome": "no_proposals", "result_status": "completed", "has_delivery": True},
+                  {"round_outcome": "failed", "collect_outcome": "verify_rejected"}):
+        assert dm.control_decision(_control(**facts)).target == pm.FINAL_BENCH
+        assert dm.control_decision(_control(**facts, next_domain_phase=pm.DOMAIN_HYPERPARAM)
+                                   ).target == pm.DOMAIN_HYPERPARAM
 
 
 def test_control_status_terminal_priority_beats_placeholder_gates():
@@ -490,9 +510,8 @@ def test_control_partial_at_chain_end_still_reports_the_closed_gate():
     assert decision.reason == pm.ExitReason.STOP_MAX_ROUNDS
 
 
-def test_control_failed_outcome_advances_the_chain():
-    """failed 也推进链（CHAIN_ADVANCING）：链上其他域不该被一个坏插件扣住
-    整条链——宏周期 reloop 会转回来再给它一次。"""
+def test_control_host_failure_advances_the_chain():
+    """宿主失败仍允许下一个角色执行。"""
     decision = dm.control_decision(
         _control(round_outcome="failed", next_domain_phase=pm.DOMAIN_HYPERPARAM)
     )
@@ -500,7 +519,7 @@ def test_control_failed_outcome_advances_the_chain():
     assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
 
 
-def test_control_needs_input_keeps_earlier_deliveries_for_final_bench():
+def test_control_needs_input_blocks_before_final_bench():
     decision = dm.control_decision(
         _control(
             round_outcome="needs_input",
@@ -512,12 +531,11 @@ def test_control_needs_input_keeps_earlier_deliveries_for_final_bench():
             slot_invocation_no=2,
         )
     )
-    assert decision.target == pm.FINAL_BENCH
+    assert decision.target == pm.BLOCKED
     assert "缺 golden 数据集" in decision.detail
 
 
-def test_control_quant_needs_input_falls_back_to_the_next_domain():
-    """量化域（链首）缺料＝回落 FP 继续下一域，而不是扣死整条链（D2-A）。"""
+def test_control_quant_needs_input_preserves_the_current_role():
     decision = dm.control_decision(
         _control(
             round_outcome="needs_input",
@@ -530,9 +548,8 @@ def test_control_quant_needs_input_falls_back_to_the_next_domain():
             next_domain_phase=pm.DOMAIN_KERNEL,
         )
     )
-    assert decision.target == pm.DOMAIN_KERNEL
-    assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
-    assert "原始 FP 模型" in decision.detail
+    assert decision.target == pm.BLOCKED
+    assert "agfsm 不可用" in decision.detail
 
     final = dm.control_decision(
         _control(
@@ -546,7 +563,7 @@ def test_control_quant_needs_input_falls_back_to_the_next_domain():
             next_domain_phase=None,
         )
     )
-    assert final.target == pm.FINAL_BENCH
+    assert final.target == pm.BLOCKED
 
 
 def test_control_kernel_needs_input_keeps_diagnostics():
@@ -561,7 +578,7 @@ def test_control_kernel_needs_input_keeps_diagnostics():
             slot_invocation_no=3,
         )
     )
-    assert decision.target == pm.FINAL_BENCH
+    assert decision.target == pm.BLOCKED
     assert "缺策展目录" in decision.detail
 
 

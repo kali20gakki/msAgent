@@ -313,6 +313,7 @@ def is_stop_reason(reason: str) -> bool:
 BLOCKED_REASONS: frozenset[str] = frozenset(
     {
         "BLOCKED_MISSING_INPUT",
+        "BLOCKED_AGENT",
         "BLOCKED_ENV",
         "BLOCKED_SERVICE_PREEMPTED",
         "BLOCKED_PROFILE",

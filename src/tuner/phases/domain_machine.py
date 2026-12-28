@@ -14,8 +14,8 @@
 * ``DOMAIN_COLLECT`` — 收账（有界轮询派 ``domain.collect``；still_running
   停留下 tick；失败形态〔验账拒/无卷退出〕按进程纪律重试一次，
   再败＝域轮负）；
-* ``DOMAIN_CONTROL`` — 记录当轮交付、失败或缺料。域链有剩余角色时继续，
-  链尾使用已验收的交付进入终测。
+* ``DOMAIN_CONTROL`` — Agent 失败或未交付时停在原角色等待恢复。
+  宿主安装、校验等单域问题仍允许后续角色及终测执行。
 
 **测量在 agent 单元内**（11-19 定谳：所有 agent 均为租借型自足单元，自己
 起服、自己测，不依赖脊柱）：APPLY/MEASURE/ADJUDICATE 三态随定谳退役——
@@ -126,11 +126,11 @@ ROUND_OUTCOMES = (
     "spawn_busy_refused",
 )
 
-# 单域故障不占用其余角色的机会。保留旧停车词表，供历史检查点解除停车。
-CHAIN_ADVANCING_OUTCOMES = frozenset(ROUND_OUTCOMES)
+# Agent 自身失败与安装失败共用 failed，在 CONTROL 先按收账事实区分。
+CHAIN_ADVANCING_OUTCOMES = frozenset(ROUND_OUTCOMES) - {"needs_input"}
 SITE_BLOCKED_OUTCOMES = frozenset({"yield_failed", "spawn_busy_refused"})
 
-# 仅用于恢复历史上因现场或缺料而停泊的检查点。
+# 兼容历史上因现场或缺料而停泊的检查点。
 REARM_ON_UNBLOCK_OUTCOMES = SITE_BLOCKED_OUTCOMES | {"needs_input"}
 
 # 迁移原因 → round_outcome（_mutate_domain_state 落账用；RESULT_REJECTED_RETRY
@@ -468,8 +468,26 @@ def _retry_or_fail(inputs: dict[str, Any]) -> DomainDecision:
 # ---------------------------------------------------------------- 相位出口（CONTROL）
 
 
+def _agent_block_detail(inputs: dict[str, Any]) -> str:
+    """只有 Agent 自身失败或未交付需要重派。宿主安装、验收失败单独结算。"""
+    status = inputs.get("result_status")
+    outcome = inputs.get("round_outcome")
+    if status == "failed" or (outcome == "failed" and inputs.get("collect_outcome") == "delivered"):
+        return "Agent 返回失败、取消或超时"
+    if status == "needs_input" or outcome == "needs_input":
+        return "Agent 请求补充输入，尚未交付结果"
+    if outcome == "failed" and inputs.get("collect_outcome") in ("crashed", "missing", "expired"):
+        return "Agent 退出后未取得有效结果，已用完本轮自动重试"
+    if inputs.get("agent_failed"):
+        return "Agent 执行失败"
+    # 旧收账记录没有 has_delivery，仅在明确无提案时按未交付处理。
+    if inputs.get("has_delivery") is False or (outcome == "no_proposals" and not inputs.get("has_delivery")):
+        return "Agent 未交付可用结果"
+    return ""
+
+
 def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
-    """先保留总预算与环境保护。单域失败、缺料或让渡失败都前进到下一域或终测。"""
+    """先保留可恢复的失败现场，再判定预算、换域和终测。"""
     gates: dict[str, bool] = {}
 
     # token 超限停泊门:时间预算门与 token 门同时开火时,BLOCKED 优先于
@@ -485,6 +503,19 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             blocked_reason="BLOCKED_TOKEN_BUDGET",
             detail="token 预算已耗尽——停泊等修订(resume --token-budget N 续跑,"
             "拒发闸随 effective_tokens 翻新自动解除;时间预算余量不再参与判停)",
+        )
+
+    # 两种轮次预算及无预算模式都必须先停车，否则链尾会直接进入终测并关闭 run。
+    declared = str(inputs.get("status_detail") or "").strip()
+    if problem := _agent_block_detail(inputs):
+        return pm.Decision(
+            target=pm.BLOCKED,
+            reason="blocked_agent",
+            blocked_reason="BLOCKED_AGENT",
+            gate_results=gates,
+            predicate_inputs=inputs,
+            detail=f"{inputs.get('slot') or '当前角色'} {problem}。{declared} "
+                   "排除原因后使用 resume --unblock 从当前角色续跑。",
         )
 
     disposable = inputs.get("remaining_budget_s")
@@ -510,11 +541,6 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             "resume --unblock 续走（五裁①：现场判定收归脊柱自有账户）",
         )
     outcome = inputs.get("round_outcome")
-    if inputs.get("result_status") == "needs_input":
-        outcome = "needs_input"
-    declared = str(inputs.get("status_detail") or "").strip()
-    if outcome == "needs_input" and inputs.get("slot") == "quant":
-        declared += " 量化未交付，沿用原始 FP 模型。"
     next_phase = inputs.get("next_domain_phase")
     if (
         outcome in CHAIN_ADVANCING_OUTCOMES
@@ -539,7 +565,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
                            predicate_inputs=inputs, gate_results={"allocation_chain_finished": True},
                            detail="已分配域链结束；配额履行情况见 budget-usage.json，进入优化后基线对比")
 
-    if outcome in {"failed", "needs_input", *SITE_BLOCKED_OUTCOMES} or inputs.get("result_status") == "failed":
+    if outcome in {"failed", *SITE_BLOCKED_OUTCOMES}:
         return pm.Decision(
             target=pm.FINAL_BENCH, reason=pm.ExitReason.STOP_EXHAUSTED,
             predicate_inputs=inputs, gate_results=gates,
@@ -697,7 +723,7 @@ def _collect_outcome_of(row: dict[str, Any] | None) -> str | None:
         metrics = _metrics_of(row)
         if metrics.get("human_required") and not metrics.get("stopped_by_human"):
             return "failed"
-        if metrics.get("validation_errors"):
+        if metrics.get("validation_errors") or metrics.get("kernel_finalization"):
             return "verify_rejected"
         if metrics.get("exit_without_result") or metrics.get("result_unparseable"):
             return "crashed"
@@ -792,6 +818,8 @@ def freeze_domain_inputs(
 
     # 派发事实（任务行；行键面见 _latest_task docstring）
     attempt = inputs["spawn_attempts"]
+    if state.get("agent_retry_attempt") == attempt:
+        inputs["retry_agent"] = True
     collect_row = _latest_task(
         task_rows, "domain.collect", equals=("spawn_attempt", attempt)
     )
@@ -803,14 +831,21 @@ def freeze_domain_inputs(
     # 当前尝试的死因是否人工来源（最新一笔 collect 失败行的 stopped_by_human
     # 指标——kernel 走退出报告 stop_source、其他域走 stopped-by.json 标记）
     if collect_row is not None and not _task_succeeded(collect_row):
-        stopped_by = _metrics_of(collect_row).get("stopped_by_human")
+        metrics = _metrics_of(collect_row)
+        stopped_by = metrics.get("stopped_by_human")
         if stopped_by:
             inputs["death_stopped_by_human"] = str(stopped_by)
+        elif inputs["collect_outcome"] == "failed" and not metrics.get("kernel_finalization") and (
+            metrics.get("kernel_exit") or metrics.get("exit_without_result") or metrics.get("result_unparseable")
+        ):
+            inputs["agent_failed"] = True
     if collect_row is not None and _task_succeeded(collect_row):
         metrics = _metrics_of(collect_row)
         # proposals＝装载过的好提案支数（坏支在 metrics.proposals_rejected 记
         # 账——五裁② 坏一支拒一支不拦整轮，坏支不进计数）
         inputs["proposal_count"] = int(metrics.get("proposals") or 0)
+        if "has_delivery" in metrics:
+            inputs["has_delivery"] = metrics["has_delivery"]
         rejected = metrics.get("proposals_rejected")
         if isinstance(rejected, list):
             inputs["proposals_rejected"] = rejected

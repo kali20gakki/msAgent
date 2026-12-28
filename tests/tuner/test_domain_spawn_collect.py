@@ -1100,6 +1100,7 @@ def test_collect_honors_negative_status_and_warns_about_proposals(tmp_path, monk
 @pytest.mark.parametrize("status, expected", [
     ("FAILED: timeout", "failed"), ("stopped", "failed"), ("unsuccessful", "failed"),
     ("execution_failed", "failed"), ("error: bad request", "failed"), ("cancelled", "failed"),
+    ("取消", "failed"), ("已超时", "failed"),
     ("partial: last trial failed", "partial"), ("needs_input: path", "needs_input"),
     ("exhausted", "exhausted"), ("completed", "completed"), ("unknown", "partial"), (None, "partial"),
 ])
@@ -1132,6 +1133,26 @@ def test_collect_tolerates_drift_and_keeps_business_status(tmp_path, monkeypatch
     assert collected.metrics["status"] == status.strip().lower()
     assert collected.metrics["proposals"] == (0 if status == "failed" else 1)
     assert (workspace / "result.json").read_text(encoding="utf-8") == raw
+
+
+@pytest.mark.parametrize("payload,recipe,delivered", [
+    ({"note": "no output"}, False, False),
+    ({"status": "completed", "proposals": []}, False, False),
+    ({"status": "exhausted"}, False, True),
+    ({"status": "exhausted", "provenance": {"agent": {"runtime": "launcher:max_turns_exhausted"}}}, False, False),
+    ({"status": "partial"}, True, True),
+    ({"status": "failed"}, True, False),
+])
+def test_collect_distinguishes_no_delivery_from_negative_search_or_recipe(
+        tmp_path, monkeypatch, payload, recipe, delivered):
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    (workspace / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+    if recipe:
+        (workspace / "hyperparam-resolved.json").write_text('{"model": "candidate"}', encoding="utf-8")
+    collected = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert collected.metrics["has_delivery"] is delivered
+    assert bool(collected.artifacts) is delivered
 
 
 def test_collect_unparseable_result_fails_with_tail(tmp_path, monkeypatch):

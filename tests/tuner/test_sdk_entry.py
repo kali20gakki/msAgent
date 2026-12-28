@@ -336,6 +336,18 @@ def test_unfinished_invocation_exits_nonzero_without_touching_the_tree(
     assert not any(workspace.glob("**/result.json"))
 
 
+def test_sdk_timeout_does_not_publish_a_staged_success(tmp_path, fake_sdk, monkeypatch):
+    brief_path = _write_brief(tmp_path)
+    brief = json.loads(brief_path.read_bytes())
+    path = Path(brief["process"]["result_path"])
+    path.write_text(json.dumps(_result_of(brief)), encoding="utf-8")
+    monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "timed-out")
+    fake_sdk.answer = _FakeResult(status="timed_out")
+    assert entry.main(_argv(brief_path)) == 1
+    assert not path.exists()
+    assert json.loads(next(path.parent.glob("result.json.rejected-*")).read_bytes())["status"] == "completed"
+
+
 def test_declaration_disk_mismatch_keeps_written_delivery(
     tmp_path: Path, fake_sdk: _FakeSDK, monkeypatch: pytest.MonkeyPatch
 ):

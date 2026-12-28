@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -393,6 +394,13 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
 
     if result.status != "completed":
         progress_finish(result.status if result.status in {"timed_out", "cancelled"} else "failed")
+        # SDK 可能在角色写完临时结果后才报告超时或取消。保留该文件供排查，
+        # 避免父进程仅凭文件在场就采用这次未完成的交付。
+        if result_path.is_file():
+            try:
+                result_path.rename(result_path.with_name(f"{result_path.name}.rejected-{time.time_ns()}"))
+            except OSError as exc:
+                print(f"{ENTRY_NAME}: 未能隔离未完成的交付：{exc}", file=sys.stderr)
         summary = json.dumps(
             {
                 "role": result.role_id,

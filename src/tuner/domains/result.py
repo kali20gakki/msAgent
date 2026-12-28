@@ -324,8 +324,8 @@ def validate_domain_proposal(data: Any, *, path: str) -> list[FieldError]:
     return errors
 
 
-def delivery_status(result: dict[str, Any]) -> str:
-    """Route the business status without modifying the original delivery."""
+def reported_status(result: dict[str, Any]) -> str | None:
+    """Only a declared exhausted status establishes a completed negative search."""
     status = str(result.get("status") or "").strip().lower()
     if status in STATUS_VALUES:
         return status
@@ -337,11 +337,16 @@ def delivery_status(result: dict[str, Any]) -> str:
     if re.match(
         r"^(?:(?:execution|run|task|agent)[_ -]+)?"
         r"(?:error|fail(?:ed|ure)?|time(?:d)?[_ -]*out|cancel(?:led|ed)?|abort(?:ed)?|"
-        r"unsuccessful|stopped|interrupted|terminated|crashed|killed|失败|执行失败|超时|已停止|已取消)"
+        r"unsuccessful|stopped|interrupted|terminated|crashed|killed|执行失败|已?(?:失败|超时|停止|取消|中止))"
         r"(?![a-z0-9])", status
     ):
         return "failed"
-    return "partial" if result.get("proposals") else "exhausted"
+    return None
+
+
+def delivery_status(result: dict[str, Any]) -> str:
+    """Route the business status without modifying the original delivery."""
+    return reported_status(result) or ("partial" if result.get("proposals") else "exhausted")
 
 
 def proposal_refs(result: dict[str, Any]) -> list:

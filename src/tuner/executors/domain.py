@@ -72,7 +72,7 @@ from tuner.domains.registry import (
     BRIEF_PLACEHOLDER,
     PYTHON_PLACEHOLDER,
 )
-from tuner.domains.result import delivery_status, load_result_proposals, proposal_refs
+from tuner.domains.result import delivery_status, load_result_proposals, proposal_refs, reported_status
 from tuner.domains.verify import delivery_warnings
 from tuner.executors.base import (
     ERROR_CONTRACT,
@@ -529,7 +529,7 @@ def read_spawn_record(workspace: Path) -> dict[str, Any] | None:
 
 
 def _gate_crash_recovery(
-    brief: dict[str, Any], result_path: Path, kernel_failure: str | None = None
+    brief: dict[str, Any], result_path: Path, rejection: str | None = None
 ) -> tuple[str, list[str], Path | None]:
     """Isolate incomplete results, retaining nonempty deliveries for collect."""
     errors = ["result.json 没有交付内容"]
@@ -542,10 +542,10 @@ def _gate_crash_recovery(
         errors = [f"result.json 不是 JSON 对象（{type(result).__name__}）"]
         result = None
     if result:
-        if not kernel_failure:
+        if not rejection:
             # Collect owns contract diagnostics. A readable result stays in place.
             return "accepted", [], None
-        errors = [kernel_failure]
+        errors = [rejection]
     quarantined = result_path.with_name(
         f"{result_path.name}.rejected-{time.time_ns()}"
     )
@@ -918,9 +918,11 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     workspace.mkdir(parents=True, exist_ok=True)
     brief_path = workspace / BRIEF_FILE_NAME
     supervised = _is_kernel_entry(slot, invocation)
-    previous = (read_spawn_record(workspace) or {}) if supervised else {}
+    previous = (read_spawn_record(workspace) or {}) if supervised or params.get("retry_agent") else {}
+    # 仅隔离解除阻塞前的旧结果。断电后重放同一次发车时，新交付仍走原恢复路径。
+    retry_agent = params.get("retry_agent") and previous.get("spawn_attempt") != params.get("spawn_attempt")
     prior_exit = None
-    retry = previous.get("kernel_exit_protocol") == 1 and int(params.get("spawn_attempt") or 1) > 1
+    retry = supervised and previous.get("kernel_exit_protocol") == 1 and int(params.get("spawn_attempt") or 1) > 1
     if retry:
         from domain_agents.kernel.contracts import read_json
 
@@ -968,16 +970,16 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         except (ValueError, OSError, KeyError) as exc:
             return failed(f"Kernel 安装恢复失败：{exc}。请核对安装回执、备份和服务源码后恢复", ERROR_CONTRACT,
                           metrics={"human_required": "kernel_install_recovery_pending"})
-    resume_delivery = (retry and (prior_exit or {}).get("state") == "failed"
+    resume_delivery = (retry and not retry_agent and (prior_exit or {}).get("state") == "failed"
                        and (install_evidence / "workflow/launcher-finalization.json").is_file())
     if result_path.is_file() and not resume_delivery:
-        kernel_failure = None
-        if previous.get("kernel_exit_protocol") == 1:
+        rejection = "解除阻塞后重派，保留上次未完成的交付" if retry_agent else None
+        if supervised and previous.get("kernel_exit_protocol") == 1:
             exit_report = prior_exit or _kernel_exit(previous, brief_path, deps)
             if exit_report["state"] == "failed":
-                kernel_failure = exit_report["message"]
+                rejection = exit_report["message"] or rejection
         verdict, gate_errors, quarantined_path = _gate_crash_recovery(
-            brief, result_path, kernel_failure
+            brief, result_path, rejection
         )
         if verdict == "accepted":
             return succeeded(
@@ -1033,7 +1035,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                                  and saved.get("attempt_id") == previous["reap_mark"])
             except ValueError:
                 pass
-    elif retry and not result_path.exists():
+    elif retry and not retry_agent and not result_path.exists():
         # The established needs_input recovery protocol moves the old result
         # after supplying input. Keep its receipt and permit this handoff only.
         from domain_agents.kernel.context import KernelContext
@@ -1148,9 +1150,6 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
     except ValueError as exc:
         return failed(str(exc) + "——核对注册件 invocation", ERROR_CONTRACT)
-    if resume_kernel and "--resume" not in argv:
-        argv.append("--resume")
-
     from tuner.domains.registry import builtin_registry
     from tuner.executors.post_run_verifier import snapshot
 
@@ -1187,6 +1186,20 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     try:
         if reopened_receipt:
             reopened_receipt[0].replace(reopened_receipt[1])
+        if retry and retry_agent and prior_exit["state"] == "succeeded":
+            # Kernel 进程正常退出也可能交回 failed。仅归档失败的终态及回执，
+            # 让 --resume 能接续之前的工作轮，避免复用已失败的交付。
+            from domain_agents.kernel.lifecycle import DELIVERY_RECEIPT
+            from domain_agents.kernel.state_machine.engine import state_chain_exists
+            for path in (install_evidence / DELIVERY_RECEIPT,
+                         install_evidence / "workflow/launcher-finalization.json",
+                         install_evidence / "invocation_receipt.json",
+                         workspace / "states/aborted.json", workspace / "states/deliver.json"):
+                if path.is_file():
+                    path.rename(path.with_name(f"{path.name}.rejected-{time.time_ns()}"))
+            resume_kernel = state_chain_exists(workspace)
+        if resume_kernel and "--resume" not in argv:
+            argv.append("--resume")
         pid, proc = _launch(
             argv,
             env=env,
@@ -1445,7 +1458,7 @@ def kernel_human_required(
     spawn_attempt: int,
     error_class: str,
 ) -> str:
-    """出：当前域不宜重试的诊断。留给人排查，不再停止整个运行。
+    """出：当前域不宜自动重试的诊断。
 
     * **结构性不可自愈**：冻结委任状本身不可用、恢复前的状态门拒收（检查点
       坏／工作区属于别的委任状／已交过终态回执）、或检查点读不出——续跑的
@@ -1776,6 +1789,13 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
         if stopped_by and not report.get("stop_source"):
             report["stop_source"] = stopped_by
         if report["state"] == "failed":
+            # launcher 在 SDK 成功并取得交付后才写这个检查点。其后的安装、
+            # 回滚和复核故障属于宿主，不能按 Agent 无交付停掉后续角色。
+            evidence = Path(deps.run_dir) / (brief["process"].get("evidence_dir") or workspace / "evidence")
+            finalizing = report.get("reason") not in ("sdk_error", "timeout", "cancelled") and any(
+                (evidence / "workflow" / name).is_file()
+                for name in ("launcher-finalization.json", "runtime-install.json")
+            )
             if brief.get("process", {}).get("budget_control"):
                 update_budget("execution_failed")
             stderr_tail = _tail(Path(str(record.get("stderr_log") or "")))
@@ -1819,6 +1839,7 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
                 ),
                 error_class,
                 metrics={"kernel_exit": report, "exit_without_result": not result_path.is_file(),
+                         "kernel_finalization": finalizing,
                          "pid": pid, "reaped_pids": reaped,
                          "stdout_tail": _tail(Path(str(record.get("stdout_log") or ""))), "stderr_tail": stderr_tail,
                          **({"stopped_by_human": stopped_by} if stopped_by else {}),
@@ -1827,7 +1848,7 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
     if budget_control := brief.get("process", {}).get("budget_control"):
         update_budget("execution_failed" if not alive and not result_path.is_file() else None)
     if result_path.is_file() and not alive:
-        return _collect_result(
+        collected = _collect_result(
             brief,
             result_path,
             pid=pid,
@@ -1835,6 +1856,10 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
             deps=deps,
             reaped=reaped,
         )
+        if supervised and collected.metrics.get("result_unparseable"):
+            # 已写成功退出回执的 Kernel 不能普通重派，只能解除后重开终态。
+            collected.metrics["human_required"] = "kernel_result_unavailable"
+        return collected
 
     if not alive:
         # 人工来源核对：停机收队动过手会留痕迹（非 kernel 域＝stopped-by.json
@@ -1869,6 +1894,7 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
             error_class,
             metrics={
                 "exit_without_result": True,
+                **({"human_required": "kernel_result_unavailable"} if supervised and not stopped_by else {}),
                 "pid": pid,
                 "reaped_pids": reaped,
                 **({"stopped_by_human": stopped_by} if stopped_by else {}),
@@ -1943,7 +1969,8 @@ def _collect_result(
             error=f"result.json 读不出（{type(exc).__name__}: {exc}）",
         )
         return failed(
-            f"result.json 读不出（{type(exc).__name__}: {exc}）", ERROR_SCRIPT
+            f"result.json 读不出（{type(exc).__name__}: {exc}）", ERROR_SCRIPT,
+            metrics={"result_unparseable": True},
         )
     try:
         result = json.loads(raw)
@@ -2055,8 +2082,17 @@ def _collect_result(
             warnings.append(f"量化权重不可用，沿用原模型：{delivery_metrics['model_delivery']['reason']}")
     # 域交付的生效配方（<workspace>/hyperparam-resolved.json）存在则拷进
     # state/hyperparam-resolved.json 供 FINAL_BENCH 使用；缺席只记账，不拦收账。
-    if status_text in ("completed", "partial"):
+    declared = reported_status(result)
+    if status_text in ("completed", "partial") or (slot == "hyperparam" and declared is None):
         delivery_metrics["effective_recipe"] = _promote_effective_recipe(workspace, deps.run_dir)
+    # 普通的 exhausted 是有效的搜索结论。无状态、无提案时推断出的 exhausted
+    # 不代表搜索成功；有独立生效配方或负载建议仍然可以继续。
+    provenance = result.get("provenance")
+    agent = provenance.get("agent") if isinstance(provenance, dict) else None
+    max_turns = isinstance(agent, dict) and agent.get("runtime") == "launcher:max_turns_exhausted"
+    delivered = bool(good or workload or delivery_metrics.get("effective_recipe", {}).get("promoted")
+                     or (declared == "exhausted" and not max_turns))
+    delivery_metrics["has_delivery"] = delivered
     # 运行态账（用户实时查看面）：正常交卷——agent 自申报终态＋提案面＋
     # **申报**收益（claimed_summary 是 agent 自报，非脊柱判定；脊柱实测列
     # 由渲染面实时读 post-run-verification/ 回执，不在此混记）
@@ -2096,7 +2132,8 @@ def _collect_result(
         **({"error": status_detail} if status_detail else {}),
     )
     return succeeded(
-        artifacts=[artifact(run_rel, "domain_result")],
+        # 未交付的结果保留为诊断证据。恢复后 Agent 会重写同一路径。
+        artifacts=[artifact(run_rel, "domain_result")] if delivered else [],
         metrics={
             "status": status_text,
             "proposals": len(good),

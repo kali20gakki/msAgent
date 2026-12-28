@@ -1596,6 +1596,9 @@ class Coordinator:
             outcome.detail = f"基线测量失败（{kind}）：{error}。排除原因后 resume --unblock 续跑"
             self._record_stop("blocked", outcome.detail)
             return True
+        if pm.is_domain_phase(outcome.phase) and kind == "domain.collect":
+            logging.getLogger(__name__).warning("%s 收账失败，由域状态机判定重试或停留：%s", outcome.phase, error)
+            return False
         if pm.is_domain_phase(outcome.phase) or outcome.phase in (pm.BASELINE, pm.FINAL_BENCH):
             logging.getLogger(__name__).warning("%s %s 执行失败，继续后续步骤：%s", outcome.phase, kind, error)
             return False
@@ -1933,6 +1936,7 @@ class Coordinator:
         排除——确定事实不受时钟粒度影响；老事件无键回退时刻判法零回退。
         """
         was_blocked = self.machine.is_blocked
+        retry_agent = was_blocked and self.machine.state.blocked_reason == "BLOCKED_AGENT"
         run_was_stopped = (self.store.get_run() or {}).get("stop_reason") == "blocked"
         self.machine.unblock(detail=detail)
         self.store.update_run(stop_reason=None)
@@ -1956,22 +1960,22 @@ class Coordinator:
                 phase=self.machine.phase,
                 round_no=self.machine.round_no,
             )
-        self._reset_parked_domain_round(resume_human_block=run_was_stopped)
+        self._reset_parked_domain_round(resume_human_block=run_was_stopped, retry_agent=retry_agent)
         self._persist_phase_state()  # noqa: SLF001 - 本方法就是它的公开薄壳
 
-    def _reset_parked_domain_round(self, *, resume_human_block: bool = False) -> None:
+    def _reset_parked_domain_round(self, *, resume_human_block: bool = False, retry_agent: bool = False) -> None:
         """解除后把「可停车续走类终局」的域轮退回发车前，让它真的再试一次。
 
-        触发集＝:data:`dm.REARM_ON_UNBLOCK_OUTCOMES`：
+        * **Agent 失败或未交付**——只在本次解除 BLOCKED_AGENT 时重派，
+          不把宿主安装失败等同样记为 failed 的轮次重新执行。
 
         * **现场类终局**（yield_failed／spawn_busy_refused）——失败原因在
           机器现场（serve 停不掉/卡面未清零），不在本轮工作内容；
-        * **needs_input**（11-19 裁③「都停车等人」）——停车文案承诺「补齐
-          材料、移走旧 result 卷后 resume --unblock 再派」，兑现路径就是这里。
+        * **needs_input**——兼容旧版单独因缺料停泊的检查点。
         * **kernel 人工类失败**——执行器当拍停车，子状态仍在发车或收账。
           解除后丢开当前失败任务行，使用同一工作区重新发车。
 
-        两类的共同点：``round_outcome`` 是持久化字段，unblock 只把相位从
+        ``round_outcome`` 是持久化字段，unblock 只把相位从
         BLOCKED 翻回域相位，子状态仍停在 CONTROL、仍读到同一个 outcome，
         出口判定（control_decision）当场再判同一个终局——承诺结构上不可
         兑现，unblock 多少次都是一拍回弹（真机 115 实锤：卡忙被拒后两次
@@ -1979,7 +1983,7 @@ class Coordinator:
         序列起点）重走让渡与卡面检查；**烧掉旧发车**（尝试号＋1——旧
         spawn/collect 成功行按尝试号键控判定面，不换号则 COLLECT 一直读
         到「已交卷」当场再停车；11-14 needs_input 恢复死锁修复的域机形态）。
-        其余 outcome（交付毕/扫尽/重试尽/预算关门…）是本轮工作的真实结论，
+        其余 outcome（交付毕/扫尽/预算关门…）是本轮工作的真实结论，
         unblock 不得洗掉。
         """
         phase = self.machine.phase
@@ -1987,7 +1991,7 @@ class Coordinator:
             return
         round_no = self.machine.round_no
         state = self._read_domain_state(round_no)
-        if str(state.get("round_outcome") or "") not in dm.REARM_ON_UNBLOCK_OUTCOMES:
+        if not retry_agent and str(state.get("round_outcome") or "") not in dm.REARM_ON_UNBLOCK_OUTCOMES:
             task_kind = {dm.DOMAIN_SPAWN: "domain.spawn", dm.DOMAIN_COLLECT: "domain.collect"}.get(
                 str(state.get("domain_state") or "")
             )
@@ -2009,7 +2013,11 @@ class Coordinator:
         state.pop("round_outcome", None)
         state.pop("result_status", None)
         state.pop("status_detail", None)
+        state.pop("proposals_rejected", None)
         state["spawn_attempts"] = int(state.get("spawn_attempts") or 1) + 1
+        if retry_agent:
+            # 仅本次重派隔离旧交付，后续崩溃恢复仍可直接接收新交付。
+            state["agent_retry_attempt"] = state["spawn_attempts"]
         self._write_domain_state(round_no, state)
         self.store.append_event(
             "domain_round_rearmed",
@@ -2018,8 +2026,7 @@ class Coordinator:
                 "macro_cycle": state.get("macro_cycle"),
                 "domain_state": dm.DOMAIN_YIELD,
                 "spawn_attempts": state["spawn_attempts"],
-                "detail": "停车类终局经 unblock 退回发车前（重走让渡与卡面检查；"
-                "needs_input 须先移走旧 result 卷再派）",
+                "detail": "解除阻塞后在原工作区重新调起当前角色",
             },
             phase=phase,
             round_no=round_no,

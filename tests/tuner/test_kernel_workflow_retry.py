@@ -242,6 +242,74 @@ def _supervised(tmp_path, *, reason="exception", message="RuntimeError: boom",
     return deps, run_dir, workspace, report, result
 
 
+@pytest.mark.parametrize("finalizing", [False, True])
+def test_kernel_failure_parks_only_before_host_finalization(tmp_path, monkeypatch, finalizing):
+    deps, root, workspace, _, _ = _supervised(tmp_path, spawn_attempt=2)
+    monkeypatch.setattr(domain, "_pid_alive", lambda pid: False)
+    monkeypatch.setattr(domain, "_cleanup_after_exit", lambda *args: ([], None))
+    if finalizing:
+        atomic_json(workspace / "evidence/workflow/launcher-finalization.json", {"sdk_status": "completed"})
+        atomic_json(workspace / "kernel_result.json", {"status": "completed", "proposals": ["best.json"]})
+    params = {"slot": "kernel", "macro_cycle": 0, "round_no": 3, "spawn_attempt": 2}
+    result = domain.collect(_ctx("c2", "domain.collect", params, root), deps)
+    assert not result.ok
+    atomic_json(dm.domain_state_path(root, 3), {"slot": "kernel", "domain_state": dm.DOMAIN_CONTROL,
+                                               "spawn_attempts": 2, "round_outcome": "failed"})
+    inputs = dm.freeze_domain_inputs(
+        root, phase=pm.DOMAIN_KERNEL, round_no=3, extra={"next_domain_phase": pm.DOMAIN_HYPERPARAM},
+        task_rows=[{"kind": "domain.collect", "params": params, "state": "failed", "metrics": result.metrics}],
+    )
+    assert dm.control_decision(inputs).target == (pm.DOMAIN_HYPERPARAM if finalizing else pm.BLOCKED)
+
+
+def test_missing_result_after_kernel_success_waits_for_unblock_instead_of_retrying_a_sealed_attempt(tmp_path):
+    _, root, _, _, result = _supervised(tmp_path, state="succeeded", exit_code=0, reason=None)
+    assert not result.ok
+    atomic_json(dm.domain_state_path(root, 3), {"slot": "kernel", "domain_state": dm.DOMAIN_COLLECT,
+                                               "spawn_attempts": 1})
+    inputs = dm.freeze_domain_inputs(
+        root, phase=pm.DOMAIN_KERNEL, round_no=3, extra={"next_domain_phase": pm.DOMAIN_HYPERPARAM},
+        task_rows=[{"kind": "domain.collect", "params": {"spawn_attempt": 1},
+                    "state": "failed", "metrics": result.metrics}],
+    )
+    assert dm.decide_next_domain_state(inputs).target == dm.DOMAIN_CONTROL
+    assert dm.control_decision({**inputs, "round_outcome": "failed"}).target == pm.BLOCKED
+
+
+def test_unblocked_kernel_reopens_failed_terminal_without_losing_previous_rounds(tmp_path, monkeypatch):
+    from test_domain_spawn_collect import _FakeLaunch
+    from domain_agents.kernel.lifecycle import DELIVERY_RECEIPT
+
+    deps, root, workspace, _, _ = _supervised(tmp_path, state="succeeded", exit_code=0, reason=None)
+    brief = read_json(workspace / domain.BRIEF_FILE_NAME)
+    result = Path(brief["process"]["result_path"])
+    atomic_json(result, {"status": "failed"})
+    previous = workspace / "states/r01_verify.json"
+    atomic_json(previous, {"meta": {"state": "verify", "round": 1, "status": "committed"}})
+    terminal = workspace / "states/aborted.json"
+    atomic_json(terminal, {"meta": {"state": "aborted", "status": "committed"}})
+    receipt = workspace / "evidence" / DELIVERY_RECEIPT
+    atomic_json(receipt, {"domain_status": "failed", "attempt_id": "mark-now"})
+    checkpoint = workspace / "evidence/workflow/launcher-finalization.json"
+    atomic_json(checkpoint, {"sdk_status": "completed"})
+    record = domain.read_spawn_record(workspace)
+    atomic_json(workspace / domain.SPAWN_FILE_NAME, {
+        **record, "brief_path": str(workspace / domain.BRIEF_FILE_NAME),
+        "result_path": str(result), "spawn_attempt": 1,
+    })
+    params = _spawn_params(brief, slot="kernel", spawn_attempt=2, retry_agent=True, invocation=[
+        "{python}", "-m", "domain_agents.kernel.kernel_agent_entry",
+        "--brief", "{brief}", "--run-root", "{run_root}"])
+    launch = _FakeLaunch()
+    monkeypatch.setattr(domain, "_launch", launch)
+    monkeypatch.setattr(domain, "_pid_alive", lambda pid: False)
+    resumed = domain.spawn(_ctx("retry", "domain.spawn", params, root), deps)
+    assert resumed.ok and launch.calls[-1]["argv"][-1] == "--resume"
+    assert previous.is_file()
+    for path in (result, terminal, receipt, checkpoint):
+        assert not path.exists() and list(path.parent.glob(path.name + ".rejected-*"))
+
+
 def test_collect_names_the_completed_round_and_the_resume_promise(tmp_path):
     """②：中断回执必答四问——第几次尝试、完成到第几轮、现场在哪、续跑从哪接。
 
