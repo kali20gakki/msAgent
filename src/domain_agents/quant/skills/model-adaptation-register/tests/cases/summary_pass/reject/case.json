@@ -1,0 +1,21 @@
+{
+  "run_id": "case",
+  "state": {
+    "state": "SUMMARY",
+    "workdir": "tests/fixtures/summary/ok",
+    "context": {
+      "model_type": "Qwen3.5-0.8B",
+      "model_path": "/data/Qwen3.5-0.8B",
+      "main_workdir": "tests/fixtures/summary/bad/main"
+    },
+    "attempt": 1,
+    "budgets": {
+      "summary_retries": 2
+    }
+  },
+  "observation": {
+    "status": "ok",
+    "adapt_result_path": "round_1/adapt_result.json"
+  },
+  "verdict": null
+}

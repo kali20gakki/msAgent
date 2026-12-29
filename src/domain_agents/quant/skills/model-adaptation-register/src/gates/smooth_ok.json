@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/smooth_route.py",
+  "expect": "pass",
+  "mode": "success"
+}

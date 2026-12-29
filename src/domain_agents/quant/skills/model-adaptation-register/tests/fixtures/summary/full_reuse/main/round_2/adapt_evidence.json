@@ -1,0 +1,68 @@
+{
+  "schema_version": 2,
+  "stages": {
+    "REUSE": {
+      "status": "ok",
+      "adapt_plan": {
+        "path": "adapt_plan.json",
+        "sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+      }
+    },
+    "BASE": {
+      "status": "reused",
+      "from": {
+        "round": 1,
+        "path": "round_1/adapt_result.json",
+        "sha256": "61f73d01f16178fd7d7dc0c9a4a57cb877e870e6302dbf9d88566e1ba765d7b8"
+      }
+    },
+    "CALIB": {
+      "status": "reused",
+      "from": {
+        "round": 1,
+        "path": "round_1/adapt_result.json",
+        "sha256": "61f73d01f16178fd7d7dc0c9a4a57cb877e870e6302dbf9d88566e1ba765d7b8"
+      }
+    },
+    "UNPACK": {
+      "status": "skipped",
+      "from": {
+        "round": 1,
+        "path": "round_1/adapt_result.json",
+        "sha256": "61f73d01f16178fd7d7dc0c9a4a57cb877e870e6302dbf9d88566e1ba765d7b8"
+      }
+    },
+    "SMOOTH": {
+      "status": "skipped",
+      "from": {
+        "round": 1,
+        "path": "round_1/adapt_result.json",
+        "sha256": "61f73d01f16178fd7d7dc0c9a4a57cb877e870e6302dbf9d88566e1ba765d7b8"
+      }
+    },
+    "ROTATE": {
+      "status": "skipped",
+      "from": {
+        "round": 1,
+        "path": "round_1/adapt_result.json",
+        "sha256": "61f73d01f16178fd7d7dc0c9a4a57cb877e870e6302dbf9d88566e1ba765d7b8"
+      }
+    },
+    "EP": {
+      "status": "skipped",
+      "from": {
+        "round": 1,
+        "path": "round_1/adapt_result.json",
+        "sha256": "61f73d01f16178fd7d7dc0c9a4a57cb877e870e6302dbf9d88566e1ba765d7b8"
+      }
+    }
+  },
+  "adapt_plan_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "fingerprint": {
+    "model_fingerprint": "b90b86f35c8e6925ef74ee04d0e758f0a845c83a42089ad82bbaa948de9b4204",
+    "algorithm": "linear_quant",
+    "adapter_version": "d9c8d1a00d3619629cfb7daada66c6bdb6aee8b424e6901b9e7ca574f9dbba1f",
+    "interface_version": "26.1.0",
+    "calibration_fingerprint": "e5c5154de94e21d0a7898c151600ace2a8b675f979339677b2340d9d0a2841ea"
+  }
+}

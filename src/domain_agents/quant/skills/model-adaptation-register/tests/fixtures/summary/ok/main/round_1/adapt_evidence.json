@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "stages": {
+    "REUSE": {
+      "status": "ok"
+    },
+    "BASE": {
+      "status": "ok"
+    },
+    "CALIB": {
+      "status": "ok"
+    },
+    "UNPACK": {
+      "status": "ok"
+    },
+    "SMOOTH": {
+      "status": "ok"
+    },
+    "ROTATE": {
+      "status": "ok"
+    },
+    "EP": {
+      "status": "ok"
+    }
+  }
+}

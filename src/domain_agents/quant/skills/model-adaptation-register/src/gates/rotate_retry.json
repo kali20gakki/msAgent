@@ -1,0 +1,11 @@
+{
+  "kind": "script",
+  "script": "gates/check.py",
+  "expect": "pass",
+  "mode": "retry",
+  "state_failures": [
+    "capture_failed",
+    "logits_mismatch"
+  ],
+  "budget_key": "rotate_retries"
+}

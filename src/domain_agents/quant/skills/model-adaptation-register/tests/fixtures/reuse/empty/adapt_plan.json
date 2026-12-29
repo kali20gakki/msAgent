@@ -1,0 +1,46 @@
+{
+  "fingerprint": {
+    "model_fingerprint": "sha256:aaa",
+    "algorithm": "linear_quant",
+    "adapter_version": "sha256:bbb",
+    "interface_version": "26.1.0",
+    "calibration_fingerprint": "data_free"
+  },
+  "stages": {
+    "BASE": {
+      "action": "reuse",
+      "reason": "cache_hit:model+adapter+interface"
+    },
+    "CALIB": {
+      "action": "reuse",
+      "reason": "cache_hit:model+adapter+interface"
+    },
+    "UNPACK": {
+      "action": "skip",
+      "reason": "no_3d_tensor"
+    },
+    "SMOOTH": {
+      "action": "skip",
+      "reason": "no_smooth"
+    },
+    "ROTATE": {
+      "action": "skip",
+      "reason": "no_rotate"
+    },
+    "EP": {
+      "action": "skip",
+      "reason": "non_moe"
+    }
+  },
+  "reused": [
+    "BASE",
+    "CALIB"
+  ],
+  "required": [],
+  "skipped": [
+    "UNPACK",
+    "SMOOTH",
+    "ROTATE",
+    "EP"
+  ]
+}

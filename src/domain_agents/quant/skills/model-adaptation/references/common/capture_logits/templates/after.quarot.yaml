@@ -1,0 +1,12 @@
+apiversion: modelslim_v1
+
+metadata:
+  config_id: <model>_cli_capture_after_quarot
+
+spec:
+  process:
+    - type: "quarot"
+      export_extra_info: true
+    - type: "pass"
+  dataset: "/abs/samples.jsonl"
+  save: []

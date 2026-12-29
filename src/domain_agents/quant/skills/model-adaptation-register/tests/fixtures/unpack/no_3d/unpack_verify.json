@@ -1,0 +1,6 @@
+{
+  "model_type": "Qwen3.6-35B-A3B",
+  "model_path": "tests/fixtures/models/qwen36",
+  "original_shapes_path": "original_shapes.json",
+  "loaded_shapes_path": "loaded_shapes.json"
+}

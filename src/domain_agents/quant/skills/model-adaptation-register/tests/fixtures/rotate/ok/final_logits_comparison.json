@@ -1,0 +1,12 @@
+{
+  "schema": "msagent.final_logits_comparison/v1",
+  "algorithm": "quarot",
+  "compared_scope": "last_position",
+  "passed": true,
+  "metrics": {
+    "relative_mse": 1.3506637342381878e-06,
+    "cosine_similarity": 0.9999993340319108,
+    "mse": 1.1293712238051667e-06,
+    "max_abs_error": 0.003772258758544922
+  }
+}

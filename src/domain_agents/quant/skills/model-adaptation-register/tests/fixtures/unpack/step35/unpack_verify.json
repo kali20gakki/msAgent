@@ -1,0 +1,26 @@
+{
+  "model_type": "Step3.5-Flash",
+  "model_path": "tests/fixtures/models/qwen36",
+  "original_shapes_path": "original_shapes.json",
+  "loaded_shapes_path": "loaded_shapes.json",
+  "layout_map": [
+    {
+      "note": "每层 moe.gate_proj 按 expert 拆为 experts.N.gate_proj",
+      "source": "^model\\.layers\\.(?P<layer>\\d+)\\.moe\\.gate_proj\\.weight$",
+      "target": "^model\\.layers\\.(?P<layer>\\d+)\\.moe\\.experts\\.(?P<expert>\\d+)\\.gate_proj\\.weight$",
+      "targets_per_expert": 1
+    },
+    {
+      "note": "每层 moe.up_proj 按 expert 拆为 experts.N.up_proj",
+      "source": "^model\\.layers\\.(?P<layer>\\d+)\\.moe\\.up_proj\\.weight$",
+      "target": "^model\\.layers\\.(?P<layer>\\d+)\\.moe\\.experts\\.(?P<expert>\\d+)\\.up_proj\\.weight$",
+      "targets_per_expert": 1
+    },
+    {
+      "note": "每层 moe.down_proj 按 expert 拆为 experts.N.down_proj",
+      "source": "^model\\.layers\\.(?P<layer>\\d+)\\.moe\\.down_proj\\.weight$",
+      "target": "^model\\.layers\\.(?P<layer>\\d+)\\.moe\\.experts\\.(?P<expert>\\d+)\\.down_proj\\.weight$",
+      "targets_per_expert": 1
+    }
+  ]
+}

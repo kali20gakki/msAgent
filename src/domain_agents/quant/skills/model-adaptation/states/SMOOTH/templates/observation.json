@@ -1,0 +1,35 @@
+{
+  "status": "ok",
+  "evidence": [
+    {
+      "path": "smooth_verify.json"
+    },
+    {
+      "path": "logits-before.safetensors"
+    },
+    {
+      "path": "logits-after.safetensors"
+    },
+    {
+      "path": "capture_run.before.json"
+    },
+    {
+      "path": "capture_run.after.json"
+    },
+    {
+      "path": "final_logits_comparison.flex_smooth_quant.json"
+    },
+    {
+      "path": "evidence/adapter.delivered.py"
+    },
+    {
+      "path": "subgraph_map.json"
+    },
+    {
+      "path": "anti_outlier_report.md"
+    },
+    {
+      "path": "evidence/adapter.captured.py"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "status": "ok",
+  "evidence": [
+    {
+      "path": "base_verify.json"
+    },
+    {
+      "path": "msmodelslim/model/<名字>/model_adapter.py"
+    },
+    {
+      "path": "config/config.ini"
+    }
+  ]
+}

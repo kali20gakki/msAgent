@@ -1,0 +1,5 @@
+apiversion: modelslim_v1
+spec:
+  process:
+    - type: flex_smooth_quant
+    - type: linear_quant

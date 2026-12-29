@@ -1,0 +1,6 @@
+{
+  "id": "rotate",
+  "kind": "agent",
+  "task": "验证 rotate 接口已实现（isinstance 4 个 rotate 接口之一）并比较 before/after 末位 logits 的 cosine ≥ 0.999（relative_mse 仅诊断）。若 practice.yaml 无 rotate 家族算法则跳过。生成 rotation_map.json 与 rotate_verify.json。",
+  "require_evidence": true
+}

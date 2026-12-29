@@ -1,0 +1,62 @@
+{
+  "schema_version": 2,
+  "stages": {
+    "REUSE": {
+      "status": "ok",
+      "adapt_plan": {
+        "path": "adapt_plan.json",
+        "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    },
+    "BASE": {
+      "status": "ok",
+      "verify": {
+        "path": "base_verify.json",
+        "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+      }
+    },
+    "CALIB": {
+      "status": "ok",
+      "verify": {
+        "path": "calib_verify.json",
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+      }
+    },
+    "UNPACK": {
+      "status": "skipped",
+      "verify": {
+        "path": "unpack_verify.json",
+        "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+      }
+    },
+    "SMOOTH": {
+      "status": "skipped",
+      "verify": {
+        "path": "smooth_verify.json",
+        "sha256": "5555555555555555555555555555555555555555555555555555555555555555"
+      }
+    },
+    "ROTATE": {
+      "status": "skipped",
+      "verify": {
+        "path": "rotate_verify.json",
+        "sha256": "6666666666666666666666666666666666666666666666666666666666666666"
+      }
+    },
+    "EP": {
+      "status": "skipped",
+      "verify": {
+        "path": "ep_verify.json",
+        "sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+      }
+    }
+  },
+  "adapt_plan_sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+  "fingerprint": {
+    "model_fingerprint": "b90b86f35c8e6925ef74ee04d0e758f0a845c83a42089ad82bbaa948de9b4204",
+    "algorithm": "linear_quant",
+    "adapter_version": "d9c8d1a00d3619629cfb7daada66c6bdb6aee8b424e6901b9e7ca574f9dbba1f",
+    "interface_version": "26.1.0",
+    "calibration_fingerprint": "e5c5154de94e21d0a7898c151600ace2a8b675f979339677b2340d9d0a2841ea"
+  }
+}

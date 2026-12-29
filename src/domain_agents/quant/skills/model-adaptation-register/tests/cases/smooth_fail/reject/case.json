@@ -1,0 +1,16 @@
+{
+  "run_id": "case",
+  "state": {
+    "state": "SMOOTH",
+    "workdir": "tests/fixtures",
+    "context": {
+      "model_type": "Qwen3.6-35B-A3B",
+      "model_path": "tests/fixtures/models/qwen36"
+    },
+    "attempt": 1
+  },
+  "observation": {
+    "status": "ok"
+  },
+  "verdict": null
+}

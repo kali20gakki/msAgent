@@ -1,0 +1,12 @@
+{
+  "status": "skipped",
+  "skip_reason": "no_3d_tensor",
+  "evidence": [
+    {
+      "path": "unpack_verify.json"
+    },
+    {
+      "path": "original_shapes.json"
+    }
+  ]
+}

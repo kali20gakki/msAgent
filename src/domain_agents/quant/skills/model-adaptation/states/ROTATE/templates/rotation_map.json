@@ -1,0 +1,101 @@
+{
+  "model_type": "<PluginModelFactory entry point 名>",
+  "algorithm": "<quarot / adapt_rotation / online_quarot>",
+  "residual_width": "<右/左旋转矩阵的 size：hidden_size 或模型的 hc 宽度>",
+  "n_layers": "<主 decoder 层数>",
+  "block_size": "<get_rotate_map 实际用的 block_size>",
+  "has_mtp": "<true/false>",
+  "layer_classes": {
+    "dense": "<dense 层号，如 0>",
+    "moe": "<MoE 层号表达式，如 {1..46}>",
+    "mtp": "<MTP 层号，如 47；无则空字符串>"
+  },
+  "rotation": {
+    "name": "hidden_rot",
+    "mode": "<hadamard / cayley / block>",
+    "size": "<与 residual_width 一致>",
+    "block_size": "<与顶层 block_size 一致；不适用写 -1>",
+    "seed": "<随机旋转才写，否则空字符串>",
+    "note": "<矩阵怎么构造、适配器里哪个函数实现>"
+  },
+  "summary": {
+    "rules": "<规则条数>",
+    "fuse_entries": "<展开后 norm→消费者 条数>",
+    "rotate_pairs": "<展开后 pair 数>",
+    "left_targets": "<展开后 left 条数>",
+    "right_targets": "<展开后 right 条数>",
+    "excluded": "<excluded 条数>"
+  },
+  "pre_run_pairs": {
+    "embedding": {
+      "left": {},
+      "right": {
+        "model.embed_tokens": "<hidden_rot>"
+      }
+    }
+  },
+  "rules": [
+    {
+      "note": "dense 层（层号按 layer_classes.dense）：无 router / routed expert；MoE 层另写一条规则",
+      "fuse": {
+        "model.layers.0.input_layernorm": [
+          "<该 norm 的全部消费者，如 q/k/v_proj>"
+        ],
+        "model.layers.0.post_attention_layernorm": [
+          "model.layers.0.mlp.gate_proj",
+          "model.layers.0.mlp.up_proj"
+        ]
+      },
+      "left": {
+        "model.layers.0.self_attn.o_proj": "<hidden_rot>",
+        "model.layers.0.mlp.down_proj": "<hidden_rot>"
+      },
+      "right": {
+        "model.layers.0.self_attn.q_proj": "<hidden_rot>",
+        "model.layers.0.mlp.gate_proj": "<hidden_rot>"
+      }
+    },
+    {
+      "note": "MoE 层（层号按 layer_classes.moe）：router、routed expert、shared expert 全覆盖；专家集合由 _get_expert_range(config) 生成，单卡时即全量",
+      "fuse": {
+        "model.layers.{1..46}.post_attention_layernorm": [
+          "model.layers.{1..46}.mlp.gate",
+          "model.layers.{1..46}.mlp.experts.{0..63}.gate_proj",
+          "model.layers.{1..46}.mlp.experts.{0..63}.up_proj",
+          "model.layers.{1..46}.mlp.shared_experts.gate_proj",
+          "model.layers.{1..46}.mlp.shared_experts.up_proj"
+        ]
+      },
+      "left": {
+        "model.layers.{1..46}.mlp.experts.{0..63}.down_proj": "<hidden_rot>",
+        "model.layers.{1..46}.mlp.shared_experts.down_proj": "<hidden_rot>"
+      },
+      "right": {
+        "model.layers.{1..46}.mlp.experts.{0..63}.gate_proj": "<hidden_rot>",
+        "model.layers.{1..46}.mlp.experts.{0..63}.up_proj": "<hidden_rot>",
+        "model.layers.{1..46}.mlp.gate": "<hidden_rot>"
+      }
+    }
+  ],
+  "mtp_layers": [
+    {
+      "layer": "<MTP 层号，独立前缀>",
+      "fuse": {},
+      "left": {},
+      "right": {},
+      "reason": "<为什么这样处理；与主 decoder 共享的部分写在哪>"
+    }
+  ],
+  "excluded": [
+    {
+      "path": "<不旋转的模块或分支，可用同一语法；不存在于权重里的分支不写>",
+      "reason": "<不转的原因；必须数学性>"
+    }
+  ],
+  "coverage": {
+    "readers": "<covered/total>",
+    "writers": "<covered/total>",
+    "static_problems": [],
+    "verdict": "<OK / excluded-N>"
+  }
+}

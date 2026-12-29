@@ -1,0 +1,42 @@
+{
+  "schema_version": 2,
+  "status": "ok",
+  "model_path": "/data/Qwen3.5-0.8B",
+  "model_type": "Qwen3.5-0.8B",
+  "adapter": {
+    "key": "qwen3_5",
+    "source": "added",
+    "code_path": "msmodelslim/model/qwen3_5/",
+    "registered": true
+  },
+  "protocols": [
+    "ModelInfoInterface",
+    "ModelSlimPipelineInterfaceV1"
+  ],
+  "conversion": {
+    "kind": "python_adapter",
+    "adapter_module": "msmodelslim.model.qwen3_5.model_adapter",
+    "adapter_class": "Qwen35ModelAdapter"
+  },
+  "evidence": {
+    "path": "round_1/adapt_evidence.json",
+    "sha256": "4e047f536ee89e394cb6fd936d0ab44374d67ae76f0a5f3308e447fb7c868e51"
+  },
+  "fingerprint": {
+    "model_fingerprint": "b90b86f35c8e6925ef74ee04d0e758f0a845c83a42089ad82bbaa948de9b4204",
+    "algorithm": "linear_quant",
+    "adapter_version": "d9c8d1a00d3619629cfb7daada66c6bdb6aee8b424e6901b9e7ca574f9dbba1f",
+    "interface_version": "26.1.0",
+    "calibration_fingerprint": "e5c5154de94e21d0a7898c151600ace2a8b675f979339677b2340d9d0a2841ea"
+  },
+  "stages": {
+    "REUSE": "ok",
+    "BASE": "ok",
+    "CALIB": "ok",
+    "UNPACK": "skipped",
+    "SMOOTH": "skipped",
+    "ROTATE": "skipped",
+    "EP": "skipped"
+  },
+  "updated_at": "2026-11-19T08:00:00Z"
+}

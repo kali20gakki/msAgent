@@ -1,0 +1,20 @@
+{
+  "model_type": "Step3.7-Flash",
+  "model_path": "tests/fixtures/models/qwen36",
+  "original_shapes_path": "original_shapes.json",
+  "loaded_shapes_path": "loaded_shapes.json",
+  "layout_map": [
+    {
+      "note": "每层 packed gate_up_proj 拆为 experts.N.gate_proj/up_proj，同时完成 layers -> language_model.layers 前缀重映射",
+      "source": "^model\\.layers\\.(?P<layer>\\d+)\\.moe\\.gate_up_proj$",
+      "target": "^model\\.language_model\\.layers\\.(?P<layer>\\d+)\\.moe\\.experts\\.(?P<expert>\\d+)\\.(?:gate_proj|up_proj)\\.weight$",
+      "targets_per_expert": 2
+    },
+    {
+      "note": "每层 packed down_proj 拆为 experts.N.down_proj，同时完成 layers -> language_model.layers 前缀重映射",
+      "source": "^model\\.layers\\.(?P<layer>\\d+)\\.moe\\.down_proj$",
+      "target": "^model\\.language_model\\.layers\\.(?P<layer>\\d+)\\.moe\\.experts\\.(?P<expert>\\d+)\\.down_proj\\.weight$",
+      "targets_per_expert": 1
+    }
+  ]
+}

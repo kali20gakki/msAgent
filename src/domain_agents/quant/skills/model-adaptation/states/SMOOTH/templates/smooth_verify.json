@@ -1,0 +1,14 @@
+{
+  "model_type": "<PluginModelFactory entry point，如 GLM-4.7-Flash>",
+  "model_path": "<model_path>",
+  "algorithm": "<flex_smooth_quant 等，取自 practice spec.process>",
+  "subgraph_map_path": "subgraph_map.json",
+  "before_logits_path": "logits-before.safetensors",
+  "after_logits_path": "logits-after.safetensors",
+  "comparison_path": "final_logits_comparison.<algorithm>.json",
+  "capture_run_before": "capture_run.before.json",
+  "capture_run_after": "capture_run.after.json",
+  "adapter_captured_sha256": "<跑 before/after 时适配器的 sha256，含采集尾部>",
+  "adapter_delivered_sha256": "<交付版适配器的 sha256，只含补全的映射>",
+  "cosine_similarity": "<实测余弦；skip_reason=cosine_below_threshold 时必填>"
+}

@@ -1,0 +1,12 @@
+{
+  "model.layers.0.moe.gate_up_proj": [
+    4,
+    1024,
+    2048
+  ],
+  "model.layers.0.moe.down_proj": [
+    4,
+    2048,
+    512
+  ]
+}

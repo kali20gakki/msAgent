@@ -1,0 +1,31 @@
+{
+  "status": "ok",
+  "round": "<N>",
+  "adapt_result_path": "round_<N>/adapt_result.json",
+  "adapt_result_sha256": "<sha256>",
+  "adapt_evidence_path": "round_<N>/adapt_evidence.json",
+  "adapter": {
+    "key": "<config.ini [ModelAdapter] 的键>",
+    "source": "<builtin|added>",
+    "code_path": "msmodelslim/model/<名字>/",
+    "registered": true
+  },
+  "protocols": [
+    "<interface_hub 里的接口名，可空>"
+  ],
+  "stages": {
+    "REUSE": "<ok|skipped|reused>",
+    "BASE": "<ok|skipped|reused>",
+    "CALIB": "<ok|skipped|reused>",
+    "UNPACK": "<ok|skipped|reused>",
+    "SMOOTH": "<ok|skipped|reused>",
+    "ROTATE": "<ok|skipped|reused>",
+    "EP": "<ok|skipped|reused>"
+  },
+  "evidence": [
+    {
+      "path": "<子 run workdir 内的文件>",
+      "sha256": "<sha256>"
+    }
+  ]
+}

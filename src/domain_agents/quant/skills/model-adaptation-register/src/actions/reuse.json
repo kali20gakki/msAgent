@@ -1,0 +1,6 @@
+{
+  "id": "reuse",
+  "kind": "agent",
+  "task": "执行者：agent（model-adaptation / states/REUSE/SKILL.md）。输入：practice_path（context，指向主流程 round_<N>/quant_config.yaml）、model_path（context）、device_indices（context）、主 run 的 <main_workdir>/goal.json、历史 <main_workdir>/round_<M>/adapt_result.json（M 为本轮之前的轮次，可不存在）。不读 analysis.json。算五维指纹（model_fingerprint=sha256(config.json 原始字节)；algorithm=process type 按序用 + 连接；adapter_version=三件套源码 sha256，目录由历史条目 conversion.adapter_module 反查，无历史则 none；interface_version=msmodelslim 版本；calibration_fingerprint=spec.dataset 空则 data_free，否则数据 sha256），再对六个 stage 逐个判 skip（CALIB: apiversion 含 modelslim_convert；UNPACK: 无 3D expert 张量；SMOOTH/ROTATE: process 无对应家族 type；EP: 非 MoE 或单卡）→ reuse（历史条目同维度指纹匹配且 stages.<S>.status 通过）→ run。写 adapt_plan.json（六格 stages + required/reused/skipped 三数组 + fingerprint），提交时 evidence 必须带 path 与 sha256。required 为空则全部复用（reuse_done），否则进入 BASE（needs_base）。",
+  "require_evidence": true
+}

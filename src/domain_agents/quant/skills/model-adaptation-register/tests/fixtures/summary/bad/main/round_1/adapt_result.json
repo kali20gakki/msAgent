@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "status": "ok",
+  "model_path": "/data/Qwen3.5-0.8B",
+  "model_type": "Qwen3.5-0.8B",
+  "adapter": {
+    "key": "qwen3_5",
+    "source": "added",
+    "code_path": "msmodelslim/model/qwen3_5/",
+    "registered": true
+  },
+  "protocols": [
+    "ModelInfoInterface",
+    "ModelSlimPipelineInterfaceV1"
+  ],
+  "conversion": {
+    "kind": "python_adapter",
+    "adapter_module": "msmodelslim.model.qwen3_5.model_adapter",
+    "adapter_class": "Qwen35ModelAdapter"
+  },
+  "evidence": {
+    "path": "round_1/adapt_evidence.json",
+    "sha256": "fb082fa071d624ee1e90ded02f4509e8fe013c2bb92e35a2c75a5912a938a348"
+  },
+  "stages": {
+    "REUSE": "ok",
+    "BASE": "ok",
+    "CALIB": "ok",
+    "UNPACK": "skipped",
+    "SMOOTH": "skipped",
+    "ROTATE": "skipped"
+  }
+}

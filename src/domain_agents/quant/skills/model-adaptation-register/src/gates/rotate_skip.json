@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/rotate_route.py",
+  "expect": "pass",
+  "mode": "skip"
+}

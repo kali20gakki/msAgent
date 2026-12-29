@@ -1,0 +1,5 @@
+apiversion: modelslim_v1
+spec:
+  process:
+    - type: quarot
+    - type: linear_quant

@@ -1,0 +1,7 @@
+{
+  "model_type": "<model_type>",
+  "model_path": "<model_path>",
+  "apiversion": "<modelslim_v1|modelslim_convert>",
+  "fallback_quant_exit_code": 0,
+  "export_path": "<全回退量化导出目录>"
+}

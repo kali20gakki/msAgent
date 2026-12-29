@@ -1,0 +1,9 @@
+{
+  "model_type": "Qwen3.6-35B-A3B",
+  "model_path": "tests/fixtures/models/qwen36",
+  "cosine_similarity": 0.9999,
+  "algorithm": "quarot",
+  "before_logits_path": "before_logits.safetensors",
+  "after_logits_path": "after_logits.safetensors",
+  "comparison_path": "final_logits_comparison.json"
+}

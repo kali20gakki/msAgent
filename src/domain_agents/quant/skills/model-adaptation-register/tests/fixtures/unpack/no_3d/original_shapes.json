@@ -1,0 +1,6 @@
+{
+  "model.language_model.layers.0.self_attn.q_proj.weight": [
+    2048,
+    2048
+  ]
+}

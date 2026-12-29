@@ -1,0 +1,6 @@
+{
+  "id": "calib",
+  "kind": "agent",
+  "task": "验证适配器实现 PipelineInterface 并跑全回退量化（exclude:[*]）。检查导出件包含原模型全部以 .weight 结尾的权重键（不比对数值，允许额外键）。若适配器已实现 PipelineInterface 或 apiversion==modelslim_convert 则跳过。生成 calib_verify.json。",
+  "require_evidence": true
+}

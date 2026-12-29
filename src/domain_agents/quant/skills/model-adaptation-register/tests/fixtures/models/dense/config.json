@@ -1,0 +1,8 @@
+{
+  "model_type": "qwen3",
+  "architectures": [
+    "Qwen3ForCausalLM"
+  ],
+  "num_hidden_layers": 4,
+  "hidden_size": 2048
+}

@@ -1,0 +1,6 @@
+{
+  "id": "ep",
+  "kind": "agent",
+  "task": "完成 EP 适配：把 MoE 专家按 rank 分片、权重按 rank 加载、量化 mapping 本地化，并自验结构（EP_CHECK Check 1-6）。运行单卡量化与多卡 EP 量化，采集最终 logits，要求 cosine>=0.999 且幅度偏差<=1e-3；数值不达标用 failed + state_failure=logits_mismatch。非 MoE 或单卡跳过。生成 ep_verify.json。",
+  "require_evidence": true
+}
