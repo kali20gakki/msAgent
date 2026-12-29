@@ -1,0 +1,11 @@
+{
+  "status": "ok",
+  "evidence": [
+    {
+      "path": "calib_verify.json"
+    },
+    {
+      "path": "msmodelslim/model/<名字>/model_adapter.py"
+    }
+  ]
+}

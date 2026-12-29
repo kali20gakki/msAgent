@@ -1,0 +1,21 @@
+{
+  "model.layers.0.moe.gate_proj.weight": [
+    4,
+    512,
+    2048
+  ],
+  "model.layers.0.moe.up_proj.weight": [
+    4,
+    512,
+    2048
+  ],
+  "model.layers.0.moe.down_proj.weight": [
+    4,
+    2048,
+    512
+  ],
+  "model.layers.0.self_attn.q_proj.weight": [
+    2048,
+    2048
+  ]
+}

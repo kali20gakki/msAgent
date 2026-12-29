@@ -1,0 +1,6 @@
+{
+  "id": "base",
+  "kind": "agent",
+  "task": "验证模型适配器可加载：调用 PluginModelFactory().create(model_type, model_path)，确认返回的是已注册的**专属** adapter，而不是 `default` 兜底 adapter（model_type 未注册时 factory 不抛异常，会回退到 msmodelslim.model.default）。生成 base_verify.json（含 model_type, model_path）。若失败按 state_failure 表诊断根因并自报。",
+  "require_evidence": true
+}

@@ -1,0 +1,37 @@
+{
+  "status": "ok",
+  "evidence": [
+    {
+      "type": "file",
+      "path": "rotate_verify.json"
+    },
+    {
+      "type": "file",
+      "path": "logits-before.safetensors"
+    },
+    {
+      "type": "file",
+      "path": "logits-after.safetensors"
+    },
+    {
+      "type": "file",
+      "path": "capture_run.before.json"
+    },
+    {
+      "type": "file",
+      "path": "capture_run.after.json"
+    },
+    {
+      "type": "file",
+      "path": "final_logits_comparison.<algorithm>.json"
+    },
+    {
+      "type": "file",
+      "path": "rotation_map.json"
+    },
+    {
+      "type": "file",
+      "path": "anti_outlier_report.md"
+    }
+  ]
+}

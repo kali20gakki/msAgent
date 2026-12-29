@@ -1,0 +1,8 @@
+{
+  "model_type": "Qwen3.5-35B-A3B",
+  "model_path": "tests/fixtures/models/qwen35",
+  "original_shapes_path": "original_shapes.json",
+  "non_expert_3d": [
+    "^model\\.language_model\\.layers\\.\\d+\\.linear_attn\\.conv1d\\.weight$"
+  ]
+}

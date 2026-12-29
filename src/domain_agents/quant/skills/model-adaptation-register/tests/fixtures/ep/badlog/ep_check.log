@@ -1,0 +1,3 @@
+[EP_CHECK] ep_size = 2
+[EP_CHECK] Check 1 : PASS
+[EP_CHECK] Check 2 : FAIL

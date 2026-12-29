@@ -1,0 +1,46 @@
+{
+  "fingerprint": {
+    "model_fingerprint": "<sha256(sha256 of <model_path>/config.json bytes)>",
+    "algorithm": "<spec.process[*].type 按序用 + 连接，如 linear_quant>",
+    "adapter_version": "<适配器三件套拼接后的 sha256>",
+    "interface_version": "<msmodelslim 安装包版本，如 26.1.0>",
+    "calibration_fingerprint": "<数据集指纹；spec.dataset 为空时写 data_free>"
+  },
+  "stages": {
+    "BASE": {
+      "action": "run",
+      "reason": "no_cache"
+    },
+    "CALIB": {
+      "action": "run",
+      "reason": "no_cache"
+    },
+    "UNPACK": {
+      "action": "skip",
+      "reason": "no_3d_tensor"
+    },
+    "SMOOTH": {
+      "action": "skip",
+      "reason": "no_smooth"
+    },
+    "ROTATE": {
+      "action": "skip",
+      "reason": "no_rotate"
+    },
+    "EP": {
+      "action": "skip",
+      "reason": "non_moe"
+    }
+  },
+  "required": [
+    "BASE",
+    "CALIB"
+  ],
+  "reused": [],
+  "skipped": [
+    "UNPACK",
+    "SMOOTH",
+    "ROTATE",
+    "EP"
+  ]
+}

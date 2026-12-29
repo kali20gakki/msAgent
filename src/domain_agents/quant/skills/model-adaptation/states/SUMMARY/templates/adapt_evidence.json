@@ -1,0 +1,66 @@
+{
+  "schema_version": 2,
+  "stages": {
+    "REUSE": {
+      "status": "ok",
+      "adapt_plan": {
+        "path": "adapt_plan.json",
+        "sha256": "<sha256>"
+      }
+    },
+    "BASE": {
+      "status": "ok",
+      "verify": {
+        "path": "base_verify.json",
+        "sha256": "<sha256>"
+      }
+    },
+    "CALIB": {
+      "status": "ok",
+      "verify": {
+        "path": "calib_verify.json",
+        "sha256": "<sha256>"
+      }
+    },
+    "UNPACK": {
+      "status": "skipped",
+      "verify": {
+        "path": "unpack_verify.json",
+        "sha256": "<sha256>"
+      },
+      "skip_reason": "<no_3d_tensor>"
+    },
+    "SMOOTH": {
+      "status": "skipped",
+      "verify": {
+        "path": "smooth_verify.json",
+        "sha256": "<sha256>"
+      },
+      "skip_reason": "<no_smooth|cosine_below_threshold>"
+    },
+    "ROTATE": {
+      "status": "skipped",
+      "verify": {
+        "path": "rotate_verify.json",
+        "sha256": "<sha256>"
+      },
+      "skip_reason": "<no_rotate|cosine_below_threshold>"
+    },
+    "EP": {
+      "status": "skipped",
+      "verify": {
+        "path": "ep_verify.json",
+        "sha256": "<sha256>"
+      },
+      "skip_reason": "<non_moe|single_card>"
+    }
+  },
+  "adapt_plan_sha256": "<sha256>",
+  "fingerprint": {
+    "model_fingerprint": "<sha256>",
+    "algorithm": "<algorithm>",
+    "adapter_version": "<sha256|none>",
+    "interface_version": "<version>",
+    "calibration_fingerprint": "<sha256|data_free>"
+  }
+}

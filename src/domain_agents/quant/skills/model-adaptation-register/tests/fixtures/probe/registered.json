@@ -1,0 +1,9 @@
+{
+  "registered": true,
+  "adapter_class": "Qwen36VLModelAdapter",
+  "adapter_module": "msmodelslim.model.qwen3_6_vl.model_adapter",
+  "default_fallback": false,
+  "pipeline_interface": true,
+  "smooth": true,
+  "rotate": true
+}

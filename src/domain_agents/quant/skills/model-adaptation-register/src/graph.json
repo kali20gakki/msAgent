@@ -1,0 +1,361 @@
+{
+  "init": "REUSE",
+  "terminal": [
+    "DONE",
+    "FAILED"
+  ],
+  "budgets": {
+    "base_retries": 3,
+    "calib_retries": 4,
+    "unpack_retries": 3,
+    "smooth_retries": 3,
+    "rotate_retries": 3,
+    "ep_retries": 3,
+    "summary_retries": 2
+  },
+  "context_schema": {
+    "type": "object",
+    "required": [
+      "model_type",
+      "model_path",
+      "practice_path",
+      "main_workdir",
+      "round"
+    ],
+    "properties": {
+      "model_type": {
+        "type": "string"
+      },
+      "model_path": {
+        "type": "string"
+      },
+      "practice_path": {
+        "type": "string"
+      },
+      "main_workdir": {
+        "type": "string"
+      },
+      "round": {
+        "type": "integer"
+      },
+      "device_type": {
+        "type": "string"
+      },
+      "device_indices": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        }
+      },
+      "quant_config_sha256": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": true
+  },
+  "states": {
+    "REUSE": {
+      "measure": 8,
+      "execution": {
+        "kind": "agent",
+        "action": "reuse"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "reuse_done",
+          "to": "SUMMARY",
+          "gate": "reuse_done",
+          "max_takes": 1
+        },
+        {
+          "id": "needs_base",
+          "to": "BASE",
+          "gate": "needs_base",
+          "max_takes": 1
+        }
+      ]
+    },
+    "BASE": {
+      "measure": 7,
+      "execution": {
+        "kind": "agent",
+        "action": "base"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "base_ok",
+          "to": "CALIB",
+          "gate": "base_ok",
+          "max_takes": 1
+        },
+        {
+          "id": "base_retry",
+          "to": "BASE",
+          "gate": "base_retry",
+          "max_takes": 3,
+          "on_take": [
+            "decrement:base_retries"
+          ]
+        },
+        {
+          "id": "base_fail",
+          "to": "FAILED",
+          "gate": "base_fail",
+          "max_takes": 1
+        }
+      ]
+    },
+    "CALIB": {
+      "measure": 6,
+      "execution": {
+        "kind": "agent",
+        "action": "calib"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "calib_ok",
+          "to": "UNPACK",
+          "gate": "calib_ok",
+          "max_takes": 1
+        },
+        {
+          "id": "calib_skip",
+          "to": "UNPACK",
+          "gate": "calib_skip",
+          "max_takes": 1
+        },
+        {
+          "id": "calib_retry",
+          "to": "CALIB",
+          "gate": "calib_retry",
+          "max_takes": 4,
+          "on_take": [
+            "decrement:calib_retries"
+          ]
+        },
+        {
+          "id": "calib_fail",
+          "to": "FAILED",
+          "gate": "calib_fail",
+          "max_takes": 1
+        }
+      ]
+    },
+    "UNPACK": {
+      "measure": 5,
+      "execution": {
+        "kind": "agent",
+        "action": "unpack"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "unpack_ok",
+          "to": "SMOOTH",
+          "gate": "unpack_ok",
+          "max_takes": 1
+        },
+        {
+          "id": "unpack_skip",
+          "to": "SMOOTH",
+          "gate": "unpack_skip",
+          "max_takes": 1
+        },
+        {
+          "id": "unpack_retry",
+          "to": "UNPACK",
+          "gate": "unpack_retry",
+          "max_takes": 3,
+          "on_take": [
+            "decrement:unpack_retries"
+          ]
+        },
+        {
+          "id": "unpack_fail",
+          "to": "FAILED",
+          "gate": "unpack_fail",
+          "max_takes": 1
+        }
+      ]
+    },
+    "SMOOTH": {
+      "measure": 4,
+      "execution": {
+        "kind": "agent",
+        "action": "smooth"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "smooth_ok",
+          "to": "ROTATE",
+          "gate": "smooth_ok",
+          "max_takes": 1
+        },
+        {
+          "id": "smooth_skip",
+          "to": "ROTATE",
+          "gate": "smooth_skip",
+          "max_takes": 1
+        },
+        {
+          "id": "smooth_retry",
+          "to": "SMOOTH",
+          "gate": "smooth_retry",
+          "max_takes": 3,
+          "on_take": [
+            "decrement:smooth_retries"
+          ]
+        },
+        {
+          "id": "smooth_fail",
+          "to": "FAILED",
+          "gate": "smooth_fail",
+          "max_takes": 1
+        }
+      ]
+    },
+    "ROTATE": {
+      "measure": 3,
+      "execution": {
+        "kind": "agent",
+        "action": "rotate"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "rotate_ok",
+          "to": "EP",
+          "gate": "rotate_ok",
+          "max_takes": 1
+        },
+        {
+          "id": "rotate_skip",
+          "to": "EP",
+          "gate": "rotate_skip",
+          "max_takes": 1
+        },
+        {
+          "id": "rotate_retry",
+          "to": "ROTATE",
+          "gate": "rotate_retry",
+          "max_takes": 3,
+          "on_take": [
+            "decrement:rotate_retries"
+          ]
+        },
+        {
+          "id": "rotate_fail",
+          "to": "FAILED",
+          "gate": "rotate_fail",
+          "max_takes": 1
+        }
+      ]
+    },
+    "EP": {
+      "measure": 2,
+      "execution": {
+        "kind": "agent",
+        "action": "ep"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "ep_ok",
+          "to": "SUMMARY",
+          "gate": "ep_ok",
+          "max_takes": 1
+        },
+        {
+          "id": "ep_skip",
+          "to": "SUMMARY",
+          "gate": "ep_skip",
+          "max_takes": 1
+        },
+        {
+          "id": "ep_retry",
+          "to": "EP",
+          "gate": "ep_retry",
+          "max_takes": 3,
+          "on_take": [
+            "decrement:ep_retries"
+          ]
+        },
+        {
+          "id": "ep_fail",
+          "to": "FAILED",
+          "gate": "ep_fail",
+          "max_takes": 1
+        }
+      ]
+    },
+    "DONE": {
+      "measure": 0,
+      "outcome": "pass",
+      "edges": []
+    },
+    "FAILED": {
+      "measure": 0,
+      "outcome": "fail",
+      "edges": []
+    },
+    "SUMMARY": {
+      "measure": 1,
+      "execution": {
+        "kind": "agent",
+        "action": "summary"
+      },
+      "routing": {
+        "kind": "script",
+        "script": "routing/route.py"
+      },
+      "edges": [
+        {
+          "id": "summary_pass",
+          "to": "DONE",
+          "gate": "summary_pass",
+          "max_takes": 1
+        },
+        {
+          "id": "summary_retry",
+          "to": "SUMMARY",
+          "gate": "summary_retry",
+          "max_takes": 2,
+          "on_take": [
+            "decrement:summary_retries"
+          ]
+        },
+        {
+          "id": "summary_fail",
+          "to": "FAILED",
+          "gate": "summary_fail",
+          "max_takes": 1
+        }
+      ]
+    }
+  }
+}

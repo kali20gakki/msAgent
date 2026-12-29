@@ -1,0 +1,10 @@
+apiversion: modelslim_v1
+
+metadata:
+  config_id: <model>_cli_capture_before
+
+spec:
+  process:
+    - type: "pass"
+  dataset: "/abs/samples.jsonl"
+  save: []

@@ -1,0 +1,8 @@
+{
+  "observation": {
+    "status": "ok"
+  },
+  "state": {
+    "workdir": "tests/fixtures/calib/tied"
+  }
+}

@@ -1,0 +1,4 @@
+apiversion: modelslim_v1
+spec:
+  process:
+    - type: linear_quant

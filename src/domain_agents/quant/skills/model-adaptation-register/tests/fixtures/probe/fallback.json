@@ -1,0 +1,9 @@
+{
+  "registered": false,
+  "adapter_class": "DefaultModelAdapter",
+  "adapter_module": "msmodelslim.model.default.model_adapter",
+  "default_fallback": true,
+  "pipeline_interface": false,
+  "smooth": false,
+  "rotate": false
+}

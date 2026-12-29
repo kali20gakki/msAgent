@@ -1,0 +1,8 @@
+{
+  "model_type": "Qwen3.6-35B-A3B",
+  "model_path": "tests/fixtures/models/qwen36",
+  "ep_check_log": "ep_check.log",
+  "single_logits_path": "single_logits.npy",
+  "ep_logits_path": "ep_logits.npy",
+  "ep_size": 2
+}

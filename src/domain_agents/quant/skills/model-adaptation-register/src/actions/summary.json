@@ -1,0 +1,6 @@
+{
+  "id": "summary",
+  "kind": "agent",
+  "task": "汇总 REUSE…EP 七个阶段的 `<stage>_verify.json` 与 run 的 context 投影，**唯一**的 adapt_result.json / adapt_evidence.json 由这一步写出（其他状态不写）。没有脚本：按 `skills/model-adaptation/states/SUMMARY/SKILL.md` 的「## 执行步骤」四步手工产出（先证据包、后交付件，都先写临时文件再改名），字段来源与取值口径照该文档的表执行，然后提交观测（`status`/`round`/`adapt_result_path`/`adapt_result_sha256`/`stages`/`evidence`）。",
+  "require_evidence": true
+}

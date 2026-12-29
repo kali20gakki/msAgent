@@ -1,0 +1,10 @@
+{
+  "status": "ok",
+  "adapt_plan_path": "adapt_plan.json",
+  "evidence": [
+    {
+      "path": "adapt_plan.json",
+      "sha256": "<adapt_plan.json 的 sha256>"
+    }
+  ]
+}

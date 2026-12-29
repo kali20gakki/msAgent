@@ -1,0 +1,8 @@
+{
+  "model_type": "qwen3_5",
+  "tie_word_embeddings": true,
+  "text_config": {
+    "num_hidden_layers": 1,
+    "tie_word_embeddings": true
+  }
+}

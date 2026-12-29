@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/reuse_route.py",
+  "expect": "pass",
+  "mode": "reuse_all"
+}

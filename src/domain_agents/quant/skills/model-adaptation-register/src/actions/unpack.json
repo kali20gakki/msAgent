@@ -1,0 +1,6 @@
+{
+  "id": "unpack",
+  "kind": "agent",
+  "task": "按 UNPACK skill 实现 3D packed 权重拆包；交付 original_shapes.json、loaded_shapes.json 与含 layout_map/non_expert_3d 的 unpack_verify.json，并用逐层加载验证。",
+  "require_evidence": true
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "script",
+  "script": "gates/check.py",
+  "expect": "pass",
+  "mode": "retry",
+  "budget_key": "summary_retries"
+}

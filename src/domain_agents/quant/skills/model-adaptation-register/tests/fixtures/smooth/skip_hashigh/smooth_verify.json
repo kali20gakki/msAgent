@@ -1,0 +1,9 @@
+{
+  "model_type": "Qwen3.6-35B-A3B",
+  "model_path": "tests/fixtures/models/qwen36",
+  "practice_path": "tests/fixtures/practice/with_smooth.yaml",
+  "cosine_similarity": 0.9999,
+  "skip_reason": "cosine_below_threshold",
+  "before_logits_path": "before_logits.safetensors",
+  "after_logits_path": "after_logits.safetensors"
+}

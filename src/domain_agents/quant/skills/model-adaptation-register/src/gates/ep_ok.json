@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/ep_route.py",
+  "expect": "pass",
+  "mode": "success"
+}

@@ -1,0 +1,50 @@
+{
+  "model.language_model.layers.0.moe.experts.0.gate_proj.weight": [
+    512,
+    2048
+  ],
+  "model.language_model.layers.0.moe.experts.0.up_proj.weight": [
+    512,
+    2048
+  ],
+  "model.language_model.layers.0.moe.experts.0.down_proj.weight": [
+    2048,
+    512
+  ],
+  "model.language_model.layers.0.moe.experts.1.gate_proj.weight": [
+    512,
+    2048
+  ],
+  "model.language_model.layers.0.moe.experts.1.up_proj.weight": [
+    512,
+    2048
+  ],
+  "model.language_model.layers.0.moe.experts.1.down_proj.weight": [
+    2048,
+    512
+  ],
+  "model.language_model.layers.0.moe.experts.2.gate_proj.weight": [
+    512,
+    2048
+  ],
+  "model.language_model.layers.0.moe.experts.2.up_proj.weight": [
+    512,
+    2048
+  ],
+  "model.language_model.layers.0.moe.experts.2.down_proj.weight": [
+    2048,
+    512
+  ],
+  "model.language_model.layers.0.moe.experts.3.gate_proj.weight": [
+    512,
+    2048
+  ],
+  "model.language_model.layers.0.moe.experts.3.up_proj.weight": [
+    512,
+    2048
+  ],
+  "model.language_model.layers.0.moe.experts.3.down_proj.weight": [
+    2048,
+    512
+  ]
+}

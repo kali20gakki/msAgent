@@ -1,0 +1,18 @@
+{
+  "run_id": "case",
+  "state": {
+    "state": "EP",
+    "workdir": "tests/fixtures/ep/skip",
+    "context": {
+      "model_type": "Qwen3.6-35B-A3B",
+      "model_path": "tests/fixtures/models/qwen36",
+      "device_indices": [0, 1]
+    },
+    "attempt": 1
+  },
+  "observation": {
+    "status": "skipped",
+    "skip_reason": "single_card"
+  },
+  "verdict": null
+}

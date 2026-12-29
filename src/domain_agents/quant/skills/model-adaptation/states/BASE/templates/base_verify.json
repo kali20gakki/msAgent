@@ -1,0 +1,15 @@
+{
+  "model_type": "<model_type>",
+  "model_path": "<model_path>",
+  "registered": true,
+  "default_fallback": false,
+  "adapter": {
+    "key": "<config.ini [ModelAdapter] 的键>",
+    "source": "<builtin|added>",
+    "code_path": "msmodelslim/model/<名字>/",
+    "registered": true
+  },
+  "adapter_module": "msmodelslim.model.<名字>.model_adapter",
+  "adapter_class": "<AdapterClass>",
+  "is_pipeline_interface_v1": false
+}

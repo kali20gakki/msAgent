@@ -1,0 +1,20 @@
+{
+  "model_type": "Qwen3.6-35B-A3B",
+  "model_path": "tests/fixtures/models/qwen36",
+  "original_shapes_path": "original_shapes.json",
+  "loaded_shapes_path": "loaded_shapes.json",
+  "layout_map": [
+    {
+      "note": "每层 experts.gate_up_proj 按 expert 拆为 gate_proj 与 up_proj",
+      "source": "^model\\.language_model\\.layers\\.(?P<layer>\\d+)\\.mlp\\.experts\\.gate_up_proj$",
+      "target": "^model\\.language_model\\.layers\\.(?P<layer>\\d+)\\.mlp\\.experts\\.(?P<expert>\\d+)\\.(?:gate_proj|up_proj)\\.weight$",
+      "targets_per_expert": 2
+    },
+    {
+      "note": "每层 experts.down_proj 按 expert 拆为 down_proj",
+      "source": "^model\\.language_model\\.layers\\.(?P<layer>\\d+)\\.mlp\\.experts\\.down_proj$",
+      "target": "^model\\.language_model\\.layers\\.(?P<layer>\\d+)\\.mlp\\.experts\\.(?P<expert>\\d+)\\.down_proj\\.weight$",
+      "targets_per_expert": 1
+    }
+  ]
+}

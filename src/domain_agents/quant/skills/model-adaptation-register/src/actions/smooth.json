@@ -1,0 +1,6 @@
+{
+  "id": "smooth",
+  "kind": "agent",
+  "task": "实现并验证 smooth 接口（isinstance 5 个 smooth 接口之一）：按 subgraph-discovery 声明子图，在采集尾部取末位 logits，用 [{pass}] 与 [{smooth}, {pass}] 两趟跑出 before/after 并比对 relative_mse/cosine；按验证结果交付 ok / skipped / failed（做完但对不上用 failed + state_failure=logits_mismatch）。生成 smooth_verify.json。",
+  "require_evidence": true
+}

@@ -1,0 +1,12 @@
+{
+  "schema": "msagent.final_logits_comparison/v1",
+  "algorithm": "flex_smooth_quant",
+  "compared_scope": "last_position",
+  "passed": true,
+  "metrics": {
+    "relative_mse": 1.1731305805300442e-06,
+    "cosine_similarity": 0.9999994296599184,
+    "mse": 9.809250710087086e-07,
+    "max_abs_error": 0.0022501349449157715
+  }
+}

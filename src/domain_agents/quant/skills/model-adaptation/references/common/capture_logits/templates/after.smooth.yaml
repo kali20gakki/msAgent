@@ -1,0 +1,14 @@
+apiversion: modelslim_v1
+
+metadata:
+  config_id: <model>_cli_capture_after_smooth
+
+spec:
+  process:
+    # 从 practice 的 smooth 家族条目取 type 与 qconfig；不要带
+    # enable_subgraph_type / include / exclude —— 验证范围是 subgraph_map.json 的全部子图。
+    - type: "<algorithm>"   # 例如 flex_smooth_quant
+      qconfig: "<qconfig>"
+    - type: "pass"
+  dataset: "/abs/samples.jsonl"
+  save: []

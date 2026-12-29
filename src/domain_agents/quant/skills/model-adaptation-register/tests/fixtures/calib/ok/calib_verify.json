@@ -1,0 +1,8 @@
+{
+  "model_type": "Qwen3.6-35B-A3B",
+  "model_path": "model",
+  "export_path": "export",
+  "fallback_quant_exit_code": 0,
+  "apiversion": "modelslim_v1",
+  "config_path": "fallback_config.yaml"
+}

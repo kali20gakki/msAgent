@@ -1,0 +1,8 @@
+{
+  "model_type": "<model_type>",
+  "model_path": "<model_path>",
+  "ep_size": 4,
+  "ep_check_log": "ep_check.log",
+  "single_logits_path": "single_quant_logits.npy",
+  "ep_logits_path": "ep_quant_logits.npy"
+}

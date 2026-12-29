@@ -1,0 +1,12 @@
+{
+  "model_type": "<model_type>",
+  "model_path": "<absolute model_path>",
+  "rotation_map_path": "rotation_map.json",
+  "algorithm": "<rotate 家族 type：quarot / adapt_rotation / online_quarot>",
+  "before_logits_path": "logits-before.safetensors",
+  "after_logits_path": "logits-after.safetensors",
+  "comparison_path": "final_logits_comparison.<algorithm>.json",
+  "capture_run_before": "capture_run.before.json",
+  "capture_run_after": "capture_run.after.json",
+  "cosine_similarity": "<实测余弦；skip_reason=cosine_below_threshold 时必填>"
+}

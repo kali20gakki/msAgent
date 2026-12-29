@@ -1,0 +1,4 @@
+{
+  "model_type": "Qwen3-8B",
+  "model_path": "tests/fixtures/models/dense"
+}

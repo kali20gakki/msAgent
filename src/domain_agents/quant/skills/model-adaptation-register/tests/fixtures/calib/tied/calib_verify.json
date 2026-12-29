@@ -1,0 +1,7 @@
+{
+  "fallback_quant_exit_code": 0,
+  "model_path": "model",
+  "export_path": "export",
+  "model_type": "Qwen3.5-0.8B",
+  "apiversion": "multimodal_vlm_modelslim_v1"
+}

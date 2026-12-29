@@ -1,0 +1,5 @@
+{
+  "model_type": "Qwen3.6-35B-A3B",
+  "model_path": "tests/fixtures/models/qwen36",
+  "apiversion": "modelslim_convert"
+}
