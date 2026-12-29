@@ -15,6 +15,7 @@ The gate compiles the agent's regexes, matches them with fullmatch, and checks:
 source ndim >= 3, target ndim <= 2, layer/expert coverage, contiguous experts,
 expert count, per-layer shape volume, and 3D coverage. It never loads weights.
 """
+
 import json
 import os
 import re
@@ -34,10 +35,8 @@ def _parse_shapes(data, label):
         raise ValueError("{} must be a JSON object mapping key to [dim, ...]".format(label))
     out = {}
     for key, dims in data.items():
-        if (not isinstance(dims, (list, tuple)) or
-                any(isinstance(d, bool) or not isinstance(d, int) for d in dims)):
-            raise ValueError("{} must map each key to [dim, ...]; bad shape for {!r}: {!r}".format(
-                label, key, dims))
+        if not isinstance(dims, (list, tuple)) or any(isinstance(d, bool) or not isinstance(d, int) for d in dims):
+            raise ValueError("{} must map each key to [dim, ...]; bad shape for {!r}: {!r}".format(label, key, dims))
         out[key] = list(dims)
     return out
 
@@ -76,12 +75,14 @@ def _parse_layout_map(verify):
         tpe = item.get("targets_per_expert")
         if isinstance(tpe, bool) or not isinstance(tpe, int) or tpe < 1:
             raise ValueError("{}.targets_per_expert must be a positive integer".format(label))
-        entries.append({
-            "label": label,
-            "source": source,
-            "target": target,
-            "targets_per_expert": tpe,
-        })
+        entries.append(
+            {
+                "label": label,
+                "source": source,
+                "target": target,
+                "targets_per_expert": tpe,
+            }
+        )
     return entries
 
 
@@ -113,8 +114,10 @@ def _validate_layout(entries, orig, loaded):
                 problems.append("{} source matched non-3D key {} (ndim={})".format(label, key, len(dims)))
                 continue
             if layer in src_by_layer:
-                problems.append("{} source matched multiple tensors for layer {}; "
-                                "one entry should map one source tensor per layer".format(label, layer))
+                problems.append(
+                    "{} source matched multiple tensors for layer {}; "
+                    "one entry should map one source tensor per layer".format(label, layer)
+                )
                 continue
             src_by_layer[layer] = (key, dims)
             source_keys.add(key)
@@ -130,15 +133,12 @@ def _validate_layout(entries, orig, loaded):
             layer = m.group("layer")
             expert_raw = m.group("expert")
             if not expert_raw.isdigit():
-                problems.append("{} target matched non-numeric expert {!r} in key {}".format(
-                    label, expert_raw, key))
+                problems.append("{} target matched non-numeric expert {!r} in key {}".format(label, expert_raw, key))
                 continue
             if len(dims) > 2:
-                problems.append("{} target is still {}-D: {} shape={}".format(
-                    label, len(dims), key, dims))
+                problems.append("{} target is still {}-D: {} shape={}".format(label, len(dims), key, dims))
                 continue
-            tgt_by_layer.setdefault(layer, []).append(
-                {"expert": int(expert_raw), "key": key, "dims": dims})
+            tgt_by_layer.setdefault(layer, []).append({"expert": int(expert_raw), "key": key, "dims": dims})
             target_keys.add(key)
 
         for layer in sorted(set(tgt_by_layer) - set(src_by_layer)):
@@ -147,30 +147,43 @@ def _validate_layout(entries, orig, loaded):
             source_key, source_dims = src_by_layer[layer]
             items = tgt_by_layer.get(layer)
             if not items:
-                problems.append("{} no target keys found for source layer {} (source {})".format(
-                    label, layer, source_key))
+                problems.append(
+                    "{} no target keys found for source layer {} (source {})".format(label, layer, source_key)
+                )
                 continue
             experts = {}
             for it in items:
                 experts.setdefault(it["expert"], []).append(it)
             expected_experts = source_dims[0]
             if expected_experts <= 0:
-                problems.append("{} source layer {} has invalid expert count {} in shape {}".format(
-                    label, layer, expected_experts, source_dims))
+                problems.append(
+                    "{} source layer {} has invalid expert count {} in shape {}".format(
+                        label, layer, expected_experts, source_dims
+                    )
+                )
                 continue
             found = sorted(experts)
             if found != list(range(expected_experts)):
-                problems.append("{} layer {} experts are {} but expected 0..{}".format(
-                    label, layer, found[:4], expected_experts - 1))
+                problems.append(
+                    "{} layer {} experts are {} but expected 0..{}".format(
+                        label, layer, found[:4], expected_experts - 1
+                    )
+                )
             for expert, expert_items in sorted(experts.items()):
                 if len(expert_items) != entry["targets_per_expert"]:
-                    problems.append("{} layer {} expert {} has {} target tensor(s), expected {}".format(
-                        label, layer, expert, len(expert_items), entry["targets_per_expert"]))
+                    problems.append(
+                        "{} layer {} expert {} has {} target tensor(s), expected {}".format(
+                            label, layer, expert, len(expert_items), entry["targets_per_expert"]
+                        )
+                    )
             source_numel = _numel(source_dims)
             target_numel = sum(_numel(it["dims"]) for it in items)
             if source_numel != target_numel:
-                problems.append("{} layer {} shape volume mismatch: source {} numel={}, target numel={}".format(
-                    label, layer, source_dims, source_numel, target_numel))
+                problems.append(
+                    "{} layer {} shape volume mismatch: source {} numel={}, target numel={}".format(
+                        label, layer, source_dims, source_numel, target_numel
+                    )
+                )
             layers_verified += 1
     return problems, {
         "layout_entries": len(entries),
@@ -187,8 +200,9 @@ def _coverage(orig, loaded, non_expert, mapped_sources):
         for key, dims in orig.items():
             if pat.fullmatch(key):
                 if len(dims) < 3:
-                    problems.append("non_expert_3d[{}] matched non-3D original key {} (ndim={})".format(
-                        idx, key, len(dims)))
+                    problems.append(
+                        "non_expert_3d[{}] matched non-3D original key {} (ndim={})".format(idx, key, len(dims))
+                    )
                 else:
                     non_expert_keys.add(key)
     overlap = mapped_sources & non_expert_keys
@@ -197,12 +211,14 @@ def _coverage(orig, loaded, non_expert, mapped_sources):
     orig_3d = {k for k, d in orig.items() if len(d) >= 3}
     uncovered = orig_3d - mapped_sources - non_expert_keys
     if uncovered:
-        problems.append("uncovered 3D original keys ({}): e.g. {}".format(
-            len(uncovered), sorted(uncovered)[:3]))
+        problems.append("uncovered 3D original keys ({}): e.g. {}".format(len(uncovered), sorted(uncovered)[:3]))
     loaded_expert_3d = sorted(k for k, d in loaded.items() if ".experts." in k and len(d) >= 3)
     if loaded_expert_3d:
-        problems.append("loaded shapes still have 3D keys under .experts. ({}): e.g. {}".format(
-            len(loaded_expert_3d), loaded_expert_3d[:3]))
+        problems.append(
+            "loaded shapes still have 3D keys under .experts. ({}): e.g. {}".format(
+                len(loaded_expert_3d), loaded_expert_3d[:3]
+            )
+        )
     return problems, {
         "orig_3d": len(orig_3d),
         "non_expert_3d": len(non_expert_keys),
@@ -225,11 +241,16 @@ def main():
     expected_status = "skipped" if mode == "skip" else "ok"
     got_status = obs.get("status")
     if got_status != expected_status:
-        print(json.dumps({
-            "pass": False,
-            "reason": "status mismatch: mode={}, expected={}, got={}".format(mode, expected_status, got_status),
-            "verdict": {"gate_pass": False, "mode": mode, "status": got_status},
-        }, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "pass": False,
+                    "reason": "status mismatch: mode={}, expected={}, got={}".format(mode, expected_status, got_status),
+                    "verdict": {"gate_pass": False, "mode": mode, "status": got_status},
+                },
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     workdir = resolve_workdir(payload)
@@ -248,7 +269,8 @@ def main():
             problems, cov = _coverage(orig, {}, non_expert, set())
             ok = not problems
             reason = "skip: orig_3d={}, non_expert_3d={}, uncovered_3d={}".format(
-                cov["orig_3d"], cov["non_expert_3d"], cov["uncovered_3d"])
+                cov["orig_3d"], cov["non_expert_3d"], cov["uncovered_3d"]
+            )
             if problems:
                 reason += "; " + "; ".join(problems[:4])
             verdict = {"mode": "skip", "gate_pass": ok}
@@ -275,20 +297,32 @@ def main():
         }
         verdict.update(cov)
         if ok:
-            reason = ("proceed: entries={}, layers_verified={}, source_keys={}, target_keys={}, "
-                      "orig_3d={}, non_expert_3d={}, loaded_expert_3d=0").format(
-                stats["layout_entries"], stats["layers_verified"], len(stats["source_keys"]),
-                len(stats["target_keys"]), cov["orig_3d"], cov["non_expert_3d"])
+            reason = (
+                "proceed: entries={}, layers_verified={}, source_keys={}, target_keys={}, "
+                "orig_3d={}, non_expert_3d={}, loaded_expert_3d=0"
+            ).format(
+                stats["layout_entries"],
+                stats["layers_verified"],
+                len(stats["source_keys"]),
+                len(stats["target_keys"]),
+                cov["orig_3d"],
+                cov["non_expert_3d"],
+            )
         else:
             reason = "layout inconsistency: " + "; ".join(problems[:6])
         print(json.dumps({"pass": ok, "reason": reason, "verdict": verdict}, ensure_ascii=False))
         return 0
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        print(json.dumps({
-            "pass": False,
-            "reason": "cannot validate unpack evidence: {}".format(exc),
-            "verdict": {"gate_pass": False},
-        }, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "pass": False,
+                    "reason": "cannot validate unpack evidence: {}".format(exc),
+                    "verdict": {"gate_pass": False},
+                },
+                ensure_ascii=False,
+            )
+        )
         return 0
 
 

@@ -8,6 +8,7 @@ needs_base: required != []（有 stage 需要执行）
 同时校验决策表本身：六个 stage 齐全、action ∈ {run,reuse,skip}、
 reuse/skip 带 reason、三个数组与 stages 完全对应——写歪的计划不会带着错往下走。
 """
+
 import json
 import os
 import sys
@@ -17,14 +18,13 @@ from _gate_utils import resolve_path, resolve_workdir  # noqa: E402
 
 PLAN_STAGES = ["BASE", "CALIB", "UNPACK", "SMOOTH", "ROTATE", "EP"]
 ACTIONS = {"run", "reuse", "skip"}
-FINGERPRINT_KEYS = ["model_fingerprint", "algorithm", "adapter_version",
-                    "interface_version", "calibration_fingerprint"]
+FINGERPRINT_KEYS = ["model_fingerprint", "algorithm", "adapter_version", "interface_version", "calibration_fingerprint"]
 
 
 def _fail(reason, mode):
-    print(json.dumps({"pass": False, "reason": reason,
-                      "verdict": {"gate_pass": False, "mode": mode}},
-                     ensure_ascii=False))
+    print(
+        json.dumps({"pass": False, "reason": reason, "verdict": {"gate_pass": False, "mode": mode}}, ensure_ascii=False)
+    )
     return 0
 
 
@@ -69,8 +69,7 @@ def _check_plan(plan):
     if not problems:
         for key, action in (("required", "run"), ("reused", "reuse"), ("skipped", "skip")):
             if sorted(plan.get(key) or []) != sorted(by_action[action]):
-                problems.append("%s=%s 与 stages 不一致（应为 %s）"
-                                % (key, plan.get(key), by_action[action]))
+                problems.append("%s=%s 与 stages 不一致（应为 %s）" % (key, plan.get(key), by_action[action]))
     return problems, list(plan.get("required") or [])
 
 
@@ -81,8 +80,7 @@ def main():
     obs = payload.get("observation") or {}
     expected_status = "skipped" if mode == "skip" else "ok"
     if obs.get("status") != expected_status:
-        return _fail("status mismatch: mode=%s, expected=%s, got=%s"
-                     % (mode, expected_status, obs.get("status")), mode)
+        return _fail("status mismatch: mode=%s, expected=%s, got=%s" % (mode, expected_status, obs.get("status")), mode)
 
     workdir = resolve_workdir(payload)
     plan_path = resolve_path(workdir, obs.get("adapt_plan_path") or "adapt_plan.json")
@@ -103,10 +101,16 @@ def main():
     else:
         return _fail("未知 mode=%r" % mode, mode)
 
-    print(json.dumps({"pass": ok,
-                      "reason": "required=%s (count=%d), mode=%s"
-                                % (required, len(required), mode),
-                      "verdict": {"gate_pass": ok}}, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "pass": ok,
+                "reason": "required=%s (count=%d), mode=%s" % (required, len(required), mode),
+                "verdict": {"gate_pass": ok},
+            },
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 

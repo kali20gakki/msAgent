@@ -40,9 +40,7 @@ class PassConfig(AutoProcessorConfig):
 class PassProcessor(AutoSessionProcessor):
     """Re-run the current layer without touching its weights."""
 
-    def __init__(
-        self, model: nn.Module, config: PassConfig, adapter: Any = None, **kwargs: Any
-    ) -> None:
+    def __init__(self, model: nn.Module, config: PassConfig, adapter: Any = None, **kwargs: Any) -> None:
         super().__init__(model)
         self.config = config
         self.adapter = adapter

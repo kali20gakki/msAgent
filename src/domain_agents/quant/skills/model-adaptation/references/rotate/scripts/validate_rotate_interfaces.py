@@ -57,8 +57,12 @@ def verify_source_install(source_root: Path, module_name: str, installed_file: P
         errors.append(f"installed Adapter file is missing: {installed}")
     if not errors and _sha256_file(source) != _sha256_file(installed):
         errors.append("installed Adapter differs from the source-tree file; reinstall msModelSlim")
-    return {"source_path": str(source), "installed_adapter_path": str(installed),
-            "source_matches_installed": not errors, "errors": errors}
+    return {
+        "source_path": str(source),
+        "installed_adapter_path": str(installed),
+        "source_matches_installed": not errors,
+        "errors": errors,
+    }
 
 
 def _source_check(source_root: Path | None, adapter: Any) -> dict[str, Any] | None:
@@ -66,12 +70,12 @@ def _source_check(source_root: Path | None, adapter: Any) -> dict[str, Any] | No
         return None
     resolved = source_root.expanduser().resolve()
     if any(part in ("site-packages", "dist-packages") for part in resolved.parts):
-        print(f"WARN: --source-root {resolved} is a Python installation directory; "
-              "skip the source comparison (source_check=null)")
+        print(
+            f"WARN: --source-root {resolved} is a Python installation directory; "
+            "skip the source comparison (source_check=null)"
+        )
         return None
-    return verify_source_install(
-        resolved, type(adapter).__module__, Path(inspect.getfile(type(adapter)))
-    )
+    return verify_source_install(resolved, type(adapter).__module__, Path(inspect.getfile(type(adapter))))
 
 
 def check_static(adapter: Any, interface: type) -> list[str]:
@@ -86,8 +90,12 @@ def main() -> int:
     parser.add_argument("--model-type", required=True)
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--source-root", type=Path, default=None,
-                        help="msModelSlim checkout root used for installation; omit when only the pip copy exists")
+    parser.add_argument(
+        "--source-root",
+        type=Path,
+        default=None,
+        help="msModelSlim checkout root used for installation; omit when only the pip copy exists",
+    )
     parser.add_argument("--trust-remote-code", action="store_true")
     args = parser.parse_args()
 
@@ -115,8 +123,7 @@ def main() -> int:
     destination.mkdir(parents=True, exist_ok=True)
     path = destination / f"interface_validation.{INTERFACE_NAME}.json"
     path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(json.dumps({key: result[key] for key in ("status", "passed", "adapter_class")},
-                     indent=2, ensure_ascii=False))
+    print(json.dumps({key: result[key] for key in ("status", "passed", "adapter_class")}, indent=2, ensure_ascii=False))
     print(f"wrote {path}")
     return 0 if result["passed"] else 1
 

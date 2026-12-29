@@ -91,8 +91,12 @@ def validate_interface(adapter: Any, interface: type, interface_name: str) -> di
                 errors.append(f"{method_name} still uses the interface stub")
             elif method_name == "get_rotate_map" and len(inspect.signature(method).parameters) != 1:
                 errors.append("get_rotate_map must accept block_size")
-    return {"status": "PASS" if not errors else "FAIL", "passed": not errors,
-            "mapping_count": mapping_count, "errors": errors}
+    return {
+        "status": "PASS" if not errors else "FAIL",
+        "passed": not errors,
+        "mapping_count": mapping_count,
+        "errors": errors,
+    }
 
 
 def verify_source_install(source_root: Path, module_name: str, installed_file: Path) -> dict[str, Any]:
@@ -111,8 +115,12 @@ def verify_source_install(source_root: Path, module_name: str, installed_file: P
         errors.append(f"installed Adapter file is missing: {installed}")
     if not errors and _sha256_file(source) != _sha256_file(installed):
         errors.append("installed Adapter differs from the source-tree file; reinstall msModelSlim")
-    return {"source_path": str(source), "installed_adapter_path": str(installed),
-            "source_matches_installed": not errors, "errors": errors}
+    return {
+        "source_path": str(source),
+        "installed_adapter_path": str(installed),
+        "source_matches_installed": not errors,
+        "errors": errors,
+    }
 
 
 def validate_installed_adapter(
@@ -135,12 +143,14 @@ def validate_installed_adapter(
             result["errors"].extend(source_check["errors"])
             result["status"] = "FAIL"
             result["passed"] = False
-        result.update({
-            "interface": name,
-            "adapter_class": f"{type(adapter).__module__}:{type(adapter).__qualname__}",
-            "installed_package_path": installed_package_path,
-            "source_check": dict(source_check) if source_check is not None else None,
-        })
+        result.update(
+            {
+                "interface": name,
+                "adapter_class": f"{type(adapter).__module__}:{type(adapter).__qualname__}",
+                "installed_package_path": installed_package_path,
+                "source_check": dict(source_check) if source_check is not None else None,
+            }
+        )
         path = destination / f"interface_validation.{name}.json"
         path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         results[name] = {"path": str(path.resolve()), **result}
@@ -158,9 +168,7 @@ def _source_check(source_root: Path | None, adapter: Any) -> dict[str, Any] | No
             "checkout; skip the source comparison (source_check=null)",
         )
         return None
-    return verify_source_install(
-        resolved, type(adapter).__module__, Path(inspect.getfile(type(adapter)))
-    )
+    return verify_source_install(resolved, type(adapter).__module__, Path(inspect.getfile(type(adapter))))
 
 
 def main() -> int:
@@ -168,16 +176,21 @@ def main() -> int:
     parser.add_argument("--model-type", required=True)
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--source-root", type=Path, default=None,
-                        help="msModelSlim checkout root used for installation; omit "
-                             "when only the pip copy exists (no checkout)")
+    parser.add_argument(
+        "--source-root",
+        type=Path,
+        default=None,
+        help="msModelSlim checkout root used for installation; omit when only the pip copy exists (no checkout)",
+    )
     parser.add_argument("--algorithm", action="append", choices=tuple(ALGORITHM_INTERFACES))
     parser.add_argument("--trust-remote-code", action="store_true")
     args = parser.parse_args()
 
     import msmodelslim
     from msmodelslim.model.interface_hub import (
-        FlexSmoothQuantInterface, IterSmoothInterface, OASQInterface,
+        FlexSmoothQuantInterface,
+        IterSmoothInterface,
+        OASQInterface,
         SmoothQuantInterface,
     )
     from msmodelslim.model.plugin_factory.plugin_model_factory import PluginModelFactory
@@ -190,8 +203,12 @@ def main() -> int:
         "SmoothQuantInterface": SmoothQuantInterface,
     }
     results = validate_installed_adapter(
-        adapter, interfaces, args.algorithm or list(ALGORITHM_INTERFACES),
-        args.model_path, args.output_dir, installed_package_path=str(Path(msmodelslim.__file__).resolve()),
+        adapter,
+        interfaces,
+        args.algorithm or list(ALGORITHM_INTERFACES),
+        args.model_path,
+        args.output_dir,
+        installed_package_path=str(Path(msmodelslim.__file__).resolve()),
         source_check=_source_check(args.source_root, adapter),
     )
     print(json.dumps(results, indent=2, ensure_ascii=False))

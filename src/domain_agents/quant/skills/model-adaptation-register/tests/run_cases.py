@@ -9,6 +9,7 @@ stdout 最后一行输出 `{"pass": bool, "reason": str}`。
     python tests/run_cases.py --gate goal_ok
     python tests/run_cases.py --cases-dir tests/cases --flow-root src
 """
+
 from __future__ import annotations
 
 import argparse
@@ -44,8 +45,13 @@ def run_case(script: Path, payload: dict) -> dict:
     proc = subprocess.run(
         [sys.executable, str(script)],
         input=json.dumps(payload, ensure_ascii=False),
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        cwd=str(script.parent), env=env, timeout=120,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=str(script.parent),
+        env=env,
+        timeout=120,
     )
     for line in reversed((proc.stdout or "").strip().splitlines()):
         try:
@@ -93,8 +99,15 @@ def main() -> int:
                 got = bool(out.get("pass"))
                 total += 1
                 if got != expect:
-                    failed.append({"gate": gid, "case": f"{kind}/{case.name}",
-                                   "want": expect, "got": got, "reason": out.get("reason")})
+                    failed.append(
+                        {
+                            "gate": gid,
+                            "case": f"{kind}/{case.name}",
+                            "want": expect,
+                            "got": got,
+                            "reason": out.get("reason"),
+                        }
+                    )
 
     print(f"cases={total} failed={len(failed)}")
     if failed:

@@ -34,9 +34,7 @@ from msmodelslim.utils.logging import logger_setter
 
 
 @logger_setter()
-class MyModelAdapter(TransformersModel,
-                     ModelInfoInterface):
-
+class MyModelAdapter(TransformersModel, ModelInfoInterface):
     # ==================== ModelInfoInterface ====================
     def get_model_pedigree(self) -> str:
         return "my_model"

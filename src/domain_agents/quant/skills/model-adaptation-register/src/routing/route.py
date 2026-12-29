@@ -14,6 +14,7 @@
     EP      : ep_ok > ep_skip > ep_retry > ep_fail
     SUMMARY : summary_pass > summary_retry > summary_fail
 """
+
 import json
 import sys
 
@@ -45,11 +46,16 @@ def main():
 
     edge = ranked[0]
     gates = {e.get("edge"): e.get("gate") for e in admissible}
-    print(json.dumps({
-        "edge": edge,
-        "reason": "priority pick: {} (admissible={})".format(edge, edges),
-        "verdict": {"state": st, "edge": edge, "gate": gates.get(edge), "admissible": edges},
-    }, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "edge": edge,
+                "reason": "priority pick: {} (admissible={})".format(edge, edges),
+                "verdict": {"state": st, "edge": edge, "gate": gates.get(edge), "admissible": edges},
+            },
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 

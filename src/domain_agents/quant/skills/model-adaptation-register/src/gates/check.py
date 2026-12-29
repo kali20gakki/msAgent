@@ -10,6 +10,7 @@ payload["gate"] 里读：
 观测协议（与上游一致）：observation.status == "failed"，失败归类写在
 observation.state_failure，来源写在 observation.source{kind,code}。
 """
+
 import json
 import sys
 
@@ -30,12 +31,10 @@ def main():
         budget_key = gate_cfg.get("budget_key", "")
         remaining = int(budget.get(budget_key, 0) or 0)
         ok = (status == "failed") and matched and (remaining > 0)
-        reason = "retry: status={}, state_failure={}, {}={}".format(
-            status, state_failure, budget_key, remaining)
+        reason = "retry: status={}, state_failure={}, {}={}".format(status, state_failure, budget_key, remaining)
     else:
         ok = (status == "failed") and matched
-        reason = "failure: status={}, state_failure={}, allowed={}".format(
-            status, state_failure, allowed)
+        reason = "failure: status={}, state_failure={}, allowed={}".format(status, state_failure, allowed)
 
     verdict = {
         "gate_pass": ok,

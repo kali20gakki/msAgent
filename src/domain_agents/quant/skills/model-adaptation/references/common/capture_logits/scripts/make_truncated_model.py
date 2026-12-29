@@ -8,6 +8,7 @@
 只接受带 `model.safetensors.index.json` 的标准 HF 分片 checkpoint。
 容器里模型挂载目录通常只读，`--out` 写到可写目录。
 """
+
 import argparse
 import json
 import shutil

@@ -17,6 +17,7 @@ SUMMARY 是适配子流程里**唯一**写 adapt_result.json 的状态（其他�
    source ∈ {builtin, added} 且 registered 为真——与主流程 adapt_ok 同一套判据；
 5. evidence{path,sha256} 指向的文件存在且哈希相符。
 """
+
 import hashlib
 import json
 import os
@@ -74,8 +75,7 @@ def main():
         return 0
 
     if obs.get("status") != "ok":
-        return reject("summary 未成功：status=%r, state_failure=%r"
-                      % (obs.get("status"), obs.get("state_failure")))
+        return reject("summary 未成功：status=%r, state_failure=%r" % (obs.get("status"), obs.get("state_failure")))
 
     rel = obs.get("adapt_result_path")
     if not rel:
@@ -83,8 +83,7 @@ def main():
 
     path = resolve(main_workdir, rel)
     if not path:
-        return reject("adapt_result.json 不存在：%s（main_workdir=%r, workdir=%r）"
-                      % (rel, main_workdir, workdir))
+        return reject("adapt_result.json 不存在：%s（main_workdir=%r, workdir=%r）" % (rel, main_workdir, workdir))
 
     try:
         result = read_json(path)
@@ -104,8 +103,7 @@ def main():
     if not adapter.get("key"):
         return reject("adapt_result.adapter 缺 key")
     if adapter.get("source") not in ("builtin", "added"):
-        return reject("adapt_result.adapter.source 只能是 builtin/added，收到 %r"
-                      % (adapter.get("source"),))
+        return reject("adapt_result.adapter.source 只能是 builtin/added，收到 %r" % (adapter.get("source"),))
     if not adapter.get("code_path"):
         return reject("adapt_result.adapter 缺 code_path")
     if not adapter.get("registered"):
@@ -131,15 +129,18 @@ def main():
         return reject("adapt_result.evidence 缺 sha256")
     actual = sha256_file(ev_path)
     if actual != ev.get("sha256"):
-        return reject("adapt_result.evidence 哈希不符：记录 %s，实际 %s"
-                      % (ev.get("sha256"), actual))
+        return reject("adapt_result.evidence 哈希不符：记录 %s，实际 %s" % (ev.get("sha256"), actual))
 
-    print(json.dumps({
-        "pass": True,
-        "reason": "summary ok: %s；adapter=%s(%s)；stages=%s"
-                  % (rel, adapter.get("key"), adapter.get("source"),
-                     ",".join("%s:%s" % (s, stages[s]) for s in STAGES)),
-    }, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "pass": True,
+                "reason": "summary ok: %s；adapter=%s(%s)；stages=%s"
+                % (rel, adapter.get("key"), adapter.get("source"), ",".join("%s:%s" % (s, stages[s]) for s in STAGES)),
+            },
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 

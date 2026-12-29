@@ -32,7 +32,7 @@ Note:
 from typing import Callable
 
 import torch
-import torch.nn as nn
+from torch import nn
 import torch.nn.functional as F
 
 
@@ -85,9 +85,7 @@ class SparseMoeBlockWithLinearExperts(nn.Module):
         super().__init__()
         self.num_experts = num_experts
         self.router = TopKRouter(hidden_size=hidden_size, num_experts=num_experts, top_k=top_k)
-        self.experts = nn.ModuleList(
-            [MoeExpertMLP(hidden_size, intermediate_size, act_fn) for _ in range(num_experts)]
-        )
+        self.experts = nn.ModuleList([MoeExpertMLP(hidden_size, intermediate_size, act_fn) for _ in range(num_experts)])
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, seq_len, hidden_size = hidden_states.shape
@@ -105,4 +103,3 @@ class SparseMoeBlockWithLinearExperts(nn.Module):
             out.index_add_(0, token_idx, expert_out.to(out.dtype))
 
         return out.reshape(batch_size, seq_len, hidden_size)
-

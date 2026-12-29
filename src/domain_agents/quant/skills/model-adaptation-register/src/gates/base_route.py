@@ -9,6 +9,7 @@ base_ok: model_type 命中注册表，且 factory 给出的实例来自专属 ad
 （`msmodelslim.model.default`）。仅判断 `adapter is not None` 会把这个兜底
 实例当成适配成功，因此这里额外校验注册表命中情况与 adapter 来源模块。
 """
+
 import json
 import os
 import sys
@@ -26,9 +27,16 @@ def main():
     expected_status = "skipped" if mode == "skip" else "ok"
     if (payload.get("observation") or {}).get("status") != expected_status:
         _got = (payload.get("observation") or {}).get("status")
-        print(json.dumps({"pass": False,
-                          "reason": "status mismatch: mode={}, expected={}, got={}".format(mode, expected_status, _got),
-                          "verdict": {"gate_pass": False, "mode": mode, "status": _got}}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "pass": False,
+                    "reason": "status mismatch: mode={}, expected={}, got={}".format(mode, expected_status, _got),
+                    "verdict": {"gate_pass": False, "mode": mode, "status": _got},
+                },
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     state_ctx = (payload.get("state") or {}).get("context") or {}
@@ -36,8 +44,12 @@ def main():
     model_path = obs.get("model_path") or state_ctx.get("model_path", "")
 
     if not model_type or not model_path:
-        print(json.dumps({"pass": False, "reason": "missing model_type or model_path",
-                          "verdict": {"gate_pass": False}}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"pass": False, "reason": "missing model_type or model_path", "verdict": {"gate_pass": False}},
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     registered = False
@@ -52,7 +64,8 @@ def main():
             reason = (
                 "model_type '{}' is not registered; factory fell back to the 'default' "
                 "adapter ({}). Register the adapter in config/config.ini and rerun install.sh.".format(
-                    model_type, adapter_class)
+                    model_type, adapter_class
+                )
             )
         elif fallback:
             ok = False
@@ -62,18 +75,22 @@ def main():
             )
         else:
             ok = True
-            reason = "dedicated adapter registered, adapter type={} module={}".format(
-                adapter_class, adapter_module)
+            reason = "dedicated adapter registered, adapter type={} module={}".format(adapter_class, adapter_module)
     except Exception as e:
         ok = False
         reason = "probe failed: {}".format(e)
         traceback.print_exc(file=sys.stderr)
 
-    print(json.dumps({
-        "pass": ok,
-        "reason": reason,
-        "verdict": {"gate_pass": ok, "registered": registered, "model_type": model_type},
-    }, ensure_ascii=False))
+    print(
+        json.dumps(
+            {
+                "pass": ok,
+                "reason": reason,
+                "verdict": {"gate_pass": ok, "registered": registered, "model_type": model_type},
+            },
+            ensure_ascii=False,
+        )
+    )
     return 0
 
 

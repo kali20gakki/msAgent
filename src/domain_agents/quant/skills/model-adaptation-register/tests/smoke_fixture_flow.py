@@ -13,6 +13,7 @@
 
 退出码：0 = 走到 DONE(pass)；1 = 没走到 / 落 FAILED。
 """
+
 import hashlib
 import json
 import os
@@ -36,8 +37,7 @@ def agfsm(*args, flow_root=None):
     cmd += list(args)
     # 引擎强制 stdout 为 utf-8；Windows 默认 GBK 解码会在 reader 线程里抛
     # UnicodeDecodeError，输出被吞掉一半。显式按 utf-8 收。
-    proc = subprocess.run(cmd, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace")
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return (proc.stdout or "").strip() + (proc.stderr or "").strip()
 
 
@@ -63,27 +63,40 @@ def summary_observation():
 
     plan = json.loads((work / "adapt_plan.json").read_text(encoding="utf-8"))
     status_of = {}
-    for stage, fname in (("BASE", "base_verify.json"), ("CALIB", "calib_verify.json"),
-                         ("UNPACK", "unpack_verify.json"), ("SMOOTH", "smooth_verify.json"),
-                         ("ROTATE", "rotate_verify.json"), ("EP", "ep_verify.json")):
+    for stage, fname in (
+        ("BASE", "base_verify.json"),
+        ("CALIB", "calib_verify.json"),
+        ("UNPACK", "unpack_verify.json"),
+        ("SMOOTH", "smooth_verify.json"),
+        ("ROTATE", "rotate_verify.json"),
+        ("EP", "ep_verify.json"),
+    ):
         data = json.loads((work / fname).read_text(encoding="utf-8"))
         status_of[stage] = "skipped" if data.get("skipped") else "ok"
     status_of = {"REUSE": "ok", **status_of}
 
     evidence_bundle = {
         "schema_version": 2,
-        "stages": {stage: {"status": st,
-                           "verify": {"path": fname, "sha256": sha(work / fname)}}
-                   for (stage, fname), st in zip(
-                       [("BASE", "base_verify.json"), ("CALIB", "calib_verify.json"),
-                        ("UNPACK", "unpack_verify.json"), ("SMOOTH", "smooth_verify.json"),
-                        ("ROTATE", "rotate_verify.json"), ("EP", "ep_verify.json")],
-                       (status_of[s] for s in ("BASE", "CALIB", "UNPACK", "SMOOTH", "ROTATE", "EP")))},
+        "stages": {
+            stage: {"status": st, "verify": {"path": fname, "sha256": sha(work / fname)}}
+            for (stage, fname), st in zip(
+                [
+                    ("BASE", "base_verify.json"),
+                    ("CALIB", "calib_verify.json"),
+                    ("UNPACK", "unpack_verify.json"),
+                    ("SMOOTH", "smooth_verify.json"),
+                    ("ROTATE", "rotate_verify.json"),
+                    ("EP", "ep_verify.json"),
+                ],
+                (status_of[s] for s in ("BASE", "CALIB", "UNPACK", "SMOOTH", "ROTATE", "EP")),
+            )
+        },
         "adapt_plan_sha256": sha(work / "adapt_plan.json"),
         "fingerprint": plan.get("fingerprint") or {},
     }
     (round_dir / "adapt_evidence.json").write_text(
-        json.dumps(evidence_bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+        json.dumps(evidence_bundle, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
     base = json.loads((work / "base_verify.json").read_text(encoding="utf-8"))
     result = {
@@ -91,21 +104,23 @@ def summary_observation():
         "status": "ok",
         "model_path": base.get("model_path"),
         "model_type": base.get("model_type"),
-        "adapter": {"key": base.get("adapter_key"),
-                    "source": base.get("adapter_source"),
-                    "code_path": base.get("adapter_code_path"),
-                    "registered": bool(base.get("registered"))},
+        "adapter": {
+            "key": base.get("adapter_key"),
+            "source": base.get("adapter_source"),
+            "code_path": base.get("adapter_code_path"),
+            "registered": bool(base.get("registered")),
+        },
         "protocols": ["ModelInfoInterface", "ModelSlimPipelineInterfaceV1"],
-        "conversion": {"kind": "python_adapter",
-                       "adapter_module": base.get("adapter_module"),
-                       "adapter_class": base.get("adapter_class")},
-        "evidence": {"path": "round_1/adapt_evidence.json",
-                     "sha256": sha(round_dir / "adapt_evidence.json")},
+        "conversion": {
+            "kind": "python_adapter",
+            "adapter_module": base.get("adapter_module"),
+            "adapter_class": base.get("adapter_class"),
+        },
+        "evidence": {"path": "round_1/adapt_evidence.json", "sha256": sha(round_dir / "adapt_evidence.json")},
         "fingerprint": plan.get("fingerprint") or {},
         "stages": status_of,
     }
-    (round_dir / "adapt_result.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    (round_dir / "adapt_result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return {
         "status": "ok",
@@ -128,16 +143,26 @@ def pick_flow_root():
 
 STEPS = [
     ("REUSE", "reuse/required", "adapt_plan.json", {"status": "ok"}),
-    ("BASE", None, "base_verify.json",
-     {"status": "ok", "model_type": "Qwen3.6-35B-A3B",
-      "model_path": "/data/Qwen3.6-35B-A3B",
-      # SUMMARY 汇总时会读这些字段；BASE 门禁本身只看 probe 夹具
-      "registered": True, "default_fallback": False, "is_pipeline_interface_v1": True,
-      "adapter_class": "Qwen36VLModelAdapter",
-      "adapter_module": "msmodelslim.model.qwen3_6_vl.model_adapter",
-      # 交付接缝：SUMMARY 原样搬进 adapt_result.adapter
-      "adapter_key": "qwen3_6_vl", "adapter_source": "added",
-      "adapter_code_path": "msmodelslim/model/qwen3_6_vl/"}),
+    (
+        "BASE",
+        None,
+        "base_verify.json",
+        {
+            "status": "ok",
+            "model_type": "Qwen3.6-35B-A3B",
+            "model_path": "/data/Qwen3.6-35B-A3B",
+            # SUMMARY 汇总时会读这些字段；BASE 门禁本身只看 probe 夹具
+            "registered": True,
+            "default_fallback": False,
+            "is_pipeline_interface_v1": True,
+            "adapter_class": "Qwen36VLModelAdapter",
+            "adapter_module": "msmodelslim.model.qwen3_6_vl.model_adapter",
+            # 交付接缝：SUMMARY 原样搬进 adapt_result.adapter
+            "adapter_key": "qwen3_6_vl",
+            "adapter_source": "added",
+            "adapter_code_path": "msmodelslim/model/qwen3_6_vl/",
+        },
+    ),
     ("CALIB", "calib/ok", "calib_verify.json", {"status": "ok"}),
     ("UNPACK", "unpack/ok", "unpack_verify.json", {"status": "ok"}),
     ("SMOOTH", "smooth/ok", "smooth_verify.json", {"status": "ok"}),
@@ -147,9 +172,15 @@ STEPS = [
     ("SUMMARY", None, None, None),
 ]
 
-EXTRA_EVIDENCE = ("float_logits.npy", "algo_logits.npy", "single_logits.npy",
-                  "ep_logits.npy", "ep_check.log", "original_shapes.json",
-                  "loaded_shapes.json")
+EXTRA_EVIDENCE = (
+    "float_logits.npy",
+    "algo_logits.npy",
+    "single_logits.npy",
+    "ep_logits.npy",
+    "ep_check.log",
+    "original_shapes.json",
+    "loaded_shapes.json",
+)
 
 
 def main():
@@ -201,8 +232,10 @@ def main():
             continue
         if fixdir:
             for item in (FIX / fixdir).iterdir():
-                (shutil.copytree(item, work / item.name, dirs_exist_ok=True) if item.is_dir()
-                 else shutil.copy2(item, work / item.name))
+                if item.is_dir():
+                    shutil.copytree(item, work / item.name, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(item, work / item.name)
         else:
             (work / name).write_text(json.dumps(extra, ensure_ascii=False, indent=2), encoding="utf-8")
 

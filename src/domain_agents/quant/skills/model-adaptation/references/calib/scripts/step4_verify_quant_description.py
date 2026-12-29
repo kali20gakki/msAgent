@@ -92,10 +92,10 @@ def verify_description(desc_path: str, rules_path: str) -> bool:
         keywords = rule.get("keywords", [])
 
         if not quant_type or not keywords:
-            print(f"[WARNING] 规则 #{i+1} 格式无效 (缺少 quant_type 或 keywords)，跳过")
+            print(f"[WARNING] 规则 #{i + 1} 格式无效 (缺少 quant_type 或 keywords)，跳过")
             continue
 
-        print(f"  > 规则 #{i+1}: 期望包含 {keywords} 的权重为 '{quant_type}'")
+        print(f"  > 规则 #{i + 1}: 期望包含 {keywords} 的权重为 '{quant_type}'")
 
         matched_keys = []
         failed_keys = []

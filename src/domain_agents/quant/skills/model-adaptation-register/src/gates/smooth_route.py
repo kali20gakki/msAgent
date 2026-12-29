@@ -10,6 +10,7 @@ smooth_skip (skip):
   - practice.yaml spec.process 里没有 smooth 家族算法（不需要 smooth）；
   - 或 agent 主动跳过：`skip_reason == "cosine_below_threshold"` 且实测 `cosine < 0.99`。
 """
+
 import json
 import os
 import sys
@@ -81,8 +82,8 @@ def _evaluate(before, after):
         return False, "logits contain NaN or Inf", {}
 
     difference = right - left
-    mse = float(np.mean(difference ** 2))
-    power = float(np.mean(left ** 2))
+    mse = float(np.mean(difference**2))
+    power = float(np.mean(left**2))
     relative_mse = mse / power if power else float("inf")
     cos_sim = _cosine(left, right)
     passed = cos_sim >= MIN_COSINE
@@ -180,8 +181,11 @@ def main():
             return _fail("isinstance check failed: {}".format(e))
         if not bool(caps.get("smooth")):
             return _fail("skip_reason=cosine_below_threshold but adapter does not implement smooth interface")
-        return _pass("skip: smooth attempted but cosine={:.6f} < {}, skip_reason=cosine_below_threshold".format(
-            cosine_val, MIN_COSINE))
+        return _pass(
+            "skip: smooth attempted but cosine={:.6f} < {}, skip_reason=cosine_below_threshold".format(
+                cosine_val, MIN_COSINE
+            )
+        )
 
     try:
         caps = probe_caps(payload, model_type, model_path)

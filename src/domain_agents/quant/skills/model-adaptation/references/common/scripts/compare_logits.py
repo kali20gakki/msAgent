@@ -44,9 +44,7 @@ def _load_last(path: Path, label: str) -> np.ndarray:
         raise ValueError(f"{path} has no 'logits' tensor, keys: {sorted(payload)}")
     logits = np.asarray(payload["logits"], dtype=np.float64)
     if logits.ndim < 2:
-        raise ValueError(
-            f"{label} logits must keep a position and a vocabulary dimension, got {logits.shape}"
-        )
+        raise ValueError(f"{label} logits must keep a position and a vocabulary dimension, got {logits.shape}")
     if int(np.prod(logits.shape[:-1])) != 1:
         raise ValueError(
             f"{label} logits must hold exactly one position, got shape {tuple(logits.shape)}; "

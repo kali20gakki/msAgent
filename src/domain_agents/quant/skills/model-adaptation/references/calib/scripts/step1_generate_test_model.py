@@ -68,9 +68,7 @@ def _validate_json_file(path, label):
 def _run_skip_mode(args):
     """仅校验 model_path 可读（dir + config.json），不写盘。step2 直接消费 model_path；step3 用 --reference-weights 指回同一路径。"""
     if not os.path.isdir(args.model_path):
-        raise SystemExit(
-            f"[ERROR] --model-path 不是目录: {args.model_path}"
-        )
+        raise SystemExit(f"[ERROR] --model-path 不是目录: {args.model_path}")
 
     if args.model_family == "dit":
         expert_subdirs = _detect_expert_subdirs(args.model_path)
@@ -81,18 +79,14 @@ def _run_skip_mode(args):
         else:
             for sub_name, sub_cfg in expert_subdirs:
                 _validate_json_file(sub_cfg, label=f"DiT expert '{sub_name}'")
-            print(
-                f"[INFO] DiT MoE 模型，共 {len(expert_subdirs)} 个 expert "
-                f"子目录: {args.model_path}"
-            )
+            print(f"[INFO] DiT MoE 模型，共 {len(expert_subdirs)} 个 expert 子目录: {args.model_path}")
     else:
         cfg_path = os.path.join(args.model_path, "config.json")
         _validate_json_file(cfg_path, label=f"{args.model_family} 顶层")
         print(f"[INFO] {args.model_family} 模型: {args.model_path}")
 
     print(
-        f"[OK] step1完成 ({args.model_family}, skip模式，未复制权重): "
-        f"model_path 将被 step2 直接消费: {args.model_path}"
+        f"[OK] step1完成 ({args.model_family}, skip模式，未复制权重): model_path 将被 step2 直接消费: {args.model_path}"
     )
     return 0
 
@@ -142,18 +136,13 @@ def _build_random_model_from_config(config):
         if auto_cls is None:
             continue
         try:
-            model = auto_cls.from_config(
-                config, trust_remote_code=True, torch_dtype=torch.float32
-            )
+            model = auto_cls.from_config(config, trust_remote_code=True, torch_dtype=torch.float32)
             return model, cls_name
         except Exception as e:  # pragma: no cover - best-effort fallback chain
             errors.append(f"{cls_name}: {repr(e)}")
 
     raise RuntimeError(
-        "无法根据配置构建模型。已尝试: "
-        + ", ".join(candidate_auto_model_names)
-        + "\n错误详情:\n"
-        + "\n".join(errors)
+        "无法根据配置构建模型。已尝试: " + ", ".join(candidate_auto_model_names) + "\n错误详情:\n" + "\n".join(errors)
     )
 
 
@@ -238,9 +227,7 @@ def main():
     model = model.to(args.device).eval()
     model.save_pretrained(args.output_path)
     stale_index = os.path.join(args.output_path, "model.safetensors.index.json")
-    if os.path.exists(stale_index) and os.path.exists(
-        os.path.join(args.output_path, "model.safetensors")
-    ):
+    if os.path.exists(stale_index) and os.path.exists(os.path.join(args.output_path, "model.safetensors")):
         os.remove(stale_index)
     print(f"[OK] step1完成: {args.output_path}")
     return 0

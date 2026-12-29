@@ -7,6 +7,7 @@
 `resolve_verify` 在保持原有两种约定优先级的前提下，额外对 workdir 做一次唯一命中回退，
 让“写对了内容、只是放深了一层”不再中断流程。
 """
+
 import os
 
 
@@ -51,8 +52,14 @@ def is_non_moe(config):
         return None
 
     expert_fields = ("num_experts", "num_local_experts", "n_routed_experts", "num_experts_per_tok")
-    nested_keys = ("text_config", "llm_config", "language_config", "decoder_config",
-                   "text_model_config", "language_model_config")
+    nested_keys = (
+        "text_config",
+        "llm_config",
+        "language_config",
+        "decoder_config",
+        "text_model_config",
+        "language_model_config",
+    )
 
     def _has_experts(cfg):
         for field in expert_fields:
@@ -93,6 +100,7 @@ def resolve_workdir(payload):
 
 def _read_json(path):
     import json
+
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
@@ -138,13 +146,27 @@ def probe_caps(payload, model_type, model_path):
     }
     probes = (
         # msmodelslim 没有 model.interfaces；V0/V1 都由 interface_hub 导出
-        ("pipeline_interface", "msmodelslim.model.interface_hub",
-         ("ModelSlimPipelineInterfaceV0", "ModelSlimPipelineInterfaceV1")),
-        ("smooth", "msmodelslim.model.interface_hub", (
-            "FlexSmoothQuantInterface", "IterSmoothInterface", "SmoothQuantInterface",
-            "KVSmoothFusedInterface", "OASQInterface")),
-        ("rotate", "msmodelslim.model.interface_hub", (
-            "QuaRotInterface", "AdaptRotationInterface", "OnlineQuaRotInterface")),
+        (
+            "pipeline_interface",
+            "msmodelslim.model.interface_hub",
+            ("ModelSlimPipelineInterfaceV0", "ModelSlimPipelineInterfaceV1"),
+        ),
+        (
+            "smooth",
+            "msmodelslim.model.interface_hub",
+            (
+                "FlexSmoothQuantInterface",
+                "IterSmoothInterface",
+                "SmoothQuantInterface",
+                "KVSmoothFusedInterface",
+                "OASQInterface",
+            ),
+        ),
+        (
+            "rotate",
+            "msmodelslim.model.interface_hub",
+            ("QuaRotInterface", "AdaptRotationInterface", "OnlineQuaRotInterface"),
+        ),
     )
     for key, mod_name, names in probes:
         try:

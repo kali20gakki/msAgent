@@ -9,6 +9,7 @@ TypedConfig，不覆盖 processor；因此在 CLI 解析 YAML 之前先 import �
 
 用法与取值见同目录上一级的 SKILL.md。
 """
+
 import sys
 from pathlib import Path
 

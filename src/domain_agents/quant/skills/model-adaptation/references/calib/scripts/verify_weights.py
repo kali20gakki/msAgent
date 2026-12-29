@@ -56,8 +56,7 @@ def main():
         "step1 used --skip-random-model and the real-weight baseline lives "
         "elsewhere on disk.",
     )
-    parser.add_argument("--tolerance", type=float, default=1e-5,
-                        help="兼容旧调用保留；当前不比较权重数值")
+    parser.add_argument("--tolerance", type=float, default=1e-5, help="兼容旧调用保留；当前不比较权重数值")
     args = parser.parse_args()
 
     left_path = args.reference_weights or args.original_path
